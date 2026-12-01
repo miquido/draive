@@ -89,23 +89,47 @@ async def session_lock(
 ) -> AsyncGenerator[Path]:
     UUID(key)  # mapping keys cannot contain path components
     mapping = root / "threads" / f"{key}.json"
-    await asyncio.to_thread(mapping.parent.mkdir, parents=True, exist_ok=True, mode=0o700)
+    await bounded_mkdir(mapping.parent, deadline=deadline)
     opening = asyncio.create_task(
         asyncio.to_thread(os.open, mapping.with_suffix(".lock"), os.O_CREAT | os.O_RDWR, 0o600)
     )
     try:
-        descriptor = await completed(opening)
+        done, _ = await asyncio.wait((opening,), timeout=_remaining(deadline))
     except asyncio.CancelledError:
-        os.close(opening.result())
+        opening.add_done_callback(_close_opened)
         raise
+    if not done:
+        opening.add_done_callback(_close_opened)
+        raise TimeoutError("Codex session deadline expired during lock setup")
+    descriptor = opening.result()
     try:
-        remaining = None if deadline is None else deadline - asyncio.get_running_loop().time()
-        if remaining is not None and remaining <= 0:
-            raise TimeoutError("Codex session deadline expired during lock setup")
-        await asyncio.wait_for(_acquire(descriptor), timeout=remaining)
+        await asyncio.wait_for(_acquire(descriptor), timeout=_remaining(deadline))
         yield mapping
     finally:
         os.close(descriptor)
+
+
+def _remaining(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        raise TimeoutError("Codex session deadline expired during lock setup")
+    return remaining
+
+
+async def bounded_mkdir(directory: Path, *, deadline: float | None) -> None:
+    # worker threads cannot be interrupted; an abandoned mkdir finishes on its own
+    timeout = _remaining(deadline)
+    await asyncio.wait_for(
+        asyncio.to_thread(directory.mkdir, parents=True, exist_ok=True, mode=0o700),
+        timeout=timeout,
+    )
+
+
+def _close_opened(opening: asyncio.Task[int]) -> None:
+    if not opening.cancelled() and opening.exception() is None:
+        os.close(opening.result())
 
 
 async def _acquire(descriptor: int) -> None:

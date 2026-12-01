@@ -456,3 +456,24 @@ async def test_handler_local_timeout_is_not_invocation_timeout(
             ]
     assert not isinstance(failure.value, CodexTimedOut)
     assert "private handler detail" not in str(failure.value)
+
+
+@pytest.mark.asyncio
+async def test_directory_preparation_obeys_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_mkdir = Path.mkdir
+
+    def stalled(
+        self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+    ) -> None:
+        time.sleep(0.5)
+        original_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", stalled)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    with pytest.raises(TimeoutError):
+        async with session_lock(tmp_path / "state", str(uuid4()), deadline=started + 0.05):
+            pytest.fail("Lock acquired after a stalled directory preparation")
+    assert loop.time() - started < 0.3

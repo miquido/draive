@@ -17,7 +17,13 @@ from draive.codex.config import CodexConfig
 from draive.codex.credentials import CodexApiKey, CodexChatGPTToken
 from draive.codex.instructions import project_instructions
 from draive.codex.process import CodexConnection, connect
-from draive.codex.sessions import pending_session, read_session, save_session, session_lock
+from draive.codex.sessions import (
+    bounded_mkdir,
+    pending_session,
+    read_session,
+    save_session,
+    session_lock,
+)
 from draive.codex.tools import input_parts, specifications
 from draive.codex.types import (
     CodexFailed,
@@ -41,14 +47,14 @@ async def _workspace(
         identifier = str(request.session.identifier)
         async with AsyncExitStack() as stack:
             try:
-                await asyncio.to_thread(base.mkdir, parents=True, exist_ok=True, mode=0o700)
+                await bounded_mkdir(base, deadline=deadline)
                 mapping = await stack.enter_async_context(
                     session_lock(base, identifier, deadline=deadline)
                 )
                 root = base / "runs" / identifier
-                await asyncio.to_thread(root.mkdir, parents=True, exist_ok=True, mode=0o700)
+                await bounded_mkdir(root, deadline=deadline)
             except TimeoutError:
-                raise CodexTimedOut("Codex timed out waiting for its session lock") from None
+                raise CodexTimedOut("Codex timed out preparing its session lock") from None
             except OSError:
                 raise CodexUnavailable("Unable to prepare Codex session storage") from None
             yield root, mapping

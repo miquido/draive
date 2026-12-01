@@ -1,9 +1,10 @@
 import asyncio
+import logging
 
 import pytest
 from haiway import State, ctx
 
-from draive.codex._callbacks import CallbackExpired, callback_result
+from draive.codex._callbacks import CallbackExpired, CallbackFailed, callback_result
 
 
 class CallbackState(State):
@@ -21,8 +22,12 @@ async def test_callback_result_preserves_context_and_local_timeout() -> None:
     async with ctx.scope("test", CallbackState(value="scoped")):
         deadline = asyncio.get_running_loop().time() + 2
         assert await callback_result(read, deadline=deadline, grace=0.05) == "scoped"
-        with pytest.raises(TimeoutError, match="callback timeout"):
+        with pytest.raises(CallbackFailed) as failure:
             await callback_result(fail, deadline=deadline, grace=0.05)
+        assert failure.value.error == "TimeoutError"
+        assert "callback timeout" not in str(failure.value)
+        assert failure.value.__cause__ is None
+        assert failure.value.__context__ is None
 
 
 @pytest.mark.asyncio
@@ -136,3 +141,36 @@ async def test_short_cleanup_finishes_within_grace(cancel: bool) -> None:
         with pytest.raises(asyncio.CancelledError if cancel else CallbackExpired):
             await task
         assert finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_callback_failures_are_redacted_from_logs(caplog: pytest.LogCaptureFixture) -> None:
+    secret = "secret-token-value"
+    cleaned = asyncio.Event()
+
+    async def failing() -> None:
+        raise ValueError(secret)
+
+    async def slow_failing_cleanup() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.1)
+            cleaned.set()
+            raise ValueError(secret)
+
+    caplog.set_level(logging.DEBUG)
+    async with ctx.scope("test"):
+        deadline = asyncio.get_running_loop().time() + 2
+        with pytest.raises(CallbackFailed):
+            await callback_result(failing, deadline=deadline, grace=0.01)
+        with pytest.raises(CallbackExpired):
+            await callback_result(
+                slow_failing_cleanup,
+                deadline=asyncio.get_running_loop().time() + 0.05,
+                grace=0.01,
+            )
+        await asyncio.wait_for(cleaned.wait(), 2)
+        await asyncio.sleep(0.05)
+    assert "ValueError" in caplog.text
+    assert secret not in caplog.text

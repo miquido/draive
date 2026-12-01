@@ -8,6 +8,14 @@ class CallbackExpired(Exception):
     """The invocation deadline expired before an application callback finished."""
 
 
+class CallbackFailed(Exception):
+    """An application callback failed; carries only the redacted exception type."""
+
+    def __init__(self, error: str) -> None:
+        super().__init__(f"Codex callback failed with {error}")
+        self.error: str = error
+
+
 async def _reap[Result](task: asyncio.Task[Result]) -> None:
     await asyncio.wait((task,))
     if not task.cancelled() and (error := task.exception()) is not None:
@@ -29,7 +37,14 @@ async def callback_result[Result](
 ) -> Result:
     async def invoke() -> Result:
         async with ctx.scope("codex.callback"):
-            return await invoking()
+            failure: str
+            try:
+                return await invoking()
+            except Exception as exc:
+                # callback errors can carry secrets; only the type may reach scope
+                # and background logging, raised outside the handler to drop the chain
+                failure = type(exc).__name__
+            raise CallbackFailed(failure)
 
     loop = asyncio.get_running_loop()
     task = asyncio.create_task(invoke())

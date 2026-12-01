@@ -7,12 +7,13 @@ from uuid import UUID
 from haiway import Meta, MetaValues, ctx
 
 from draive.agents import Agent, AgentIdentity, AgentMessage, AgentThread
-from draive.codex._callbacks import CallbackExpired, callback_result
+from draive.codex._callbacks import CallbackExpired, CallbackFailed, callback_result
 from draive.codex.config import CodexConfig
 from draive.codex.sessions import CodexSession, CodexSessions
 from draive.codex.tools import verify_tools
 from draive.codex.types import (
     CodexException,
+    CodexFailed,
     CodexRequest,
     CodexRunner,
     CodexTimedOut,
@@ -135,6 +136,10 @@ def codex_agent(
                         )
                     except CallbackExpired:
                         raise CodexTimedOut("Codex timed out resolving instructions") from None
+                    except CallbackFailed as exc:
+                        raise CodexFailed(
+                            f"Codex instructions resolution failed with {exc.error}"
+                        ) from None
                     remaining = deadline - loop.time()
                     if remaining <= 0:
                         raise CodexTimedOut("Codex timed out resolving instructions")

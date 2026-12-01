@@ -291,9 +291,9 @@ background supervision, so native process cleanup and session-lock release are d
 `stop_grace`. Callbacks and their spawned tasks must cooperate with cancellation and stop using
 caller-owned resources; Python cannot forcibly terminate arbitrary application code. Cleanup that
 exceeds the grace period can outlive the invocation and overlap a resumed session, but cannot send
-late app-server replies. Exceptions raised during that background cleanup are logged by the
-background task supervisor, including their messages. The native sandbox does not constrain these
-Python callbacks.
+late app-server replies. Callback exceptions, including those raised during background cleanup, are
+logged and reported by exception type only; their messages and causes never reach logs. The native
+sandbox does not constrain these Python callbacks.
 
 ## Live smoke tests
 
