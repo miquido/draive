@@ -24,7 +24,7 @@ from draive.codex.types import (
 
 def _toml(value: BasicValue) -> str:
     if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
@@ -65,6 +65,10 @@ class CodexConnection:
         self._escalation: asyncio.TimerHandle | None = None
         self._grace = stop_grace
         self._timer = asyncio.get_running_loop().call_later(timeout, self._expire)
+
+    @property
+    def deadline(self) -> float:
+        return self._end
 
     @property
     def remaining(self) -> float:
@@ -193,7 +197,7 @@ async def connect(
     if sys.platform == "win32":
         raise CodexUnavailable("Codex requires a POSIX platform")
     expires = deadline if deadline is not None else asyncio.get_running_loop().time() + timeout
-    content = "".join(f"{key} = {_toml(value)}\n" for key, value in settings.items())
+    content = "".join(f"{_toml(key)} = {_toml(value)}\n" for key, value in settings.items())
     arguments = ["app-server", "--listen", "stdio://"]
     allowed = ("PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR")
     env = {key: os.environ[key] for key in allowed if key in os.environ}

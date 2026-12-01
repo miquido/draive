@@ -276,11 +276,13 @@ class CodexConfig(Configuration):
         ``never`` (default), ``untrusted`` or ``on-request``. Requests which reach
         Draive are denied unless ``Codex(handling=...)`` supplies a handler.
     timeout
-        Invocation deadline in seconds, including waiting for a session lock,
-        configuration staging, execution and client callbacks; defaults to 600.
+        Invocation deadline in seconds, including template instruction resolution,
+        waiting for a session lock, configuration staging, execution and client
+        callbacks; defaults to 600.
     stop_grace
-        Seconds to wait after SIGTERM before killing the remaining process group;
-        defaults to 2. Cleanup can extend beyond the invocation deadline.
+        Seconds to wait after SIGTERM before killing the remaining process group,
+        and for cancelled application callbacks to finish cleanup; defaults to 2.
+        Cleanup can extend beyond the invocation deadline.
     max_output_bytes
         Maximum cumulative app-server stdout bytes, including protocol messages;
         defaults to 16 MiB. Stderr is drained without being included in exceptions.
@@ -308,8 +310,11 @@ class CodexConfig(Configuration):
         separately by ``settings["shell_environment_policy"]``.
     thread_options
         Raw thread start/resume overrides. Top-level thread identity, persistence
-        and ``cwd`` fields are managed by Draive. Its ``config`` table overlays
-        ``settings``. Native environment options can affect command locations.
+        and ``cwd`` fields are managed by Draive. ``developerInstructions`` is
+        rejected with ``ValueError`` on resume, as instructions are fixed per
+        native thread. Its
+        ``config`` table overlays ``settings``. Native environment options can
+        affect command locations.
     turn_options
         Raw turn start overrides; top-level ``threadId`` and ``cwd`` are reserved.
     experimental_api

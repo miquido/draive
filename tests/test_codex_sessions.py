@@ -40,18 +40,24 @@ async def test_same_key_waits_while_different_key_proceeds(tmp_path: Path) -> No
         async with session_lock(tmp_path, str(OTHER_THREAD)):
             other_entered.set()
 
-    async with session_lock(tmp_path, str(THREAD)):
-        same = asyncio.create_task(use_same_key())
-        other = asyncio.create_task(use_other_key())
-        try:
+    same: asyncio.Task[None] | None = None
+    other: asyncio.Task[None] | None = None
+    try:
+        async with session_lock(tmp_path, str(THREAD)):
+            same = asyncio.create_task(use_same_key())
+            other = asyncio.create_task(use_other_key())
             await asyncio.wait_for(same_started.wait(), 2)
             await asyncio.wait_for(other_entered.wait(), 2)
             await asyncio.sleep(0.1)
             assert not same_entered.is_set()
-        finally:
-            await other
-    await asyncio.wait_for(same, 2)
-    assert same_entered.is_set()
+        await asyncio.wait_for(asyncio.gather(same, other), 2)
+        assert same_entered.is_set()
+    finally:
+        tasks = [task for task in (same, other) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -143,6 +149,7 @@ async def test_cancellation_during_open_closes_descriptor(
             pass
 
     task = asyncio.create_task(acquire())
+    leaked = False
     try:
         assert await asyncio.to_thread(opened.wait, 2)
         task.cancel()
@@ -154,16 +161,17 @@ async def test_cancellation_during_open_closes_descriptor(
         with pytest.raises(asyncio.CancelledError):
             await task
         await asyncio.sleep(0.1)
-        with pytest.raises(OSError) as raised:
+        try:
             os.fstat(descriptors[0])
-        assert raised.value.errno == errno.EBADF
+        except OSError as error:
+            assert error.errno == errno.EBADF
+        else:
+            leaked = True
+            pytest.fail("session descriptor remained open")
     finally:
         release.set()
-        if descriptors:
-            try:
-                os.close(descriptors[0])
-            except OSError:
-                pass
+        if leaked:
+            os.close(descriptors[0])
 
 
 @pytest.mark.asyncio

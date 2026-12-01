@@ -4,13 +4,14 @@ import shutil
 import tempfile
 from collections import deque
 from collections.abc import AsyncGenerator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Final, cast
 
 from haiway import BasicValue, ctx
 
+from draive.codex._callbacks import CallbackExpired, callback_result
 from draive.codex._completion import completed
 from draive.codex.config import CodexConfig
 from draive.codex.credentials import CodexApiKey, CodexChatGPTToken
@@ -37,19 +38,25 @@ async def _workspace(
 ) -> AsyncGenerator[tuple[Path, Path | None]]:
     if request.session is not None:
         base = Path(request.session.state_directory).expanduser().resolve()
-        await asyncio.to_thread(base.mkdir, parents=True, exist_ok=True, mode=0o700)
         identifier = str(request.session.identifier)
-        try:
-            async with session_lock(
-                base, identifier, timeout=max(0.001, deadline - asyncio.get_running_loop().time())
-            ) as mapping:
+        async with AsyncExitStack() as stack:
+            try:
+                await asyncio.to_thread(base.mkdir, parents=True, exist_ok=True, mode=0o700)
+                mapping = await stack.enter_async_context(
+                    session_lock(base, identifier, deadline=deadline)
+                )
                 root = base / "runs" / identifier
                 await asyncio.to_thread(root.mkdir, parents=True, exist_ok=True, mode=0o700)
-                yield root, mapping
-        except TimeoutError:
-            raise CodexTimedOut("Codex timed out waiting for its session lock") from None
+            except TimeoutError:
+                raise CodexTimedOut("Codex timed out waiting for its session lock") from None
+            except OSError:
+                raise CodexUnavailable("Unable to prepare Codex session storage") from None
+            yield root, mapping
         return
-    root = Path(tempfile.mkdtemp(prefix="draive-codex-"))
+    try:
+        root = Path(tempfile.mkdtemp(prefix="draive-codex-"))
+    except OSError:
+        raise CodexUnavailable("Unable to prepare Codex workspace") from None
     try:
         yield root, None
     finally:
@@ -140,12 +147,14 @@ class _RPC:
         if method == "item/tool/call":
             result = await self.tool(parameters)
         elif self.request.handling is not None:
+            handling = self.request.handling
             try:
-                result = await asyncio.wait_for(
-                    self.request.handling(method, parameters),
-                    timeout=self.connection.remaining,
+                result = await callback_result(
+                    lambda: handling(method, parameters),
+                    deadline=self.connection.deadline,
+                    grace=self.request.config.stop_grace,
                 )
-            except TimeoutError:
+            except CallbackExpired:
                 raise CodexTimedOut(thread_id=self.thread_id) from None
             except Exception:
                 raise CodexFailed(
@@ -197,12 +206,15 @@ class _RPC:
         }
         self.events.append(ProcessingEvent.of("codex.tool_use", meta=meta))
         try:
-            content = await asyncio.wait_for(
-                self.request.tools.call(name, arguments=_object(arguments, "tool arguments")),
-                timeout=self.connection.remaining,
+            content = await callback_result(
+                lambda: self.request.tools.call(
+                    name, arguments=_object(arguments, "tool arguments")
+                ),
+                deadline=self.connection.deadline,
+                grace=self.request.config.stop_grace,
             )
             result = {"success": True, "contentItems": input_parts(content, tool_output=True)}
-        except TimeoutError:
+        except CallbackExpired:
             raise CodexTimedOut(thread_id=self.thread_id) from None
         except Exception:
             result = {
@@ -249,20 +261,27 @@ async def _initialize(rpc: _RPC) -> None:
     await rpc.call("account/login/start", auth)
 
 
-async def _start_thread(rpc: _RPC, directory: str, saved: str | None, mapping: Path | None) -> str:
-    request, config = rpc.request, rpc.request.config
+def _thread_options(
+    request: CodexRequest, directory: str, saved: str | None, mapping: Path | None
+) -> Mapping[str, Any]:
+    config = request.config
     options: dict[str, Any] = {
         "cwd": directory,
         "approvalPolicy": config.approval_policy,
         "sandbox": config.sandbox.mode,
-        "developerInstructions": request.instructions,
     }
     if config.model is not None:
         options["model"] = config.model
     if saved is not None:
+        if "developerInstructions" in config.thread_options:
+            raise ValueError(
+                "Codex developer instructions are fixed per native thread; "
+                "start a new Draive thread"
+            )
         options["threadId"] = saved
         options["excludeTurns"] = True
     else:
+        options["developerInstructions"] = request.instructions
         options["ephemeral"] = mapping is None
         if request.tools.tools:
             options["dynamicTools"] = [
@@ -277,6 +296,11 @@ async def _start_thread(rpc: _RPC, directory: str, saved: str | None, mapping: P
     options["config"] = _thread_config(config)
     if options.get("permissions") is not None and "sandbox" not in config.thread_options:
         options.pop("sandbox", None)
+    return options
+
+
+async def _start_thread(rpc: _RPC, directory: str, saved: str | None, mapping: Path | None) -> str:
+    options = _thread_options(rpc.request, directory, saved, mapping)
     try:
         started = await rpc.call("thread/resume" if saved else "thread/start", options)
     except _ThreadMissing:
@@ -291,7 +315,10 @@ async def _start_thread(rpc: _RPC, directory: str, saved: str | None, mapping: P
     rpc.thread_id = identifier
     if mapping is not None:
         await save_session(
-            mapping, identifier, tools_hash=_tools_hash(request), pending=saved is None
+            mapping,
+            identifier,
+            tools_hash=_tools_hash(rpc.request),
+            pending=saved is None or await pending_session(mapping),
         )
     return identifier
 
@@ -462,7 +489,8 @@ async def _project_guidance(request: CodexRequest, directory: str, mapping: Path
 
 
 async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
-    prompt = input_parts(request.content)
+    # an explicit turn input replaces the prompt entirely
+    prompt = () if "input" in request.config.turn_options else input_parts(request.content)
     deadline = asyncio.get_running_loop().time() + request.config.timeout
     async with _workspace(request, deadline) as (root, mapping):
         try:

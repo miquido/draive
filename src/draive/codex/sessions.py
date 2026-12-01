@@ -85,7 +85,7 @@ class CodexSessions(State):
 
 @asynccontextmanager
 async def session_lock(
-    root: Path, key: str, *, timeout: float | None = None
+    root: Path, key: str, *, deadline: float | None = None
 ) -> AsyncGenerator[Path]:
     UUID(key)  # mapping keys cannot contain path components
     mapping = root / "threads" / f"{key}.json"
@@ -99,7 +99,10 @@ async def session_lock(
         os.close(opening.result())
         raise
     try:
-        await asyncio.wait_for(_acquire(descriptor), timeout=timeout)
+        remaining = None if deadline is None else deadline - asyncio.get_running_loop().time()
+        if remaining is not None and remaining <= 0:
+            raise TimeoutError("Codex session deadline expired during lock setup")
+        await asyncio.wait_for(_acquire(descriptor), timeout=remaining)
         yield mapping
     finally:
         os.close(descriptor)

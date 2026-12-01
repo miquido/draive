@@ -1,8 +1,8 @@
 import asyncio
 import os
 import tomllib
-from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Generator, Mapping
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -38,12 +38,26 @@ async def _connection(
         yield connection
 
 
-def _alive(pid: int) -> bool:
+@contextmanager
+def _child_liveness(path: Path) -> Generator[int]:
+    os.mkfifo(path / "child")
+    descriptor = os.open(path / "child", os.O_RDONLY | os.O_NONBLOCK)
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+async def _wait_for_child_exit(descriptor: int) -> None:
+    async def wait() -> None:
+        while True:
+            try:
+                assert os.read(descriptor, 1) == b""
+                return
+            except BlockingIOError:
+                await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(wait(), 2)
 
 
 @pytest.mark.asyncio
@@ -97,15 +111,15 @@ async def test_stderr_is_drained(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_timeout_while_consumer_stalled_kills_group(tmp_path: Path) -> None:
-    async with _connection(tmp_path, scenario="hang", timeout=0.5) as connection:
-        assert await connection.receive() == {"ready": True}
-        child = int((tmp_path / "child").read_text())
-        await asyncio.sleep(0.9)
-        assert connection.timed_out
-        assert connection.remaining == 0
-        assert not _alive(child)
-        with pytest.raises(CodexTimedOut):
-            await connection.receive()
+    with _child_liveness(tmp_path) as descriptor:
+        async with _connection(tmp_path, scenario="hang", timeout=0.5) as connection:
+            assert await connection.receive() == {"ready": True}
+            await asyncio.sleep(0.9)
+            assert connection.timed_out
+            assert connection.remaining == 0
+            await _wait_for_child_exit(descriptor)
+            with pytest.raises(CodexTimedOut):
+                await connection.receive()
 
 
 @pytest.mark.asyncio
@@ -118,13 +132,13 @@ async def test_cancellation_kills_group(tmp_path: Path) -> None:
             ready.set()
             await connection.receive()
 
-    task = asyncio.create_task(consume())
-    await asyncio.wait_for(ready.wait(), 5)
-    child = int((tmp_path / "child").read_text())
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert not _alive(child)
+    with _child_liveness(tmp_path) as descriptor:
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(ready.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _wait_for_child_exit(descriptor)
 
 
 @pytest.mark.asyncio
@@ -194,6 +208,9 @@ async def test_cancellation_during_config_write_removes_file(
         assert not (tmp_path / "config" / "config.toml").exists()
     finally:
         release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

@@ -90,10 +90,11 @@ for line in sys.stdin:
 
 def write_fake_agent_codex(directory: Path) -> str:
     script = directory / "fake_agent_codex.py"
-    script.write_text(_SCRIPT)
+    script.write_text(_SCRIPT, encoding="utf-8")
     executable = directory / "agent-codex"
     executable.write_text(
-        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n'
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n',
+        encoding="utf-8",
     )
     executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
     return str(executable)

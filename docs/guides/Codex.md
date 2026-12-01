@@ -141,9 +141,11 @@ Three escape hatches expose the underlying Codex configuration:
 - `thread_options` and `turn_options` overlay native app-server parameters last. Use these for model
     providers, base instructions, output schemas, permission profiles and other protocol options.
     Top-level thread identity, persistence and `cwd` fields are managed by Draive; use `sessions`
-    and `directory` to control them. Raw native environment options can affect the working directory
-    used by commands. Parameters and capabilities must be supported by the installed executable. Set
-    `experimental_api=True` when an option requires it.
+    and `directory` to control them. Instructions are fixed for the lifetime of a native thread: on
+    resume Draive does not send them, and an explicit `thread_options["developerInstructions"]`
+    raises `ValueError`; start a new Draive thread to change them. Raw native environment options
+    can affect the working directory used by commands. Parameters and capabilities must be supported
+    by the installed executable. Set `experimental_api=True` when an option requires it.
 
 For `thread_options["config"]`, pass a mapping or `None`. A mapping overlays the generated
 configuration, including `features` and `settings`, at the top level; `None` uses the generated
@@ -268,13 +270,30 @@ during a turn, and carries `thread_id` when known. Its variants distinguish `Cod
 `CodexProtocolError` and `CodexOutputTooLarge`. Provider payloads and stderr are not included in
 exception messages.
 
+Agents created with `codex_agent` emit a `codex.failed` processing event before raising a
+`CodexException`. The event contains the exception type, without provider payloads or callback error
+text. Input validation errors (`ValueError`) and failures raised while the consumer closes the
+stream propagate without the event; `CodexRunner.running` itself never emits it.
+
 Closing the execution stream stops the process group. Cancellation while awaiting its next chunk
 triggers the same cleanup. Use `ctx.closing` as in the first example to also close the stream when
-the consumer leaves iteration early or is cancelled elsewhere in its own code. The deadline runs
-even when a consumer pauses between chunks. Cleanup sends SIGTERM, waits up to `stop_grace`, then
-sends SIGKILL to the remaining process group and removes ephemeral directories. Commands that
-deliberately detach from that process group can outlive it; use an external container when the whole
-workload must be disposable.
+the consumer leaves iteration early or is cancelled elsewhere in its own code. The invocation
+deadline includes template resolution, session-lock setup and waiting, process preparation, and
+application callbacks. It runs even when a consumer pauses between chunks. Cleanup sends SIGTERM,
+waits up to `stop_grace`, then sends SIGKILL to the remaining process group and removes ephemeral
+directories. Commands that deliberately detach from that process group can outlive it; use an
+external container when the whole workload must be disposable.
+
+On timeout or cancellation, application callbacks are cancelled in their own context scope, and the
+invocation waits up to `stop_grace` for their cleanup. Cleanup finishing within that period
+completes while the caller's scope and its resources are still open. Slower cleanup continues under
+background supervision, so native process cleanup and session-lock release are delayed by at most
+`stop_grace`. Callbacks and their spawned tasks must cooperate with cancellation and stop using
+caller-owned resources; Python cannot forcibly terminate arbitrary application code. Cleanup that
+exceeds the grace period can outlive the invocation and overlap a resumed session, but cannot send
+late app-server replies. Exceptions raised during that background cleanup are logged by the
+background task supervisor, including their messages. The native sandbox does not constrain these
+Python callbacks.
 
 ## Live smoke tests
 

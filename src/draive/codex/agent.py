@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncGenerator, Iterable
 from typing import overload
 from urllib.parse import quote
@@ -6,10 +7,17 @@ from uuid import UUID
 from haiway import Meta, MetaValues, ctx
 
 from draive.agents import Agent, AgentIdentity, AgentMessage, AgentThread
+from draive.codex._callbacks import CallbackExpired, callback_result
 from draive.codex.config import CodexConfig
 from draive.codex.sessions import CodexSession, CodexSessions
 from draive.codex.tools import verify_tools
-from draive.codex.types import CodexException, CodexRequest, CodexRunner, CodexUnavailable
+from draive.codex.types import (
+    CodexException,
+    CodexRequest,
+    CodexRunner,
+    CodexTimedOut,
+    CodexUnavailable,
+)
 from draive.multimodal import MultimodalContentPart, Template, TemplatesRepository
 from draive.tools import Tool, Toolbox
 from draive.utils import ProcessingEvent
@@ -71,7 +79,9 @@ def codex_agent(
         Draive response tools exposed through the experimental dynamic-tool API.
         They run in the calling Python context, independently of native sandbox
         restrictions. Native sessions retain their tool schemas; changed schemas
-        require a new thread.
+        require a new thread. Tools must cooperate with cancellation; cleanup gets
+        up to ``stop_grace`` seconds, slower cleanup is supervised independently and
+        can outlive the invocation.
     meta : Meta | MetaValues | None, default=None
         Metadata of a named agent, ignored when an explicit identity is supplied.
 
@@ -106,39 +116,61 @@ def codex_agent(
         message: AgentMessage,
     ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
         async with ctx.scope("agent.codex"):
-            if not ctx.contains_state(CodexRunner):
-                raise CodexUnavailable("Enter a Codex disposable before calling the agent")
-            runner = ctx.state(CodexRunner)
-            thread = ctx.state(AgentThread)
-            resolved = (
-                await TemplatesRepository.resolve_str(instructions)
-                if isinstance(instructions, Template)
-                else instructions
-            )
-            stream = runner.running(
-                CodexRequest(
-                    binary=runner.binary,
-                    credential=runner.credential,
-                    config=config or ctx.state(CodexConfig),
-                    instructions=resolved,
-                    content=message.content,
-                    tools=toolbox,
-                    session=CodexSession(
-                        state_directory=sessions.state_directory,
-                        identifier=UUID(CodexSessions.identifier(identity.uri, thread.identifier)),
-                    )
-                    if sessions is not None
-                    else None,
-                    handling=runner.handling,
-                )
-            )
+            stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] | None = None
             try:
+                if not ctx.contains_state(CodexRunner):
+                    raise CodexUnavailable("Enter a Codex disposable before calling the agent")
+                runner = ctx.state(CodexRunner)
+                thread = ctx.state(AgentThread)
+                configuration = config or ctx.state(CodexConfig)
+                resolved: str
+                if isinstance(instructions, Template):
+                    loop = asyncio.get_running_loop()
+                    deadline = loop.time() + configuration.timeout
+                    try:
+                        resolved = await callback_result(
+                            lambda: TemplatesRepository.resolve_str(instructions),
+                            deadline=deadline,
+                            grace=configuration.stop_grace,
+                        )
+                    except CallbackExpired:
+                        raise CodexTimedOut("Codex timed out resolving instructions") from None
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise CodexTimedOut("Codex timed out resolving instructions")
+                    # the runner starts its deadline from the budget left after resolution
+                    configuration = configuration.updating(timeout=remaining)
+                else:
+                    resolved = instructions
+                stream = runner.running(
+                    CodexRequest(
+                        binary=runner.binary,
+                        credential=runner.credential,
+                        config=configuration,
+                        instructions=resolved,
+                        content=message.content,
+                        tools=toolbox,
+                        session=CodexSession(
+                            state_directory=sessions.state_directory,
+                            identifier=UUID(
+                                CodexSessions.identifier(identity.uri, thread.identifier)
+                            ),
+                        )
+                        if sessions is not None
+                        else None,
+                        handling=runner.handling,
+                    )
+                )
                 async for chunk in stream:
                     yield chunk
-            except CodexException:
+            except CodexException as exc:
+                # failures raised while closing the stream bypass this handler on purpose:
+                # yielding during generator close is not allowed
                 ctx.record_info(attributes={"codex.failed": True})
+                yield ProcessingEvent.of("codex.failed", meta={"error": type(exc).__name__})
                 raise
             finally:
-                await stream.aclose()
+                if stream is not None:
+                    await stream.aclose()
 
     return Agent(identity, executing)

@@ -36,11 +36,11 @@ class LiveProvider:
         self.tasks: set[asyncio.Task[None]] = set()
         self.writers: set[asyncio.StreamWriter] = set()
         self.base_url = ""
+        self.closing = False
 
     def accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.create_task(self.serve(reader, writer))
         self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
 
     async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.writers.add(writer)
@@ -110,10 +110,17 @@ class LiveProvider:
                 + data
             )
             await writer.drain()
+        except asyncio.IncompleteReadError, ConnectionResetError:
+            if not self.closing:
+                raise
         finally:
             self.writers.discard(writer)
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except ConnectionResetError:
+                if not self.closing:
+                    raise
 
 
 @asynccontextmanager
@@ -125,9 +132,9 @@ async def live_provider() -> AsyncGenerator[LiveProvider]:
     try:
         yield provider
     finally:
+        provider.closing = True
         server.close()
+        server.close_clients()
         await server.wait_closed()
-        for writer in tuple(provider.writers):
-            writer.close()
         if provider.tasks:
-            await asyncio.gather(*provider.tasks, return_exceptions=True)
+            await asyncio.gather(*provider.tasks)

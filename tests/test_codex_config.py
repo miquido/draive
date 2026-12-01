@@ -115,16 +115,15 @@ def test_validation() -> None:
         CodexConfig(max_output_bytes=0)
     with pytest.raises(ValidationError):
         CodexConfig(effort="")
-    for name in (
-        "HOME",
-        "CODEX_HOME",
-        "TMPDIR",
-        "OPENAI_API_KEY",
-        "CODEX_API_KEY",
-        "OPENAI_ACCESS_TOKEN",
-    ):
-        with pytest.raises(ValidationError):
-            CodexConfig(environment={name: "value"})
     assert CodexConfig(environment={"PATH": "/bin"}).environment["PATH"] == "/bin"
     settings: dict[str, BasicValue] = {"allow_login_shell": True}
     assert CodexConfig(settings=settings).options()["allow_login_shell"] is True
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["HOME", "CODEX_HOME", "TMPDIR", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_ACCESS_TOKEN"],
+)
+def test_reserved_environment_names_are_rejected(name: str) -> None:
+    with pytest.raises(ValidationError):
+        CodexConfig(environment={name: "value"})

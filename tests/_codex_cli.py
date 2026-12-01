@@ -8,9 +8,10 @@ import json, os, signal, subprocess, sys, time
 scenario = os.environ.get("SCENARIO", "echo")
 if scenario == "hang":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
-    with open(os.environ["CHILD"], "w") as file:
-        file.write(str(child.pid))
+    descriptor = os.open(os.environ["CHILD"], os.O_WRONLY | os.O_NONBLOCK)
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
+                     pass_fds=(descriptor,))
+    os.close(descriptor)
     print(json.dumps({"ready": True}), flush=True)
     while True:
         time.sleep(1)
@@ -40,10 +41,11 @@ for line in sys.stdin:
 
 def write_fake_codex(directory: Path) -> str:
     script = directory / "fake_codex.py"
-    script.write_text(_SCRIPT)
+    script.write_text(_SCRIPT, encoding="utf-8")
     executable = directory / "codex"
     executable.write_text(
-        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n'
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n',
+        encoding="utf-8",
     )
     executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
     return str(executable)

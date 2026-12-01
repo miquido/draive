@@ -29,7 +29,8 @@ async def test_override_precedence_fallback_and_byte_limit(tmp_path: Path) -> No
     assert "OVERRIDE" in await project_instructions(str(tmp_path), {})
     assert "STANDARD" not in await project_instructions(str(tmp_path), {})
     assert await project_instructions(str(tmp_path), {"project_doc_max_bytes": 0}) == ""
-    assert "OVERRIDE" not in await project_instructions(str(tmp_path), {"project_doc_max_bytes": 4})
+    limited = await project_instructions(str(tmp_path), {"project_doc_max_bytes": 4})
+    assert limited.split("\n\n", 1)[1] == "OVER"
     override.unlink()
     (tmp_path / "AGENTS.md").unlink()
     (tmp_path / "GUIDE.md").write_text("FALLBACK")

@@ -87,6 +87,10 @@ class CodexRequestHandling(Protocol):
     handler owns all native server requests except Draive dynamic tool calls. Without
     a handler, approvals are declined, elicitations are cancelled, user-input answers
     are empty, and unknown methods receive an unsupported-method response.
+    Cancelled handlers and their scoped children get up to ``stop_grace`` seconds to
+    finish cleanup; slower cleanup is supervised independently while native cleanup
+    proceeds. They must cooperate with cancellation and stop using caller-owned
+    resources; cleanup exceeding the grace period can outlive the invocation.
     """
 
     async def __call__(

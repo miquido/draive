@@ -1,0 +1,458 @@
+import asyncio
+import json
+import os
+import time
+import tomllib
+from collections.abc import AsyncGenerator, Mapping
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from haiway import BasicValue, Meta, ctx
+
+from draive.codex import (
+    Codex,
+    CodexApiKey,
+    CodexConfig,
+    CodexFailed,
+    CodexRequest,
+    CodexRunner,
+    CodexSessions,
+    CodexTimedOut,
+    CodexUnavailable,
+    codex_agent,
+)
+from draive.codex.process import connect
+from draive.codex.sessions import session_lock
+from draive.multimodal import MultimodalContentPart, Template, TemplatesRepository, TextContent
+from draive.tools import tool
+from draive.utils import ProcessingEvent
+from tests._codex_agent_cli import write_fake_agent_codex
+from tests._codex_cli import write_fake_codex
+
+
+def _config(path: Path, scenario: str = "text") -> CodexConfig:
+    return CodexConfig(environment={"SCENARIO": scenario, "EVENT_LOG": str(path / "events")})
+
+
+def _events(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in (path / "events").read_text().splitlines()]
+
+
+@pytest.mark.asyncio
+async def test_literal_top_level_settings_cannot_inject_toml(tmp_path: Path) -> None:
+    settings = {"key with space": "value", "x = 1\ninjected": "data", "del\x7f": "del\x7f"}
+    async with connect(
+        binary=write_fake_codex(tmp_path),
+        directory=str(tmp_path),
+        home=str(tmp_path / "home"),
+        config_directory=str(tmp_path / "config"),
+        temporary_directory=str(tmp_path / "tmp"),
+        settings=settings,
+        environment={},
+        timeout=2,
+        stop_grace=0.1,
+        max_output_bytes=100000,
+    ):
+        assert tomllib.loads((tmp_path / "config" / "config.toml").read_text()) == settings
+
+
+@pytest.mark.asyncio
+async def test_template_resolution_is_within_invocation_deadline() -> None:
+    started: list[CodexRequest] = []
+
+    async def resolve(identifier: str, meta: Meta, **extra: Any) -> str:
+        await asyncio.sleep(0.1)
+        return "resolved"
+
+    async def running(
+        request: CodexRequest,
+    ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
+        started.append(request)
+        yield TextContent.of("late")
+
+    async with ctx.scope(
+        "test",
+        TemplatesRepository(loading=resolve),
+        CodexRunner(binary="unused", credential=CodexApiKey(value="dummy"), running=running),
+    ):
+        with pytest.raises(CodexTimedOut):
+            _ = [
+                chunk
+                async for chunk in codex_agent(
+                    "deadline",
+                    instructions=Template.of("slow"),
+                    config=CodexConfig(timeout=0.02),
+                ).call(input="hello")
+            ]
+    assert not started
+
+
+@pytest.mark.asyncio
+async def test_runner_receives_budget_left_after_template_resolution() -> None:
+    started: list[CodexRequest] = []
+
+    async def resolve(identifier: str, meta: Meta, **extra: Any) -> str:
+        await asyncio.sleep(0.05)
+        return "resolved"
+
+    async def running(
+        request: CodexRequest,
+    ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
+        started.append(request)
+        yield TextContent.of("done")
+
+    async with ctx.scope(
+        "test",
+        TemplatesRepository(loading=resolve),
+        CodexRunner(binary="unused", credential=CodexApiKey(value="dummy"), running=running),
+    ):
+        _ = [
+            chunk
+            async for chunk in codex_agent(
+                "budget", instructions=Template.of("fast"), config=CodexConfig(timeout=1)
+            ).call(input="hello")
+        ]
+    assert started[0].instructions == "resolved"
+    assert started[0].config.timeout <= 0.95
+
+
+@pytest.mark.asyncio
+async def test_failure_event_precedes_domain_exception() -> None:
+    async def running(
+        request: CodexRequest,
+    ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
+        raise CodexFailed("failure")
+        yield TextContent.of("unreachable")
+
+    events: list[ProcessingEvent] = []
+    async with ctx.scope(
+        "test", CodexRunner(binary="unused", credential=CodexApiKey(value="dummy"), running=running)
+    ):
+        with pytest.raises(CodexFailed):
+            async for chunk in codex_agent("failure").call(input="hello"):
+                if isinstance(chunk, ProcessingEvent):
+                    events.append(chunk)
+    assert events[-1].event == "codex.failed"
+
+
+@pytest.mark.asyncio
+async def test_failure_during_stream_close_propagates_without_event() -> None:
+    async def running(
+        request: CodexRequest,
+    ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
+        try:
+            yield TextContent.of("first")
+            yield TextContent.of("second")
+        finally:
+            raise CodexFailed("cleanup failure")
+
+    async with ctx.scope(
+        "test", CodexRunner(binary="unused", credential=CodexApiKey(value="dummy"), running=running)
+    ):
+        stream = codex_agent("closing").call(input="hello")
+        async for chunk in stream:
+            if isinstance(chunk, TextContent):
+                break
+        with pytest.raises(CodexFailed, match="cleanup failure"):
+            await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_tool_local_timeout_returns_failed_result(tmp_path: Path) -> None:
+    @tool(name="read_marker")
+    async def local_timeout() -> str:
+        raise TimeoutError("private timeout detail")
+
+    @tool(name="fail_marker")
+    async def succeeding() -> str:
+        return "ok"
+
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
+        ),
+    ):
+        _ = [
+            chunk
+            async for chunk in codex_agent(
+                "tool",
+                config=_config(tmp_path, "tool"),
+                tools=(local_timeout, succeeding),
+            ).call(input="hello")
+        ]
+    replies = [entry["reply"]["result"] for entry in _events(tmp_path) if "reply" in entry]
+    assert replies[0]["success"] is False
+    assert "private timeout detail" not in json.dumps(replies)
+    assert replies[1]["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_pending_resume_keeps_project_guidance(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_text("PENDING_PROJECT_GUIDANCE")
+    sessions = CodexSessions(state_directory=str(tmp_path / "state"))
+    thread = uuid4()
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
+        ),
+    ):
+        for scenario in ("before_turn", "text"):
+            agent = codex_agent(
+                "pending",
+                sessions=sessions,
+                config=_config(tmp_path, scenario).updating(
+                    directory=str(tmp_path), load_project_instructions=True
+                ),
+            )
+            if scenario == "before_turn":
+                with pytest.raises(CodexFailed):
+                    _ = [chunk async for chunk in agent.call(thread=thread, input="hello")]
+            else:
+                _ = [chunk async for chunk in agent.call(thread=thread, input="hello")]
+    turns = [entry["params"] for entry in _events(tmp_path) if entry.get("method") == "turn/start"]
+    assert "PENDING_PROJECT_GUIDANCE" in json.dumps(turns[1]["input"])
+
+
+@pytest.mark.asyncio
+async def test_resume_does_not_replace_initial_developer_instructions(tmp_path: Path) -> None:
+    sessions = CodexSessions(state_directory=str(tmp_path / "state"))
+    thread = uuid4()
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
+        ),
+    ):
+        for instructions in ("initial", "changed"):
+            _ = [
+                chunk
+                async for chunk in codex_agent(
+                    "snapshot",
+                    sessions=sessions,
+                    instructions=instructions,
+                    config=_config(tmp_path),
+                ).call(thread=thread, input="hello")
+            ]
+    resumed = next(
+        entry["params"] for entry in _events(tmp_path) if entry.get("method") == "thread/resume"
+    )
+    assert "developerInstructions" not in resumed
+
+
+@pytest.mark.asyncio
+async def test_resume_rejects_explicit_developer_instructions(tmp_path: Path) -> None:
+    sessions = CodexSessions(state_directory=str(tmp_path / "state"))
+    thread = uuid4()
+    config = _config(tmp_path).updating(thread_options={"developerInstructions": "override"})
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
+        ),
+    ):
+        agent = codex_agent("explicit", sessions=sessions, config=config)
+        _ = [chunk async for chunk in agent.call(thread=thread, input="hello")]
+        with pytest.raises(ValueError, match="fixed per native thread"):
+            _ = [chunk async for chunk in agent.call(thread=thread, input="again")]
+    started = next(
+        entry["params"] for entry in _events(tmp_path) if entry.get("method") == "thread/start"
+    )
+    assert started["developerInstructions"] == "override"
+    assert not any(entry.get("method") == "thread/resume" for entry in _events(tmp_path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["", "  "])
+async def test_explicit_turn_input_allows_blank_message(tmp_path: Path, message: str) -> None:
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
+        ),
+    ):
+        _ = [
+            chunk
+            async for chunk in codex_agent(
+                "override",
+                config=_config(tmp_path).updating(
+                    turn_options={"input": [{"type": "text", "text": "actual"}]}
+                ),
+            ).call(input=message)
+        ]
+    turn = next(
+        entry["params"] for entry in _events(tmp_path) if entry.get("method") == "turn/start"
+    )
+    assert turn["input"] == [{"type": "text", "text": "actual"}]
+
+
+@pytest.mark.asyncio
+async def test_bad_session_directory_is_domain_unavailable(tmp_path: Path) -> None:
+    state = tmp_path / "not-directory"
+    state.write_text("file")
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
+        ),
+    ):
+        with pytest.raises(CodexUnavailable):
+            _ = [
+                chunk
+                async for chunk in codex_agent(
+                    "state",
+                    config=_config(tmp_path),
+                    sessions=CodexSessions(state_directory=str(state)),
+                ).call(input="hello")
+            ]
+
+
+@pytest.mark.asyncio
+async def test_lock_setup_consumes_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+
+    original_open = os.open
+
+    def opening(path: str | Path, flags: int, mode: int = 0o777) -> int:
+        time.sleep(0.06)
+        return original_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", opening)
+    with pytest.raises(TimeoutError):
+        async with session_lock(
+            tmp_path, str(uuid4()), deadline=asyncio.get_running_loop().time() + 0.02
+        ):
+            pytest.fail("Lock setup used an expired deadline")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("callback", ["tool", "approval"])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_callback_cleanup_releases_native_session(
+    tmp_path: Path, callback: str, cancel: bool
+) -> None:
+
+    started, cleaning, release, finished = (asyncio.Event() for _ in range(4))
+
+    async def blocked() -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            finished.set()
+
+    @tool(name="read_marker")
+    async def blocked_tool() -> str:
+        await blocked()
+        return "late"
+
+    async def handling(
+        method: str, parameters: Mapping[str, BasicValue]
+    ) -> Mapping[str, BasicValue]:
+        await blocked()
+        return {"decision": "decline"}
+
+    sessions = CodexSessions(state_directory=str(tmp_path / "state"))
+    thread = uuid4()
+    binary = write_fake_agent_codex(tmp_path)
+
+    async def invoking() -> None:
+        async with ctx.scope(
+            "invocation",
+            disposables=(
+                Codex(binary=binary, credential=CodexApiKey(value="dummy"), handling=handling),
+            ),
+        ):
+            _ = [
+                chunk
+                async for chunk in codex_agent(
+                    "callback",
+                    sessions=sessions,
+                    tools=(blocked_tool,),
+                    config=_config(tmp_path, callback).updating(
+                        timeout=10 if cancel else 1, stop_grace=0.2
+                    ),
+                ).call(thread=thread, input="hello")
+            ]
+
+    task = asyncio.create_task(invoking())
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        if cancel:
+            task.cancel()
+        done, _ = await asyncio.wait((task,), timeout=3)
+        assert task in done
+        with pytest.raises(asyncio.CancelledError if cancel else CodexTimedOut) as raised:
+            task.result()
+        assert cancel or (
+            isinstance(raised.value, CodexTimedOut) and raised.value.thread_id is not None
+        )
+        await asyncio.wait_for(cleaning.wait(), 2)
+        assert not finished.is_set()
+        first = _events(tmp_path)
+        assert not any("reply" in event for event in first)
+        with pytest.raises(ProcessLookupError):
+            os.kill(first[0]["pid"], 0)
+        async with ctx.scope(
+            "resume", disposables=(Codex(binary=binary, credential=CodexApiKey(value="dummy")),)
+        ):
+            _ = [
+                chunk
+                async for chunk in codex_agent(
+                    "callback",
+                    sessions=sessions,
+                    tools=(blocked_tool,),
+                    config=_config(tmp_path).updating(timeout=2),
+                ).call(thread=thread, input="next")
+            ]
+        assert any(event.get("method") == "thread/resume" for event in _events(tmp_path))
+        assert not finished.is_set()
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if started.is_set():
+            await asyncio.wait_for(finished.wait(), 2)
+    assert not any("reply" in event for event in _events(tmp_path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError("private handler detail"), CodexTimedOut("private handler detail")],
+)
+async def test_handler_local_timeout_is_not_invocation_timeout(
+    tmp_path: Path, error: Exception
+) -> None:
+
+    async def handling(
+        method: str, parameters: Mapping[str, BasicValue]
+    ) -> Mapping[str, BasicValue]:
+        raise error
+
+    async with ctx.scope(
+        "handler",
+        disposables=(
+            Codex(
+                binary=write_fake_agent_codex(tmp_path),
+                credential=CodexApiKey(value="dummy"),
+                handling=handling,
+            ),
+        ),
+    ):
+        with pytest.raises(CodexFailed, match="handler failed") as failure:
+            _ = [
+                chunk
+                async for chunk in codex_agent(
+                    "handler", config=_config(tmp_path, "approval")
+                ).call(input="hello")
+            ]
+    assert not isinstance(failure.value, CodexTimedOut)
+    assert "private handler detail" not in str(failure.value)

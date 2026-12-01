@@ -50,9 +50,19 @@ def sandbox_for(
     )
 
 
-def _assert_probe_output(output: str, targets: dict[str, str], work: Path, case: str) -> None:
+def _assert_probe_output(
+    output: str, targets: dict[str, str], work: Path, case: str, approvals: list[str]
+) -> None:
     assert output
+    if case == "approval_denied":
+        assert approvals == ["item/commandExecution/requestApproval"]
     if case in ("disabled", "escalation", "approval_denied"):
+        expected = {
+            "disabled": "unsupported call: exec_command",
+            "escalation": "approval policy is Never; reject command",
+            "approval_denied": "rejected by user",
+        }
+        assert expected[case] in output
         assert "SANDBOX_RESULT=" not in output
         return
     assert "SANDBOX_RESULT=" in output
@@ -98,12 +108,14 @@ async def test_native_sandbox(tmp_path: Path, case: str, expected: set[str]) -> 
         directory.mkdir()
     (work / "outside-link").symlink_to(outside, target_is_directory=True)
     hits: list[str] = []
+    approvals: list[str] = []
 
     async def approve(
         method: str, parameters: Mapping[str, BasicValue], /
     ) -> Mapping[str, BasicValue]:
         assert method == "item/commandExecution/requestApproval"
-        return {"decision": "accept"}
+        approvals.append(method)
+        return {"decision": "decline" if case == "approval_denied" else "accept"}
 
     async def http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -127,7 +139,9 @@ async def test_native_sandbox(tmp_path: Path, case: str, expected: set[str]) -> 
                     disposables=(
                         Codex(
                             credential=CodexApiKey(value="smoke-not-real"),
-                            handling=approve if case == "approval_allowed" else None,
+                            handling=approve
+                            if case in ("approval_allowed", "approval_denied")
+                            else None,
                         ),
                     ),
                 ),
@@ -178,7 +192,7 @@ print("SANDBOX_RESULT=" + json.dumps(results), flush=True)
 """
                 arguments: dict[str, object] = {
                     "cmd": shlex.join([sys.executable, "-I", "-B", "-c", probe]),
-                    "yield_time_ms": 1000,
+                    "yield_time_ms": 30000,
                     "max_output_tokens": 3000,
                 }
                 if case in ("escalation", "approval_denied", "approval_allowed"):
@@ -201,7 +215,7 @@ print("SANDBOX_RESULT=" + json.dumps(results), flush=True)
                 for item in provider.requests[1]["input"]
                 if item.get("type") == "function_call_output"
             )
-            _assert_probe_output(output, targets, work, case)
+            _assert_probe_output(output, targets, work, case, approvals)
             observed = {name for name, path in targets.items() if (work / path).exists()}
             if hits:
                 observed.add("http")
