@@ -542,8 +542,12 @@ async def test_a_timeout_reports_the_configured_one(tmp_path: Path) -> None:
     assert raised.value.timeout == 1.0  # not what was left after the template
 
 
+def _parent() -> Path:
+    return Path(f"/tmp/drv-{os.getuid()}")
+
+
 def _short_directories() -> set[str]:
-    return {path.name for path in Path("/tmp").glob("drv-*")}
+    return {path.name for path in _parent().glob("*")}
 
 
 @pytest.mark.asyncio
@@ -554,7 +558,7 @@ async def test_sandboxed_bash_gets_a_short_directory_removed_with_the_run() -> N
     async with ClaudeCodeWorkspace.prepare(config, None) as workspace:
         short = workspace.sandbox_temporary
         assert isinstance(short, str)
-        assert short.startswith("/tmp/drv-")  # not resolved, the limit counts this spelling
+        assert short.startswith(f"{_parent()}/")  # not resolved, the limit counts this spelling
         assert len(short) + len("/claude-") + len(str(os.getuid())) <= 44
         assert stat.S_IMODE(Path(short).stat().st_mode) == 0o700
         (Path(short) / f"claude-{os.getuid()}" / "cc-socks").mkdir(parents=True)
@@ -620,3 +624,39 @@ async def test_a_short_directory_which_is_too_long_is_refused_and_removed(
 async def test_no_short_directory_without_a_sandboxed_bash(config: ClaudeCodeConfig) -> None:
     async with ClaudeCodeWorkspace.prepare(config, None) as workspace:
         assert workspace.sandbox_temporary is Missing
+
+
+@pytest.mark.asyncio
+async def test_the_shared_parent_is_kept_and_closed_to_others() -> None:
+    config = ClaudeCodeConfig(tools=("Bash",))
+
+    async with ClaudeCodeWorkspace.prepare(config, None):
+        _parent().chmod(0o755)  # as left by something else
+
+    async with ClaudeCodeWorkspace.prepare(config, None):
+        assert stat.S_IMODE(_parent().stat().st_mode) == 0o700  # fixed before it is used
+
+    assert _parent().is_dir()  # only the directories of the runs are removed
+
+
+@pytest.mark.asyncio
+async def test_a_symlink_in_place_of_the_shared_parent_is_refused(tmp_path: Path) -> None:
+    parent = _parent()
+    saved = None
+    if parent.exists():
+        saved = parent.with_name(f"{parent.name}-saved")
+        parent.rename(saved)
+
+    parent.symlink_to(tmp_path)
+    try:
+        with pytest.raises(ClaudeCodeUnavailable) as raised:
+            async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(tools=("Bash",)), None):
+                pass
+
+        assert str(tmp_path) not in str(raised.value)
+        assert not list(tmp_path.iterdir())  # nothing was created through the link
+
+    finally:
+        parent.unlink()
+        if saved is not None:
+            saved.rename(parent)

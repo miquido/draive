@@ -239,7 +239,9 @@ class ClaudeCodeLaunch(State):
                 directory=workspace.directory,
                 tools_server=tools_server,
                 isolated=_isolated(workspace),
-                shared_temporary=workspace.sandbox_temporary is not Missing,
+                short_temporary=None
+                if workspace.sandbox_temporary is Missing
+                else workspace.sandbox_temporary,
             ),
             environment=cls.prepare_environment(
                 config,
@@ -326,7 +328,7 @@ class ClaudeCodeLaunch(State):
         directory: str | None = None,
         tools_server: Mapping[str, BasicValue] | None = None,
         isolated: tuple[str, str] | None = None,
-        shared_temporary: bool = False,
+        short_temporary: str | None = None,
     ) -> str:
         """Prepare the isolating ``--settings`` JSON, configured settings are merged over it.
 
@@ -380,7 +382,7 @@ class ClaudeCodeLaunch(State):
         for key, value in derived.items():
             settings[key] = _merged_list(value, config.settings.get(key, Missing))
 
-        sandbox: Mapping[str, Any] = _sandbox_settings(config, isolated, shared_temporary)
+        sandbox: Mapping[str, Any] = _sandbox_settings(config, isolated, short_temporary)
         if sandbox:
             settings["sandbox"] = _merged_sandbox(
                 sandbox,
@@ -399,7 +401,7 @@ class ClaudeCodeLaunch(State):
         directory: str | None = None,
         tools_server: Mapping[str, BasicValue] | None = None,
         isolated: tuple[str, str] | None = None,
-        shared_temporary: bool = False,
+        short_temporary: str | None = None,
     ) -> Sequence[str]:
         """Prepare the arguments running Claude Code headless within the given configuration.
 
@@ -447,7 +449,7 @@ class ClaudeCodeLaunch(State):
                 directory=directory,
                 tools_server=tools_server,
                 isolated=isolated,
-                shared_temporary=shared_temporary,
+                short_temporary=short_temporary,
             ),
             *_connector_arguments(config),
             "--no-chrome",
@@ -854,11 +856,27 @@ def _connector_settings(
     return derived
 
 
-def _shared_reads() -> tuple[str, ...]:
+def _spellings(
+    path: str,
+    /,
+) -> tuple[str, str]:
+    # /tmp is a link on macOS, the sandbox sees either of the spellings
+    return (path, f"/private{path}")
+
+
+def _shared_reads(
+    short_temporary: str,
+    /,
+) -> tuple[str, ...]:
     # the directory of sandboxed `Bash` which Claude Code shares with all of its runs, it is
-    # used when the path of a private one is too long - denied while a short one is used
+    # used when the path of a private one is too long - denied while a short one is used, and so
+    # are the short ones of the other runs, within the same parent
     uid = os.getuid()
-    return (f"/tmp/claude-{uid}", f"/private/tmp/claude-{uid}")  # nosec: B108
+    return (
+        f"/tmp/claude-{uid}",  # nosec: B108
+        f"/private/tmp/claude-{uid}",
+        *_spellings(os.path.dirname(short_temporary)),
+    )
 
 
 def _shared_writes() -> tuple[str, ...]:
@@ -879,7 +897,7 @@ def _isolated(
 def _sandbox_settings(
     config: ClaudeCodeConfig,
     isolated: tuple[str, str] | None,
-    shared_temporary: bool,
+    short_temporary: str | None,
     /,
 ) -> Mapping[str, Any]:
     if "Bash" not in config.tools:
@@ -899,7 +917,7 @@ def _sandbox_settings(
                     ("allowWrite", sandbox.allowed_writes),
                     (
                         "denyWrite",
-                        (*sandbox.denied_writes, *(_shared_writes() if shared_temporary else ())),
+                        (*sandbox.denied_writes, *(_shared_writes() if short_temporary else ())),
                     ),
                     # the other sessions are not readable, the own one is - it takes precedence
                     (
@@ -907,10 +925,17 @@ def _sandbox_settings(
                         (
                             *sandbox.denied_reads,
                             *(isolated[:1] if isolated else ()),
-                            *(_shared_reads() if shared_temporary else ()),
+                            *(_shared_reads(short_temporary) if short_temporary else ()),
                         ),
                     ),
-                    ("allowRead", (*sandbox.allowed_reads, *(isolated[1:] if isolated else ()))),
+                    (
+                        "allowRead",
+                        (
+                            *sandbox.allowed_reads,
+                            *(isolated[1:] if isolated else ()),
+                            *(_spellings(short_temporary) if short_temporary else ()),
+                        ),
+                    ),
                 )
                 if paths
             }

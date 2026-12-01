@@ -348,13 +348,18 @@ machine. Run agents which have `Bash` within a container or a disposable environ
 The sandboxed `Bash` takes its temporary files from a directory which Claude Code derives from
 `CLAUDE_CODE_TMPDIR` only when the path is at most 44 bytes, and from `/tmp/claude-<uid>` - shared
 by all runs and the interactive Claude Code of the user - otherwise. Each run with `Bash` within the
-default `ClaudeCodeSandbox` therefore gets a private short directory `/tmp/drv-<random>` (owner
-only), and the run is refused with `ClaudeCodeUnavailable` if the path would exceed the limit, which
-draive enforces for the current version of Claude Code. The directory is removed with the run, also
-when it fails or is cancelled. The sandbox denies reading `/tmp/claude-<uid>` and writing the fixed
-`/tmp/claude`, so the temporary files of other sessions and of Claude Code itself are out of reach.
-The process of Claude Code keeps its own private `tmp` of the session. Without the sandbox the
-temporary files stay within the directories of the run.
+default `ClaudeCodeSandbox` therefore gets a short directory `/tmp/drv-<uid>/<random>` (owner only),
+and is refused with `ClaudeCodeUnavailable` if the path would exceed the limit, which draive
+enforces for the current version of Claude Code. The parent `/tmp/drv-<uid>` is created when missing
+and verified before every use - a link, or a directory of another user, is refused, as `/tmp` is
+writable by everybody. Only the directory of the run is removed with it, also when it fails or is
+cancelled. The process of Claude Code keeps its own private `tmp` of the session, and without the
+sandbox the temporary files stay within the directories of the run.
+
+The sessions run as one user, so only the sandbox keeps their temporary files apart: it denies
+reading `/tmp/drv-<uid>` except for the directory of the run, reading `/tmp/claude-<uid>`, and
+writing the fixed `/tmp/claude`. The temporary files of other sessions and of Claude Code itself are
+out of reach of the sandboxed `Bash`, and in reach of `Bash` without the sandbox.
 
 ## draive tools
 

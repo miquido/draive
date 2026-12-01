@@ -1,5 +1,6 @@
 import asyncio
 import os
+import stat
 import tempfile
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -165,7 +166,7 @@ async def _sandbox_temporary(
 
     try:
         # literally under /tmp, the limit counts its spelling and not the real path
-        path: str = await asyncio.to_thread(tempfile.mkdtemp, prefix="drv-", dir="/tmp")  # nosec: B108
+        path: str = await asyncio.to_thread(_short_temporary)
 
     except OSError as exc:
         raise ClaudeCodeUnavailable(
@@ -184,6 +185,30 @@ async def _sandbox_temporary(
     finally:
         if not await completed(asyncio.create_task(asyncio.to_thread(remove_tree, Path(path)))):
             ctx.log_warning(f"Claude Code could not remove its temporary directory {path}")
+
+
+def _short_temporary() -> str:
+    # all of them within a directory of the user, which the sandbox hides - their owner is the
+    # same, so only the sandbox keeps the runs apart
+    uid: int = os.getuid()
+    parent: str = f"/tmp/drv-{uid}"  # nosec: B108
+    try:
+        os.mkdir(parent, 0o700)
+
+    except FileExistsError:
+        pass
+
+    # /tmp is writable by everybody, the directory could have been created by someone else
+    info: os.stat_result = os.lstat(parent)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+        raise ClaudeCodeUnavailable(
+            "the shared temporary directory of draive sandboxes is not owned by the current user"
+        )
+
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        os.chmod(parent, 0o700)
+
+    return tempfile.mkdtemp(dir=parent)
 
 
 def _reaches_user_agents(

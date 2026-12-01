@@ -1020,20 +1020,30 @@ def test_configured_draive_server_is_kept_without_tools_server() -> None:
     assert "--allowedTools" not in arguments
 
 
+SHORT = f"/tmp/drv-{os.getuid()}/abcd1234"
+
+
 def test_sandboxed_bash_gets_a_short_private_temporary_directory() -> None:
     config = ClaudeCodeConfig(tools=("Bash",))
     workspace = ClaudeCodeWorkspace(
-        root="/var/folders/long/root", directory="/work", sandbox_temporary="/tmp/drv-abcd1234"
+        root="/var/folders/long/root", directory="/work", sandbox_temporary=SHORT
     )
 
     environment = ClaudeCodeLaunch.prepare_environment(config, workspace=workspace)
-    settings = json.loads(ClaudeCodeLaunch.prepare_settings(config, shared_temporary=True))
+    settings = json.loads(ClaudeCodeLaunch.prepare_settings(config, short_temporary=SHORT))
     uid = os.getuid()
 
-    assert environment["CLAUDE_CODE_TMPDIR"] == "/tmp/drv-abcd1234"
+    assert environment["CLAUDE_CODE_TMPDIR"] == SHORT
     assert environment["TMPDIR"] == "/var/folders/long/root/tmp"  # the process keeps its own
     filesystem = settings["sandbox"]["filesystem"]
-    assert filesystem["denyRead"] == [f"/tmp/claude-{uid}", f"/private/tmp/claude-{uid}"]
+    parent = f"/tmp/drv-{uid}"
+    assert filesystem["denyRead"] == [
+        f"/tmp/claude-{uid}",
+        f"/private/tmp/claude-{uid}",
+        parent,
+        f"/private{parent}",
+    ]
+    assert filesystem["allowRead"] == [SHORT, f"/private{SHORT}"]  # the own one stays readable
     assert filesystem["denyWrite"] == ["/tmp/claude", "/private/tmp/claude"]
 
 
@@ -1042,13 +1052,13 @@ def test_the_shared_temporary_directories_are_denied_next_to_the_configured_ones
         tools=("Bash",), sandbox=ClaudeCodeSandbox(denied_reads=("/a",), denied_writes=("/b",))
     )
 
-    filesystem = json.loads(ClaudeCodeLaunch.prepare_settings(config, shared_temporary=True))[
+    filesystem = json.loads(ClaudeCodeLaunch.prepare_settings(config, short_temporary=SHORT))[
         "sandbox"
     ]["filesystem"]
 
     assert filesystem["denyRead"][0] == "/a"
     assert filesystem["denyWrite"][0] == "/b"
-    assert len(filesystem["denyRead"]) == 3
+    assert len(filesystem["denyRead"]) == 5
     assert len(filesystem["denyWrite"]) == 3
 
 
