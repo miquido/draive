@@ -1,0 +1,296 @@
+# Codex agents
+
+`draive.codex` runs the [Codex app-server](https://learn.chatgpt.com/docs/app-server) as a draive
+`Agent`. It speaks the executable's bidirectional JSON protocol directly and needs no additional
+Python dependency. The implementation targets the protocol of Codex CLI 0.172.0; dynamic tools and
+externally managed ChatGPT tokens use its experimental API. A POSIX platform and the `codex`
+executable are required.
+
+```python
+from draive import TextContent, ctx
+from draive.codex import Codex, CodexConfig, codex_agent
+
+
+async def answer() -> str:
+    async with ctx.scope(
+        "assistant",
+        CodexConfig(),
+        disposables=(Codex(),),  # CODEX_API_KEY or OPENAI_API_KEY
+    ):
+        assistant = codex_agent("assistant", instructions="Answer briefly.")
+        parts: list[str] = []
+        async with ctx.closing(assistant.call(input="Explain structured concurrency.")) as stream:
+            async for chunk in stream:
+                if isinstance(chunk, TextContent):
+                    parts.append(chunk.text)
+        return "".join(parts)
+```
+
+## Bare defaults
+
+Each call starts its own managed process with private home, Codex configuration and temporary
+directories. Without `sessions`, its workspace is temporary too and is removed when the stream
+closes. User configuration, credentials and environment variables are not inherited, apart from PATH
+and locale/platform variables needed to launch the executable. Project Codex settings and project
+instructions are off by default.
+
+The default configuration selects read-only sandboxing, blocks sandboxed network access and uses the
+`never` approval policy. Shell execution, web search, planning, user-input tools, account apps,
+plugins, memory, hooks, subagents, browser/computer tools, image generation and skill catalog
+instructions are disabled through Codex configuration. Codex retains its native model instructions
+and any core tools which its executable does not expose a switch for. These defaults describe the
+targeted CLI version; newer versions can introduce additional capabilities.
+
+The sandbox confines Codex's native commands. The app-server itself still connects to its model
+provider outside that command sandbox. Draive tools and request handlers execute in your Python
+process with its permissions, so pass only capabilities the agent may use. A sandbox is not a
+container and read-only sandboxing does not promise to hide readable host files.
+
+## Sandbox settings
+
+Use the typed sandbox variants to choose the execution boundary:
+
+| Variant                                      | Behavior                                                                        |
+| -------------------------------------------- | ------------------------------------------------------------------------------- |
+| `CodexReadOnlySandbox(network_access=False)` | Read-only command filesystem access, command network blocked by default.        |
+| `CodexWorkspaceSandbox(...)`                 | Writes in the working directory and additional absolute roots.                  |
+| `CodexExternalSandbox(network_access=False)` | Execution is confined by your external sandbox, rather than Codex's OS sandbox. |
+| `CodexNoSandbox()`                           | Full host access without a Codex sandbox.                                       |
+
+```python
+from draive.codex import CodexConfig, CodexWorkspaceSandbox
+
+config = CodexConfig(
+    directory="/srv/project",
+    shell=True,
+    sandbox=CodexWorkspaceSandbox(
+        writable_roots=("/srv/cache",),
+        network_access=True,
+        exclude_slash_tmp=True,
+        exclude_tmpdir=True,
+    ),
+)
+```
+
+The working directory must exist. `writable_roots` add directories to the workspace; they do not
+replace it. The two exclusion settings keep `/tmp` and the process's `TMPDIR` from being added as
+writable roots automatically. Set them to `False` when those locations should also be writable.
+Sandbox restrictions are sent explicitly for every turn, including resumed conversations.
+
+Codex's
+[protected paths](https://learn.chatgpt.com/docs/agent-approvals-security#protected-paths-in-writable-roots)
+remain read-only even inside writable roots.
+
+`CodexExternalSandbox` delegates enforcement to the enclosing environment. Its network flag reports
+that environment's policy; it does not install a network filter. A host run with
+`CodexExternalSandbox(network_access=False)` can still reach the network unless your external
+sandbox blocks it. Use the read-only or workspace variants for Codex's own OS confinement.
+
+`approval_policy` accepts `never`, `untrusted` and `on-request`. Approval requests are declined
+unless `Codex(handling=...)` supplies a handler. Selecting an interactive policy alone never grants
+an approval. The handler receives the server method and parameters and must return the result shape
+specified by the app-server protocol:
+
+```python
+from collections.abc import Mapping
+
+from haiway import BasicValue
+
+
+async def deny_requests(
+    method: str, parameters: Mapping[str, BasicValue], /
+) -> Mapping[str, BasicValue]:
+    if method in (
+        "item/commandExecution/requestApproval",
+        "item/fileChange/requestApproval",
+    ):
+        return {"decision": "decline"}
+    raise ValueError("Unsupported request")
+```
+
+Without a handler, permission requests grant no permissions, user-input requests return no answers,
+MCP elicitations are cancelled and unknown client requests receive a protocol error response.
+Handlers run inside the calling scope and share the run's deadline.
+
+## Configuration and advanced control
+
+`CodexConfig` can be passed as `config=` to the factory or bound in the scope. It controls the
+model, reasoning effort, working directory, sandbox, approvals, timeout, termination grace, output
+byte limit and explicit process environment. `shell=True` enables shell tools; `web_search="live"`
+enables live search. Project instruction loading and project settings loading are separate opt-ins:
+`load_project_instructions=True` and `load_project_settings=True`.
+
+With project settings disabled, the instruction opt-in reads regular `AGENTS.override.md` or
+`AGENTS.md` files from the repository root down to the working directory. Outside a repository, only
+the working directory is searched. Symlinks and special files are skipped. The
+`project_doc_fallback_filenames`, `project_root_markers` and `project_doc_max_bytes` settings
+control discovery and the byte budget (32 KiB by default). File and marker names must not contain
+path components. This reads guidance without trusting `.codex/config.toml`.
+
+This instruction-only mode stores a snapshot in the first user message of a native thread. Resuming
+does not append another copy or reload modified files; start a new Draive thread to refresh it. When
+project settings are enabled too, Codex handles instruction discovery itself. Native sessions also
+retain their initial agent instructions; use a new thread when changing those instructions.
+
+Three escape hatches expose the underlying Codex configuration:
+
+- `features` overlays the bare feature flags.
+- `settings` overlays top-level Codex configuration last; nested tables replace the corresponding
+    default table. It also accepts dotted CLI setting keys. Values must be TOML-compatible; `None`
+    is not a TOML value.
+- `thread_options` and `turn_options` overlay native app-server parameters last. Use these for model
+    providers, base instructions, output schemas, permission profiles and other protocol options.
+    Top-level thread identity, persistence and `cwd` fields are managed by Draive; use `sessions`
+    and `directory` to control them. Raw native environment options can affect the working directory
+    used by commands. Parameters and capabilities must be supported by the installed executable. Set
+    `experimental_api=True` when an option requires it.
+
+For `thread_options["config"]`, pass a mapping or `None`. A mapping overlays the generated
+configuration, including `features` and `settings`, at the top level; `None` uses the generated
+configuration unchanged. Nested tables in that mapping replace the corresponding generated table.
+
+Raw overrides can replace the default isolation and sandbox settings. Selecting a native
+`permissions` profile automatically omits the corresponding derived `sandbox` or `sandboxPolicy`
+field, unless you explicitly override that field too. Unlike CLI settings, protocol parameters
+support JSON null.
+
+A permissions profile and a sandbox policy are mutually exclusive within one native request. Choose
+one; explicitly passing both non-null fields is rejected by Codex.
+
+Named permission profiles require `experimental_api=True` in the targeted CLI. For example,
+`CodexConfig(experimental_api=True, thread_options={"permissions": ":read-only"})` selects the
+built-in read-only profile and preserves it for subsequent turns.
+
+```python
+config = CodexConfig(
+    model="your-model",
+    effort="high",
+    features={"view_image": True},
+    settings={"tool_output_token_limit": 4096},
+    turn_options={
+        "outputSchema": {
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"],
+            "additionalProperties": False,
+        },
+    },
+)
+```
+
+Authentication and runtime directory environment names are reserved. Configure credentials on
+`Codex` rather than through `environment`. Overrides are forwarded to Codex, whose managed policies
+may impose additional restrictions; they cannot grant capabilities the account or host does not
+provide.
+
+## Authentication
+
+`Codex()` resolves `CODEX_API_KEY`, then `OPENAI_API_KEY`. Supply an explicit
+`CodexApiKey(value=...)` to override them. The executable is resolved from `binary=`, `CODEX_BINARY`
+and PATH. Credentials go through the private protocol stream, never command arguments. Codex's
+credential storage is ephemeral by default, including when native thread state is persistent.
+
+For application-managed ChatGPT authentication, pass
+`CodexChatGPTToken(access_token=..., account_id=..., plan_type=...)`. The application owns token
+refresh. A `handling` callback can answer `account/chatgptAuthTokens/refresh` with the protocol's
+replacement token fields. This adapter does not read or refresh the interactive user's local login.
+
+## Draive tools
+
+```python
+from draive import tool
+from draive.codex import codex_agent
+
+
+@tool(description="Look up an order status.")
+async def order_status(order: str) -> str:
+    # Replace this example response with your application's order lookup.
+    return f"Order {order}: pending"
+
+
+support = codex_agent("support", tools=(order_status,))
+```
+
+The factory exposes response-handled Draive tools in the `draive` namespace using Codex dynamic
+tools. There is no MCP relay or `mcp` extra. Tools run in the calling Haiway context. Names must
+contain 1-64 letters, digits, underscores or hyphens. Tool exceptions return a generic failure to
+Codex without exposing their exception text. Native MCP servers can instead be configured through
+`settings["mcp_servers"]`.
+
+## Threads, output and stopping
+
+Without sessions each invocation creates an ephemeral native thread. To preserve Codex's own
+history, tool interactions and compaction, use `CodexSessions(state_directory="/var/lib/my-agent")`
+as the factory's `sessions=` argument. Keep the directory on persistent storage; replicas sharing a
+thread must share that storage and support filesystem locks. Use a dedicated private directory.
+Calls for the same agent and Draive thread are serialized. Different agent identities have separate
+mappings. This native memory is separate from `AgentMemory`.
+
+Reuse the same Draive thread UUID across calls; `Agent.call()` creates a new UUID when neither
+`thread=` nor a scoped `AgentThread` is provided:
+
+```python
+from uuid import uuid4
+
+from draive import ctx
+from draive.codex import Codex, CodexSessions, codex_agent
+
+
+async def conversation() -> None:
+    thread = uuid4()
+    assistant = codex_agent(
+        "assistant", sessions=CodexSessions(state_directory="/var/lib/my-agent")
+    )
+    async with ctx.scope("conversation", disposables=(Codex(),)):
+        for prompt in ("First question", "Follow-up question"):
+            async with ctx.closing(assistant.call(thread=thread, input=prompt)) as stream:
+                async for chunk in stream:
+                    print(chunk)
+```
+
+Codex assigns the native thread ID. Draive stores its mapping before starting the first turn, so
+failed and interrupted conversations can resume when Codex has persisted their state. Codex does not
+immediately persist a new, empty thread: a fresh mapping remains pending until Draive receives a
+successful `turn/start` response. On resume, finding native state commits the mapping before the
+next turn starts. If a pending thread has no native rollout, Draive creates a fresh native thread on
+retry. Missing state for a committed mapping fails instead of silently discarding history. Dynamic
+tool declarations are persisted by Codex: changing those declarations requires a new Draive thread,
+and the adapter rejects a mismatch.
+
+Text streams as `TextContent`; completed items do not repeat already streamed deltas. Processing
+events report `codex.started`, `codex.tool_use`, `codex.tool_result`, `codex.usage` and
+`codex.result`. Tool events identify activity without including complete native request or response
+bodies. Inputs and Draive tool outputs support text and inline images; hidden artifacts are skipped.
+
+`CodexUnavailable` reports missing setup, rejected app-server login or rejected thread
+configuration. `CodexFailed` reports execution failure, including provider authentication errors
+during a turn, and carries `thread_id` when known. Its variants distinguish `CodexTimedOut`,
+`CodexProtocolError` and `CodexOutputTooLarge`. Provider payloads and stderr are not included in
+exception messages.
+
+Closing the execution stream stops the process group. Cancellation while awaiting its next chunk
+triggers the same cleanup. Use `ctx.closing` as in the first example to also close the stream when
+the consumer leaves iteration early or is cancelled elsewhere in its own code. The deadline runs
+even when a consumer pauses between chunks. Cleanup sends SIGTERM, waits up to `stop_grace`, then
+sends SIGKILL to the remaining process group and removes ephemeral directories. Commands that
+deliberately detach from that process group can outlive it; use an external container when the whole
+workload must be disposable.
+
+## Live smoke tests
+
+Run the opt-in tests against an installed Codex CLI:
+
+```bash
+DRAIVE_CODEX_SMOKE=1 uv run --frozen pytest -q tests/test_codex_live.py tests/test_codex_sandbox_live.py
+```
+
+These tests run the real app-server with dummy credentials and a scripted local Responses API
+endpoint. They inspect actual model requests and force native tool calls, then verify file contents
+and local HTTP traffic. They do not call a remote model or use your login. The sandbox tests need to
+run outside another restrictive sandbox: macOS Seatbelt can refuse nested sandbox creation.
+
+On macOS with CLI 0.172.0 the checks cover bare tool exposure, configuration overrides, instruction
+loading, native persistence, Draive tools, permission profiles, workspace and additional roots,
+temporary-directory controls, network access, symlink/relative-path attempts, and denied or
+explicitly approved escalation. The external-sandbox and unsandboxed cases are controls with host
+access, limited to disposable test paths. Ordinary unit-test runs skip these live cases.

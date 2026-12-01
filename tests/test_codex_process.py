@@ -1,0 +1,223 @@
+import asyncio
+import os
+import tomllib
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+from haiway import BasicValue
+
+from draive.codex.process import CodexConnection, connect
+from draive.codex.types import CodexFailed, CodexOutputTooLarge, CodexProtocolError, CodexTimedOut
+from tests._codex_cli import write_fake_codex
+
+
+@asynccontextmanager
+async def _connection(
+    path: Path,
+    *,
+    scenario: str = "echo",
+    settings: Mapping[str, BasicValue] | None = None,
+    timeout: float = 10,
+    limit: int = 100000,
+) -> AsyncGenerator[CodexConnection]:
+    async with connect(
+        binary=write_fake_codex(path),
+        directory=str(path),
+        home=str(path / "home"),
+        config_directory=str(path / "config"),
+        temporary_directory=str(path / "tmp"),
+        settings=settings or {},
+        environment={"SCENARIO": scenario, "CHILD": str(path / "child")},
+        timeout=timeout,
+        stop_grace=0.1,
+        max_output_bytes=limit,
+    ) as connection:
+        yield connection
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.mark.asyncio
+async def test_framing_settings_and_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "secret-parent")
+    settings: Mapping[str, BasicValue] = {
+        "one": {"nested key": ['a\n"b', True, 2, 1.5]},
+        "two": False,
+    }
+    async with _connection(tmp_path, settings=settings) as connection:
+        await connection.send({"text": "hello\nworld"})
+        response: Mapping[str, Any] = await connection.receive()
+        assert response["input"] == {"text": "hello\nworld"}
+        arguments = response["arguments"]
+        assert arguments == ["app-server", "--listen", "stdio://"]
+        assert tomllib.loads((tmp_path / "config" / "config.toml").read_text()) == settings
+        assert response["environment"]["HOME"] == str(tmp_path / "home")
+        assert response["environment"]["CODEX_HOME"] == str(tmp_path / "config")
+        assert response["environment"]["TMPDIR"] == str(tmp_path / "tmp")
+        assert "OPENAI_API_KEY" not in response["environment"]
+        assert response["directory"] == str(tmp_path)
+        await connection.send({"second": 1})
+        assert (await connection.receive())["input"] == {"second": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "error"),
+    [
+        ("crash", CodexFailed),
+        ("malformed", CodexProtocolError),
+        ("nonobject", CodexProtocolError),
+        ("large", CodexOutputTooLarge),
+    ],
+)
+async def test_bad_output(tmp_path: Path, scenario: str, error: type[Exception]) -> None:
+    async with _connection(tmp_path, scenario=scenario, limit=1000) as connection:
+        with pytest.raises(error) as raised:
+            await connection.receive()
+        assert "secret" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_stderr_is_drained(tmp_path: Path) -> None:
+    async with _connection(tmp_path, scenario="flood") as connection:
+        await connection.send({"ok": True})
+        assert (await asyncio.wait_for(connection.receive(), 5))["input"] == {"ok": True}
+
+
+@pytest.mark.asyncio
+async def test_timeout_while_consumer_stalled_kills_group(tmp_path: Path) -> None:
+    async with _connection(tmp_path, scenario="hang", timeout=0.5) as connection:
+        assert await connection.receive() == {"ready": True}
+        child = int((tmp_path / "child").read_text())
+        await asyncio.sleep(0.9)
+        assert connection.timed_out
+        assert connection.remaining == 0
+        assert not _alive(child)
+        with pytest.raises(CodexTimedOut):
+            await connection.receive()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_kills_group(tmp_path: Path) -> None:
+    ready = asyncio.Event()
+
+    async def consume() -> None:
+        async with _connection(tmp_path, scenario="hang") as connection:
+            await connection.receive()
+            ready.set()
+            await connection.receive()
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(ready.wait(), 5)
+    child = int((tmp_path / "child").read_text())
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not _alive(child)
+
+
+@pytest.mark.asyncio
+async def test_cumulative_output_limit(tmp_path: Path) -> None:
+    async with _connection(tmp_path, scenario="plain", limit=7000) as connection:
+        await connection.send({"text": "x" * 4000})
+        await connection.receive()
+        await connection.send({"text": "x" * 4000})
+        with pytest.raises(CodexOutputTooLarge):
+            await connection.receive()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [None, float("nan"), float("inf")])
+async def test_invalid_setting_values_are_rejected(tmp_path: Path, value: BasicValue) -> None:
+    with pytest.raises(ValueError, match="Unsupported Codex setting"):
+        async with _connection(tmp_path, settings={"invalid": value}):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_secret_settings_stay_in_private_config_file(tmp_path: Path) -> None:
+    secret = "private-mcp-header-secret"
+    settings: Mapping[str, BasicValue] = {
+        "mcp_servers": {"example": {"headers": {"Authorization": secret}}}
+    }
+    async with _connection(tmp_path, settings=settings) as connection:
+        await connection.send({})
+        response = await connection.receive()
+        assert secret not in str(response["arguments"])
+        assert secret not in str(response["environment"])
+        config = tmp_path / "config" / "config.toml"
+        assert config.stat().st_mode & 0o777 == 0o600
+        assert tomllib.loads(config.read_text()) == settings
+    assert not config.exists()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_config_write_removes_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    original = os.replace
+
+    def delayed_replace(source: str, destination: str | os.PathLike[str]) -> None:
+        started.set()
+        release.wait(5)
+        original(source, destination)
+
+    monkeypatch.setattr(os, "replace", delayed_replace)
+
+    async def open_connection() -> None:
+        async with _connection(tmp_path, settings={"secret": "value"}):
+            pass
+
+    task = asyncio.create_task(open_connection())
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        assert not (tmp_path / "config" / "config.toml").exists()
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_expired_deadline_during_config_staging_does_not_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    original = os.replace
+    launched = False
+
+    def delayed_replace(source: str, destination: str | os.PathLike[str]) -> None:
+        time.sleep(0.1)
+        original(source, destination)
+
+    async def unexpected_launch(*args: object, **kwargs: object) -> None:
+        nonlocal launched
+        launched = True
+        pytest.fail("process launched after its deadline")
+
+    monkeypatch.setattr(os, "replace", delayed_replace)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", unexpected_launch)
+    with pytest.raises(CodexTimedOut):
+        async with _connection(tmp_path, timeout=0.03):
+            pass
+    assert not launched
+    assert not (tmp_path / "config" / "config.toml").exists()

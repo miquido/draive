@@ -1,0 +1,520 @@
+import asyncio
+import json
+import shutil
+import tempfile
+from collections import deque
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import asynccontextmanager
+from hashlib import sha256
+from pathlib import Path
+from typing import Any, Final, cast
+
+from haiway import BasicValue, ctx
+
+from draive.codex._completion import completed
+from draive.codex.config import CodexConfig
+from draive.codex.credentials import CodexApiKey, CodexChatGPTToken
+from draive.codex.instructions import project_instructions
+from draive.codex.process import CodexConnection, connect
+from draive.codex.sessions import pending_session, read_session, save_session, session_lock
+from draive.codex.tools import input_parts, specifications
+from draive.codex.types import (
+    CodexFailed,
+    CodexProtocolError,
+    CodexRequest,
+    CodexTimedOut,
+    CodexUnavailable,
+)
+from draive.multimodal import MultimodalContentPart, TextContent
+from draive.utils import ProcessingEvent
+
+_INVALID_PARAMS: Final[int] = -32600
+
+
+@asynccontextmanager
+async def _workspace(
+    request: CodexRequest, deadline: float
+) -> AsyncGenerator[tuple[Path, Path | None]]:
+    if request.session is not None:
+        base = Path(request.session.state_directory).expanduser().resolve()
+        await asyncio.to_thread(base.mkdir, parents=True, exist_ok=True, mode=0o700)
+        identifier = str(request.session.identifier)
+        try:
+            async with session_lock(
+                base, identifier, timeout=max(0.001, deadline - asyncio.get_running_loop().time())
+            ) as mapping:
+                root = base / "runs" / identifier
+                await asyncio.to_thread(root.mkdir, parents=True, exist_ok=True, mode=0o700)
+                yield root, mapping
+        except TimeoutError:
+            raise CodexTimedOut("Codex timed out waiting for its session lock") from None
+        return
+    root = Path(tempfile.mkdtemp(prefix="draive-codex-"))
+    try:
+        yield root, None
+    finally:
+        await completed(asyncio.create_task(asyncio.to_thread(shutil.rmtree, root)))
+
+
+def _directories(root: Path, configured: str | None) -> tuple[str, str, str, str]:
+    home, config, temporary = (root / name for name in ("home", "codex", "tmp"))
+    for path in (home, config, temporary):
+        path.mkdir(mode=0o700, exist_ok=True)
+    if configured is None:
+        directory = root / "workspace"
+        directory.mkdir(mode=0o700, exist_ok=True)
+    else:
+        directory = Path(configured).expanduser().resolve()
+        if not directory.is_dir():
+            raise ValueError("The Codex working directory does not exist")
+    return str(directory), str(home), str(config), str(temporary)
+
+
+class _ThreadMissing(CodexUnavailable):
+    pass
+
+
+class _RPC:
+    def __init__(self, connection: CodexConnection, request: CodexRequest) -> None:
+        self.connection = connection
+        self.request = request
+        self.notifications: deque[Mapping[str, Any]] = deque()
+        self.events: deque[ProcessingEvent] = deque()
+        self.sequence = 0
+        self.thread_id: str | None = None
+        self.turn_id: str | None = None
+
+    async def call(self, method: str, parameters: Mapping[str, Any]) -> Mapping[str, Any]:
+        self.sequence += 1
+        identifier = self.sequence
+        await self.connection.send({"id": identifier, "method": method, "params": parameters})
+        while True:
+            message = await self.connection.receive()
+            if "method" in message:
+                if "id" in message:
+                    await self.handle(message)
+                else:
+                    self.notifications.append(message)
+                continue
+            if message.get("id") != identifier:
+                raise CodexProtocolError(
+                    "Unexpected Codex response identifier", thread_id=self.thread_id
+                )
+            if "error" in message:
+                error = _object(message["error"], "error")
+                if (
+                    method == "thread/resume"
+                    and error.get("code") == _INVALID_PARAMS
+                    and str(error.get("message", "")).startswith("no rollout found for thread id ")
+                ):
+                    raise _ThreadMissing("Codex has no persisted state for this thread")
+                # Provider messages can contain echoed requests or credentials.
+                if method in ("initialize", "account/login/start", "thread/start", "thread/resume"):
+                    raise CodexUnavailable(
+                        f"Codex rejected {method}; check credentials and configuration"
+                    )
+                raise CodexFailed(f"Codex rejected {method}", thread_id=self.thread_id)
+            return _object(message.get("result"), "response result")
+
+    async def next(self) -> Mapping[str, Any]:
+        while True:
+            message = (
+                self.notifications.popleft()
+                if self.notifications
+                else await self.connection.receive()
+            )
+            if "id" in message:
+                if "method" not in message:
+                    raise CodexProtocolError("Unexpected Codex response", thread_id=self.thread_id)
+                await self.handle(message)
+            else:
+                return message
+
+    async def handle(self, message: Mapping[str, Any]) -> None:
+        method = message.get("method")
+        parameters = _object(message.get("params", {}), "server request parameters")
+        identifier = message["id"]
+        if not isinstance(method, str) or not isinstance(identifier, str | int):
+            raise CodexProtocolError("Invalid Codex server request")
+        result: Mapping[str, Any]
+        if method == "item/tool/call":
+            result = await self.tool(parameters)
+        elif self.request.handling is not None:
+            try:
+                result = await asyncio.wait_for(
+                    self.request.handling(method, parameters),
+                    timeout=self.connection.remaining,
+                )
+            except TimeoutError:
+                raise CodexTimedOut(thread_id=self.thread_id) from None
+            except Exception:
+                raise CodexFailed(
+                    "Codex server request handler failed", thread_id=self.thread_id
+                ) from None
+        elif method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+            result = {"decision": "decline"}
+        elif method == "item/permissions/requestApproval":
+            result = {"permissions": {}, "scope": "turn"}
+        elif method == "item/tool/requestUserInput":
+            result = {"answers": {}}
+        elif method == "mcpServer/elicitation/request":
+            result = {"action": "cancel"}
+        else:
+            await self.connection.send(
+                {
+                    "id": identifier,
+                    "error": {"code": -32601, "message": "Unsupported client request"},
+                }
+            )
+            return
+        await self.connection.send({"id": identifier, "result": result})
+
+    async def tool(self, parameters: Mapping[str, Any]) -> Mapping[str, Any]:
+        if parameters.get("threadId") != self.thread_id:
+            raise CodexProtocolError(
+                "Tool request for an unexpected thread", thread_id=self.thread_id
+            )
+        if self.turn_id is not None and parameters.get("turnId") != self.turn_id:
+            raise CodexProtocolError(
+                "Tool request for an unexpected turn", thread_id=self.thread_id
+            )
+        name, arguments = parameters.get("tool"), parameters.get("arguments")
+        if (
+            parameters.get("namespace") != "draive"
+            or not isinstance(name, str)
+            or name not in self.request.tools.tools
+            or not isinstance(arguments, dict)
+        ):
+            return {
+                "success": False,
+                "contentItems": [
+                    {"type": "inputText", "text": "Unknown tool or invalid arguments"}
+                ],
+            }
+        meta: dict[str, BasicValue] = {
+            "tool": name,
+            "identifier": str(parameters.get("callId", "")),
+        }
+        self.events.append(ProcessingEvent.of("codex.tool_use", meta=meta))
+        try:
+            content = await asyncio.wait_for(
+                self.request.tools.call(name, arguments=_object(arguments, "tool arguments")),
+                timeout=self.connection.remaining,
+            )
+            result = {"success": True, "contentItems": input_parts(content, tool_output=True)}
+        except TimeoutError:
+            raise CodexTimedOut(thread_id=self.thread_id) from None
+        except Exception:
+            result = {
+                "success": False,
+                "contentItems": [{"type": "inputText", "text": "Draive tool execution failed"}],
+            }
+        self.events.append(
+            ProcessingEvent.of("codex.tool_result", meta={**meta, "failed": not result["success"]})
+        )
+        return result
+
+
+def _object(value: Any, label: str) -> Mapping[str, Any]:
+    if not isinstance(value, dict):
+        raise CodexProtocolError(f"Invalid Codex {label}")
+    return cast(Mapping[str, Any], value)
+
+
+async def _initialize(rpc: _RPC) -> None:
+    request = rpc.request
+    await rpc.call(
+        "initialize",
+        {
+            "clientInfo": {"name": "draive", "title": "Draive", "version": "0.1.0"},
+            "capabilities": {
+                "experimentalApi": bool(request.tools.tools)
+                or isinstance(request.credential, CodexChatGPTToken)
+                or request.config.experimental_api
+            },
+        },
+    )
+    await rpc.connection.send({"method": "initialized", "params": {}})
+    credential = request.credential
+    if isinstance(credential, CodexApiKey):
+        auth: Mapping[str, Any] = {"type": "apiKey", "apiKey": credential.value}
+    else:
+        auth = {
+            "type": "chatgptAuthTokens",
+            "accessToken": credential.access_token,
+            "chatgptAccountId": credential.account_id,
+        }
+        if credential.plan_type is not None:
+            auth = {**auth, "chatgptPlanType": credential.plan_type}
+    await rpc.call("account/login/start", auth)
+
+
+async def _start_thread(rpc: _RPC, directory: str, saved: str | None, mapping: Path | None) -> str:
+    request, config = rpc.request, rpc.request.config
+    options: dict[str, Any] = {
+        "cwd": directory,
+        "approvalPolicy": config.approval_policy,
+        "sandbox": config.sandbox.mode,
+        "developerInstructions": request.instructions,
+    }
+    if config.model is not None:
+        options["model"] = config.model
+    if saved is not None:
+        options["threadId"] = saved
+        options["excludeTurns"] = True
+    else:
+        options["ephemeral"] = mapping is None
+        if request.tools.tools:
+            options["dynamicTools"] = [
+                {
+                    "type": "namespace",
+                    "name": "draive",
+                    "description": "Application tools provided by Draive",
+                    "tools": specifications(request.tools),
+                }
+            ]
+    options.update(config.thread_options)
+    options["config"] = _thread_config(config)
+    if options.get("permissions") is not None and "sandbox" not in config.thread_options:
+        options.pop("sandbox", None)
+    try:
+        started = await rpc.call("thread/resume" if saved else "thread/start", options)
+    except _ThreadMissing:
+        if mapping is None or not await pending_session(mapping):
+            raise
+        return await _start_thread(rpc, directory, None, mapping)
+    identifier = _object(started.get("thread"), "thread").get("id")
+    if not isinstance(identifier, str) or not identifier:
+        raise CodexProtocolError("Codex did not return a thread identifier")
+    if saved is not None and identifier != saved:
+        raise CodexProtocolError("Codex resumed an unexpected thread", thread_id=saved)
+    rpc.thread_id = identifier
+    if mapping is not None:
+        await save_session(
+            mapping, identifier, tools_hash=_tools_hash(request), pending=saved is None
+        )
+    return identifier
+
+
+async def _start_turn(
+    rpc: _RPC, prompt: Sequence[Mapping[str, Any]], directory: str, mapping: Path | None
+) -> str:
+    config = rpc.request.config
+    options: dict[str, Any] = {
+        "threadId": rpc.thread_id,
+        "input": prompt,
+        "sandboxPolicy": config.sandbox.policy(),
+        "approvalPolicy": config.approval_policy,
+    }
+    if config.effort is not None:
+        options["effort"] = config.effort
+    options.update(config.turn_options)
+    guidance = await _project_guidance(rpc.request, directory, mapping)
+    if guidance:
+        value = options["input"]
+        if not isinstance(value, Sequence) or isinstance(value, str | bytes):
+            raise ValueError("Codex turn input must be a sequence of content items")
+        options["input"] = ({"type": "text", "text": guidance}, *value)
+    if options.get("permissions") is not None and "sandboxPolicy" not in config.turn_options:
+        options.pop("sandboxPolicy", None)
+    elif (
+        config.thread_options.get("permissions") is not None
+        and "sandboxPolicy" not in config.turn_options
+    ):
+        options.pop("sandboxPolicy", None)
+    turn = _object((await rpc.call("turn/start", options)).get("turn"), "turn")
+    identifier = turn.get("id")
+    if not isinstance(identifier, str) or not identifier:
+        raise CodexProtocolError("Codex did not return a turn identifier", thread_id=rpc.thread_id)
+    rpc.turn_id = identifier
+    return identifier
+
+
+class _Output:
+    def __init__(self, thread: str, turn: str) -> None:
+        self.thread = thread
+        self.turn = turn
+        self.streamed: dict[str, str] = {}
+        self.last_item: str | None = None
+        self.finished = False
+        self.failure: str | None = None
+
+    def _text(self, identifier: str, text: str) -> Sequence[TextContent]:
+        if not text:
+            return ()
+        content = (
+            "\n\n" + text if self.last_item is not None and self.last_item != identifier else text
+        )
+        self.last_item = identifier
+        return (TextContent.of(content),)
+
+    def _delta(self, params: Mapping[str, Any]) -> Sequence[TextContent]:
+        identifier, delta = params.get("itemId"), params.get("delta")
+        if not isinstance(identifier, str) or not isinstance(delta, str):
+            raise CodexProtocolError("Invalid Codex text delta", thread_id=self.thread)
+        self.streamed[identifier] = self.streamed.get(identifier, "") + delta
+        return self._text(identifier, delta)
+
+    def _completed_text(self, item: Mapping[str, Any]) -> Sequence[TextContent]:
+        identifier, text = item.get("id"), item.get("text")
+        if not isinstance(identifier, str) or not isinstance(text, str):
+            raise CodexProtocolError("Invalid Codex text item", thread_id=self.thread)
+        preview = self.streamed.get(identifier, "")
+        if not text.startswith(preview):
+            raise CodexProtocolError(
+                "Codex completed text differs from streamed text", thread_id=self.thread
+            )
+        self.streamed[identifier] = text
+        return self._text(identifier, text[len(preview) :])
+
+    def _item(
+        self, method: str, params: Mapping[str, Any]
+    ) -> Sequence[MultimodalContentPart | ProcessingEvent]:
+        item = _object(params.get("item"), "item")
+        kind = item.get("type")
+        if kind == "agentMessage" and method == "item/completed":
+            return self._completed_text(item)
+        if kind in ("agentMessage", "userMessage", "reasoning", "dynamicToolCall"):
+            return ()
+        return (
+            ProcessingEvent.of(
+                "codex.tool_use" if method == "item/started" else "codex.tool_result",
+                meta={
+                    "tool": str(kind),
+                    "identifier": str(item.get("id")),
+                    "status": str(item.get("status", "")),
+                },
+            ),
+        )
+
+    def _completed(self, params: Mapping[str, Any]) -> Sequence[ProcessingEvent]:
+        result = _object(params.get("turn"), "completed turn")
+        if result.get("id") != self.turn:
+            raise CodexProtocolError("Codex completed an unexpected turn", thread_id=self.thread)
+        status = result.get("status")
+        self.finished = True
+        if status != "completed":
+            reason = status if status in ("failed", "interrupted") else "unknown"
+            self.failure = f"Codex turn ended with status {reason}"
+        return (
+            ProcessingEvent.of(
+                "codex.result",
+                meta={"thread": self.thread, "turn": self.turn, "status": str(status)},
+            ),
+        )
+
+    def step(
+        self, notification: Mapping[str, Any]
+    ) -> Sequence[MultimodalContentPart | ProcessingEvent]:
+        method = notification.get("method")
+        params = _object(notification.get("params", {}), "notification parameters")
+        if (
+            params.get("threadId", self.thread) != self.thread
+            or params.get("turnId", self.turn) != self.turn
+        ):
+            return ()
+        if method == "item/agentMessage/delta":
+            return self._delta(params)
+        if method in ("item/started", "item/completed"):
+            return self._item(method, params)
+        if method == "thread/tokenUsage/updated":
+            return _usage(params)
+        if method == "turn/completed":
+            return self._completed(params)
+        if method == "error" and not params.get("willRetry", False):
+            raise CodexFailed("Codex reported a terminal execution error", thread_id=self.thread)
+        if method == "account/login/completed" and params.get("success") is False:
+            raise CodexUnavailable("Codex authentication failed")
+        return ()
+
+
+def _usage(params: Mapping[str, Any]) -> Sequence[ProcessingEvent]:
+    usage = _object(params.get("tokenUsage"), "token usage")
+    last = _object(usage.get("last", {}), "last token usage")
+    counts = {key: value for key, value in last.items() if isinstance(value, int)}
+    ctx.record_info(attributes={f"codex.usage.{key}": value for key, value in counts.items()})
+    return (ProcessingEvent.of("codex.usage", meta=counts),)
+
+
+def _tools_hash(request: CodexRequest) -> str:
+    schemas = request.config.thread_options.get("dynamicTools", specifications(request.tools))
+    return sha256(json.dumps(schemas, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _thread_config(config: CodexConfig) -> Mapping[str, BasicValue]:
+    raw = config.thread_options.get("config")
+    if raw is None:
+        return config.options()
+    if not isinstance(raw, Mapping):
+        raise ValueError("Codex thread configuration must be a mapping or None")
+    return dict(config.options()) | dict(raw)
+
+
+async def _project_guidance(request: CodexRequest, directory: str, mapping: Path | None) -> str:
+    if not request.config.load_project_instructions or request.config.load_project_settings:
+        return ""
+    if mapping is not None and not await pending_session(mapping):
+        return ""  # instruction-only context is a snapshot stored in the initial user message
+    try:
+        return await project_instructions(directory, _thread_config(request.config))
+    except OSError:
+        raise CodexUnavailable("Unable to read Codex project instructions") from None
+
+
+async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
+    prompt = input_parts(request.content)
+    deadline = asyncio.get_running_loop().time() + request.config.timeout
+    async with _workspace(request, deadline) as (root, mapping):
+        try:
+            directory, home, config_directory, temporary = await asyncio.to_thread(
+                _directories, root, request.config.directory
+            )
+            saved = (
+                await read_session(mapping, tools_hash=_tools_hash(request))
+                if mapping is not None
+                else None
+            )
+        except OSError:
+            raise CodexUnavailable("Unable to prepare Codex workspace or session storage") from None
+        config = request.config
+        settings: dict[str, BasicValue] = {
+            "projects": {
+                directory: {
+                    "trust_level": "trusted" if config.load_project_settings else "untrusted"
+                }
+            }
+        }
+        settings.update(config.options())
+        async with connect(
+            binary=request.binary,
+            directory=directory,
+            home=home,
+            config_directory=config_directory,
+            temporary_directory=temporary,
+            settings=settings,
+            environment=config.environment,
+            timeout=max(0.001, deadline - asyncio.get_running_loop().time()),
+            stop_grace=config.stop_grace,
+            max_output_bytes=config.max_output_bytes,
+            deadline=deadline,
+        ) as connection:
+            rpc = _RPC(connection, request)
+            try:
+                await _initialize(rpc)
+                thread_id = await _start_thread(rpc, directory, saved, mapping)
+                output = _Output(thread_id, await _start_turn(rpc, prompt, directory, mapping))
+                if mapping is not None:
+                    await save_session(mapping, thread_id, tools_hash=_tools_hash(request))
+                yield ProcessingEvent.of("codex.started", meta={"thread": thread_id})
+                while not output.finished:
+                    notification = await rpc.next()
+                    while rpc.events:
+                        yield rpc.events.popleft()
+                    for chunk in output.step(notification):
+                        yield chunk
+                if output.failure is not None:
+                    raise CodexFailed(output.failure, thread_id=thread_id)
+            except CodexFailed as exc:
+                if exc.thread_id is None:
+                    exc.thread_id = rpc.thread_id
+                raise

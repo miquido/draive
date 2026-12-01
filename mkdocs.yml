@@ -106,6 +106,7 @@ nav:
       - Agents: guides/Agents.md
       - Skills: guides/Skills.md
       - Claude Code Agents: guides/ClaudeCode.md
+      - Codex Agents: guides/Codex.md
       - Basic Conversation: guides/BasicConversation.md
       - Basic Model Generation: guides/BasicModelGeneration.md
       - Basic Decision Generation: guides/BasicDecisionGeneration.md
