@@ -4,16 +4,19 @@ import tempfile
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import final
+from typing import Final, final
 
 from haiway import Missing, State, ctx
 
 from draive.claude._completion import completed
 from draive.claude._storage import ClaudeCodeSessionRoot, private_directory, remove_tree
-from draive.claude.config import ClaudeCodeConfig
+from draive.claude.config import ClaudeCodeConfig, ClaudeCodeSandbox
 from draive.claude.exceptions import ClaudeCodeUnavailable
 
 __all__ = ("ClaudeCodeWorkspace",)
+
+_CLAUDE_TEMPORARY: Final[str] = "/claude-"
+_TEMPORARY_LIMIT: Final[int] = 44  # of Claude Code, longer paths are not used
 
 
 @final
@@ -28,6 +31,8 @@ class ClaudeCodeWorkspace(State):
         Working directory of the process.
     runs
         Directory holding the roots of all sessions, when the run is a part of them.
+    sandbox_temporary
+        Short directory of the temporary files of sandboxed ``Bash``, when it is sandboxed.
     """
 
     @classmethod
@@ -66,7 +71,12 @@ class ClaudeCodeWorkspace(State):
             When the configured working directory does not exist.
         """
         if session is not None:
-            yield await _prepared(session.directory, config.directory, runs=session.runs)
+            prepared_session: ClaudeCodeWorkspace = await _prepared(
+                session.directory, config.directory, runs=session.runs
+            )
+            async with _sandbox_temporary(config) as short:
+                yield prepared_session.updating(sandbox_temporary=short)
+
             return
 
         root: str = tempfile.mkdtemp(prefix="draive-claude-")  # owned from here on
@@ -78,7 +88,8 @@ class ClaudeCodeWorkspace(State):
             raise
 
         try:
-            yield prepared
+            async with _sandbox_temporary(config) as short:
+                yield prepared.updating(sandbox_temporary=short)
 
         finally:
             if not await completed(asyncio.create_task(asyncio.to_thread(remove_tree, Path(root)))):
@@ -87,6 +98,7 @@ class ClaudeCodeWorkspace(State):
     root: str
     directory: str
     runs: str | Missing = Missing
+    sandbox_temporary: str | Missing = Missing
 
     @property
     def home(self) -> str:
@@ -138,6 +150,40 @@ class ClaudeCodeWorkspace(State):
             Whether the user has subagents which the run would load.
         """
         return await asyncio.to_thread(_reaches_user_agents, self.directory)
+
+
+@asynccontextmanager
+async def _sandbox_temporary(
+    config: ClaudeCodeConfig,
+    /,
+) -> AsyncGenerator[str | Missing]:
+    # sandboxed `Bash` uses its temporary directory of `CLAUDE_CODE_TMPDIR` only when the joined
+    # path is short, and silently falls back to a `/tmp` one shared with everyone otherwise
+    if not isinstance(config.sandbox, ClaudeCodeSandbox) or "Bash" not in config.tools:
+        yield Missing
+        return
+
+    try:
+        # literally under /tmp, the limit counts its spelling and not the real path
+        path: str = await asyncio.to_thread(tempfile.mkdtemp, prefix="drv-", dir="/tmp")  # nosec: B108
+
+    except OSError as exc:
+        raise ClaudeCodeUnavailable(
+            f"Claude Code could not prepare temporary files of its sandbox: {exc.strerror}"
+        ) from None
+
+    try:
+        if len(path) + len(_CLAUDE_TEMPORARY) + len(str(os.getuid())) > _TEMPORARY_LIMIT:
+            raise ClaudeCodeUnavailable(
+                "the temporary directory of the sandbox is too long for Claude Code,"
+                " it would use a directory shared with other runs"
+            )
+
+        yield path
+
+    finally:
+        if not await completed(asyncio.create_task(asyncio.to_thread(remove_tree, Path(path)))):
+            ctx.log_warning(f"Claude Code could not remove its temporary directory {path}")
 
 
 def _reaches_user_agents(

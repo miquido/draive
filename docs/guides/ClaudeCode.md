@@ -345,6 +345,17 @@ The sandbox does not replace a container for agents which must not reach anythin
 machine. Run agents which have `Bash` within a container or a disposable environment, as
 [Stopping runs](#stopping-runs) recommends.
 
+The sandboxed `Bash` takes its temporary files from a directory which Claude Code derives from
+`CLAUDE_CODE_TMPDIR` only when the path is at most 44 bytes, and from `/tmp/claude-<uid>` - shared
+by all runs and the interactive Claude Code of the user - otherwise. Each run with `Bash` within the
+default `ClaudeCodeSandbox` therefore gets a private short directory `/tmp/drv-<random>` (owner
+only), and the run is refused with `ClaudeCodeUnavailable` if the path would exceed the limit, which
+draive enforces for the current version of Claude Code. The directory is removed with the run, also
+when it fails or is cancelled. The sandbox denies reading `/tmp/claude-<uid>` and writing the fixed
+`/tmp/claude`, so the temporary files of other sessions and of Claude Code itself are out of reach.
+The process of Claude Code keeps its own private `tmp` of the session. Without the sandbox the
+temporary files stay within the directories of the run.
+
 ## draive tools
 
 `tools=` gives the run draive tools, the ones of `ClaudeCodeConfig.tools` stay the built-in tools of

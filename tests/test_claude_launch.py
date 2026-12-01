@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -1017,3 +1018,45 @@ def test_configured_draive_server_is_kept_without_tools_server() -> None:
         "mcpServers": {"draive": {"command": "other"}}
     }
     assert "--allowedTools" not in arguments
+
+
+def test_sandboxed_bash_gets_a_short_private_temporary_directory() -> None:
+    config = ClaudeCodeConfig(tools=("Bash",))
+    workspace = ClaudeCodeWorkspace(
+        root="/var/folders/long/root", directory="/work", sandbox_temporary="/tmp/drv-abcd1234"
+    )
+
+    environment = ClaudeCodeLaunch.prepare_environment(config, workspace=workspace)
+    settings = json.loads(ClaudeCodeLaunch.prepare_settings(config, shared_temporary=True))
+    uid = os.getuid()
+
+    assert environment["CLAUDE_CODE_TMPDIR"] == "/tmp/drv-abcd1234"
+    assert environment["TMPDIR"] == "/var/folders/long/root/tmp"  # the process keeps its own
+    filesystem = settings["sandbox"]["filesystem"]
+    assert filesystem["denyRead"] == [f"/tmp/claude-{uid}", f"/private/tmp/claude-{uid}"]
+    assert filesystem["denyWrite"] == ["/tmp/claude", "/private/tmp/claude"]
+
+
+def test_the_shared_temporary_directories_are_denied_next_to_the_configured_ones() -> None:
+    config = ClaudeCodeConfig(
+        tools=("Bash",), sandbox=ClaudeCodeSandbox(denied_reads=("/a",), denied_writes=("/b",))
+    )
+
+    filesystem = json.loads(ClaudeCodeLaunch.prepare_settings(config, shared_temporary=True))[
+        "sandbox"
+    ]["filesystem"]
+
+    assert filesystem["denyRead"][0] == "/a"
+    assert filesystem["denyWrite"][0] == "/b"
+    assert len(filesystem["denyRead"]) == 3
+    assert len(filesystem["denyWrite"]) == 3
+
+
+def test_without_the_sandbox_the_temporary_directory_stays_within_the_run() -> None:
+    config = ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox())
+    workspace = ClaudeCodeWorkspace(root="/run/root", directory="/work")
+
+    environment = ClaudeCodeLaunch.prepare_environment(config, workspace=workspace)
+
+    assert environment["CLAUDE_CODE_TMPDIR"] == "/run/root/tmp" == environment["TMPDIR"]
+    assert "sandbox" not in json.loads(ClaudeCodeLaunch.prepare_settings(config))

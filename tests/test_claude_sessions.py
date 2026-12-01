@@ -1,4 +1,5 @@
 import asyncio
+import os
 import stat
 import time
 import typing
@@ -8,7 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from haiway import Meta, ctx
+from haiway import Meta, Missing, ctx
 
 from draive import AgentIdentity, Template, TemplatesRepository
 from draive.claude import (
@@ -16,6 +17,7 @@ from draive.claude import (
     ClaudeCodeDelta,
     ClaudeCodeFailed,
     ClaudeCodeFailure,
+    ClaudeCodeNoSandbox,
     ClaudeCodeResult,
     ClaudeCodeRunner,
     ClaudeCodeSessions,
@@ -538,3 +540,83 @@ async def test_a_timeout_reports_the_configured_one(tmp_path: Path) -> None:
             await _call(agent)
 
     assert raised.value.timeout == 1.0  # not what was left after the template
+
+
+def _short_directories() -> set[str]:
+    return {path.name for path in Path("/tmp").glob("drv-*")}
+
+
+@pytest.mark.asyncio
+async def test_sandboxed_bash_gets_a_short_directory_removed_with_the_run() -> None:
+    before = _short_directories()
+    config = ClaudeCodeConfig(tools=("Bash",))
+
+    async with ClaudeCodeWorkspace.prepare(config, None) as workspace:
+        short = workspace.sandbox_temporary
+        assert isinstance(short, str)
+        assert short.startswith("/tmp/drv-")  # not resolved, the limit counts this spelling
+        assert len(short) + len("/claude-") + len(str(os.getuid())) <= 44
+        assert stat.S_IMODE(Path(short).stat().st_mode) == 0o700
+        (Path(short) / f"claude-{os.getuid()}" / "cc-socks").mkdir(parents=True)
+
+    assert not Path(short).exists()
+    assert _short_directories() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["failure", "cancellation"])
+async def test_the_short_directory_is_removed_when_the_run_fails_or_is_cancelled(
+    ending: str,
+) -> None:
+    before = _short_directories()
+    config = ClaudeCodeConfig(tools=("Bash",))
+    entered = asyncio.Event()
+    seen: list[str] = []
+
+    async def run() -> None:
+        async with ClaudeCodeWorkspace.prepare(config, None) as workspace:
+            assert isinstance(workspace.sandbox_temporary, str)
+            seen.append(workspace.sandbox_temporary)
+            entered.set()
+            if ending == "failure":
+                raise RuntimeError("run failed")
+
+            await asyncio.sleep(30)
+
+    task = asyncio.create_task(run())
+    await entered.wait()
+    if ending == "cancellation":
+        task.cancel()
+
+    with pytest.raises((RuntimeError, asyncio.CancelledError)):
+        await task
+
+    assert not Path(seen[0]).exists()
+    assert _short_directories() == before
+
+
+@pytest.mark.asyncio
+async def test_a_short_directory_which_is_too_long_is_refused_and_removed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    before = _short_directories()
+    monkeypatch.setattr("draive.claude.workspace._TEMPORARY_LIMIT", 20)
+
+    with pytest.raises(ClaudeCodeUnavailable, match="too long"):
+        async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(tools=("Bash",)), None):
+            pass
+
+    assert _short_directories() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config",
+    (
+        ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox()),
+        ClaudeCodeConfig(tools=("Read",)),
+    ),
+)
+async def test_no_short_directory_without_a_sandboxed_bash(config: ClaudeCodeConfig) -> None:
+    async with ClaudeCodeWorkspace.prepare(config, None) as workspace:
+        assert workspace.sandbox_temporary is Missing
