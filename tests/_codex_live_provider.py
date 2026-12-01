@@ -43,7 +43,11 @@ def bundled_model_slugs() -> list[str]:
     if os.environ.get("DRAIVE_CODEX_SMOKE") != "1" or (binary := shutil.which("codex")) is None:
         return []
     output = subprocess.run(
-        [binary, "debug", "models", "--bundled"], capture_output=True, check=True, text=True
+        [binary, "debug", "models", "--bundled"],
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=30,
     ).stdout
     return [model["slug"] for model in json.loads(output)["models"]]
 

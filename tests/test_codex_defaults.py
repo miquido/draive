@@ -275,6 +275,8 @@ async def test_handler_result_is_used_only_for_handled_method(tmp_path: Path) ->
 async def test_environment_is_allowlisted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("DRAIVE_TEST_SECRET", "CODEX_API_KEY", "OPENAI_API_KEY"):
         monkeypatch.setenv(name, "secret-parent")
+    for name in ("HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "CODEX_CA_CERTIFICATE"):
+        monkeypatch.delenv(name, raising=False)
     await _run(tmp_path, _config(tmp_path))
     start = _events(tmp_path)[0]
     names = set(start["environment_names"])

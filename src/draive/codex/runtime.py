@@ -2,7 +2,7 @@ import asyncio
 import json
 import tempfile
 from collections import deque
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from hashlib import sha256
 from importlib.metadata import version
@@ -417,7 +417,9 @@ async def _start_turn(
     if config.effort is not None:
         options["effort"] = config.effort
     options.update(config.turn_options)
-    guidance = await _project_guidance(rpc.request, directory, mapping)
+    guidance = await _project_guidance(
+        rpc.request, directory, mapping, deadline=rpc.connection.deadline
+    )
     if guidance:
         value = options["input"]
         if not isinstance(value, Sequence) or isinstance(value, str | bytes):
@@ -571,15 +573,29 @@ def _tools_hash(request: CodexRequest) -> str:
     return sha256(json.dumps(schemas, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-async def _project_guidance(request: CodexRequest, directory: str, mapping: Path | None) -> str:
+async def _project_guidance(
+    request: CodexRequest, directory: str, mapping: Path | None, *, deadline: float
+) -> str:
     if not isinstance(request.config.project, CodexProjectInstructions):
         return ""
     if mapping is not None and not await pending_session(mapping):
         return ""  # instruction-only context is a snapshot stored in the initial user message
     try:
-        return await project_instructions(directory, request.config.options())
+        return await _within(
+            project_instructions(directory, request.config.options()), deadline=deadline
+        )
     except OSError:
         raise CodexUnavailable("Unable to read Codex project instructions") from None
+
+
+async def _within[Result](awaitable: Awaitable[Result], *, deadline: float) -> Result:
+    # filesystem workers cannot be interrupted; an abandoned one finishes on its own
+    try:
+        return await asyncio.wait_for(
+            awaitable, timeout=max(0.0, deadline - asyncio.get_running_loop().time())
+        )
+    except TimeoutError:
+        raise CodexTimedOut("Codex timed out reading project files") from None
 
 
 async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
@@ -610,7 +626,10 @@ async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart 
             else "untrusted"
         }
         settings: dict[str, BasicValue] = {
-            "projects": dict.fromkeys({directory, await project_root(directory, options)}, trust)
+            "projects": dict.fromkeys(
+                {directory, await _within(project_root(directory, options), deadline=deadline)},
+                trust,
+            )
         }
         settings.update(options)
         files: dict[str, str] = {}

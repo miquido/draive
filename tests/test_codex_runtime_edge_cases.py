@@ -552,3 +552,55 @@ async def test_directory_preparation_obeys_deadline(
         async with session_lock(tmp_path / "state", str(uuid4()), deadline=started + 0.05):
             pytest.fail("Lock acquired after a stalled directory preparation")
     assert loop.time() - started < 0.3
+
+
+@pytest.mark.asyncio
+async def test_expired_deadline_before_lock_open_opens_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[str] = []
+    original_open = os.open
+
+    async def slow_mkdir(directory: Path, *, deadline: float | None, private: bool = True) -> None:
+        await asyncio.sleep(0.05)  # finishes after the deadline without noticing it
+
+    def counting_open(path: str | Path, flags: int, mode: int = 0o777) -> int:
+        opened.append(str(path))
+        return original_open(path, flags, mode)
+
+    monkeypatch.setattr("draive.codex.sessions.bounded_mkdir", slow_mkdir)
+    monkeypatch.setattr(os, "open", counting_open)
+    with pytest.raises(TimeoutError):
+        async with session_lock(
+            tmp_path, str(uuid4()), deadline=asyncio.get_running_loop().time() + 0.01
+        ):
+            pytest.fail("Lock acquired after its deadline")
+    await asyncio.sleep(0.1)  # a leaked worker would open the lock file meanwhile
+    assert not [path for path in opened if path.endswith(".lock")]
+
+
+@pytest.mark.asyncio
+async def test_stalled_project_root_discovery_obeys_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def stalled(directory: str, options: Mapping[str, BasicValue]) -> str:
+        await asyncio.sleep(5)
+        return directory
+
+    monkeypatch.setattr("draive.codex.runtime.project_root", stalled)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
+        ),
+    ):
+        with pytest.raises(CodexTimedOut):
+            _ = [
+                chunk
+                async for chunk in codex_agent(
+                    "stalled", config=_config(tmp_path).updating(timeout=0.3)
+                ).call(input="hello")
+            ]
+    assert loop.time() - started < 2

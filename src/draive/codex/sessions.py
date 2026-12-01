@@ -90,6 +90,7 @@ async def session_lock(
     UUID(key)  # mapping keys cannot contain path components
     mapping = root / "threads" / f"{key}.json"
     await bounded_mkdir(mapping.parent, deadline=deadline)
+    timeout = _remaining(deadline)  # before opening, so an expired deadline owns no descriptor
     opening = asyncio.create_task(
         asyncio.to_thread(
             os.open,
@@ -99,7 +100,7 @@ async def session_lock(
         )
     )
     try:
-        done, _ = await asyncio.wait((opening,), timeout=_remaining(deadline))
+        done, _ = await asyncio.wait((opening,), timeout=timeout)
     except asyncio.CancelledError:
         opening.add_done_callback(_close_opened)
         raise
