@@ -232,34 +232,19 @@ class Toolbox(State):
                 )
 
             accumulator: MutableSequence[MultimodalContentPart] = []
-
-            tool_stream: AsyncGenerator[ToolOutputChunk]
-            try:
-                tool_stream = requested_tool.call(**arguments)
-
-            except Exception as exc:
-                _record_tool_invocation(tool, status="call_error")
+            failure: str | None = await _collect_output(
+                tool,
+                requested_tool,
+                arguments,
+                into=accumulator,
+            )
+            if failure is not None:
+                # raised outside of any except block to leave no cause or context behind -
+                # messages of arbitrary tool errors may contain secrets
                 raise ToolException(
-                    f"Tool {tool} call failed due to an error: {exc}",
+                    f"Tool {tool} call failed with {failure}",
                     tool=tool,
-                ) from exc
-
-            try:
-                async for chunk in tool_stream:
-                    if isinstance(chunk, ProcessingEvent):
-                        continue  # skip events
-
-                    accumulator.append(chunk)
-
-            except Exception as exc:
-                _record_tool_invocation(tool, status="error")
-                raise ToolException(
-                    f"Tool {tool} call failed due to an error: {exc}",
-                    tool=tool,
-                ) from exc
-
-            finally:
-                await tool_stream.aclose()  # release the tool stream
+                )
 
             _record_tool_invocation(tool, status="success")
             return MultimodalContent.of(*accumulator)
@@ -300,7 +285,7 @@ class Toolbox(State):
             order=tuple(request.identifier for request in requests),
         )
 
-    async def response_stream(  # noqa: C901, PLR0912
+    async def response_stream(  # noqa: C901, PLR0912, PLR0915
         self,
         request: ModelToolRequest,
     ) -> AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart]:
@@ -324,11 +309,18 @@ class Toolbox(State):
                 tool_stream = tool.call(**request.arguments)
 
             except Exception as exc:
-                ctx.log_error(
-                    f"Tool `{request.tool}` request [{request.identifier}] failed"
-                    f" due to a call error: {exc}",
-                    exception=exc,
-                )
+                if isinstance(exc, ToolArgumentsException):
+                    ctx.log_error(
+                        f"Tool `{request.tool}` request [{request.identifier}] failed"
+                        f" due to a call error: {exc}",
+                        exception=exc,
+                    )
+
+                else:  # message and traceback of arbitrary errors may contain secrets
+                    ctx.log_error(
+                        f"Tool `{request.tool}` request [{request.identifier}] failed"
+                        f" due to a call error: {type(exc).__name__}",
+                    )
                 _record_tool_invocation(request.tool, status="call_error")
                 yield ModelToolResponse(
                     identifier=request.identifier,
@@ -423,10 +415,10 @@ class Toolbox(State):
                 )
 
             except Exception as exc:
+                # message and traceback of arbitrary errors may contain secrets
                 ctx.log_error(
                     f"Tool `{request.tool}` request [{request.identifier}] failed"
-                    f" due to an error: {exc}",
-                    exception=exc,
+                    f" due to an error: {type(exc).__name__}",
                 )
                 _record_tool_invocation(request.tool, status="error")
                 yield ModelToolResponse(
@@ -682,6 +674,49 @@ async def _merging_output(  # noqa: C901, PLR0912
     for output in pending.values():
         for part in output:
             yield part
+
+
+async def _collect_output(
+    name: str,
+    tool: Tool,
+    arguments: Mapping[str, BasicValue],
+    /,
+    *,
+    into: MutableSequence[MultimodalContentPart],
+) -> str | None:
+    # returns the type name of a tool failure instead of raising it, argument errors
+    # are propagated as their message describes the invalid argument only
+    tool_stream: AsyncGenerator[ToolOutputChunk]
+    try:
+        tool_stream = tool.call(**arguments)
+
+    except ToolArgumentsException:
+        _record_tool_invocation(name, status="call_error")
+        raise
+
+    except Exception as exc:
+        _record_tool_invocation(name, status="call_error")
+        return type(exc).__name__
+
+    try:
+        async for chunk in tool_stream:
+            if isinstance(chunk, ProcessingEvent):
+                continue  # skip events
+
+            into.append(chunk)
+
+    except ToolArgumentsException:
+        _record_tool_invocation(name, status="error")
+        raise
+
+    except Exception as exc:
+        _record_tool_invocation(name, status="error")
+        return type(exc).__name__
+
+    finally:
+        await tool_stream.aclose()  # release the tool stream
+
+    return None
 
 
 def _truncated(message: str, /, *, limit: int = 500) -> str:

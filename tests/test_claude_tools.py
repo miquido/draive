@@ -119,7 +119,7 @@ async def test_tools_are_served_within_the_context_of_the_scope() -> None:
             assert await _relays(directory)  # relays are running
 
             # a failing tool does not break the server
-            with pytest.raises(Exception, match="tool exploded"):
+            with pytest.raises(Exception, match="Tool exploding call failed with ToolException"):
                 await Toolbox.of(fetched[0]).call("exploding", arguments={})
 
             again = await Toolbox.of(fetched[0]).call("read_marker", arguments={})
