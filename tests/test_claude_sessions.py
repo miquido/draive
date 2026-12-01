@@ -1,9 +1,10 @@
 import asyncio
 import os
 import stat
+import tempfile
 import time
 import typing
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Generator
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -25,6 +26,7 @@ from draive.claude import (
     ClaudeCodeTimedOut,
     ClaudeCodeUnavailable,
     claude_code_agent,
+    workspace,
 )
 from draive.claude._storage import ClaudeCodeSessionRoot, remove_tree, session_lock
 from draive.claude.workspace import ClaudeCodeWorkspace
@@ -542,8 +544,18 @@ async def test_a_timeout_reports_the_configured_one(tmp_path: Path) -> None:
     assert raised.value.timeout == 1.0  # not what was left after the template
 
 
+@pytest.fixture(autouse=True)
+def _own_parent(monkeypatch: pytest.MonkeyPatch) -> Generator[Path]:
+    # never the real parent of the user, a run or a test of another process could be using it
+    base = Path(tempfile.mkdtemp(prefix="dt-", dir="/tmp"))
+    parent = base / "p"  # short enough for the limit of Claude Code
+    monkeypatch.setattr("draive.claude.workspace._temporary_parent", lambda: str(parent))
+    yield parent
+    remove_tree(base)
+
+
 def _parent() -> Path:
-    return Path(f"/tmp/drv-{os.getuid()}")
+    return Path(workspace._temporary_parent())  # pyright: ignore[reportPrivateUsage]
 
 
 def _short_directories() -> set[str]:
@@ -641,13 +653,7 @@ async def test_the_shared_parent_is_kept_and_closed_to_others() -> None:
 
 @pytest.mark.asyncio
 async def test_a_symlink_in_place_of_the_shared_parent_is_refused(tmp_path: Path) -> None:
-    parent = _parent()
-    saved = None
-    if parent.exists():
-        saved = parent.with_name(f"{parent.name}-saved")
-        parent.rename(saved)
-
-    parent.symlink_to(tmp_path)
+    _parent().symlink_to(tmp_path)
     try:
         with pytest.raises(ClaudeCodeUnavailable) as raised:
             async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(tools=("Bash",)), None):
@@ -657,6 +663,4 @@ async def test_a_symlink_in_place_of_the_shared_parent_is_refused(tmp_path: Path
         assert not list(tmp_path.iterdir())  # nothing was created through the link
 
     finally:
-        parent.unlink()
-        if saved is not None:
-            saved.rename(parent)
+        _parent().unlink()

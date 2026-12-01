@@ -187,11 +187,15 @@ async def _sandbox_temporary(
             ctx.log_warning(f"Claude Code could not remove its temporary directory {path}")
 
 
+def _temporary_parent() -> str:
+    return f"/tmp/drv-{os.getuid()}"  # nosec: B108
+
+
 def _short_temporary() -> str:
     # all of them within a directory of the user, which the sandbox hides - their owner is the
     # same, so only the sandbox keeps the runs apart
     uid: int = os.getuid()
-    parent: str = f"/tmp/drv-{uid}"  # nosec: B108
+    parent: str = _temporary_parent()
     try:
         os.mkdir(parent, 0o700)
 
