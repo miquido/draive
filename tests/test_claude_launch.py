@@ -1044,7 +1044,16 @@ def test_sandboxed_bash_gets_a_short_private_temporary_directory() -> None:
         f"/private{parent}",
     ]
     assert filesystem["allowRead"] == [SHORT, f"/private{SHORT}"]  # the own one stays readable
-    assert filesystem["denyWrite"] == ["/tmp/claude", "/private/tmp/claude"]
+    uid = os.getuid()
+    assert filesystem["denyWrite"] == [
+        "/tmp/claude",
+        "/private/tmp/claude",
+        f"/tmp/claude-{uid}",
+        f"/private/tmp/claude-{uid}",
+    ]
+    # the parent of the short directories is not denied: Claude Code orders denied writes after
+    # allowed ones, so denying it would deny writing the own short directory too
+    assert not any(path.endswith(f"drv-{uid}") for path in filesystem["denyWrite"])
 
 
 def test_the_shared_temporary_directories_are_denied_next_to_the_configured_ones() -> None:
@@ -1059,7 +1068,7 @@ def test_the_shared_temporary_directories_are_denied_next_to_the_configured_ones
     assert filesystem["denyRead"][0] == "/a"
     assert filesystem["denyWrite"][0] == "/b"
     assert len(filesystem["denyRead"]) == 5
-    assert len(filesystem["denyWrite"]) == 3
+    assert len(filesystem["denyWrite"]) == 5
 
 
 def test_without_the_sandbox_the_temporary_directory_stays_within_the_run() -> None:

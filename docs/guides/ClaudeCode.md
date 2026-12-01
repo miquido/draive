@@ -357,9 +357,13 @@ cancelled. The process of Claude Code keeps its own private `tmp` of the session
 sandbox the temporary files stay within the directories of the run.
 
 The sessions run as one user, so only the sandbox keeps their temporary files apart: it denies
-reading `/tmp/drv-<uid>` except for the directory of the run, reading `/tmp/claude-<uid>`, and
-writing the fixed `/tmp/claude`. The temporary files of other sessions and of Claude Code itself are
-out of reach of the sandboxed `Bash`, and in reach of `Bash` without the sandbox.
+reading `/tmp/drv-<uid>` except for the directory of the run, reading and writing
+`/tmp/claude-<uid>`, and writing the fixed `/tmp/claude`. With the default sandbox, the temporary
+files of other sessions and of Claude Code itself are out of reach of the sandboxed `Bash`, and in
+reach of `Bash` without the sandbox. Writes to other runs' short directories are refused only
+because `/tmp` is not writable by default: `allowed_writes` covering `/tmp` makes them, and the
+parent `/tmp/drv-<uid>`, writable, though still unreadable, since Claude Code applies denied writes
+after allowed ones and the parent can not be denied without denying the run's own directory.
 
 ## draive tools
 

@@ -880,8 +880,16 @@ def _shared_reads(
 
 
 def _shared_writes() -> tuple[str, ...]:
-    # the fixed directory of older versions of Claude Code
-    return ("/tmp/claude", "/private/tmp/claude")  # nosec: B108
+    # the fixed directory of older versions of Claude Code and the shared per-uid one, unused
+    # while a short directory is - the parent of the short ones can not be denied: Claude Code
+    # orders denied writes after allowed ones, which would deny the own short directory too
+    uid = os.getuid()
+    return (
+        "/tmp/claude",  # nosec: B108
+        "/private/tmp/claude",
+        f"/tmp/claude-{uid}",  # nosec: B108
+        f"/private/tmp/claude-{uid}",
+    )
 
 
 def _isolated(
