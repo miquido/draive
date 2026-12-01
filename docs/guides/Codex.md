@@ -249,9 +249,15 @@ instead be configured through `settings["mcp_servers"]`.
 Without sessions each invocation creates an ephemeral native thread. To preserve Codex's own
 history, tool interactions and compaction, use `CodexSessions(state_directory="/var/lib/my-agent")`
 as the factory's `sessions=` argument. Keep the directory on persistent storage; replicas sharing a
-thread must share that storage and support filesystem locks. Use a dedicated private directory.
-Calls for the same agent and Draive thread are serialized. Different agent identities have separate
-mappings. This native memory is separate from `AgentMemory`.
+thread must share that storage and support `flock` locks between processes, which rules out NFS. Use
+a dedicated private directory. Calls for the same agent and Draive thread are serialized, so a tool
+that calls the same agent in the same thread waits for that lock until the timeout. Different agent
+identities have separate mappings. This native memory is separate from `AgentMemory`.
+
+Each session runs in its own owner-only directories under the state directory. All sessions share
+the same operating-system user, so Codex's sandbox does not hide one session's files from shell
+commands of another: read-only sandboxing confines writes, not reads. Keep the shell disabled, or
+confine each tenant externally, when sessions belong to different users.
 
 Reuse the same Draive thread UUID across calls; `Agent.call()` creates a new UUID when neither
 `thread=` nor a scoped `AgentThread` is provided:

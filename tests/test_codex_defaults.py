@@ -300,6 +300,17 @@ def test_remove_tree_handles_read_only_entries(tmp_path: Path, readonly_director
     assert not root.exists()
 
 
+@pytest.mark.parametrize("mode", [0o000, 0o100, 0o500])
+def test_remove_tree_handles_unreadable_directories(tmp_path: Path, mode: int) -> None:
+    root = tmp_path / "root"
+    hidden = root / "hidden" / "deep"
+    hidden.mkdir(parents=True)
+    (hidden / "file").write_text("x")
+    (root / "hidden").chmod(mode)
+    assert remove_tree(root) is True
+    assert not root.exists()
+
+
 def test_remove_tree_failure_returns_false(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def fail(*args: Any, **kwargs: Any) -> None:
         raise OSError("failure")
@@ -320,6 +331,37 @@ async def test_session_storage_permissions(tmp_path: Path) -> None:
     state = tmp_path / "state"
     for path in (state / "runs", state / "runs" / identifier, state / "threads"):
         assert stat.S_IMODE(path.stat().st_mode) == 0o700, path
+
+
+@pytest.mark.asyncio
+async def test_existing_session_directories_are_made_private(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    (state / "runs").mkdir(parents=True, mode=0o755)
+    (state / "threads").mkdir(mode=0o755)
+    (state / "runs").chmod(0o755)
+    (state / "threads").chmod(0o755)
+    await _run(
+        tmp_path,
+        _config(tmp_path),
+        sessions=CodexSessions(state_directory=str(state)),
+        thread=uuid4(),
+    )
+    for path in (state / "runs", state / "threads"):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700, path
+
+
+@pytest.mark.asyncio
+async def test_symlinked_lock_file_is_refused(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    sessions = CodexSessions(state_directory=str(state))
+    thread = uuid4()
+    identifier = sessions.identifier(codex_agent("defaults").identity.uri, thread)
+    (state / "threads").mkdir(parents=True)
+    target = tmp_path / "elsewhere.lock"
+    (state / "threads" / f"{identifier}.lock").symlink_to(target)
+    with pytest.raises(CodexUnavailable):
+        await _run(tmp_path, _config(tmp_path), sessions=sessions, thread=thread)
+    assert not target.exists()
 
 
 @pytest.mark.asyncio

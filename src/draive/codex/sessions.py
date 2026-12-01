@@ -91,7 +91,12 @@ async def session_lock(
     mapping = root / "threads" / f"{key}.json"
     await bounded_mkdir(mapping.parent, deadline=deadline)
     opening = asyncio.create_task(
-        asyncio.to_thread(os.open, mapping.with_suffix(".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        asyncio.to_thread(
+            os.open,
+            mapping.with_suffix(".lock"),
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+        )
     )
     try:
         done, _ = await asyncio.wait((opening,), timeout=_remaining(deadline))
@@ -118,13 +123,16 @@ def _remaining(deadline: float | None) -> float | None:
     return remaining
 
 
-async def bounded_mkdir(directory: Path, *, deadline: float | None) -> None:
+async def bounded_mkdir(directory: Path, *, deadline: float | None, private: bool = True) -> None:
     # worker threads cannot be interrupted; an abandoned mkdir finishes on its own
     timeout = _remaining(deadline)
-    await asyncio.wait_for(
-        asyncio.to_thread(directory.mkdir, parents=True, exist_ok=True, mode=0o700),
-        timeout=timeout,
-    )
+    await asyncio.wait_for(asyncio.to_thread(_mkdir, directory, private), timeout=timeout)
+
+
+def _mkdir(directory: Path, private: bool) -> None:
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if private:  # directories owned by Draive stay private even when they already existed
+        directory.chmod(0o700)
 
 
 def _close_opened(opening: asyncio.Task[int]) -> None:

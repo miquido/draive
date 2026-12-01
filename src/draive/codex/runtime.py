@@ -51,7 +51,7 @@ async def _workspace(
         identifier = str(request.session.identifier)
         async with AsyncExitStack() as stack:
             try:
-                await bounded_mkdir(base, deadline=deadline)
+                await bounded_mkdir(base, deadline=deadline, private=False)
                 mapping = await stack.enter_async_context(
                     session_lock(base, identifier, deadline=deadline)
                 )
@@ -301,7 +301,7 @@ def _arguments_error(error: BaseException) -> ToolArgumentsException | None:
         if isinstance(current, ToolArgumentsException):
             return current
         seen.add(id(current))
-        current = current.__cause__ or current.__context__
+        current = current.__cause__  # context may be an unrelated, handled failure
     return None
 
 
