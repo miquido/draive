@@ -1,5 +1,8 @@
 import asyncio
 import json
+import os
+import shutil
+import subprocess
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -11,10 +14,9 @@ from draive.codex import CodexConfig
 def codex_config(path: Path, provider: LiveProvider) -> CodexConfig:
     return CodexConfig(
         directory=str(path),
-        model="gpt-5.3-codex",
         timeout=20,
-        features={"enable_request_compression": False, "api_key_model_discovery": False},
         settings={
+            "features.enable_request_compression": False,
             "model_provider": "smoke",
             "model_providers": {
                 "smoke": {
@@ -27,6 +29,33 @@ def codex_config(path: Path, provider: LiveProvider) -> CodexConfig:
             },
         },
     )
+
+
+def advertised_tools(request: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    tools: list[Mapping[str, Any]] = list(request.get("tools") or ())
+    for item in request["input"]:
+        if item.get("type") == "additional_tools":
+            tools.extend(item["tools"])
+    return tools
+
+
+def bundled_model_slugs() -> list[str]:
+    if os.environ.get("DRAIVE_CODEX_SMOKE") != "1" or (binary := shutil.which("codex")) is None:
+        return []
+    output = subprocess.run(
+        [binary, "debug", "models", "--bundled"], capture_output=True, check=True, text=True
+    ).stdout
+    return [model["slug"] for model in json.loads(output)["models"]]
+
+
+def advertised_names(request: Mapping[str, Any]) -> set[str]:
+    names: set[str] = set()
+    for tool in advertised_tools(request):
+        if tool["type"] == "namespace":
+            names.update(f"{tool['name']}.{nested['name']}" for nested in tool["tools"])
+        else:
+            names.add(tool.get("name", tool["type"]))
+    return names
 
 
 class LiveProvider:

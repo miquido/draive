@@ -6,6 +6,14 @@ from pathlib import Path
 _SCRIPT = """\
 import json, os, sys, time
 from pathlib import Path
+if sys.argv[1:3] == ["debug", "models"]:
+    if os.environ.get("CATALOG") == "fail":
+        sys.exit(1)
+    model = {"slug": "fake-model", "tool_mode": "code_mode_only",
+             "apply_patch_tool_type": "freeform", "experimental_supported_tools": ["clock"],
+             "base_instructions": "fake"}
+    print(json.dumps({"models": [model]}), flush=True)
+    sys.exit(0)
 scenario = os.environ.get("SCENARIO", "text")
 log = os.environ["EVENT_LOG"]
 def record(value):
@@ -20,7 +28,11 @@ def request(method, params, ident):
     reply = json.loads(sys.stdin.readline())
     record({"reply": reply})
 record({"argv": sys.argv[1:], "pid": os.getpid(), "home": os.environ["HOME"],
-        "config": Path(os.environ["CODEX_HOME"], "config.toml").read_text()})
+        "config": Path(os.environ["CODEX_HOME"], "config.toml").read_text(),
+        "environment_names": sorted(os.environ), "codex_home": os.environ["CODEX_HOME"],
+        "tmpdir": os.environ["TMPDIR"], "directory": os.getcwd(),
+        "catalog": (Path(os.environ["CODEX_HOME"]) / "draive-models.json").read_text()
+        if (Path(os.environ["CODEX_HOME"]) / "draive-models.json").exists() else None})
 thread = "native-" + str(os.getpid())
 for line in sys.stdin:
     message = json.loads(line)
@@ -71,6 +83,14 @@ for line in sys.stdin:
         if scenario == "approval":
             args = {**base, "itemId": "cmd", "reason": None}
             request("item/commandExecution/requestApproval", args, 105)
+        if scenario == "requests":
+            for i, name in enumerate(os.environ["REQUEST_METHODS"].split(",")):
+                request(name, {**base, "itemId": "req"}, 200+i)
+        if scenario == "items":
+            for kind in ("commandExecution", "plan", "contextCompaction"):
+                item = {"type": kind, "id": kind + "-1", "status": "inProgress"}
+                notify("item/started", {**base, "item": item})
+                notify("item/completed", {**base, "item": {**item, "status": "completed"}})
         if scenario == "text":
             notify("item/agentMessage/delta", {**base, "itemId": "a", "delta": "Hel"})
             notify("item/agentMessage/delta", {**base, "itemId": "a", "delta": "lo"})

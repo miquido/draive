@@ -86,7 +86,9 @@ def test_default_options_and_overrides() -> None:
     assert features["shell_tool"] is False
     assert features["unified_exec"] is False
     custom = CodexConfig(
-        shell=True, features={"shell_tool": False, "apps": True}, load_project_instructions=True
+        shell=True,
+        settings={"features.shell_tool": False, "features.apps": True},
+        load_project_instructions=True,
     )
     custom_options = custom.options()
     assert "project_doc_max_bytes" not in custom_options

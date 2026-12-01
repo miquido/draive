@@ -84,9 +84,11 @@ class CodexRequestHandling(Protocol):
     """Optional application handler for approvals, elicitation and token refresh requests.
 
     Calls run inside the agent context and share the invocation deadline. A supplied
-    handler owns all native server requests except Draive dynamic tool calls. Without
-    a handler, approvals are declined, elicitations are cancelled, user-input answers
-    are empty, and unknown methods receive an unsupported-method response.
+    handler receives all native server requests except Draive dynamic tool calls and
+    returns ``None`` for requests it does not handle. Unhandled requests get the
+    built-in replies: approvals are declined, permission requests grant nothing,
+    elicitations are cancelled, user-input answers are empty, and unknown methods
+    receive an unsupported-method response.
     Cancelled handlers and their scoped children get up to ``stop_grace`` seconds to
     finish cleanup; slower cleanup is supervised independently while native cleanup
     proceeds. They must cooperate with cancellation and stop using caller-owned
@@ -95,7 +97,7 @@ class CodexRequestHandling(Protocol):
 
     async def __call__(
         self, method: str, parameters: Mapping[str, BasicValue], /
-    ) -> Mapping[str, BasicValue]:
+    ) -> Mapping[str, BasicValue] | None:
         """Handle a native app-server request.
 
         Parameters
@@ -109,9 +111,10 @@ class CodexRequestHandling(Protocol):
 
         Returns
         -------
-        Mapping[str, BasicValue]
-            The method's native result payload, without the JSON-RPC envelope.
-            Returning approval decisions can authorize execution outside the sandbox.
+        Mapping[str, BasicValue] | None
+            The method's native result payload, without the JSON-RPC envelope, or
+            ``None`` to apply the built-in reply. Returning approval decisions can
+            authorize execution outside the sandbox.
 
         Notes
         -----

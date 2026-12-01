@@ -12,7 +12,13 @@ from haiway import State, ctx
 from draive import Template, TemplatesRepository, TextContent
 from draive.codex import Codex, CodexApiKey, CodexConfig, CodexSessions, codex_agent
 from draive.tools import tool
-from tests._codex_live_provider import codex_config, live_provider
+from tests._codex_live_provider import (
+    advertised_names,
+    advertised_tools,
+    bundled_model_slugs,
+    codex_config,
+    live_provider,
+)
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -55,7 +61,7 @@ async def test_defaults_and_instructions(tmp_path: Path) -> None:
         await run(codex_config(tmp_path, provider), instructions="LITERAL_INSTRUCTION_MARKER")
     assert "LITERAL_INSTRUCTION_MARKER" in inputs(provider.requests[1])
     request = provider.requests[0]
-    assert request["tools"] == []
+    assert advertised_tools(request) == []
     text = inputs(request)
     assert "TEMPLATE_MARKER" in text
     assert "read-only" in text
@@ -68,7 +74,7 @@ async def test_defaults_and_instructions(tmp_path: Path) -> None:
     [
         ({"shell": True}, "exec_command"),
         ({"settings": {"tools.update_plan.enabled": True}}, "update_plan"),
-        ({"features": {"view_image": True}}, "view_image"),
+        ({"settings": {"features.view_image": True}}, "view_image"),
     ],
 )
 async def test_tool_options(tmp_path: Path, override: dict[str, Any], expected: str) -> None:
@@ -83,10 +89,8 @@ async def test_tool_options(tmp_path: Path, override: dict[str, Any], expected: 
         overrides = dict(override)
         if "settings" in overrides:
             overrides["settings"] = {**base.settings, **overrides["settings"]}
-        if "features" in overrides:
-            overrides["features"] = {**base.features, **overrides["features"]}
         await run(base.updating(**overrides))
-    assert expected in json.dumps(provider.requests[0]["tools"])
+    assert expected in {name.rpartition(".")[2] for name in advertised_names(provider.requests[0])}
 
 
 @pytest.mark.parametrize("mode", ["disabled", "cached", "indexed", "live"])
@@ -98,14 +102,18 @@ async def test_web_search_and_model(tmp_path: Path, mode: str) -> None:
             disposables=(Codex(credential=CodexApiKey(value="smoke-not-real")),),
         ),
     ):
-        await run(codex_config(tmp_path, provider).updating(web_search=mode, effort="high"))
+        await run(
+            codex_config(tmp_path, provider).updating(
+                model="gpt-5.5", web_search=mode, effort="high"
+            )
+        )
     request = provider.requests[0]
-    assert request["model"] == "gpt-5.3-codex"
+    assert request["model"] == "gpt-5.5"
     assert request["reasoning"]["effort"] == "high"
-    tools = json.dumps(request["tools"])
-    assert ("web_search" in tools) is (mode != "disabled")
+    tools = advertised_tools(request)
+    assert any(tool["type"] == "web_search" for tool in tools) is (mode != "disabled")
     if mode != "disabled":
-        search = next(tool for tool in request["tools"] if tool["type"] == "web_search")
+        search = next(tool for tool in tools if tool["type"] == "web_search")
         assert search["external_web_access"] is (mode in ("indexed", "live"))
         assert search.get("indexed_web_access", False) is (mode == "indexed")
 
@@ -115,7 +123,7 @@ async def test_web_search_and_model(tmp_path: Path, mode: str) -> None:
 async def test_project_loading(tmp_path: Path, instructions: bool, settings: bool) -> None:
     (tmp_path / "AGENTS.md").write_text("PROJECT_INSTRUCTION_MARKER")
     (tmp_path / ".codex").mkdir()
-    (tmp_path / ".codex" / "config.toml").write_text('model_reasoning_effort = "low"\n')
+    (tmp_path / ".codex" / "config.toml").write_text('model_reasoning_effort = "high"\n')
     async with (
         live_provider() as provider,
         ctx.scope(
@@ -131,7 +139,7 @@ async def test_project_loading(tmp_path: Path, instructions: bool, settings: boo
         )
     request = provider.requests[0]
     assert ("PROJECT_INSTRUCTION_MARKER" in inputs(request)) is instructions
-    assert (request["reasoning"].get("effort") == "low") is settings
+    assert (request["reasoning"].get("effort") == "high") is settings
 
 
 async def test_instruction_limit_in_raw_thread_config(tmp_path: Path) -> None:
@@ -235,7 +243,7 @@ async def test_dynamic_tool(tmp_path: Path) -> None:
             )
         )
         await run(codex_config(tmp_path, provider), tools=(read_marker,))
-    assert '"name": "draive"' in json.dumps(provider.requests[0]["tools"])
+    assert advertised_names(provider.requests[0]) == {"draive.read_marker"}
     assert "SCOPED_MARKER" in inputs(provider.requests[1])
 
 
@@ -278,3 +286,27 @@ async def test_read_only_permission_profile(tmp_path: Path) -> None:
     text = inputs(provider.requests[0])
     assert "read-only" in text
     assert "Network access is restricted" in text
+
+
+@pytest.mark.parametrize("slug", bundled_model_slugs())
+async def test_no_tools_advertised_on_bundled_models(tmp_path: Path, slug: str) -> None:
+    async with (
+        live_provider() as provider,
+        ctx.scope("smoke", disposables=(Codex(credential=CodexApiKey(value="smoke-not-real")),)),
+    ):
+        await run(codex_config(tmp_path, provider).updating(model=slug))
+    request = provider.requests[0]
+    assert request["model"] == slug
+    assert advertised_tools(request) == []
+
+
+async def test_shell_on_default_model_advertises_only_direct_execution(tmp_path: Path) -> None:
+    async with (
+        live_provider() as provider,
+        ctx.scope("smoke", disposables=(Codex(credential=CodexApiKey(value="smoke-not-real")),)),
+    ):
+        await run(codex_config(tmp_path, provider).updating(shell=True))
+    names = advertised_names(provider.requests[0])
+    assert "functions.exec_command" in names
+    assert not {name for name in names if "spawn_agent" in name or "collaboration" in name}
+    assert not {name for name in names if name.rpartition(".")[2] == "exec"}

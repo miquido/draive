@@ -17,6 +17,16 @@ async def project_instructions(directory: str, options: Mapping[str, BasicValue]
     return await asyncio.to_thread(_read, Path(directory), options)
 
 
+async def project_root(directory: str, options: Mapping[str, BasicValue]) -> str:
+    # Codex resolves project settings and trust from the marker root, not the working directory
+    return str(await asyncio.to_thread(_root, Path(directory), _markers(options)))
+
+
+def _markers(options: Mapping[str, BasicValue]) -> Sequence[str]:
+    value = options.get("project_root_markers")
+    return (".git",) if value is None else _filenames(value, "project_root_markers")
+
+
 def _filenames(value: BasicValue, setting: str) -> Sequence[str]:
     if not isinstance(value, Sequence) or isinstance(value, str | bytes):
         raise ValueError(f"Codex {setting} must be a sequence of filenames")
@@ -41,10 +51,7 @@ def _read(directory: Path, options: Mapping[str, BasicValue]) -> str:
         raise ValueError("Codex project_doc_max_bytes must be a nonnegative integer")
     if not limit:
         return ""
-    markers_value = options.get("project_root_markers")
-    markers = (
-        (".git",) if markers_value is None else _filenames(markers_value, "project_root_markers")
-    )
+    markers = _markers(options)
     filenames = (
         "AGENTS.override.md",
         "AGENTS.md",

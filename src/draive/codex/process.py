@@ -5,7 +5,7 @@ import os
 import signal
 import sys
 import tempfile
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast, final
@@ -53,18 +53,18 @@ class CodexConnection:
         self,
         process: asyncio.subprocess.Process,
         *,
-        timeout: float,
+        deadline: float,
         stop_grace: float,
         max_output_bytes: int,
     ) -> None:
         self._process = process
-        self._end = asyncio.get_running_loop().time() + timeout
+        self._end = deadline
         self._max_output_bytes = max_output_bytes
         self._output_bytes = 0
         self._timed_out = False
         self._escalation: asyncio.TimerHandle | None = None
         self._grace = stop_grace
-        self._timer = asyncio.get_running_loop().call_later(timeout, self._expire)
+        self._timer = asyncio.get_running_loop().call_at(deadline, self._expire)
 
     @property
     def deadline(self) -> float:
@@ -162,21 +162,102 @@ async def _drain(stderr: asyncio.StreamReader) -> None:
         pass
 
 
-def _write_config(directory: str, content: str) -> None:
+def _write_config(directory: str, files: Mapping[str, str]) -> None:
     root = Path(directory)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=".config-", dir=root)
+    for name, content in files.items():
+        descriptor, temporary = tempfile.mkstemp(prefix=".config-", dir=root)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+                file.write(content)
+            os.replace(temporary, root / name)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+
+def _remove_config(directory: str, names: Sequence[str]) -> None:
+    for name in names:
+        (Path(directory) / name).unlink(missing_ok=True)
+
+
+def _environment(
+    environment: Mapping[str, str], *, home: str, config_directory: str, temporary_directory: str
+) -> dict[str, str]:
+    allowed = ("PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE")
+    env = {key: os.environ[key] for key in allowed if key in os.environ}
+    env.update(environment)
+    env.update(HOME=home, CODEX_HOME=config_directory, TMPDIR=temporary_directory)
+    return env
+
+
+async def _read_bounded(stream: asyncio.StreamReader, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    size = 0
+    while chunk := await stream.read(65536):
+        size += len(chunk)
+        if size > limit:
+            raise CodexOutputTooLarge("Codex output exceeded the limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def bundled_catalog(
+    *,
+    binary: str,
+    home: str,
+    config_directory: str,
+    temporary_directory: str,
+    environment: Mapping[str, str],
+    deadline: float,
+    max_output_bytes: int,
+) -> Mapping[str, Any]:
+    if sys.platform == "win32":
+        raise CodexUnavailable("Codex requires a POSIX platform")
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-            file.write(content)
-        os.replace(temporary, root / "config.toml")
+        process = await asyncio.create_subprocess_exec(
+            binary,
+            "debug",
+            "models",
+            "--bundled",
+            cwd=temporary_directory,
+            env=_environment(
+                environment,
+                home=home,
+                config_directory=config_directory,
+                temporary_directory=temporary_directory,
+            ),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        raise CodexUnavailable("Unable to start Codex process") from None
+    assert process.stdout is not None  # nosec: B101
+    try:
+        output = await asyncio.wait_for(
+            _read_bounded(process.stdout, max_output_bytes),
+            timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
+        )
+        status = await asyncio.wait_for(
+            process.wait(), timeout=max(0.0, deadline - asyncio.get_running_loop().time())
+        )
+    except TimeoutError:
+        raise CodexTimedOut("Codex timed out reading its model catalog") from None
     finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-
-
-def _remove_config(directory: str) -> None:
-    (Path(directory) / "config.toml").unlink(missing_ok=True)
+        if process.returncode is None:
+            _signal_group(process, signal.SIGKILL)
+            await completed(asyncio.create_task(process.wait()))
+    if status != 0:
+        raise CodexUnavailable("Unable to read the Codex model catalog")
+    try:
+        catalog = json.loads(output, parse_constant=_reject_constant)
+    except ValueError:
+        raise CodexProtocolError("Invalid Codex model catalog") from None
+    if not isinstance(catalog, dict):
+        raise CodexProtocolError("Invalid Codex model catalog")
+    return cast(Mapping[str, Any], catalog)
 
 
 @asynccontextmanager
@@ -189,25 +270,27 @@ async def connect(
     temporary_directory: str,
     settings: Mapping[str, BasicValue],
     environment: Mapping[str, str],
-    timeout: float,
+    deadline: float,
     stop_grace: float,
     max_output_bytes: int,
-    deadline: float | None = None,
+    files: Mapping[str, str] | None = None,
 ) -> AsyncGenerator[CodexConnection]:
     if sys.platform == "win32":
         raise CodexUnavailable("Codex requires a POSIX platform")
-    expires = deadline if deadline is not None else asyncio.get_running_loop().time() + timeout
     content = "".join(f"{_toml(key)} = {_toml(value)}\n" for key, value in settings.items())
     arguments = ["app-server", "--listen", "stdio://"]
-    allowed = ("PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR")
-    env = {key: os.environ[key] for key in allowed if key in os.environ}
-    env.update(environment)
-    env.update(HOME=home, CODEX_HOME=config_directory, TMPDIR=temporary_directory)
+    env = _environment(
+        environment,
+        home=home,
+        config_directory=config_directory,
+        temporary_directory=temporary_directory,
+    )
+    staged = {**(files or {}), "config.toml": content}
     try:
         await completed(
-            asyncio.create_task(asyncio.to_thread(_write_config, config_directory, content))
+            asyncio.create_task(asyncio.to_thread(_write_config, config_directory, staged))
         )
-        if asyncio.get_running_loop().time() >= expires:
+        if asyncio.get_running_loop().time() >= deadline:
             raise CodexTimedOut("Codex timed out preparing its configuration")
         try:
             process = await asyncio.create_subprocess_exec(
@@ -227,7 +310,7 @@ async def connect(
         stderr_task = asyncio.create_task(_drain(process.stderr))
         connection = CodexConnection(
             process,
-            timeout=max(0.0, expires - asyncio.get_running_loop().time()),
+            deadline=deadline,
             stop_grace=stop_grace,
             max_output_bytes=max_output_bytes,
         )
@@ -238,4 +321,6 @@ async def connect(
         finally:
             await completed(asyncio.create_task(connection.dispose(stderr_task)))
     finally:
-        await completed(asyncio.create_task(asyncio.to_thread(_remove_config, config_directory)))
+        await completed(
+            asyncio.create_task(asyncio.to_thread(_remove_config, config_directory, tuple(staged)))
+        )

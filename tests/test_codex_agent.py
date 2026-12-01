@@ -58,8 +58,7 @@ async def test_text_sandbox_settings_and_cleanup(tmp_path: Path) -> None:
     config = _config(tmp_path).updating(
         sandbox=CodexWorkspaceSandbox(writable_roots=(str(tmp_path),)),
         shell=True,
-        features={"apps": True},
-        settings={"allow_login_shell": True},
+        settings={"allow_login_shell": True, "features.apps": True},
         thread_options={"model": "custom"},
         turn_options={"effort": "high"},
     )

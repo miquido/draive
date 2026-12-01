@@ -31,7 +31,7 @@ async def _connection(
         temporary_directory=str(path / "tmp"),
         settings=settings or {},
         environment={"SCENARIO": scenario, "CHILD": str(path / "child")},
-        timeout=timeout,
+        deadline=asyncio.get_running_loop().time() + timeout,
         stop_grace=0.1,
         max_output_bytes=limit,
     ) as connection:

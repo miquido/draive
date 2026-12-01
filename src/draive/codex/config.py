@@ -293,13 +293,13 @@ class CodexConfig(Configuration):
     load_project_settings
         Trust and load project Codex settings, disabled by default. This opt-in
         enables the native configuration loader independently of instruction loading.
+        Trust applies to the working directory and its project root, resolved with
+        ``project_root_markers`` (``.git`` by default).
     shell
-        Enable shell and unified execution tools, disabled by default. ``features``
-        and raw settings can override these derived flags.
+        Enable shell and unified execution tools, disabled by default. Raw
+        ``settings`` can override these derived flags.
     web_search
         ``disabled`` (default), ``cached``, ``indexed`` or ``live`` search mode.
-    features
-        Feature flags overlaid on the bare defaults after ``shell`` is applied.
     settings
         Raw Codex settings applied last. Nested tables replace the corresponding
         default table; dotted keys override individual nested values. Stored in a
@@ -340,7 +340,6 @@ class CodexConfig(Configuration):
     load_project_settings: bool = False
     shell: bool = False
     web_search: Literal["disabled", "cached", "indexed", "live"] = "disabled"
-    features: Mapping[str, bool] = Default(factory=dict[str, bool])
     settings: Mapping[str, BasicValue] = Default(factory=dict[str, BasicValue])
     environment: Annotated[Mapping[str, str], Verifier(_environment)] = Default(
         factory=dict[str, str]
@@ -377,7 +376,6 @@ class CodexConfig(Configuration):
                 "memories",
                 "chronicle",
                 "hooks",
-                "multi_agent",
                 "multi_agent_v2",
                 "computer_use",
                 "browser_use",
@@ -392,14 +390,17 @@ class CodexConfig(Configuration):
                 "code_mode_host",
                 "shell_snapshot",
                 "workspace_dependencies",
+                "api_key_model_discovery",
+                "incremental_tools",
             ),
             False,
         )
         if self.shell:
             features.update(shell_tool=True, unified_exec=True)
-        features.update(self.features)
         options: dict[str, BasicValue] = {
             "cli_auth_credentials_store": "ephemeral",
+            "approvals_reviewer": "user",
+            "agents": {"enabled": False},
             "features": features,
             "tools": {
                 "update_plan": {"enabled": False},

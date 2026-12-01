@@ -1,22 +1,24 @@
 import asyncio
 import json
-import shutil
 import tempfile
 from collections import deque
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from hashlib import sha256
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Final, cast
 
 from haiway import BasicValue, ctx
 
 from draive.codex._callbacks import CallbackExpired, callback_result
+from draive.codex._catalog import CATALOG_FILE, minimal_catalog
+from draive.codex._cleanup import remove_tree
 from draive.codex._completion import completed
 from draive.codex.config import CodexConfig
 from draive.codex.credentials import CodexApiKey, CodexChatGPTToken
-from draive.codex.instructions import project_instructions
-from draive.codex.process import CodexConnection, connect
+from draive.codex.instructions import project_instructions, project_root
+from draive.codex.process import CodexConnection, bundled_catalog, connect
 from draive.codex.sessions import (
     bounded_mkdir,
     pending_session,
@@ -51,6 +53,7 @@ async def _workspace(
                 mapping = await stack.enter_async_context(
                     session_lock(base, identifier, deadline=deadline)
                 )
+                await bounded_mkdir(base / "runs", deadline=deadline)
                 root = base / "runs" / identifier
                 await bounded_mkdir(root, deadline=deadline)
             except TimeoutError:
@@ -66,7 +69,8 @@ async def _workspace(
     try:
         yield root, None
     finally:
-        await completed(asyncio.create_task(asyncio.to_thread(shutil.rmtree, root)))
+        if not await completed(asyncio.create_task(asyncio.to_thread(remove_tree, root))):
+            ctx.log_warning("Unable to fully remove the Codex workspace")
 
 
 def _directories(root: Path, configured: str | None) -> tuple[str, str, str, str]:
@@ -85,6 +89,38 @@ def _directories(root: Path, configured: str | None) -> tuple[str, str, str, str
 
 class _ThreadMissing(CodexUnavailable):
     pass
+
+
+_TOOL_ITEMS: Final[frozenset[str]] = frozenset(
+    (
+        "commandExecution",
+        "fileChange",
+        "mcpToolCall",
+        "collabAgentToolCall",
+        "webSearch",
+        "imageView",
+        "imageGeneration",
+    )
+)
+_CLIENT_VERSION: Final[str] = version("draive")
+
+
+def _default_reply(method: str) -> Mapping[str, Any] | None:
+    match method:
+        case "item/commandExecution/requestApproval" | "item/fileChange/requestApproval":
+            return {"decision": "decline"}
+
+        case "item/permissions/requestApproval":
+            return {"permissions": {}, "scope": "turn"}
+
+        case "item/tool/requestUserInput":
+            return {"answers": {}}
+
+        case "mcpServer/elicitation/request":
+            return {"action": "cancel"}
+
+        case _:
+            return None
 
 
 class _RPC:
@@ -149,7 +185,7 @@ class _RPC:
         identifier = message["id"]
         if not isinstance(method, str) or not isinstance(identifier, str | int):
             raise CodexProtocolError("Invalid Codex server request")
-        result: Mapping[str, Any]
+        result: Mapping[str, Any] | None = None
         if method == "item/tool/call":
             result = await self.tool(parameters)
         elif self.request.handling is not None:
@@ -166,15 +202,9 @@ class _RPC:
                 raise CodexFailed(
                     "Codex server request handler failed", thread_id=self.thread_id
                 ) from None
-        elif method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
-            result = {"decision": "decline"}
-        elif method == "item/permissions/requestApproval":
-            result = {"permissions": {}, "scope": "turn"}
-        elif method == "item/tool/requestUserInput":
-            result = {"answers": {}}
-        elif method == "mcpServer/elicitation/request":
-            result = {"action": "cancel"}
-        else:
+        if result is None:
+            result = _default_reply(method)
+        if result is None:
             await self.connection.send(
                 {
                     "id": identifier,
@@ -244,7 +274,7 @@ async def _initialize(rpc: _RPC) -> None:
     await rpc.call(
         "initialize",
         {
-            "clientInfo": {"name": "draive", "title": "Draive", "version": "0.1.0"},
+            "clientInfo": {"name": "draive", "title": "Draive", "version": _CLIENT_VERSION},
             "capabilities": {
                 "experimentalApi": bool(request.tools.tools)
                 or isinstance(request.credential, CodexChatGPTToken)
@@ -409,9 +439,13 @@ class _Output:
             return self._completed_text(item)
         if kind in ("agentMessage", "userMessage", "reasoning", "dynamicToolCall"):
             return ()
+        if kind in _TOOL_ITEMS:
+            name = "codex.tool_use" if method == "item/started" else "codex.tool_result"
+        else:
+            name = "codex.item_started" if method == "item/started" else "codex.item_completed"
         return (
             ProcessingEvent.of(
-                "codex.tool_use" if method == "item/started" else "codex.tool_result",
+                name,
                 meta={
                     "tool": str(kind),
                     "identifier": str(item.get("id")),
@@ -511,14 +545,34 @@ async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart 
         except OSError:
             raise CodexUnavailable("Unable to prepare Codex workspace or session storage") from None
         config = request.config
-        settings: dict[str, BasicValue] = {
-            "projects": {
-                directory: {
-                    "trust_level": "trusted" if config.load_project_settings else "untrusted"
-                }
-            }
+        options = config.options()
+        trust: BasicValue = {
+            "trust_level": "trusted" if config.load_project_settings else "untrusted"
         }
-        settings.update(config.options())
+        settings: dict[str, BasicValue] = {
+            "projects": dict.fromkeys({directory, await project_root(directory, options)}, trust)
+        }
+        settings.update(options)
+        files: dict[str, str] = {}
+        if "model_catalog_json" not in options:
+            features = options.get("features")
+            catalog = await bundled_catalog(
+                binary=request.binary,
+                home=home,
+                config_directory=config_directory,
+                temporary_directory=temporary,
+                environment=config.environment,
+                deadline=deadline,
+                max_output_bytes=config.max_output_bytes,
+            )
+            files[CATALOG_FILE] = json.dumps(
+                minimal_catalog(
+                    catalog,
+                    # file patching ships with the shell opt-in
+                    patching=isinstance(features, Mapping) and features.get("shell_tool") is True,
+                )
+            )
+            settings["model_catalog_json"] = str(Path(config_directory) / CATALOG_FILE)
         async with connect(
             binary=request.binary,
             directory=directory,
@@ -527,10 +581,10 @@ async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart 
             temporary_directory=temporary,
             settings=settings,
             environment=config.environment,
-            timeout=max(0.001, deadline - asyncio.get_running_loop().time()),
             stop_grace=config.stop_grace,
             max_output_bytes=config.max_output_bytes,
             deadline=deadline,
+            files=files,
         ) as connection:
             rpc = _RPC(connection, request)
             try:

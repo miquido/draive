@@ -36,10 +36,22 @@ instructions are off by default.
 
 The default configuration selects read-only sandboxing, blocks sandboxed network access and uses the
 `never` approval policy. Shell execution, web search, planning, user-input tools, account apps,
-plugins, memory, hooks, subagents, browser/computer tools, image generation and skill catalog
-instructions are disabled through Codex configuration. Codex retains its native model instructions
-and any core tools which its executable does not expose a switch for. These defaults describe the
-targeted CLI version; newer versions can introduce additional capabilities.
+plugins, memory, hooks, subagents, browser/computer tools, image generation, remote model discovery
+and skill catalog instructions are disabled through Codex configuration.
+
+Codex enables some tools per model rather than per feature flag: current models run in code mode and
+advertise patching and experimental tools from their catalog entry. Each call therefore reads the
+executable's bundled model catalog and stages a copy in the private Codex home that selects direct
+tool mode and removes experimental tools and `apply_patch` from every model. `apply_patch` is kept
+when the shell is enabled. Codex keeps its native model instructions, which can still mention tools
+that are not offered. Setting `settings["model_catalog_json"]` replaces the staged catalog,
+including these restrictions. These defaults describe the targeted CLI version; newer versions can
+introduce additional capabilities.
+
+Host-managed Codex policy is outside this isolation. Codex merges `/etc/codex/config.toml`,
+`/etc/codex/managed_config.toml`, `/etc/codex/requirements.toml` and macOS managed preferences
+regardless of the private home, and managed layers take precedence over Draive's configuration. The
+minimal surface holds on hosts without such policy.
 
 The sandbox confines Codex's native commands. The app-server itself still connects to its model
 provider outside that command sandbox. Draive tools and request handlers execute in your Python
@@ -99,18 +111,20 @@ from haiway import BasicValue
 
 async def deny_requests(
     method: str, parameters: Mapping[str, BasicValue], /
-) -> Mapping[str, BasicValue]:
+) -> Mapping[str, BasicValue] | None:
     if method in (
         "item/commandExecution/requestApproval",
         "item/fileChange/requestApproval",
     ):
         return {"decision": "decline"}
-    raise ValueError("Unsupported request")
+    return None  # use the built-in reply
 ```
 
-Without a handler, permission requests grant no permissions, user-input requests return no answers,
-MCP elicitations are cancelled and unknown client requests receive a protocol error response.
-Handlers run inside the calling scope and share the run's deadline.
+A handler returns `None` for requests it does not handle. Those, and every request when no handler
+is set, get the built-in replies: approvals are declined, permission requests grant no permissions,
+user-input requests return no answers, MCP elicitations are cancelled and unknown client requests
+receive a protocol error response. A handler exception fails the invocation. Handlers run inside the
+calling scope and share the run's deadline.
 
 ## Configuration and advanced control
 
@@ -118,7 +132,9 @@ Handlers run inside the calling scope and share the run's deadline.
 model, reasoning effort, working directory, sandbox, approvals, timeout, termination grace, output
 byte limit and explicit process environment. `shell=True` enables shell tools; `web_search="live"`
 enables live search. Project instruction loading and project settings loading are separate opt-ins:
-`load_project_instructions=True` and `load_project_settings=True`.
+`load_project_instructions=True` and `load_project_settings=True`. Settings trust covers the working
+directory and its project root, resolved with `project_root_markers`, so a working directory inside
+a repository still loads the repository's `.codex/config.toml`.
 
 With project settings disabled, the instruction opt-in reads regular `AGENTS.override.md` or
 `AGENTS.md` files from the repository root down to the working directory. Outside a repository, only
@@ -132,12 +148,12 @@ does not append another copy or reload modified files; start a new Draive thread
 project settings are enabled too, Codex handles instruction discovery itself. Native sessions also
 retain their initial agent instructions; use a new thread when changing those instructions.
 
-Three escape hatches expose the underlying Codex configuration:
+Two escape hatches expose Codex configuration that Draive does not model:
 
-- `features` overlays the bare feature flags.
 - `settings` overlays top-level Codex configuration last; nested tables replace the corresponding
-    default table. It also accepts dotted CLI setting keys. Values must be TOML-compatible; `None`
-    is not a TOML value.
+    default table. It also accepts dotted CLI setting keys, which change a single value and keep the
+    rest of its table, for example `{"features.view_image": True}` for one feature flag. Values must
+    be TOML-compatible; `None` is not a TOML value.
 - `thread_options` and `turn_options` overlay native app-server parameters last. Use these for model
     providers, base instructions, output schemas, permission profiles and other protocol options.
     Top-level thread identity, persistence and `cwd` fields are managed by Draive; use `sessions`
@@ -148,8 +164,8 @@ Three escape hatches expose the underlying Codex configuration:
     by the installed executable. Set `experimental_api=True` when an option requires it.
 
 For `thread_options["config"]`, pass a mapping or `None`. A mapping overlays the generated
-configuration, including `features` and `settings`, at the top level; `None` uses the generated
-configuration unchanged. Nested tables in that mapping replace the corresponding generated table.
+configuration, including `settings`, at the top level; `None` uses the generated configuration
+unchanged. Nested tables in that mapping replace the corresponding generated table.
 
 Raw overrides can replace the default isolation and sandbox settings. Selecting a native
 `permissions` profile automatically omits the corresponding derived `sandbox` or `sandboxPolicy`
@@ -167,8 +183,7 @@ built-in read-only profile and preserves it for subsequent turns.
 config = CodexConfig(
     model="your-model",
     effort="high",
-    features={"view_image": True},
-    settings={"tool_output_token_limit": 4096},
+    settings={"features.view_image": True, "tool_output_token_limit": 4096},
     turn_options={
         "outputSchema": {
             "type": "object",
@@ -260,9 +275,12 @@ tool declarations are persisted by Codex: changing those declarations requires a
 and the adapter rejects a mismatch.
 
 Text streams as `TextContent`; completed items do not repeat already streamed deltas. Processing
-events report `codex.started`, `codex.tool_use`, `codex.tool_result`, `codex.usage` and
-`codex.result`. Tool events identify activity without including complete native request or response
-bodies. Inputs and Draive tool outputs support text and inline images; hidden artifacts are skipped.
+events report `codex.started`, `codex.tool_use`, `codex.tool_result`, `codex.item_started`,
+`codex.item_completed`, `codex.usage` and `codex.result`. Native tool activity (commands, file
+changes, MCP and subagent calls, web search, image viewing and generation) uses the tool events;
+other native items, such as plans or context compaction, use the item events. Tool events identify
+activity without including complete native request or response bodies. Inputs and Draive tool
+outputs support text and inline images; hidden artifacts are skipped.
 
 `CodexUnavailable` reports missing setup, rejected app-server login or rejected thread
 configuration. `CodexFailed` reports execution failure, including provider authentication errors
