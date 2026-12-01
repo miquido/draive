@@ -7,8 +7,13 @@ from haiway import BasicValue, ValidationError
 from draive.codex.config import (
     CodexConfig,
     CodexExternalSandbox,
+    CodexIsolatedProject,
     CodexNoSandbox,
+    CodexProjectContext,
+    CodexProjectInstructions,
     CodexReadOnlySandbox,
+    CodexSandboxing,
+    CodexTrustedProject,
     CodexWorkspaceSandbox,
 )
 
@@ -17,6 +22,11 @@ from draive.codex.config import (
 def test_thread_options_cannot_replace_managed_session_fields(field: str) -> None:
     with pytest.raises(ValidationError):
         CodexConfig(thread_options={field: "other"})
+
+
+def test_thread_options_cannot_carry_configuration() -> None:
+    with pytest.raises(ValidationError):
+        CodexConfig(thread_options={"config": {"project_doc_max_bytes": 0}})
 
 
 @pytest.mark.parametrize("field", ["threadId", "cwd"])
@@ -88,7 +98,7 @@ def test_default_options_and_overrides() -> None:
     custom = CodexConfig(
         shell=True,
         settings={"features.shell_tool": False, "features.apps": True},
-        load_project_instructions=True,
+        project=CodexProjectInstructions(),
     )
     custom_options = custom.options()
     assert "project_doc_max_bytes" not in custom_options
@@ -124,8 +134,83 @@ def test_validation() -> None:
 
 @pytest.mark.parametrize(
     "name",
-    ["HOME", "CODEX_HOME", "TMPDIR", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_ACCESS_TOKEN"],
+    [
+        "HOME",
+        "TMPDIR",
+        "CODEX_HOME",
+        "CODEX_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "CODEX_ANYTHING",
+    ],
 )
 def test_reserved_environment_names_are_rejected(name: str) -> None:
     with pytest.raises(ValidationError):
         CodexConfig(environment={name: "value"})
+
+
+@pytest.mark.parametrize("name", ["PATH", "MY_CODEX_FLAG", "OPEN_AI_KEY", "SCENARIO"])
+def test_other_environment_names_are_accepted(name: str) -> None:
+    assert CodexConfig(environment={name: "value"}).environment[name] == "value"
+
+
+def test_relative_directory_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        CodexConfig(directory="relative/path")
+    assert CodexConfig(directory="/absolute/path").directory == "/absolute/path"
+
+
+SANDBOXES: list[CodexSandboxing] = [
+    CodexReadOnlySandbox(),
+    CodexReadOnlySandbox(network_access=True),
+    CodexWorkspaceSandbox(),
+    CodexWorkspaceSandbox(
+        writable_roots=("/work", "/other"),
+        network_access=True,
+        exclude_slash_tmp=False,
+        exclude_tmpdir=False,
+    ),
+    CodexExternalSandbox(),
+    CodexExternalSandbox(network_access=True),
+    CodexNoSandbox(),
+]
+
+PROJECTS: list[CodexProjectContext] = [
+    CodexIsolatedProject(),
+    CodexProjectInstructions(),
+    CodexTrustedProject(),
+    CodexTrustedProject(instructions=False),
+]
+
+
+@pytest.mark.parametrize("sandbox", SANDBOXES)
+def test_sandbox_round_trip_preserves_variant(sandbox: CodexSandboxing) -> None:
+    restored = CodexConfig.from_mapping(CodexConfig(sandbox=sandbox).to_mapping())
+    assert type(restored.sandbox) is type(sandbox)
+    assert restored.sandbox == sandbox
+
+
+@pytest.mark.parametrize("project", PROJECTS)
+def test_project_round_trip_preserves_variant(project: CodexProjectContext) -> None:
+    restored = CodexConfig.from_mapping(CodexConfig(project=project).to_mapping())
+    assert type(restored.project) is type(project)
+    assert restored.project == project
+
+
+@pytest.mark.parametrize(
+    ("project", "limited"),
+    [
+        (CodexIsolatedProject(), True),
+        (CodexProjectInstructions(), False),
+        (CodexTrustedProject(), False),
+        (CodexTrustedProject(instructions=False), True),
+    ],
+)
+def test_project_context_controls_instruction_limit(
+    project: CodexProjectContext, limited: bool
+) -> None:
+    options = CodexConfig(project=project).options()
+    if limited:
+        assert options["project_doc_max_bytes"] == 0
+    else:
+        assert "project_doc_max_bytes" not in options

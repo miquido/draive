@@ -14,10 +14,17 @@ from draive.codex._catalog import CATALOG_FILE, minimal_catalog
 from draive.codex._cleanup import remove_tree
 from draive.codex.agent import codex_agent
 from draive.codex.client import Codex
-from draive.codex.config import CodexConfig
+from draive.codex.config import (
+    CodexConfig,
+    CodexIsolatedProject,
+    CodexProjectContext,
+    CodexProjectInstructions,
+    CodexTrustedProject,
+)
 from draive.codex.credentials import CodexApiKey
 from draive.codex.sessions import CodexSessions
 from draive.codex.types import CodexProtocolError, CodexUnavailable
+from draive.tools import tool
 from draive.utils import ProcessingEvent
 from tests._codex_agent_cli import write_fake_agent_codex
 
@@ -180,14 +187,25 @@ async def test_unreadable_catalog_is_unavailable(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("trusted", "level"), [(False, "untrusted"), (True, "trusted")])
+@pytest.mark.parametrize(
+    ("project", "level", "limited"),
+    [
+        (CodexIsolatedProject(), "untrusted", True),
+        (CodexProjectInstructions(), "untrusted", False),
+        (CodexTrustedProject(), "trusted", False),
+        (CodexTrustedProject(instructions=False), "trusted", True),
+    ],
+)
 async def test_workspace_trust_level_in_written_config(
-    tmp_path: Path, trusted: bool, level: str
+    tmp_path: Path, project: CodexProjectContext, level: str, limited: bool
 ) -> None:
-    config = _config(tmp_path).updating(load_project_settings=trusted)
+    config = _config(tmp_path).updating(project=project)
     await _run(tmp_path, config)
     start = _events(tmp_path)[0]
-    projects = tomllib.loads(start["config"])["projects"]
+    written = tomllib.loads(start["config"])
+    assert ("project_doc_max_bytes" in written) is limited
+    assert not limited or written["project_doc_max_bytes"] == 0
+    projects = written["projects"]
     assert {str(Path(key).resolve()): value for key, value in projects.items()} == {
         str(Path(start["directory"]).resolve()): {"trust_level": level}
     }
@@ -261,6 +279,7 @@ async def test_environment_is_allowlisted(tmp_path: Path, monkeypatch: pytest.Mo
     start = _events(tmp_path)[0]
     names = set(start["environment_names"])
     assert not names & {"DRAIVE_TEST_SECRET", "CODEX_API_KEY", "OPENAI_API_KEY"}
+    assert not names & {"HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "CODEX_CA_CERTIFICATE"}
     assert {"HOME", "CODEX_HOME", "TMPDIR"} <= names
     home, codex_home, tmpdir = Path(start["home"]), Path(start["codex_home"]), Path(start["tmpdir"])
     assert (home.name, codex_home.name, tmpdir.name) == ("home", "codex", "tmp")
@@ -317,3 +336,147 @@ async def test_native_item_events(tmp_path: Path) -> None:
     for kind in ("plan", "contextCompaction"):
         assert ("codex.item_started", kind) in native
         assert ("codex.item_completed", kind) in native
+
+
+@pytest.mark.asyncio
+async def test_proxy_and_certificate_variables_are_inherited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inherited = ("HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "CODEX_CA_CERTIFICATE")
+    for name in inherited:
+        monkeypatch.setenv(name, "inherited")
+    monkeypatch.setenv("DRAIVE_TEST_SECRET", "secret-parent")
+    await _run(tmp_path, _config(tmp_path))
+    names = set(_events(tmp_path)[0]["environment_names"])
+    assert set(inherited) <= names
+    assert "DRAIVE_TEST_SECRET" not in names
+
+
+@pytest.mark.asyncio
+async def test_native_item_event_status_and_failure(tmp_path: Path) -> None:
+    chunks = await _run(tmp_path, _config(tmp_path, "items"))
+    metas = {
+        (chunk.event, chunk.meta.get("identifier")): chunk.meta
+        for chunk in chunks
+        if isinstance(chunk, ProcessingEvent)
+    }
+    assert metas["codex.tool_use", "commandExecution-1"].get("failed") is False
+    assert metas["codex.tool_use", "commandExecution-1"].get("status") == "inProgress"
+    assert metas["codex.tool_result", "commandExecution-1"].get("failed") is False
+    assert metas["codex.tool_result", "commandExecution-1"].get("status") == "completed"
+    for status in ("failed", "declined"):
+        result = metas["codex.tool_result", f"{status}-1"]
+        assert result.get("tool") == "fileChange"
+        assert result.get("status") == status
+        assert result.get("failed") is True
+
+
+def _call_config(path: Path, *calls: tuple[str, Mapping[str, Any]]) -> CodexConfig:
+    return _config(path, "call", CALLS=json.dumps(calls))
+
+
+@pytest.mark.asyncio
+async def test_draive_tool_events_carry_status_and_failure(tmp_path: Path) -> None:
+    @tool(name="ok_tool")
+    async def succeeding() -> str:
+        return "ok"
+
+    @tool(name="broken_tool")
+    async def failing() -> str:
+        raise RuntimeError("secret-xyz")
+
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="key")),
+        ),
+    ):
+        chunks = [
+            chunk
+            async for chunk in codex_agent(
+                "events",
+                tools=(succeeding, failing),
+                config=_call_config(tmp_path, ("ok_tool", {}), ("broken_tool", {})),
+            ).call(input="hi")
+        ]
+    events = [
+        (chunk.event, chunk.meta)
+        for chunk in chunks
+        if isinstance(chunk, ProcessingEvent) and chunk.event.startswith("codex.tool_")
+    ]
+    summary = [
+        (name, meta.get("tool"), meta.get("status"), meta.get("failed")) for name, meta in events
+    ]
+    assert summary == [
+        ("codex.tool_use", "ok_tool", "inProgress", False),
+        ("codex.tool_result", "ok_tool", "completed", False),
+        ("codex.tool_use", "broken_tool", "inProgress", False),
+        ("codex.tool_result", "broken_tool", "failed", True),
+    ]
+    assert [meta.get("identifier") for _, meta in events] == ["0", "0", "1", "1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [{}, {"count": "not-a-number"}])
+async def test_tool_argument_errors_are_reported_to_the_model(
+    tmp_path: Path, arguments: Mapping[str, Any]
+) -> None:
+    @tool(name="counting")
+    async def counting(count: int) -> str:
+        return str(count)
+
+    @tool(name="broken_tool")
+    async def failing() -> str:
+        raise RuntimeError("secret-xyz")
+
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="key")),
+        ),
+    ):
+        _ = [
+            chunk
+            async for chunk in codex_agent(
+                "arguments",
+                tools=(counting, failing),
+                config=_call_config(tmp_path, ("counting", arguments), ("broken_tool", {})),
+            ).call(input="hi")
+        ]
+    replies = [event["reply"]["result"] for event in _events(tmp_path) if "reply" in event]
+    assert len(replies) == 2
+    invalid, broken = replies
+    assert invalid["success"] is False
+    text = invalid["contentItems"][0]["text"]
+    assert "count" in text
+    assert text != "Draive tool execution failed"
+    assert broken == {
+        "success": False,
+        "contentItems": [{"type": "inputText", "text": "Draive tool execution failed"}],
+    }
+    assert "secret-xyz" not in json.dumps(replies)
+
+
+@pytest.mark.asyncio
+async def test_token_usage_is_recorded_as_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded: list[dict[str, Any]] = []
+
+    def record(**kwargs: Any) -> None:
+        recorded.append(kwargs)
+
+    monkeypatch.setattr("draive.codex.runtime.record_usage_metrics", record)
+    chunks = await _run(tmp_path, _config(tmp_path, "usage"))
+    assert recorded == [
+        {
+            "provider": "codex",
+            "model": "fake",
+            "input_tokens": 10,
+            "cached_input_tokens": 4,
+            "output_tokens": 5,
+            "reasoning_output_tokens": 2,
+        }
+    ]
+    usage = [c for c in chunks if isinstance(c, ProcessingEvent) and c.event == "codex.usage"]
+    assert len(usage) == 1

@@ -141,13 +141,17 @@ async def _acquire(descriptor: int) -> None:
             await asyncio.sleep(0.05)
 
 
-async def read_session(path: Path, *, tools_hash: str | None = None) -> str | None:
+async def read_session(
+    path: Path, *, tools_hash: str | None = None, instructions_hash: str | None = None
+) -> str | None:
     record = await _read_record(path)
     if record is None:
         return None
     identifier = record.get("thread_id")
     if tools_hash is not None and record.get("tools_hash") != tools_hash:
         raise ValueError("Codex session tools changed; start a new Draive thread")
+    if instructions_hash is not None and record.get("instructions_hash") != instructions_hash:
+        raise ValueError("Codex session instructions changed; start a new Draive thread")
     if isinstance(identifier, str) and identifier:
         return identifier
     raise ValueError("The stored Codex thread mapping is invalid")
@@ -173,18 +177,41 @@ async def _read_record(path: Path) -> Mapping[str, Any] | None:
 
 
 async def save_session(
-    path: Path, identifier: str, *, tools_hash: str | None = None, pending: bool = False
+    path: Path,
+    identifier: str,
+    *,
+    tools_hash: str | None = None,
+    instructions_hash: str | None = None,
+    pending: bool = False,
 ) -> None:
     await completed(
-        asyncio.create_task(asyncio.to_thread(_save_session, path, identifier, tools_hash, pending))
+        asyncio.create_task(
+            asyncio.to_thread(
+                _save_session, path, identifier, tools_hash, instructions_hash, pending
+            )
+        )
     )
 
 
-def _save_session(path: Path, identifier: str, tools_hash: str | None, pending: bool) -> None:
+def _save_session(
+    path: Path,
+    identifier: str,
+    tools_hash: str | None,
+    instructions_hash: str | None,
+    pending: bool,
+) -> None:
     descriptor, temporary = tempfile.mkstemp(prefix=".thread-", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-            json.dump({"thread_id": identifier, "tools_hash": tools_hash, "pending": pending}, file)
+            json.dump(
+                {
+                    "thread_id": identifier,
+                    "tools_hash": tools_hash,
+                    "instructions_hash": instructions_hash,
+                    "pending": pending,
+                },
+                file,
+            )
             file.flush()
             os.fsync(file.fileno())
         os.replace(temporary, path)

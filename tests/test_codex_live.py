@@ -10,7 +10,17 @@ import pytest
 from haiway import State, ctx
 
 from draive import Template, TemplatesRepository, TextContent
-from draive.codex import Codex, CodexApiKey, CodexConfig, CodexSessions, codex_agent
+from draive.codex import (
+    Codex,
+    CodexApiKey,
+    CodexConfig,
+    CodexIsolatedProject,
+    CodexProjectContext,
+    CodexProjectInstructions,
+    CodexSessions,
+    CodexTrustedProject,
+    codex_agent,
+)
 from draive.tools import tool
 from tests._codex_live_provider import (
     advertised_names,
@@ -118,9 +128,18 @@ async def test_web_search_and_model(tmp_path: Path, mode: str) -> None:
         assert search.get("indexed_web_access", False) is (mode == "indexed")
 
 
-@pytest.mark.parametrize("instructions", [False, True])
-@pytest.mark.parametrize("settings", [False, True])
-async def test_project_loading(tmp_path: Path, instructions: bool, settings: bool) -> None:
+@pytest.mark.parametrize(
+    ("project", "instructions", "settings"),
+    [
+        (CodexIsolatedProject(), False, False),
+        (CodexProjectInstructions(), True, False),
+        (CodexTrustedProject(instructions=False), False, True),
+        (CodexTrustedProject(), True, True),
+    ],
+)
+async def test_project_loading(
+    tmp_path: Path, project: CodexProjectContext, instructions: bool, settings: bool
+) -> None:
     (tmp_path / "AGENTS.md").write_text("PROJECT_INSTRUCTION_MARKER")
     (tmp_path / ".codex").mkdir()
     (tmp_path / ".codex" / "config.toml").write_text('model_reasoning_effort = "high"\n')
@@ -131,28 +150,22 @@ async def test_project_loading(tmp_path: Path, instructions: bool, settings: boo
             disposables=(Codex(credential=CodexApiKey(value="smoke-not-real")),),
         ),
     ):
-        await run(
-            codex_config(tmp_path, provider).updating(
-                load_project_instructions=instructions,
-                load_project_settings=settings,
-            )
-        )
+        await run(codex_config(tmp_path, provider).updating(project=project))
     request = provider.requests[0]
     assert ("PROJECT_INSTRUCTION_MARKER" in inputs(request)) is instructions
     assert (request["reasoning"].get("effort") == "high") is settings
 
 
-async def test_instruction_limit_in_raw_thread_config(tmp_path: Path) -> None:
+@pytest.mark.parametrize("project", [CodexProjectInstructions(), CodexTrustedProject()])
+async def test_instruction_limit_in_settings(tmp_path: Path, project: CodexProjectContext) -> None:
     (tmp_path / "AGENTS.md").write_text("PROJECT_INSTRUCTION_MARKER")
     async with (
         live_provider() as provider,
         ctx.scope("smoke", disposables=(Codex(credential=CodexApiKey(value="smoke-not-real")),)),
     ):
+        base = codex_config(tmp_path, provider)
         await run(
-            codex_config(tmp_path, provider).updating(
-                load_project_instructions=True,
-                thread_options={"config": {"project_doc_max_bytes": 0}},
-            )
+            base.updating(project=project, settings={**base.settings, "project_doc_max_bytes": 0})
         )
     assert "PROJECT_INSTRUCTION_MARKER" not in inputs(provider.requests[0])
 
@@ -166,7 +179,7 @@ async def test_instruction_only_sessions_keep_one_initial_snapshot(tmp_path: Pat
     ):
         agent = codex_agent(
             "snapshot",
-            config=codex_config(tmp_path, provider).updating(load_project_instructions=True),
+            config=codex_config(tmp_path, provider).updating(project=CodexProjectInstructions()),
             sessions=CodexSessions(state_directory=str(tmp_path / "state")),
         )
         thread = uuid4()
@@ -186,7 +199,7 @@ async def test_project_guidance_is_included_with_raw_turn_input(tmp_path: Path) 
     ):
         await run(
             codex_config(tmp_path, provider).updating(
-                load_project_instructions=True,
+                project=CodexProjectInstructions(),
                 turn_options={"input": [{"type": "text", "text": "RAW_PROMPT_MARKER"}]},
             )
         )
@@ -255,7 +268,7 @@ async def test_raw_turn_and_thread_options(tmp_path: Path) -> None:
         await run(
             codex_config(tmp_path, provider).updating(
                 model="gpt-5.2-codex",
-                thread_options={"config": None, "model": "gpt-5.3-codex"},
+                thread_options={"model": "gpt-5.3-codex"},
                 turn_options={
                     "effort": "low",
                     "outputSchema": {

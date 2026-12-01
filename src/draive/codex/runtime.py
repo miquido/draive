@@ -7,7 +7,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any, Final, cast
+from typing import Any, Final, NamedTuple, cast, final
 
 from haiway import BasicValue, ctx
 
@@ -15,7 +15,7 @@ from draive.codex._callbacks import CallbackExpired, callback_result
 from draive.codex._catalog import CATALOG_FILE, minimal_catalog
 from draive.codex._cleanup import remove_tree
 from draive.codex._completion import completed
-from draive.codex.config import CodexConfig
+from draive.codex.config import CodexProjectInstructions, CodexTrustedProject
 from draive.codex.credentials import CodexApiKey, CodexChatGPTToken
 from draive.codex.instructions import project_instructions, project_root
 from draive.codex.process import CodexConnection, bundled_catalog, connect
@@ -34,7 +34,9 @@ from draive.codex.types import (
     CodexTimedOut,
     CodexUnavailable,
 )
-from draive.multimodal import MultimodalContentPart, TextContent
+from draive.models import record_usage_metrics
+from draive.multimodal import MultimodalContent, MultimodalContentPart, TextContent
+from draive.tools import ToolArgumentsException
 from draive.utils import ProcessingEvent
 
 _INVALID_PARAMS: Final[int] = -32600
@@ -132,6 +134,7 @@ class _RPC:
         self.sequence = 0
         self.thread_id: str | None = None
         self.turn_id: str | None = None
+        self.model: str | None = None
 
     async def call(self, method: str, parameters: Mapping[str, Any]) -> Mapping[str, Any]:
         self.sequence += 1
@@ -240,16 +243,35 @@ class _RPC:
             "tool": name,
             "identifier": str(parameters.get("callId", "")),
         }
-        self.events.append(ProcessingEvent.of("codex.tool_use", meta=meta))
+        self.events.append(
+            ProcessingEvent.of(
+                "codex.tool_use", meta={**meta, "status": "inProgress", "failed": False}
+            )
+        )
+        tools = self.request.tools
+
+        async def calling() -> MultimodalContent | _RejectedArguments:
+            try:
+                return await tools.call(name, arguments=_object(arguments, "tool arguments"))
+            except Exception as exc:
+                # argument errors describe only the invalid argument, letting the model retry
+                if (rejected := _arguments_error(exc)) is not None:
+                    return _RejectedArguments(str(rejected))
+                raise
+
         try:
             content = await callback_result(
-                lambda: self.request.tools.call(
-                    name, arguments=_object(arguments, "tool arguments")
-                ),
+                calling,
                 deadline=self.connection.deadline,
                 grace=self.request.config.stop_grace,
             )
-            result = {"success": True, "contentItems": input_parts(content, tool_output=True)}
+            if isinstance(content, _RejectedArguments):
+                result = {
+                    "success": False,
+                    "contentItems": [{"type": "inputText", "text": content.message}],
+                }
+            else:
+                result = {"success": True, "contentItems": input_parts(content, tool_output=True)}
         except CallbackExpired:
             raise CodexTimedOut(thread_id=self.thread_id) from None
         except Exception:
@@ -257,10 +279,30 @@ class _RPC:
                 "success": False,
                 "contentItems": [{"type": "inputText", "text": "Draive tool execution failed"}],
             }
+        failed = not result["success"]
         self.events.append(
-            ProcessingEvent.of("codex.tool_result", meta={**meta, "failed": not result["success"]})
+            ProcessingEvent.of(
+                "codex.tool_result",
+                meta={**meta, "status": "failed" if failed else "completed", "failed": failed},
+            )
         )
         return result
+
+
+@final
+class _RejectedArguments(NamedTuple):
+    message: str
+
+
+def _arguments_error(error: BaseException) -> ToolArgumentsException | None:
+    current: BaseException | None = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        if isinstance(current, ToolArgumentsException):
+            return current
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
 
 
 def _object(value: Any, label: str) -> Mapping[str, Any]:
@@ -329,7 +371,7 @@ def _thread_options(
                 }
             ]
     options.update(config.thread_options)
-    options["config"] = _thread_config(config)
+    options["config"] = config.options()
     if options.get("permissions") is not None and "sandbox" not in config.thread_options:
         options.pop("sandbox", None)
     return options
@@ -346,6 +388,8 @@ async def _start_thread(rpc: _RPC, directory: str, saved: str | None, mapping: P
     identifier = _object(started.get("thread"), "thread").get("id")
     if not isinstance(identifier, str) or not identifier:
         raise CodexProtocolError("Codex did not return a thread identifier")
+    model = started.get("model")
+    rpc.model = model if isinstance(model, str) and model else None
     if saved is not None and identifier != saved:
         raise CodexProtocolError("Codex resumed an unexpected thread", thread_id=saved)
     rpc.thread_id = identifier
@@ -354,6 +398,7 @@ async def _start_thread(rpc: _RPC, directory: str, saved: str | None, mapping: P
             mapping,
             identifier,
             tools_hash=_tools_hash(rpc.request),
+            instructions_hash=_instructions_hash(rpc.request),
             pending=saved is None or await pending_session(mapping),
         )
     return identifier
@@ -394,9 +439,10 @@ async def _start_turn(
 
 
 class _Output:
-    def __init__(self, thread: str, turn: str) -> None:
+    def __init__(self, thread: str, turn: str, model: str | None) -> None:
         self.thread = thread
         self.turn = turn
+        self.model = model
         self.streamed: dict[str, str] = {}
         self.last_item: str | None = None
         self.finished = False
@@ -450,6 +496,7 @@ class _Output:
                     "tool": str(kind),
                     "identifier": str(item.get("id")),
                     "status": str(item.get("status", "")),
+                    "failed": item.get("status") in ("failed", "declined"),
                 },
             ),
         )
@@ -485,7 +532,7 @@ class _Output:
         if method in ("item/started", "item/completed"):
             return self._item(method, params)
         if method == "thread/tokenUsage/updated":
-            return _usage(params)
+            return _usage(params, model=self.model)
         if method == "turn/completed":
             return self._completed(params)
         if method == "error" and not params.get("willRetry", False):
@@ -495,12 +542,28 @@ class _Output:
         return ()
 
 
-def _usage(params: Mapping[str, Any]) -> Sequence[ProcessingEvent]:
+def _usage(params: Mapping[str, Any], *, model: str | None) -> Sequence[ProcessingEvent]:
     usage = _object(params.get("tokenUsage"), "token usage")
     last = _object(usage.get("last", {}), "last token usage")
-    counts = {key: value for key, value in last.items() if isinstance(value, int)}
+    counts = {
+        key: value
+        for key, value in last.items()
+        if isinstance(value, int) and not isinstance(value, bool)
+    }
     ctx.record_info(attributes={f"codex.usage.{key}": value for key, value in counts.items()})
+    record_usage_metrics(
+        provider="codex",
+        model=model or "unknown",
+        input_tokens=counts.get("inputTokens"),
+        cached_input_tokens=counts.get("cachedInputTokens"),
+        output_tokens=counts.get("outputTokens"),
+        reasoning_output_tokens=counts.get("reasoningOutputTokens"),
+    )
     return (ProcessingEvent.of("codex.usage", meta=counts),)
+
+
+def _instructions_hash(request: CodexRequest) -> str:
+    return sha256(request.instructions.encode()).hexdigest()
 
 
 def _tools_hash(request: CodexRequest) -> str:
@@ -508,22 +571,13 @@ def _tools_hash(request: CodexRequest) -> str:
     return sha256(json.dumps(schemas, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _thread_config(config: CodexConfig) -> Mapping[str, BasicValue]:
-    raw = config.thread_options.get("config")
-    if raw is None:
-        return config.options()
-    if not isinstance(raw, Mapping):
-        raise ValueError("Codex thread configuration must be a mapping or None")
-    return dict(config.options()) | dict(raw)
-
-
 async def _project_guidance(request: CodexRequest, directory: str, mapping: Path | None) -> str:
-    if not request.config.load_project_instructions or request.config.load_project_settings:
+    if not isinstance(request.config.project, CodexProjectInstructions):
         return ""
     if mapping is not None and not await pending_session(mapping):
         return ""  # instruction-only context is a snapshot stored in the initial user message
     try:
-        return await project_instructions(directory, _thread_config(request.config))
+        return await project_instructions(directory, request.config.options())
     except OSError:
         raise CodexUnavailable("Unable to read Codex project instructions") from None
 
@@ -538,7 +592,11 @@ async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart 
                 _directories, root, request.config.directory
             )
             saved = (
-                await read_session(mapping, tools_hash=_tools_hash(request))
+                await read_session(
+                    mapping,
+                    tools_hash=_tools_hash(request),
+                    instructions_hash=_instructions_hash(request),
+                )
                 if mapping is not None
                 else None
             )
@@ -547,7 +605,9 @@ async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart 
         config = request.config
         options = config.options()
         trust: BasicValue = {
-            "trust_level": "trusted" if config.load_project_settings else "untrusted"
+            "trust_level": "trusted"
+            if isinstance(config.project, CodexTrustedProject)
+            else "untrusted"
         }
         settings: dict[str, BasicValue] = {
             "projects": dict.fromkeys({directory, await project_root(directory, options)}, trust)
@@ -590,9 +650,16 @@ async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart 
             try:
                 await _initialize(rpc)
                 thread_id = await _start_thread(rpc, directory, saved, mapping)
-                output = _Output(thread_id, await _start_turn(rpc, prompt, directory, mapping))
+                output = _Output(
+                    thread_id, await _start_turn(rpc, prompt, directory, mapping), rpc.model
+                )
                 if mapping is not None:
-                    await save_session(mapping, thread_id, tools_hash=_tools_hash(request))
+                    await save_session(
+                        mapping,
+                        thread_id,
+                        tools_hash=_tools_hash(request),
+                        instructions_hash=_instructions_hash(request),
+                    )
                 yield ProcessingEvent.of("codex.started", meta={"thread": thread_id})
                 while not output.finished:
                     notification = await rpc.next()

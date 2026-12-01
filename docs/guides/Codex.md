@@ -30,8 +30,10 @@ async def answer() -> str:
 
 Each call starts its own managed process with private home, Codex configuration and temporary
 directories. Without `sessions`, its workspace is temporary too and is removed when the stream
-closes. User configuration, credentials and environment variables are not inherited, apart from PATH
-and locale/platform variables needed to launch the executable. Project Codex settings and project
+closes. User configuration, credentials and environment variables are not inherited, apart from
+PATH, locale variables, and the proxy and certificate authority variables (`HTTP_PROXY`,
+`HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` in either case, `SSL_CERT_FILE`, `SSL_CERT_DIR` and
+`CODEX_CA_CERTIFICATE`) needed to reach the model provider. Project Codex settings and project
 instructions are off by default.
 
 The default configuration selects read-only sandboxing, blocks sandboxed network access and uses the
@@ -131,22 +133,31 @@ calling scope and share the run's deadline.
 `CodexConfig` can be passed as `config=` to the factory or bound in the scope. It controls the
 model, reasoning effort, working directory, sandbox, approvals, timeout, termination grace, output
 byte limit and explicit process environment. `shell=True` enables shell tools; `web_search="live"`
-enables live search. Project instruction loading and project settings loading are separate opt-ins:
-`load_project_instructions=True` and `load_project_settings=True`. Settings trust covers the working
-directory and its project root, resolved with `project_root_markers`, so a working directory inside
-a repository still loads the repository's `.codex/config.toml`.
+enables live search. `directory` must be an absolute path.
 
-With project settings disabled, the instruction opt-in reads regular `AGENTS.override.md` or
-`AGENTS.md` files from the repository root down to the working directory. Outside a repository, only
-the working directory is searched. Symlinks and special files are skipped. The
-`project_doc_fallback_filenames`, `project_root_markers` and `project_doc_max_bytes` settings
-control discovery and the byte budget (32 KiB by default). File and marker names must not contain
-path components. This reads guidance without trusting `.codex/config.toml`.
+`project` selects how much of the project Codex sees:
+
+| Variant                                   | Behavior                                                                 |
+| ----------------------------------------- | ------------------------------------------------------------------------ |
+| `CodexIsolatedProject()`                  | Default. Project instructions and project Codex settings are ignored.    |
+| `CodexProjectInstructions()`              | Draive reads instruction files; project Codex settings stay untrusted.   |
+| `CodexTrustedProject()`                   | Codex trusts the project and loads its settings and instructions itself. |
+| `CodexTrustedProject(instructions=False)` | Codex trusts the project and loads its settings, without instructions.   |
+
+Trust covers the working directory and its project root, resolved with `project_root_markers`, so a
+working directory inside a repository still loads the repository's `.codex/config.toml`.
+
+`CodexProjectInstructions` reads regular `AGENTS.override.md` or `AGENTS.md` files from the
+repository root down to the working directory. Outside a repository, only the working directory is
+searched. Symlinks and special files are skipped. The `project_doc_fallback_filenames`,
+`project_root_markers` and `project_doc_max_bytes` settings control discovery and the byte budget
+(32 KiB by default). File and marker names must not contain path components. This reads guidance
+without trusting `.codex/config.toml`.
 
 This instruction-only mode stores a snapshot in the first user message of a native thread. Resuming
-does not append another copy or reload modified files; start a new Draive thread to refresh it. When
-project settings are enabled too, Codex handles instruction discovery itself. Native sessions also
-retain their initial agent instructions; use a new thread when changing those instructions.
+does not append another copy or reload modified files; start a new Draive thread to refresh it.
+Native sessions also keep their initial agent instructions: resuming a thread with different
+resolved instructions raises `ValueError`, so start a new Draive thread when changing them.
 
 Two escape hatches expose Codex configuration that Draive does not model:
 
@@ -156,16 +167,13 @@ Two escape hatches expose Codex configuration that Draive does not model:
     be TOML-compatible; `None` is not a TOML value.
 - `thread_options` and `turn_options` overlay native app-server parameters last. Use these for model
     providers, base instructions, output schemas, permission profiles and other protocol options.
-    Top-level thread identity, persistence and `cwd` fields are managed by Draive; use `sessions`
-    and `directory` to control them. Instructions are fixed for the lifetime of a native thread: on
-    resume Draive does not send them, and an explicit `thread_options["developerInstructions"]`
-    raises `ValueError`; start a new Draive thread to change them. Raw native environment options
-    can affect the working directory used by commands. Parameters and capabilities must be supported
-    by the installed executable. Set `experimental_api=True` when an option requires it.
-
-For `thread_options["config"]`, pass a mapping or `None`. A mapping overlays the generated
-configuration, including `settings`, at the top level; `None` uses the generated configuration
-unchanged. Nested tables in that mapping replace the corresponding generated table.
+    Top-level thread identity, persistence, `cwd` and `config` fields are managed by Draive; use
+    `sessions`, `directory` and `settings` to control them. Instructions are fixed for the lifetime
+    of a native thread: on resume Draive does not send them, and an explicit
+    `thread_options["developerInstructions"]` raises `ValueError`; start a new Draive thread to
+    change them. Raw native environment options can affect the working directory used by commands.
+    Parameters and capabilities must be supported by the installed executable. Set
+    `experimental_api=True` when an option requires it.
 
 Raw overrides can replace the default isolation and sandbox settings. Selecting a native
 `permissions` profile automatically omits the corresponding derived `sandbox` or `sandboxPolicy`
@@ -195,10 +203,11 @@ config = CodexConfig(
 )
 ```
 
-Authentication and runtime directory environment names are reserved. Configure credentials on
-`Codex` rather than through `environment`. Overrides are forwarded to Codex, whose managed policies
-may impose additional restrictions; they cannot grant capabilities the account or host does not
-provide.
+`HOME`, `TMPDIR` and every name starting with `CODEX_` or `OPENAI_` are reserved in `environment`,
+so credentials, endpoints and runtime directories cannot be redirected through it. Configure
+credentials on `Codex` and model providers through `settings`. Overrides are forwarded to Codex,
+whose managed policies may impose additional restrictions; they cannot grant capabilities the
+account or host does not provide.
 
 ## Authentication
 
@@ -230,9 +239,10 @@ support = codex_agent("support", tools=(order_status,))
 
 The factory exposes response-handled Draive tools in the `draive` namespace using Codex dynamic
 tools. There is no MCP relay or `mcp` extra. Tools run in the calling Haiway context. Names must
-contain 1-64 letters, digits, underscores or hyphens. Tool exceptions return a generic failure to
-Codex without exposing their exception text. Native MCP servers can instead be configured through
-`settings["mcp_servers"]`.
+contain 1-64 letters, digits, underscores or hyphens. Invalid tool arguments return the argument
+validation message, so the model can correct its call. Other tool exceptions return a generic
+failure without their exception text, and logs record only their type. Native MCP servers can
+instead be configured through `settings["mcp_servers"]`.
 
 ## Threads, output and stopping
 
@@ -271,16 +281,18 @@ immediately persist a new, empty thread: a fresh mapping remains pending until D
 successful `turn/start` response. On resume, finding native state commits the mapping before the
 next turn starts. If a pending thread has no native rollout, Draive creates a fresh native thread on
 retry. Missing state for a committed mapping fails instead of silently discarding history. Dynamic
-tool declarations are persisted by Codex: changing those declarations requires a new Draive thread,
-and the adapter rejects a mismatch.
+tool declarations and instructions are persisted by Codex: changing either requires a new Draive
+thread, and the adapter rejects a mismatch.
 
 Text streams as `TextContent`; completed items do not repeat already streamed deltas. Processing
 events report `codex.started`, `codex.tool_use`, `codex.tool_result`, `codex.item_started`,
 `codex.item_completed`, `codex.usage` and `codex.result`. Native tool activity (commands, file
 changes, MCP and subagent calls, web search, image viewing and generation) uses the tool events;
-other native items, such as plans or context compaction, use the item events. Tool events identify
-activity without including complete native request or response bodies. Inputs and Draive tool
-outputs support text and inline images; hidden artifacts are skipped.
+other native items, such as plans or context compaction, use the item events. Tool and item events
+carry `tool`, `identifier`, `status` and `failed`, without complete native request or response
+bodies. Token usage is also recorded through the standard model usage metrics with provider `codex`.
+A stream that ends without `codex.result` fails with `CodexFailed`. Inputs and Draive tool outputs
+support text and inline images; hidden artifacts are skipped.
 
 `CodexUnavailable` reports missing setup, rejected app-server login or rejected thread
 configuration. `CodexFailed` reports execution failure, including provider authentication errors

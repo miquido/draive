@@ -8,7 +8,7 @@ import tempfile
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, cast, final
+from typing import Any, Final, cast, final
 
 from haiway import BasicValue
 
@@ -181,11 +181,31 @@ def _remove_config(directory: str, names: Sequence[str]) -> None:
         (Path(directory) / name).unlink(missing_ok=True)
 
 
+_INHERITED: Final[tuple[str, ...]] = (
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    # network reachability: proxies and trusted certificate authorities
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CODEX_CA_CERTIFICATE",
+)
+
+
 def _environment(
     environment: Mapping[str, str], *, home: str, config_directory: str, temporary_directory: str
 ) -> dict[str, str]:
-    allowed = ("PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE")
-    env = {key: os.environ[key] for key in allowed if key in os.environ}
+    env = {key: os.environ[key] for key in _INHERITED if key in os.environ}
     env.update(environment)
     env.update(HOME=home, CODEX_HOME=config_directory, TMPDIR=temporary_directory)
     return env

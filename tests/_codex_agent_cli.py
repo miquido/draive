@@ -80,6 +80,16 @@ for line in sys.stdin:
                 args = {**base, "callId": str(i), "namespace": "draive",
                         "tool": name, "arguments": {}}
                 request("item/tool/call", args, 100+i)
+        if scenario == "call":
+            for i, (name, arguments) in enumerate(json.loads(os.environ["CALLS"])):
+                args = {**base, "callId": str(i), "namespace": "draive",
+                        "tool": name, "arguments": arguments}
+                request("item/tool/call", args, 100+i)
+        if scenario == "usage":
+            last = {"inputTokens": 10, "cachedInputTokens": 4, "outputTokens": 5,
+                    "reasoningOutputTokens": 2, "totalTokens": 15}
+            notify("thread/tokenUsage/updated", {**base, "tokenUsage": {"last": last,
+                                                                       "total": last}})
         if scenario == "approval":
             args = {**base, "itemId": "cmd", "reason": None}
             request("item/commandExecution/requestApproval", args, 105)
@@ -91,6 +101,10 @@ for line in sys.stdin:
                 item = {"type": kind, "id": kind + "-1", "status": "inProgress"}
                 notify("item/started", {**base, "item": item})
                 notify("item/completed", {**base, "item": {**item, "status": "completed"}})
+            for status in ("failed", "declined"):
+                item = {"type": "fileChange", "id": status + "-1", "status": "inProgress"}
+                notify("item/started", {**base, "item": item})
+                notify("item/completed", {**base, "item": {**item, "status": status}})
         if scenario == "text":
             notify("item/agentMessage/delta", {**base, "itemId": "a", "delta": "Hel"})
             notify("item/agentMessage/delta", {**base, "itemId": "a", "delta": "lo"})

@@ -8,9 +8,13 @@ from haiway import BasicValue, Configuration, Default, State, Verifier
 __all__ = (
     "CodexConfig",
     "CodexExternalSandbox",
+    "CodexIsolatedProject",
     "CodexNoSandbox",
+    "CodexProjectContext",
+    "CodexProjectInstructions",
     "CodexReadOnlySandbox",
-    "CodexSandbox",
+    "CodexSandboxing",
+    "CodexTrustedProject",
     "CodexWorkspaceSandbox",
 )
 
@@ -19,6 +23,12 @@ def _absolute_roots(value: Sequence[str]) -> Sequence[str]:
     for root in value:
         if not isabs(root):
             raise ValueError(f"Writable root '{root}' has to be absolute")
+    return value
+
+
+def _absolute_directory(value: str) -> str:
+    if not isabs(value):
+        raise ValueError(f"Working directory '{value}' has to be absolute")
     return value
 
 
@@ -42,14 +52,8 @@ def _positive_integer(value: int) -> int:
 
 def _environment(value: Mapping[str, str]) -> Mapping[str, str]:
     for name in value:
-        if name in (
-            "HOME",
-            "CODEX_HOME",
-            "TMPDIR",
-            "OPENAI_API_KEY",
-            "CODEX_API_KEY",
-            "OPENAI_ACCESS_TOKEN",
-        ):
+        # credentials, endpoints and runtime directories are managed by Draive
+        if name in ("HOME", "TMPDIR") or name.startswith(("CODEX_", "OPENAI_")):
             raise ValueError(f"Environment variable '{name}' is reserved")
     return value
 
@@ -57,6 +61,8 @@ def _environment(value: Mapping[str, str]) -> Mapping[str, str]:
 def _thread_options(value: Mapping[str, BasicValue]) -> Mapping[str, BasicValue]:
     if any(key in value for key in ("threadId", "path", "history", "ephemeral", "cwd")):
         raise ValueError("Thread identity, persistence and working directory are managed by Draive")
+    if "config" in value:
+        raise ValueError("Codex configuration belongs in CodexConfig.settings")
     return value
 
 
@@ -92,6 +98,7 @@ class CodexReadOnlySandbox(State, serializable=True):
     """
 
     network_access: bool = False
+    type: Literal["read-only"] = "read-only"
 
     @property
     def mode(self) -> Literal["read-only"]:
@@ -144,6 +151,7 @@ class CodexWorkspaceSandbox(State, serializable=True):
     network_access: bool = False
     exclude_slash_tmp: bool = True
     exclude_tmpdir: bool = True
+    type: Literal["workspace"] = "workspace"
 
     @property
     def mode(self) -> Literal["workspace-write"]:
@@ -188,6 +196,7 @@ class CodexExternalSandbox(State, serializable=True):
     """
 
     network_access: bool = False
+    type: Literal["external"] = "external"
 
     @property
     def mode(self) -> Literal["danger-full-access"]:
@@ -223,6 +232,8 @@ class CodexNoSandbox(State, serializable=True):
     Approval policy is configured independently through ``CodexConfig``.
     """
 
+    type: Literal["none"] = "none"
+
     @property
     def mode(self) -> Literal["danger-full-access"]:
         """Return the native thread sandbox mode.
@@ -245,10 +256,51 @@ class CodexNoSandbox(State, serializable=True):
         return {"type": "dangerFullAccess"}
 
 
-type CodexSandbox = (
+type CodexSandboxing = (
     CodexReadOnlySandbox | CodexWorkspaceSandbox | CodexExternalSandbox | CodexNoSandbox
 )
 """Native command isolation policies accepted by ``CodexConfig.sandbox``."""
+
+
+@final
+class CodexIsolatedProject(State, serializable=True):
+    """Ignore project instructions and project Codex settings."""
+
+    type: Literal["isolated"] = "isolated"
+
+
+@final
+class CodexProjectInstructions(State, serializable=True):
+    """Read project instruction files without trusting project Codex settings.
+
+    Regular ``AGENTS.override.md`` or ``AGENTS.md`` files are read from the project
+    root down to the working directory, and their guidance is stored once in the
+    initial user message of a native thread.
+    """
+
+    type: Literal["instructions"] = "instructions"
+
+
+@final
+class CodexTrustedProject(State, serializable=True):
+    """Trust the project and let Codex load its settings natively.
+
+    Trust applies to the working directory and its project root, resolved with
+    ``project_root_markers`` (``.git`` by default).
+
+    Attributes
+    ----------
+    instructions
+        Whether Codex also discovers project instruction files natively; enabled
+        by default.
+    """
+
+    instructions: bool = True
+    type: Literal["trusted"] = "trusted"
+
+
+type CodexProjectContext = CodexIsolatedProject | CodexProjectInstructions | CodexTrustedProject
+"""Project context policies accepted by ``CodexConfig.project``."""
 
 
 @final
@@ -265,7 +317,7 @@ class CodexConfig(Configuration):
     model
         Model name, or the Codex default when unset.
     directory
-        Existing working directory. When unset, use a temporary workspace for an
+        Existing absolute working directory. When unset, use a temporary workspace for an
         ephemeral call or a persistent workspace for a native session.
     effort
         Reasoning effort, or the model default when unset.
@@ -286,15 +338,11 @@ class CodexConfig(Configuration):
     max_output_bytes
         Maximum cumulative app-server stdout bytes, including protocol messages;
         defaults to 16 MiB. Stderr is drained without being included in exceptions.
-    load_project_instructions
-        Load project instruction files, disabled by default. With project settings
-        off, read only regular instruction files and store their guidance once in
-        the initial user message of a native thread.
-    load_project_settings
-        Trust and load project Codex settings, disabled by default. This opt-in
-        enables the native configuration loader independently of instruction loading.
-        Trust applies to the working directory and its project root, resolved with
-        ``project_root_markers`` (``.git`` by default).
+    project
+        Project context policy, isolated by default: project instructions and
+        project Codex settings are ignored. ``CodexProjectInstructions`` reads
+        instruction files only; ``CodexTrustedProject`` trusts the project and lets
+        Codex load its settings natively.
     shell
         Enable shell and unified execution tools, disabled by default. Raw
         ``settings`` can override these derived flags.
@@ -329,15 +377,14 @@ class CodexConfig(Configuration):
     """
 
     model: str | None = None
-    directory: str | None = None
+    directory: Annotated[str, Verifier(_absolute_directory)] | None = None
     effort: Annotated[str, Verifier(_nonempty)] | None = None
-    sandbox: CodexSandbox = CodexReadOnlySandbox()
+    sandbox: CodexSandboxing = CodexReadOnlySandbox()
     approval_policy: Literal["never", "untrusted", "on-request"] = "never"
     timeout: Annotated[float, Verifier(_positive_number)] = 600.0
     stop_grace: Annotated[float, Verifier(_positive_number)] = 2.0
     max_output_bytes: Annotated[int, Verifier(_positive_integer)] = 16777216
-    load_project_instructions: bool = False
-    load_project_settings: bool = False
+    project: CodexProjectContext = CodexIsolatedProject()
     shell: bool = False
     web_search: Literal["disabled", "cached", "indexed", "live"] = "disabled"
     settings: Mapping[str, BasicValue] = Default(factory=dict[str, BasicValue])
@@ -412,7 +459,11 @@ class CodexConfig(Configuration):
             "skills": {"include_instructions": False, "bundled": {"enabled": False}},
             "memories": {"generate_memories": False, "use_memories": False},
         }
-        if not self.load_project_instructions:
-            options["project_doc_max_bytes"] = 0
+        match self.project:
+            case CodexProjectInstructions() | CodexTrustedProject(instructions=True):
+                pass
+
+            case _:
+                options["project_doc_max_bytes"] = 0
         _overlay(options, self.settings)
         return options

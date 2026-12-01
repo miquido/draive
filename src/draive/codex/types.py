@@ -181,6 +181,8 @@ class CodexRunning(Protocol):
         -------
         AsyncGenerator[MultimodalContentPart | ProcessingEvent]
             Text and progress stream. Close it explicitly when abandoning iteration.
+            A completed run yields a ``codex.result`` event; ``codex_agent`` raises
+            ``CodexFailed`` for a stream that ends without one.
 
         Raises
         ------

@@ -16,6 +16,7 @@ from draive.codex import (
     CodexApiKey,
     CodexConfig,
     CodexFailed,
+    CodexProjectInstructions,
     CodexRequest,
     CodexRunner,
     CodexSessions,
@@ -102,6 +103,7 @@ async def test_runner_receives_budget_left_after_template_resolution() -> None:
     ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
         started.append(request)
         yield TextContent.of("done")
+        yield ProcessingEvent.of("codex.result", meta={"status": "completed"})
 
     async with ctx.scope(
         "test",
@@ -205,7 +207,7 @@ async def test_pending_resume_keeps_project_guidance(tmp_path: Path) -> None:
                 "pending",
                 sessions=sessions,
                 config=_config(tmp_path, scenario).updating(
-                    directory=str(tmp_path), load_project_instructions=True
+                    directory=str(tmp_path), project=CodexProjectInstructions()
                 ),
             )
             if scenario == "before_turn":
@@ -218,7 +220,9 @@ async def test_pending_resume_keeps_project_guidance(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_resume_does_not_replace_initial_developer_instructions(tmp_path: Path) -> None:
+async def test_resume_with_unchanged_instructions_sends_no_developer_instructions(
+    tmp_path: Path,
+) -> None:
     sessions = CodexSessions(state_directory=str(tmp_path / "state"))
     thread = uuid4()
     async with ctx.scope(
@@ -227,20 +231,91 @@ async def test_resume_does_not_replace_initial_developer_instructions(tmp_path: 
             Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
         ),
     ):
-        for instructions in ("initial", "changed"):
+        for _ in range(2):
             _ = [
                 chunk
                 async for chunk in codex_agent(
                     "snapshot",
                     sessions=sessions,
-                    instructions=instructions,
+                    instructions="initial",
                     config=_config(tmp_path),
                 ).call(thread=thread, input="hello")
             ]
+    started = next(
+        entry["params"] for entry in _events(tmp_path) if entry.get("method") == "thread/start"
+    )
     resumed = next(
         entry["params"] for entry in _events(tmp_path) if entry.get("method") == "thread/resume"
     )
+    assert started["developerInstructions"] == "initial"
     assert "developerInstructions" not in resumed
+
+
+@pytest.mark.asyncio
+async def test_resume_with_changed_instructions_is_rejected(tmp_path: Path) -> None:
+    sessions = CodexSessions(state_directory=str(tmp_path / "state"))
+    thread = uuid4()
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
+        ),
+    ):
+        _ = [
+            chunk
+            async for chunk in codex_agent(
+                "snapshot",
+                sessions=sessions,
+                instructions="initial",
+                config=_config(tmp_path),
+            ).call(thread=thread, input="hello")
+        ]
+        with pytest.raises(ValueError, match="instructions changed"):
+            _ = [
+                chunk
+                async for chunk in codex_agent(
+                    "snapshot",
+                    sessions=sessions,
+                    instructions="changed",
+                    config=_config(tmp_path),
+                ).call(thread=thread, input="hello")
+            ]
+    assert not any(entry.get("method") == "thread/resume" for entry in _events(tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_run_without_result_event_fails_after_failure_event() -> None:
+    async def running(
+        request: CodexRequest,
+    ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
+        yield TextContent.of("partial")
+
+    events: list[ProcessingEvent] = []
+    async with ctx.scope(
+        "test", CodexRunner(binary="unused", credential=CodexApiKey(value="dummy"), running=running)
+    ):
+        with pytest.raises(CodexFailed, match="without a turn result"):
+            async for chunk in codex_agent("unfinished").call(input="hello"):
+                if isinstance(chunk, ProcessingEvent):
+                    events.append(chunk)
+    assert [event.event for event in events] == ["codex.failed"]
+
+
+@pytest.mark.asyncio
+async def test_run_with_result_event_succeeds() -> None:
+    async def running(
+        request: CodexRequest,
+    ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
+        yield TextContent.of("done")
+        yield ProcessingEvent.of("codex.result", meta={"status": "completed"})
+
+    async with ctx.scope(
+        "test", CodexRunner(binary="unused", credential=CodexApiKey(value="dummy"), running=running)
+    ):
+        chunks = [chunk async for chunk in codex_agent("finished").call(input="hello")]
+    assert [chunk.event for chunk in chunks if isinstance(chunk, ProcessingEvent)] == [
+        "codex.result"
+    ]
 
 
 @pytest.mark.asyncio

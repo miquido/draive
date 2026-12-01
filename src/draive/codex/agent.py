@@ -123,30 +123,9 @@ def codex_agent(
                     raise CodexUnavailable("Enter a Codex disposable before calling the agent")
                 runner = ctx.state(CodexRunner)
                 thread = ctx.state(AgentThread)
-                configuration = config or ctx.state(CodexConfig)
-                resolved: str
-                if isinstance(instructions, Template):
-                    loop = asyncio.get_running_loop()
-                    deadline = loop.time() + configuration.timeout
-                    try:
-                        resolved = await callback_result(
-                            lambda: TemplatesRepository.resolve_str(instructions),
-                            deadline=deadline,
-                            grace=configuration.stop_grace,
-                        )
-                    except CallbackExpired:
-                        raise CodexTimedOut("Codex timed out resolving instructions") from None
-                    except CallbackFailed as exc:
-                        raise CodexFailed(
-                            f"Codex instructions resolution failed with {exc.error}"
-                        ) from None
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        raise CodexTimedOut("Codex timed out resolving instructions")
-                    # the runner starts its deadline from the budget left after resolution
-                    configuration = configuration.updating(timeout=remaining)
-                else:
-                    resolved = instructions
+                resolved, configuration = await _resolved(
+                    instructions, config or ctx.state(CodexConfig)
+                )
                 stream = runner.running(
                     CodexRequest(
                         binary=runner.binary,
@@ -166,8 +145,12 @@ def codex_agent(
                         handling=runner.handling,
                     )
                 )
+                finished = False
                 async for chunk in stream:
+                    finished = finished or _is_result(chunk)
                     yield chunk
+                if not finished:
+                    raise CodexFailed("Codex ended without a turn result")
             except CodexException as exc:
                 # failures raised while closing the stream bypass this handler on purpose:
                 # yielding during generator close is not allowed
@@ -179,3 +162,31 @@ def codex_agent(
                     await stream.aclose()
 
     return Agent(identity, executing)
+
+
+async def _resolved(
+    instructions: Template | str, configuration: CodexConfig
+) -> tuple[str, CodexConfig]:
+    if not isinstance(instructions, Template):
+        return instructions, configuration
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + configuration.timeout
+    try:
+        resolved = await callback_result(
+            lambda: TemplatesRepository.resolve_str(instructions),
+            deadline=deadline,
+            grace=configuration.stop_grace,
+        )
+    except CallbackExpired:
+        raise CodexTimedOut("Codex timed out resolving instructions") from None
+    except CallbackFailed as exc:
+        raise CodexFailed(f"Codex instructions resolution failed with {exc.error}") from None
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        raise CodexTimedOut("Codex timed out resolving instructions")
+    # the runner starts its deadline from the budget left after resolution
+    return resolved, configuration.updating(timeout=remaining)
+
+
+def _is_result(chunk: MultimodalContentPart | ProcessingEvent) -> bool:
+    return isinstance(chunk, ProcessingEvent) and chunk.event == "codex.result"
