@@ -45,7 +45,7 @@ from starlette.types import ASGIApp
 
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.resources import Resource, ResourceContent, ResourceReference, ResourceTemplate
-from draive.tools import Tool, Toolbox
+from draive.tools import Tool, ToolArgumentsException, Toolbox
 
 __all__ = ("MCPServer",)
 
@@ -411,19 +411,43 @@ class MCPServer:
                     )
 
                 except Exception as exc:
-                    ctx.log_error(f"MCP tool '{params.name}' call failed", exception=exc)
-                    # the reason is reported back to let the model correct its call
+                    # the message of an exception can carry secrets, only its type is logged
+                    ctx.log_error(f"MCP tool '{params.name}' call failed with {type(exc).__name__}")
                     return CallToolResult(
                         content=[
                             MCPTextContent(
                                 type="text",
-                                text=str(exc),
+                                text=_model_message(exc),
                             )
                         ],
                         is_error=True,
                     )
 
         return (list_tools, call_tool)
+
+
+def _model_message(
+    exc: BaseException,
+    /,
+) -> str:
+    # only the invalid arguments are described to the model to let it correct its call, whatever
+    # else failed is reported without a detail - it could carry secrets
+    seen: set[int] = set()
+    pending: list[BaseException] = [exc]
+    while pending:
+        current: BaseException = pending.pop()
+        if id(current) in seen:
+            continue
+
+        seen.add(id(current))
+        if isinstance(current, ToolArgumentsException):
+            return str(current)
+
+        pending.extend(
+            linked for linked in (current.__context__, current.__cause__) if linked is not None
+        )
+
+    return "Tool execution failed"
 
 
 def _missing_argument(

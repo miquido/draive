@@ -298,3 +298,57 @@ async def test_an_idle_connection_does_not_hold_the_teardown() -> None:
 
     finally:
         client.close()
+
+
+_lingering: dict[str, asyncio.Event] = {}
+
+
+@tool(description="Takes long to clean up once cancelled.")
+async def lingering() -> str:
+    try:
+        _lingering["started"].set()
+        await asyncio.sleep(60)
+
+    finally:
+        # a cleanup which does not give way to the cancellation
+        with anyio.CancelScope(shield=True):
+            await _lingering["release"].wait()
+
+    return "unreachable"
+
+
+@pytest.mark.asyncio
+async def test_a_slow_cleanup_of_a_tool_does_not_hold_the_teardown_beyond_the_grace() -> None:
+    import time
+
+    _lingering.clear()
+    _lingering["started"] = asyncio.Event()
+    _lingering["release"] = asyncio.Event()
+    async with ctx.scope("test", _Marker(value="x")):
+        stack = AsyncExitStack()
+        bridge = await stack.enter_async_context(
+            ClaudeCodeToolsBridge.serve(Toolbox.of(lingering), grace=0.5)
+        )
+        command = bridge.mcp_server["command"]
+        args = bridge.mcp_server["args"]
+        assert isinstance(command, str)
+        assert isinstance(args, list)
+        client = MCPClient.stdio(
+            command=command, args=[str(arg) for arg in args], request_timeout=60
+        )
+        async with client:
+            tools = await client.tools_fetch()
+            call = asyncio.create_task(Toolbox.of(tools).call("lingering", arguments={}))
+            await asyncio.wait_for(_lingering["started"].wait(), 10)
+            connections = list(bridge._connections)  # pyright: ignore[reportPrivateUsage]
+            started = time.monotonic()
+            try:
+                await asyncio.wait_for(stack.aclose(), 10)
+
+            finally:
+                _lingering["release"].set()  # lets the task left to the background finish
+
+            assert time.monotonic() - started < 3.0
+            await asyncio.wait_for(asyncio.gather(*connections, return_exceptions=True), 10)
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
