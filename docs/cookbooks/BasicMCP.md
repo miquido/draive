@@ -99,7 +99,8 @@ await server.run_stdio()
 app = server.prepare_streamable_http_asgi(path="/mcp")
 ```
 
-A failing tool is reported as an error result without the message of its exception, which can carry
-secrets - only the description of invalid arguments (`ToolArgumentsException`) reaches the client,
-anything else is answered with `Tool execution failed`, and only the type of the exception is logged
-by the server.
+A failing tool is reported as an error result with the redacted message of the toolbox - the
+description of invalid arguments (`ToolArgumentsException`),
+`Tool <name> call failed with <ExceptionType>` or `Requested unknown tool <name>` - never with the
+message of the exception of the tool, which can carry secrets. Anything else is answered with
+`Tool execution failed`, and only the type of the exception is logged.

@@ -2,14 +2,17 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator, Awaitable, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
-from pathlib import Path
 from typing import Final, final, overload
 from urllib.parse import quote
 
 from haiway import BasicValue, Meta, MetaValues, Missing, State, ctx
 
 from draive.agents import Agent, AgentIdentity, AgentMessage, AgentThread
-from draive.claude._storage import session_lock
+from draive.claude._storage import (
+    ClaudeCodeSessionRoot,
+    prepare_session_root,
+    session_lock,
+)
 from draive.claude.config import (
     ClaudeCodeAccountConnectors,
     ClaudeCodeConfig,
@@ -219,14 +222,10 @@ async def _executing(
     async with ctx.scope("agent.claude_code"):
         stack: AsyncExitStack = AsyncExitStack()
         stream: AsyncGenerator[ClaudeCodeEvent] | None = None
+        raised: ClaudeCodeException | None = None
         try:
-            if not ctx.contains_state(ClaudeCodeRunner):
-                raise ClaudeCodeUnavailable(
-                    "Enter a ClaudeCode disposable before calling the agent"
-                )
-
-            resolved: ClaudeCodeConfig = config or ctx.state(ClaudeCodeConfig)
-            runner: ClaudeCodeRunner = ctx.state(ClaudeCodeRunner)
+            runner: ClaudeCodeRunner = _installed_runner()
+            resolved: ClaudeCodeConfig = _resolved_config(config)
             # everything before the process counts, it gets what is left
             budget: _Budget = _Budget.of(resolved.timeout)
             thread: AgentThread = _current_thread()
@@ -272,19 +271,39 @@ async def _executing(
                     yield _summary(result)
 
         except ClaudeCodeException as exc:
-            # failures of the cleanup bypass this handler on purpose, an event can not be
-            # yielded while the generator is being closed
-            ctx.record_info(attributes={"claude_code.failed": True})
-            yield ProcessingEvent.of("claude_code.failed", meta={"error": type(exc).__name__})
-            raise
+            raised = exc  # reported once the run is released, see below
 
         finally:
-            try:
-                if stream is not None:
-                    await stream.aclose()
+            await _released(stream, stack, raised)
 
-            finally:
-                await stack.aclose()
+        if raised is not None:
+            # after the process, the tools and the lock are released - a consumer holding on to
+            # the event does not keep them, and nothing is yielded while the call is closed
+            ctx.record_info(attributes={"claude_code.failed": True})
+            yield ProcessingEvent.of("claude_code.failed", meta={"error": type(raised).__name__})
+            raise raised
+
+
+async def _released(
+    stream: AsyncGenerator[ClaudeCodeEvent] | None,
+    stack: AsyncExitStack,
+    failure: ClaudeCodeException | None,
+    /,
+) -> None:
+    try:
+        try:
+            if stream is not None:
+                await stream.aclose()
+
+        finally:
+            await stack.aclose()
+
+    except Exception as cleanup:
+        if failure is None:
+            raise
+
+        # the failure of the call is the one to report
+        failure.add_note(f"Cleanup failed with {type(cleanup).__name__}")
 
 
 @final
@@ -310,15 +329,16 @@ async def _prepare(
     message: AgentMessage,
 ) -> _Prepared:
     text: str = await budget.within(_resolved(instructions))
-    key: str = ClaudeCodeSessions.identifier(identity.uri, thread.identifier)
-    if sessions is not None:
+    root: ClaudeCodeSessionRoot | None = (
+        None if sessions is None else sessions.root(identity.uri, thread.identifier)
+    )
+    if root is not None:
+        await budget.within(prepare_session_root(root))
         # held until the run is over, the next call of the thread continues it
-        await budget.within(
-            stack.enter_async_context(session_lock(Path(sessions.state_directory).resolve(), key))
-        )
+        await budget.within(stack.enter_async_context(session_lock(root)))
 
     workspace: ClaudeCodeWorkspace = await budget.within(
-        stack.enter_async_context(ClaudeCodeWorkspace.prepare(config, sessions, key=key))
+        stack.enter_async_context(ClaudeCodeWorkspace.prepare(config, root))
     )
     tools_server: Mapping[str, BasicValue] | None = await budget.within(
         stack.enter_async_context(_serving(toolbox, config.stop_grace))
@@ -330,9 +350,7 @@ async def _prepare(
             " a git repository"
         )
 
-    session: ClaudeCodeSession = await budget.within(
-        _session(sessions, key=key, workspace=workspace)
-    )
+    session: ClaudeCodeSession = await budget.within(_session(root, workspace=workspace))
     # every run gets a token which is valid now
     credential: ClaudeCodeResolvedCredential | Missing = (
         Missing
@@ -341,7 +359,7 @@ async def _prepare(
     )
     return _Prepared(
         launch=ClaudeCodeLaunch.of(
-            config.updating(timeout=budget.remaining()),
+            config,
             binary=runner.binary,
             prompt=prompt_blocks(message.content),
             workspace=workspace,
@@ -349,6 +367,7 @@ async def _prepare(
             session=session,
             credential=credential,
             tools_server=tools_server,
+            budget=budget.remaining(),
             base_url=None if runner.base_url is Missing else runner.base_url,
             # inside of the scope of the agent, so the run continues its trace
             trace_context=ctx.trace_context(),
@@ -424,6 +443,20 @@ async def _serving(
         yield bridge.mcp_server
 
 
+def _installed_runner() -> ClaudeCodeRunner:
+    if not ctx.contains_state(ClaudeCodeRunner):
+        raise ClaudeCodeUnavailable("Enter a ClaudeCode disposable before calling the agent")
+
+    return ctx.state(ClaudeCodeRunner)
+
+
+def _resolved_config(
+    config: ClaudeCodeConfig | None,
+    /,
+) -> ClaudeCodeConfig:
+    return config or ctx.state(ClaudeCodeConfig)
+
+
 def _current_thread() -> AgentThread:
     if not ctx.contains_state(AgentThread):
         raise ClaudeCodeException("AgentThread not specified")
@@ -442,20 +475,19 @@ async def _resolved(
 
 
 async def _session(
-    sessions: ClaudeCodeSessions | None,
+    root: ClaudeCodeSessionRoot | None,
     /,
     *,
-    key: str,
     workspace: ClaudeCodeWorkspace,
 ) -> ClaudeCodeSession:
-    if sessions is None:
+    if root is None:
         return ClaudeCodeNoSession()
 
     # also a session which did not finish is stored, and can not be started again
-    if await workspace.has_session(key):
-        return ClaudeCodeResumedSession(identifier=key)
+    if await workspace.has_session(root.identifier):
+        return ClaudeCodeResumedSession(identifier=root.identifier)
 
-    return ClaudeCodeNewSession(identifier=key)
+    return ClaudeCodeNewSession(identifier=root.identifier)
 
 
 def _step(

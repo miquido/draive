@@ -34,7 +34,6 @@ _NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]+")
 _SOCKET_LIMIT: Final[int] = 100  # AF_UNIX paths are limited to ~104 bytes on macOS
 _LINE_LIMIT: Final[int] = 64 * 1024 * 1024  # tool results can be big
 _CLOSE_LIMIT: Final[float] = 1.0  # flushing a closed connection, aborted after it
-_DEFAULT_GRACE: Final[float] = 10.0  # as the default stop grace of the runs
 _RELAY: Final[str] = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_mcp_relay.py")
 
 
@@ -54,7 +53,7 @@ class ClaudeCodeToolsBridge:
         directory: str,
         /,
         *,
-        grace: float = _DEFAULT_GRACE,
+        grace: float,
     ) -> None:
         self._directory: Final[str] = directory
         self._grace: Final[float] = grace
@@ -109,7 +108,7 @@ class ClaudeCodeToolsBridge:
         toolbox: Toolbox,
         /,
         *,
-        grace: float = _DEFAULT_GRACE,
+        grace: float,
     ) -> AsyncGenerator[Self]:
         """Serve tools until the context exits, within the current context.
 

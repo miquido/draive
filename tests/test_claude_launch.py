@@ -380,6 +380,26 @@ def test_bash_is_sandboxed_strictly_by_default() -> None:
     assert settings["sandbox"] == SANDBOX
 
 
+def test_the_sandbox_hides_other_sessions_and_keeps_the_own_one() -> None:
+    config = ClaudeCodeConfig(
+        tools=("Bash",),
+        sandbox=ClaudeCodeSandbox(denied_reads=("/secret",), allowed_reads=("/shared",)),
+    )
+
+    settings = json.loads(
+        ClaudeCodeLaunch.prepare_settings(config, isolated=("/state/runs", "/state/runs/own"))
+    )
+
+    assert settings["sandbox"]["filesystem"]["denyRead"] == ["/secret", "/state/runs"]
+    assert settings["sandbox"]["filesystem"]["allowRead"] == ["/shared", "/state/runs/own"]
+
+
+def test_the_sandbox_of_a_run_without_sessions_hides_nothing() -> None:
+    settings = json.loads(ClaudeCodeLaunch.prepare_settings(ClaudeCodeConfig(tools=("Bash",))))
+
+    assert "filesystem" not in settings["sandbox"]
+
+
 @pytest.mark.parametrize(
     "config",
     (

@@ -971,15 +971,11 @@ async def test_a_run_on_any_other_authentication_is_stopped(
         with pytest.raises(ClaudeCodeUnavailable, match="instead of the provided API key"):
             async for chunk in claude_code_agent("coder").call(input="hello"):
                 chunks.append(chunk)
+                # the failure is reported once the process is gone, not before
+                assert not alive(int((tmp_path / "child.pid").read_text()))
 
     # nothing of the run reached the consumer, but the failure
     assert [chunk.event for chunk in chunks] == ["claude_code.failed"]
-    child = int((tmp_path / "child.pid").read_text())
-    deadline = time.monotonic() + 5
-    while alive(child) and time.monotonic() < deadline:
-        await asyncio.sleep(0.05)
-
-    assert not alive(child)
 
 
 @pytest.mark.asyncio

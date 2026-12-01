@@ -135,7 +135,10 @@ class ClaudeCodeLaunch(State):
         Value of ``DRAIVE_CLAUDE_RUN`` within the environment of the process and of everything it
         starts - also of what detaches or outlives it, so a run can stop all of it.
     timeout
-        Limit of the run duration in seconds.
+        Configured limit of the call in seconds, the one reported when it is exceeded.
+    budget
+        Limit of the process duration in seconds, what is left of ``timeout`` after the
+        preparation.
     grace
         Time a terminated process has to exit before it is killed, in seconds.
     """
@@ -148,6 +151,7 @@ class ClaudeCodeLaunch(State):
     credential: ClaudeCodeResolvedCredential | Missing
     marker: Annotated[str, Verifier(_marker)]
     timeout: float
+    budget: float
     grace: float
 
     @property
@@ -177,6 +181,7 @@ class ClaudeCodeLaunch(State):
         trace_context: Mapping[str, str] | None = None,
         resource_attributes: Mapping[str, str] | None = None,
         tools_server: Mapping[str, BasicValue] | None = None,
+        budget: float | None = None,
     ) -> Self:
         """Prepare the launch of Claude Code for a single prompt.
 
@@ -205,6 +210,9 @@ class ClaudeCodeLaunch(State):
         tools_server
             MCP server entry of the draive tools, added under the reserved ``draive`` name and
             allowed.
+        budget
+            Limit of the process duration in seconds, ``timeout`` of the configuration when
+            not given.
 
         Returns
         -------
@@ -230,6 +238,7 @@ class ClaudeCodeLaunch(State):
                 session=session,
                 directory=workspace.directory,
                 tools_server=tools_server,
+                isolated=_isolated(workspace),
             ),
             environment=cls.prepare_environment(
                 config,
@@ -247,6 +256,7 @@ class ClaudeCodeLaunch(State):
             credential=credential,
             marker=uuid4().hex,
             timeout=config.timeout,
+            budget=config.timeout if budget is None else budget,
             grace=config.stop_grace,
         )
 
@@ -314,6 +324,7 @@ class ClaudeCodeLaunch(State):
         *,
         directory: str | None = None,
         tools_server: Mapping[str, BasicValue] | None = None,
+        isolated: tuple[str, str] | None = None,
     ) -> str:
         """Prepare the isolating ``--settings`` JSON, configured settings are merged over it.
 
@@ -334,6 +345,9 @@ class ClaudeCodeLaunch(State):
         tools_server
             MCP server entry of the draive tools, allowed next to the configured servers when
             connectors are allowed by an allowlist.
+        isolated
+            Directory holding the roots of all sessions and the root of this one, the sandbox
+            of ``Bash`` denies reading the former except for the latter.
 
         Returns
         -------
@@ -364,7 +378,7 @@ class ClaudeCodeLaunch(State):
         for key, value in derived.items():
             settings[key] = _merged_list(value, config.settings.get(key, Missing))
 
-        sandbox: Mapping[str, Any] = _sandbox_settings(config)
+        sandbox: Mapping[str, Any] = _sandbox_settings(config, isolated)
         if sandbox:
             settings["sandbox"] = _merged_sandbox(
                 sandbox,
@@ -382,6 +396,7 @@ class ClaudeCodeLaunch(State):
         session: ClaudeCodeSession = _NO_SESSION,
         directory: str | None = None,
         tools_server: Mapping[str, BasicValue] | None = None,
+        isolated: tuple[str, str] | None = None,
     ) -> Sequence[str]:
         """Prepare the arguments running Claude Code headless within the given configuration.
 
@@ -396,6 +411,9 @@ class ClaudeCodeLaunch(State):
         directory
             Working directory of the run, ``directory`` of the configuration when not given. Needed
             only when the ``CLAUDE.md`` of the working directory is loaded.
+        isolated
+            Directory holding the roots of all sessions and the root of this one, see
+            ``prepare_settings``.
         tools_server
             MCP server entry of the draive tools, added under the reserved ``draive`` name and
             allowed.
@@ -425,6 +443,7 @@ class ClaudeCodeLaunch(State):
                 config,
                 directory=directory,
                 tools_server=tools_server,
+                isolated=isolated,
             ),
             *_connector_arguments(config),
             "--no-chrome",
@@ -827,8 +846,19 @@ def _connector_settings(
     return derived
 
 
+def _isolated(
+    workspace: ClaudeCodeWorkspace,
+    /,
+) -> tuple[str, str] | None:
+    if workspace.runs is Missing:
+        return None
+
+    return (workspace.runs, workspace.root)
+
+
 def _sandbox_settings(
     config: ClaudeCodeConfig,
+    isolated: tuple[str, str] | None,
     /,
 ) -> Mapping[str, Any]:
     if "Bash" not in config.tools:
@@ -847,8 +877,9 @@ def _sandbox_settings(
                 for key, paths in (
                     ("allowWrite", sandbox.allowed_writes),
                     ("denyWrite", sandbox.denied_writes),
-                    ("denyRead", sandbox.denied_reads),
-                    ("allowRead", sandbox.allowed_reads),
+                    # the other sessions are not readable, the own one is - it takes precedence
+                    ("denyRead", (*sandbox.denied_reads, *(isolated[:1] if isolated else ()))),
+                    ("allowRead", (*sandbox.allowed_reads, *(isolated[1:] if isolated else ()))),
                 )
                 if paths
             }

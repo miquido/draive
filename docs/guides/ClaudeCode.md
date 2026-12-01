@@ -373,14 +373,15 @@ Without the [sandbox](#sandboxing) `Bash` commands can reach that socket and cal
 directly, so `disallowed_tools` rules for draive tools are not enforced against `Bash` - pass only
 the tools the run may use.
 
-A tool which fails is reported to the model without the message of its exception, which can carry
-secrets: only `ToolArgumentsException`, found as the exception or within its `__cause__` /
-`__context__` chain, is described - its message never contains the arguments - while any other
-failure, an unknown tool included, is answered with `Tool execution failed`. The failure is logged
-with the type of the exception only. This is the behavior of `MCPServer` in general. The calls in
-flight are cancelled when the run ends, and waited for at most `stop_grace`: a tool which still
-cleans up then is left to a background task, which reports its failure by type, instead of holding
-the call back.
+A tool which fails is reported to the model by the toolbox without the message of its exception,
+which can carry secrets: `ToolArgumentsException` is described as it is - its message never contains
+the arguments - any other failure as `Tool <name> call failed with <ExceptionType>` and an unknown
+tool as `Requested unknown tool <name>`. Anything else which reaches the server is answered with
+`Tool execution failed`. Only the type of the exception is logged. This is the behavior of
+`MCPServer` in general. The calls in flight are cancelled when the run ends, and waited for at most
+`stop_grace`: a tool which still cleans up then is left to a background task, which reports its
+failure by type, instead of holding the call back. Such a cleanup can outlive the call, and with it
+the lock of the session - it may overlap a resumed session.
 
 Only tools with `response` handling are supported, as only the results returned to the model map to
 MCP - other tools are refused when the agent is created. So are names with characters other than
@@ -457,17 +458,24 @@ Every session - an agent and its thread - runs within directories of its own, un
 `<state_directory>/runs/<session key>/`: `home`, `claude` (the configuration directory with the
 transcripts), `tmp` and `workspace` (the working directory unless `directory` is configured), all
 accessible only by their owner. Nothing is shared between threads or agents, so what a run leaves in
-its home, temporary or working directory is never visible to another thread. A configured
-`directory` is yours and shared by every run which uses it. The session key is
-`ClaudeCodeSessions.identifier(agent_uri, thread)`. Earlier versions shared one `home`, `claude`,
-`tmp` and `workspace` directly within the state directory for every thread. They are not read
-anymore, so the sessions kept there start fresh, and a call logs a warning while they exist. Delete
-them: they may hold the data of several threads, and nothing is migrated or deleted for you.
+its home, temporary or working directory is not placed within another thread's. The sessions run as
+one user though: the isolation between them holds for the file tools and for `Bash` within the
+default `ClaudeCodeSandbox`, which denies reading `<state_directory>/runs` except for the root of
+the session. With `ClaudeCodeNoSandbox` a `Bash` command can read every session of the state
+directory. A configured `directory` is yours and shared by every run which uses it. The state
+directory itself is not changed by draive, a call warns when it is accessible by its group or
+others. The session key is `ClaudeCodeSessions.identifier(agent_uri, thread)`. Earlier versions
+shared one `home`, `claude`, `tmp` and `workspace` directly within the state directory for every
+thread. They are not read anymore, so the sessions kept there start fresh, and the first call of a
+process logs a warning while all four directories exist. Delete them: they may hold the data of
+several threads, and nothing is migrated or deleted for you.
 
 Calls of the same session wait for each other - an exclusive `flock` of
 `<state_directory>/runs/<session key>.lock` is held for the whole call, the wait counts into
 `timeout`. Calls of other sessions run concurrently. The lock works between processes sharing the
-state directory as long as its filesystem supports `flock`.
+state directory, which has to be on a filesystem with a working `flock` - not NFS. A call which runs
+the same agent in the same thread from within a run, i.e. a tool delegating to it, waits for the
+lock of its own caller until `timeout`.
 
 ```python
 coder = claude_code_agent("coder", sessions=ClaudeCodeSessions(state_directory="/var/lib/agent"))

@@ -1,5 +1,4 @@
 import asyncio
-import os
 import stat
 import time
 import typing
@@ -16,6 +15,7 @@ from draive.claude import (
     ClaudeCodeConfig,
     ClaudeCodeDelta,
     ClaudeCodeFailed,
+    ClaudeCodeFailure,
     ClaudeCodeResult,
     ClaudeCodeRunner,
     ClaudeCodeSessions,
@@ -24,7 +24,7 @@ from draive.claude import (
     ClaudeCodeUnavailable,
     claude_code_agent,
 )
-from draive.claude._storage import remove_tree, session_lock
+from draive.claude._storage import ClaudeCodeSessionRoot, remove_tree, session_lock
 from draive.claude.workspace import ClaudeCodeWorkspace
 from draive.utils import ProcessingEvent
 from tests.test_claude_agent import _call, _Setup  # pyright: ignore[reportPrivateUsage]
@@ -88,13 +88,19 @@ async def test_sessions_are_resumed_only_by_the_thread_which_started_them(
         assert "--resume" in setup.recorded()["arguments"]
 
 
+def _root(state: Path, key: str | None = None) -> ClaudeCodeSessionRoot:
+    root = ClaudeCodeSessionRoot(str(state), key or str(uuid4()))
+    root.prepare()
+    return root
+
+
 @pytest.mark.asyncio
 async def test_a_lock_is_held_exclusively_per_key(tmp_path: Path) -> None:
-    key, other = str(uuid4()), str(uuid4())
+    root, other = _root(tmp_path), _root(tmp_path)
     entered: list[str] = []
 
     async def locked(name: str, hold: asyncio.Event) -> None:
-        async with session_lock(tmp_path, key):
+        async with session_lock(root):
             entered.append(name)
             await hold.wait()
 
@@ -105,7 +111,7 @@ async def test_a_lock_is_held_exclusively_per_key(tmp_path: Path) -> None:
     await asyncio.sleep(0.3)
     assert entered == ["first"]  # the same key waits
 
-    async with session_lock(tmp_path, other):  # a different one does not
+    async with session_lock(other):  # a different one does not
         pass
 
     release.set()
@@ -114,22 +120,36 @@ async def test_a_lock_is_held_exclusively_per_key(tmp_path: Path) -> None:
     assert entered == ["first", "second"]
     second.cancel()  # cancelled while holding, the descriptor is closed with it
     await asyncio.gather(second, return_exceptions=True)
-    async with asyncio.timeout(5), session_lock(tmp_path, key):
+    async with asyncio.timeout(5), session_lock(root):
         pass
 
 
 @pytest.mark.asyncio
 async def test_a_cancelled_wait_for_a_lock_leaves_it_to_the_others(tmp_path: Path) -> None:
-    key = str(uuid4())
+    root = _root(tmp_path)
 
-    async with session_lock(tmp_path, key):
-        waiting = asyncio.create_task(session_lock(tmp_path, key).__aenter__())
+    async with session_lock(root):
+        waiting = asyncio.create_task(session_lock(root).__aenter__())
         await asyncio.sleep(0.3)
         waiting.cancel()
         await asyncio.gather(waiting, return_exceptions=True)
 
-    async with asyncio.timeout(5), session_lock(tmp_path, key):
+    async with asyncio.timeout(5), session_lock(root):
         pass
+
+
+@pytest.mark.asyncio
+async def test_a_lock_which_can_not_be_opened_is_unavailable_without_paths(
+    tmp_path: Path,
+) -> None:
+    root = _root(tmp_path)
+    root.lock.symlink_to(tmp_path / "elsewhere")  # a link is never followed
+
+    with pytest.raises(ClaudeCodeUnavailable) as raised:
+        async with session_lock(root):
+            pass
+
+    assert str(tmp_path) not in str(raised.value)
 
 
 @pytest.mark.asyncio
@@ -170,10 +190,10 @@ async def test_the_wait_for_a_session_obeys_the_deadline(tmp_path: Path) -> None
     setup.config = setup.config.updating(timeout=0.5)
     agent = setup.agent("coder")
     thread = uuid4()
-    key = ClaudeCodeSessions.identifier(agent.identity.uri, thread)
+    root = _root(state, ClaudeCodeSessions.identifier(agent.identity.uri, thread))
 
     async with setup.scope():
-        async with session_lock(state.resolve(), key):  # another call of the thread
+        async with session_lock(root):  # another call of the thread
             started = time.monotonic()
             with pytest.raises(ClaudeCodeTimedOut):
                 await _call(agent, "hello", thread)
@@ -214,7 +234,8 @@ async def test_the_process_gets_what_is_left_of_the_timeout(tmp_path: Path) -> N
         return "rules"
 
     async def running(launch: Any) -> AsyncGenerator[Any]:
-        timeouts.append(launch.timeout)
+        timeouts.append(launch.budget)
+        assert launch.timeout == 30  # the configured one is reported
         yield ClaudeCodeResult(session_id="s", outcome=ClaudeCodeSuccess(text="done"), turns=1)
 
     repository = TemplatesRepository.volatile(rules="rules").updating(_loading=loading)
@@ -309,6 +330,23 @@ def test_removal_grants_access_to_read_only_trees(tmp_path: Path) -> None:
     assert not root.exists()
 
 
+def test_removal_grants_access_to_unreadable_directories(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    for name, mode in (("closed", 0o000), ("listed", 0o555), ("read_only", 0o700)):
+        directory = root / name / "inner"
+        directory.mkdir(parents=True)
+        (directory / "file").write_text("x")
+        if name == "read_only":
+            (directory / "file").chmod(0o400)
+
+        else:
+            directory.chmod(mode)
+            (root / name).chmod(mode)
+
+    assert remove_tree(root)
+    assert not root.exists()
+
+
 def test_removal_which_fails_does_not_raise(tmp_path: Path) -> None:
     parent = tmp_path / "parent"
     root = parent / "root"
@@ -341,47 +379,162 @@ async def test_a_failed_removal_of_a_temporary_root_is_logged(
     remove_tree(root)
 
 
-@pytest.mark.asyncio
-async def test_a_workspace_of_a_session_needs_a_valid_key(tmp_path: Path) -> None:
-    sessions = ClaudeCodeSessions(state_directory=str(tmp_path))
-
-    for key in (None, "../escape"):
-        with pytest.raises(ValueError):
-            async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), sessions, key=key):
-                pass
-
-    assert not os.listdir(tmp_path)
+def test_a_session_root_needs_a_uuid(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        ClaudeCodeSessionRoot(str(tmp_path), "../escape")
 
 
 @pytest.mark.asyncio
-async def test_the_legacy_shared_layout_is_reported_and_left_alone(
+async def test_the_legacy_shared_layout_is_reported_once_and_left_alone(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     state = tmp_path / "state"
-    (state / "home").mkdir(parents=True)
+    for name in ("home", "claude", "tmp", "workspace"):
+        (state / name).mkdir(parents=True)
+
     (state / "home" / "kept").write_text("x")
     setup = _Setup(tmp_path, sessions=ClaudeCodeSessions(state_directory=str(state)))
 
     with caplog.at_level("WARNING"):
         async with setup.scope():
             await _call(setup.agent("coder"), "hello", uuid4())
+            await _call(setup.agent("coder"), "hello", uuid4())
 
-    assert "Legacy shared Claude Code session state found" in caplog.text
+    assert caplog.text.count("Legacy shared Claude Code session state found") == 1
     assert str(state.resolve()) in caplog.text
     assert (state / "home" / "kept").read_text() == "x"
     assert "--resume" not in setup.recorded()["arguments"]
 
 
 @pytest.mark.asyncio
-async def test_no_legacy_warning_without_the_old_layout(
+async def test_a_partial_legacy_layout_is_not_reported(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    setup = _Setup(tmp_path, sessions=ClaudeCodeSessions(state_directory=str(tmp_path / "state")))
+    state = tmp_path / "state"
+    (state / "home").mkdir(parents=True)  # a directory of the user, not the whole layout
+    setup = _Setup(tmp_path, sessions=ClaudeCodeSessions(state_directory=str(state)))
 
     with caplog.at_level("WARNING"):
         async with setup.scope():
             await _call(setup.agent("coder"), "hello", uuid4())
 
     assert "Legacy shared" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_state_directory_open_to_others_is_reported_not_changed(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    state.chmod(0o755)
+    (state / "runs").mkdir()
+    (state / "runs").chmod(0o777)  # the one which is ours is always closed
+    setup = _Setup(tmp_path, sessions=ClaudeCodeSessions(state_directory=str(state)))
+
+    with caplog.at_level("WARNING"):
+        async with setup.scope():
+            await _call(setup.agent("coder"), "hello", uuid4())
+
+    assert "accessible by its group or others" in caplog.text
+    assert stat.S_IMODE(state.stat().st_mode) == 0o755
+    assert stat.S_IMODE((state / "runs").stat().st_mode) == 0o700
+
+
+@pytest.mark.asyncio
+async def test_a_state_directory_which_can_not_be_used_is_unavailable(tmp_path: Path) -> None:
+    blocked = tmp_path / "file"
+    blocked.write_text("x")
+    setup = _Setup(tmp_path, sessions=ClaudeCodeSessions(state_directory=str(blocked / "state")))
+    chunks: list[Any] = []
+
+    async with setup.scope():
+        with pytest.raises(ClaudeCodeUnavailable) as raised:
+            async for chunk in setup.agent("coder").call(input="hello"):
+                chunks.append(chunk)
+
+    assert str(tmp_path) not in str(raised.value)
+    assert [chunk.event for chunk in chunks] == ["claude_code.failed"]
+
+
+@pytest.mark.asyncio
+async def test_the_failure_is_reported_after_the_run_released_everything(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "state"
+    released = asyncio.Event()
+
+    async def running(launch: Any) -> AsyncGenerator[Any]:
+        try:
+            yield ClaudeCodeResult(
+                session_id="s",
+                outcome=ClaudeCodeFailure(reason="no"),
+                turns=1,
+            )
+
+        finally:
+            released.set()
+
+    agent = claude_code_agent("coder", sessions=ClaudeCodeSessions(state_directory=str(state)))
+    thread = uuid4()
+    root = ClaudeCodeSessions(state_directory=str(state)).root(agent.identity.uri, thread)
+    seen: list[str] = []
+
+    async with ctx.scope(
+        "test", ClaudeCodeConfig(), ClaudeCodeRunner(binary="/f", running=running)
+    ):
+        stream = agent.call(input="hello", thread=thread)
+        with pytest.raises(ClaudeCodeFailed):
+            async for chunk in stream:
+                if isinstance(chunk, ProcessingEvent):  # held by a consumer taking its time
+                    seen.append(chunk.event)
+                    assert released.is_set()  # the run is over already
+                    async with asyncio.timeout(2), session_lock(root):
+                        pass  # and so is its lock
+
+                    await asyncio.sleep(0.1)
+
+    assert seen == ["claude_code.failed"]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_of_the_cleanup_does_not_hide_the_failure_of_the_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def removing(root: Path) -> bool:
+        raise RuntimeError("removal broke")
+
+    monkeypatch.setattr("draive.claude.workspace.remove_tree", removing)
+
+    async def running(launch: Any) -> AsyncGenerator[Any]:
+        yield ClaudeCodeResult(session_id="s", outcome=ClaudeCodeFailure(reason="no"), turns=1)
+
+    async with ctx.scope(
+        "test", ClaudeCodeConfig(), ClaudeCodeRunner(binary="/f", running=running)
+    ):
+        with pytest.raises(ClaudeCodeFailed) as raised:
+            await _call(claude_code_agent("coder"))
+
+    assert any("RuntimeError" in note for note in raised.value.__notes__)
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_reports_the_configured_one(tmp_path: Path) -> None:
+    setup = _Setup(tmp_path, scenario="hang")
+    setup.config = setup.config.updating(timeout=1.0, stop_grace=0.5)
+
+    async def loading(identifier: str, meta: Meta, **extra: Any) -> str | None:
+        await asyncio.sleep(0.4)
+        return "rules"
+
+    repository = TemplatesRepository.volatile(rules="rules").updating(_loading=loading)
+    agent = claude_code_agent("coder", instructions=Template.of("rules"))
+
+    async with setup.scope(repository):
+        with pytest.raises(ClaudeCodeTimedOut) as raised:
+            await _call(agent)
+
+    assert raised.value.timeout == 1.0  # not what was left after the template

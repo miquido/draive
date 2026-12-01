@@ -151,7 +151,7 @@ _SECRET = "sk-secret-token-0123"
 
 
 @pytest.mark.asyncio
-async def test_call_tool_failures_leak_nothing_to_the_model_or_the_logs_of_the_server(
+async def test_call_tool_failures_leak_nothing_to_the_model_or_the_logs(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     server = MCPServer(name="tools", tools=[leaking])
@@ -165,12 +165,9 @@ async def test_call_tool_failures_leak_nothing_to_the_model_or_the_logs_of_the_s
 
     assert result.is_error
     assert isinstance(result.content[0], TextContent)
-    assert result.content[0].text == "Tool execution failed"
-    # the scope of the toolbox call reports the error of the tool by itself, which is not a
-    # business of the server - the records of the server carry the type only
-    logged = [record.getMessage() for record in caplog.records if "MCP tool" in record.getMessage()]
-    assert any("ToolException" in message for message in logged)
-    assert all(_SECRET not in message for message in logged)
+    assert result.content[0].text == "Tool leaking call failed with RuntimeError"
+    assert any("MCP tool 'leaking' call failed with" in m for m in caplog.messages)
+    assert _SECRET not in caplog.text  # no record at all, tracebacks included
     assert _SECRET not in str(result)
 
 
@@ -189,38 +186,19 @@ async def test_call_tool_invalid_arguments_are_described_to_the_model() -> None:
     assert result.content[0].text.startswith("Invalid arguments of tool `add`")
 
 
-def _chained(link: str) -> BaseException:
-    invalid = ToolArgumentsException("Invalid argument .a", tool="t")
-    wrapper = ToolException("wrapped with sk-secret", tool="t")
-    match link:
-        case "cause":
-            wrapper.__cause__ = invalid
-
-        case "context":
-            wrapper.__context__ = invalid
-
-        case "cycle":
-            other = RuntimeError("sk-secret")
-            wrapper.__cause__ = other
-            other.__context__ = wrapper  # never ends, never reaches the arguments
-
-        case _:
-            pass
-
-    return wrapper
-
-
 @pytest.mark.parametrize(
-    ("link", "expected"),
+    ("exc", "expected"),
     (
-        ("cause", "Invalid argument .a"),
-        ("context", "Invalid argument .a"),
-        ("cycle", "Tool execution failed"),
-        ("none", "Tool execution failed"),
+        (ToolArgumentsException("Invalid argument .a", tool="t"), "Invalid argument .a"),
+        (ToolException("Requested unknown tool t", tool="t"), "Requested unknown tool t"),
+        (RuntimeError(f"{_SECRET}"), "Tool execution failed"),
     ),
 )
-def test_model_message_reports_only_the_arguments_in_the_chain(link: str, expected: str) -> None:
-    assert _model_message(_chained(link)) == expected
+def test_model_message_is_the_message_of_tool_exceptions_only(
+    exc: BaseException,
+    expected: str,
+) -> None:
+    assert _model_message(exc) == expected
 
 
 @pytest.mark.asyncio

@@ -277,7 +277,7 @@ async def run_process(
         _drain(process, stderr_tail, launch.redactions)
     )
     exit_task: asyncio.Task[None] = asyncio.create_task(_end_output_after_exit(process))
-    deadline: _Deadline = _Deadline(process, timeout=launch.timeout, grace=launch.grace)
+    deadline: _Deadline = _Deadline(process, timeout=launch.budget, grace=launch.grace)
     observed: _Observed = _Observed()
     try:
         await _send(process, launch.prompt)

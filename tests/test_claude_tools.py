@@ -10,7 +10,12 @@ from haiway import State, ctx
 
 from draive import tool
 from draive.claude import ClaudeCodeUnavailable
-from draive.claude.tools import TOOLS_SERVER_KEY, TOOLS_SERVER_RULE, ClaudeCodeToolsBridge
+from draive.claude.tools import (  # pyright: ignore[reportPrivateUsage]
+    TOOLS_SERVER_KEY,
+    TOOLS_SERVER_RULE,
+    ClaudeCodeToolsBridge,
+    _reap,
+)
 from draive.mcp import MCPClient
 from draive.tools import Toolbox
 
@@ -85,7 +90,7 @@ async def test_tools_are_served_within_the_context_of_the_scope() -> None:
     async with ctx.scope("test", _Marker(value="from the agent")):
         async with AsyncExitStack() as stack:
             bridge = await stack.enter_async_context(
-                ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker, exploding))
+                ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker, exploding), grace=1.0)
             )
             command = bridge.mcp_server["command"]
             args = bridge.mcp_server["args"]
@@ -131,7 +136,7 @@ async def test_tools_are_served_within_the_context_of_the_scope() -> None:
 @pytest.mark.asyncio
 async def test_exit_removes_the_socket_and_stops_the_relays() -> None:
     async with ctx.scope("test", _Marker(value="x")):
-        bridge_context = ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker))
+        bridge_context = ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0)
         bridge = await bridge_context.__aenter__()
         args = bridge.mcp_server["args"]
         assert isinstance(args, list)
@@ -162,7 +167,7 @@ async def test_serve_refuses_too_long_socket_path(
     long_directory.mkdir()
     monkeypatch.setattr("tempfile.tempdir", str(long_directory))
     with pytest.raises(ClaudeCodeUnavailable):
-        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker)):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0):
             pass
 
 
@@ -235,7 +240,7 @@ def _started() -> asyncio.Event:
 @pytest.mark.asyncio
 async def test_cancelling_the_bridge_completes_the_teardown_with_a_call_in_flight() -> None:
     async def holding(ready: asyncio.Event, bridges: list[ClaudeCodeToolsBridge]) -> None:
-        async with ClaudeCodeToolsBridge.serve(Toolbox.of(blocking)) as bridge:
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(blocking), grace=1.0) as bridge:
             bridges.append(bridge)
             ready.set()
             await asyncio.sleep(60)
@@ -249,7 +254,7 @@ async def test_an_anyio_scope_cancelling_the_bridge_completes_the_teardown() -> 
 
     async def holding(ready: asyncio.Event, bridges: list[ClaudeCodeToolsBridge]) -> None:
         with scope:
-            async with ClaudeCodeToolsBridge.serve(Toolbox.of(blocking)) as bridge:
+            async with ClaudeCodeToolsBridge.serve(Toolbox.of(blocking), grace=1.0) as bridge:
                 bridges.append(bridge)
                 ready.set()
                 await anyio.sleep(60)
@@ -267,7 +272,7 @@ class _Writer:
 
 @pytest.mark.asyncio
 async def test_a_connection_delivered_during_the_teardown_is_closed() -> None:
-    async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker)) as bridge:
+    async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
         pass
 
     # the teardown has started, a connection accepted before it is delivered too late
@@ -285,7 +290,7 @@ async def test_an_idle_connection_does_not_hold_the_teardown() -> None:
 
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker)) as bridge:
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
             await asyncio.to_thread(client.connect, bridge._socket)
             await asyncio.sleep(0.1)  # accepted, never sends nor reads anything
             directory = bridge._directory
@@ -352,3 +357,30 @@ async def test_a_slow_cleanup_of_a_tool_does_not_hold_the_teardown_beyond_the_gr
             await asyncio.wait_for(asyncio.gather(*connections, return_exceptions=True), 10)
             call.cancel()
             await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_the_reaper_reports_the_type_of_a_failure_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def failing() -> None:
+        raise RuntimeError("sk-secret-token")
+
+    task = asyncio.create_task(failing())
+
+    with caplog.at_level("ERROR"):
+        await _reap(task)
+
+    assert "RuntimeError" in caplog.text
+    assert "sk-secret-token" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_directory_of_the_bridge_is_removed_with_unreadable_content() -> None:
+    async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
+        directory = Path(bridge._directory)  # pyright: ignore[reportPrivateUsage]
+        (directory / "left").mkdir()
+        (directory / "left" / "file").write_text("x")
+        (directory / "left").chmod(0o000)
+
+    assert not directory.exists()

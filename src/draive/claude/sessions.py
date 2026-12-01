@@ -3,6 +3,8 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from haiway import State, Verifier
 
+from draive.claude._storage import ClaudeCodeSessionRoot
+
 __all__ = (
     "ClaudeCodeNewSession",
     "ClaudeCodeNoSession",
@@ -101,3 +103,28 @@ class ClaudeCodeSessions(State):
             Session identifier, a UUID as Claude Code requires.
         """
         return str(uuid5(NAMESPACE_URL, f"{agent_uri}#{thread}"))
+
+    def root(
+        self,
+        agent_uri: str,
+        thread: UUID,
+        /,
+    ) -> ClaudeCodeSessionRoot:
+        """Place of the session of an agent thread within the state directory.
+
+        Parameters
+        ----------
+        agent_uri
+            URI of the agent.
+        thread
+            Identifier of the thread.
+
+        Returns
+        -------
+        ClaudeCodeSessionRoot
+            Directories and the lock of the session, the state directory is resolved once.
+        """
+        return ClaudeCodeSessionRoot(
+            self.state_directory,
+            ClaudeCodeSessions.identifier(agent_uri, thread),
+        )

@@ -45,7 +45,7 @@ from starlette.types import ASGIApp
 
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.resources import Resource, ResourceContent, ResourceReference, ResourceTemplate
-from draive.tools import Tool, ToolArgumentsException, Toolbox
+from draive.tools import Tool, Toolbox, ToolException
 
 __all__ = ("MCPServer",)
 
@@ -430,22 +430,10 @@ def _model_message(
     exc: BaseException,
     /,
 ) -> str:
-    # only the invalid arguments are described to the model to let it correct its call, whatever
-    # else failed is reported without a detail - it could carry secrets
-    seen: set[int] = set()
-    pending: list[BaseException] = [exc]
-    while pending:
-        current: BaseException = pending.pop()
-        if id(current) in seen:
-            continue
-
-        seen.add(id(current))
-        if isinstance(current, ToolArgumentsException):
-            return str(current)
-
-        pending.extend(
-            linked for linked in (current.__context__, current.__cause__) if linked is not None
-        )
+    # the toolbox raises only exceptions which are safe for the model, anything else is not
+    # described - it could carry secrets
+    if isinstance(exc, ToolException):
+        return str(exc)
 
     return "Tool execution failed"
 
