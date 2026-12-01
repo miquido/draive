@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import traceback
 from collections.abc import AsyncGenerator
 
 import pytest
@@ -49,6 +50,31 @@ async def test_toolbox_call_redacts_tool_failure(
     assert SECRET not in str(error)
     assert error.__cause__ is None
     assert error.__context__ is None
+    assert SECRET not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["_failing", "missing"], ids=["failure", "unknown"])
+async def test_toolbox_call_hides_exception_handled_by_caller(
+    name: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    toolbox = Toolbox.of(_failing)
+    error: ToolException | None = None
+    async with ctx.scope("test"):
+        try:
+            raise ValueError(f"caller {SECRET}")
+        except ValueError:
+            try:
+                await toolbox.call(name, {"value": "x"})
+            except ToolException as exc:
+                error = exc
+
+    assert error is not None
+    assert error.__cause__ is None
+    assert error.__suppress_context__
+    assert SECRET not in "".join(traceback.format_exception(error))
     assert SECRET not in caplog.text
 
 

@@ -229,7 +229,7 @@ class Toolbox(State):
                 raise ToolException(
                     f"Requested unknown tool {tool}",
                     tool=tool,
-                )
+                ) from None
 
             accumulator: MutableSequence[MultimodalContentPart] = []
             failure: str | None = await _collect_output(
@@ -239,12 +239,13 @@ class Toolbox(State):
                 into=accumulator,
             )
             if failure is not None:
-                # raised outside of any except block to leave no cause or context behind -
-                # messages of arbitrary tool errors may contain secrets
+                # raised outside of the tool's except block to leave no cause behind and
+                # suppressing the context of a caller handling an exception - messages of
+                # arbitrary errors may contain secrets
                 raise ToolException(
                     f"Tool {tool} call failed with {failure}",
                     tool=tool,
-                )
+                ) from None
 
             _record_tool_invocation(tool, status="success")
             return MultimodalContent.of(*accumulator)
