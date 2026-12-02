@@ -15,14 +15,15 @@ from draive.claude.exceptions import ClaudeCodeUnavailable
 
 __all__ = (
     "ClaudeCodeSessionRoot",
+    "parent_path",
     "prepare_session_root",
     "private_directory",
+    "private_parent",
     "remove_tree",
     "session_lock",
 )
 
 _LOCK_POLL: Final[float] = 0.05
-_LEGACY_DIRECTORIES: Final[tuple[str, ...]] = ("home", "claude", "tmp", "workspace")
 _reported: Final[set[str]] = set()  # state directories reported by this process
 
 
@@ -66,17 +67,6 @@ class ClaudeCodeSessionRoot:
         private_directory(self.runs)
         self.runs.chmod(0o700)  # also when it exists, it is ours
 
-    def legacy_layout(self) -> bool:
-        """Check if every directory of the layout shared by all threads exists, once a process."""
-        key: str = str(self.state_directory)
-        if key in _reported or not all(
-            (self.state_directory / name).exists() for name in _LEGACY_DIRECTORIES
-        ):
-            return False
-
-        _reported.add(key)
-        return True
-
     def open_to_others(self) -> bool:
         """Check if the state directory is accessible by its group or everybody, once a process."""
         key: str = f"open:{self.state_directory}"
@@ -96,6 +86,48 @@ def private_directory(
     missing: list[Path] = [level for level in (path, *path.parents) if not level.exists()]
     for level in reversed(missing):
         level.mkdir(mode=0o700, exist_ok=True)
+
+
+def parent_path() -> Path:
+    """Directory shared by the private directories of all runs of the user."""
+    return _parent_path()
+
+
+def _parent_path() -> Path:
+    return Path(f"/tmp/drv-{os.getuid()}")  # nosec: B108
+
+
+def private_parent() -> Path:
+    """Directory of the user holding the roots, short temporary and tool directories of the runs.
+
+    It is short - socket paths and the temporary directory of the sandbox are limited in
+    length - and the sandbox of a run denies reading it except for the directories of the run,
+    as its owner is the same for all of them.
+
+    Raises
+    ------
+    ClaudeCodeUnavailable
+        When the directory is not owned by the current user.
+    """
+    uid: int = os.getuid()
+    parent: Path = _parent_path()
+    try:
+        parent.mkdir(mode=0o700)
+
+    except FileExistsError:
+        pass
+
+    # /tmp is writable by everybody, the directory could have been created by someone else
+    info: os.stat_result = parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+        raise ClaudeCodeUnavailable(
+            "the shared temporary directory of draive runs is not owned by the current user"
+        )
+
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        parent.chmod(0o700)
+
+    return parent
 
 
 def remove_tree(
@@ -206,12 +238,6 @@ async def prepare_session_root(
                 f"The Claude Code state directory {root.state_directory} is accessible by its"
                 " group or others, sessions of its runs are only isolated by their own"
                 " directories"
-            )
-
-        if await asyncio.to_thread(root.legacy_layout):
-            ctx.log_warning(
-                f"Legacy shared Claude Code session state found in {root.state_directory}; it is"
-                " no longer used and should be deleted"
             )
 
     except OSError as exc:

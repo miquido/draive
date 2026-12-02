@@ -10,6 +10,7 @@ __all__ = (
     "ClaudeCodeErrored",
     "ClaudeCodeException",
     "ClaudeCodeFailed",
+    "ClaudeCodeHandlerFailed",
     "ClaudeCodeLoginUnusable",
     "ClaudeCodeOutputTooLarge",
     "ClaudeCodeTimedOut",
@@ -275,3 +276,31 @@ class ClaudeCodeOutputTooLarge(ClaudeCodeFailed):
     @property
     def reason(self) -> str:
         return "the output line is too large"
+
+
+@final
+class ClaudeCodeHandlerFailed(ClaudeCodeFailed):
+    """The permission handler of the run failed, the run was stopped.
+
+    Parameters
+    ----------
+    error
+        Type of the exception the handler failed with, its text is never kept.
+    session_id
+        Claude Code session of the run, when it got to report one.
+    """
+
+    __slots__ = ("error",)
+
+    def __init__(
+        self,
+        *,
+        error: str,
+        session_id: str | None = None,
+    ) -> None:
+        super().__init__(session_id=session_id)
+        self.error: str = error
+
+    @property
+    def reason(self) -> str:
+        return f"the permission handler failed with {self.error}"

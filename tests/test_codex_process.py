@@ -10,7 +10,13 @@ import pytest
 from haiway import BasicValue
 
 from draive.codex.process import CodexConnection, connect
-from draive.codex.types import CodexFailed, CodexOutputTooLarge, CodexProtocolError, CodexTimedOut
+from draive.codex.types import (
+    CodexFailed,
+    CodexOutputTooLarge,
+    CodexProtocolError,
+    CodexTimedOut,
+    CodexUnavailable,
+)
 from tests._codex_cli import write_fake_codex
 
 
@@ -22,6 +28,8 @@ async def _connection(
     settings: Mapping[str, BasicValue] | None = None,
     timeout: float = 10,
     limit: int = 100000,
+    grace: float = 0.1,
+    completed: bool = False,
 ) -> AsyncGenerator[CodexConnection]:
     async with connect(
         binary=write_fake_codex(path),
@@ -30,10 +38,16 @@ async def _connection(
         config_directory=str(path / "config"),
         temporary_directory=str(path / "tmp"),
         settings=settings or {},
-        environment={"SCENARIO": scenario, "CHILD": str(path / "child")},
+        environment={
+            "SCENARIO": scenario,
+            "CHILD": str(path / "child"),
+            "LOG": str(path / "log"),
+            **({"COMPLETED": "1"} if completed else {}),
+        },
         deadline=asyncio.get_running_loop().time() + timeout,
-        stop_grace=0.1,
+        stop_grace=grace,
         max_output_bytes=limit,
+        marker="test-marker",
     ) as connection:
         yield connection
 
@@ -238,3 +252,96 @@ async def test_expired_deadline_during_config_staging_does_not_launch(
             pass
     assert not launched
     assert not (tmp_path / "config" / "config.toml").exists()
+
+
+def _log(path: Path) -> list[str]:
+    return (path / "log").read_text().split() if (path / "log").exists() else []
+
+
+@pytest.mark.asyncio
+async def test_successful_run_closes_input_before_any_signal(tmp_path: Path) -> None:
+    async with _connection(tmp_path, scenario="ordered", grace=2) as connection:
+        assert await connection.receive() == {"ready": True}
+    assert _log(tmp_path) == ["EOF"]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_interrupts_the_active_turn_before_closing_input(
+    tmp_path: Path,
+) -> None:
+    ready = asyncio.Event()
+
+    async def consume() -> None:
+        async with _connection(tmp_path, scenario="interruptible", grace=2) as connection:
+            await connection.receive()
+            connection.begin_turn("thread", "turn")
+            ready.set()
+            await connection.receive()
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(ready.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _log(tmp_path) == ["interrupt", "EOF"]
+
+
+@pytest.mark.asyncio
+async def test_timeout_interrupts_the_active_turn_before_closing_input(tmp_path: Path) -> None:
+    async with _connection(tmp_path, scenario="interruptible", timeout=0.3, grace=2) as connection:
+        await connection.receive()
+        connection.begin_turn("thread", "turn")
+        with pytest.raises(CodexTimedOut):
+            await connection.receive()
+    assert _log(tmp_path) == ["interrupt", "EOF"]
+
+
+@pytest.mark.asyncio
+async def test_finished_turn_is_not_interrupted(tmp_path: Path) -> None:
+    async with _connection(tmp_path, scenario="interruptible", grace=2) as connection:
+        await connection.receive()
+        connection.begin_turn("thread", "turn")
+        connection.end_turn()
+    assert _log(tmp_path) == ["EOF"]
+
+
+@pytest.mark.asyncio
+async def test_detached_command_is_killed_with_the_run(tmp_path: Path) -> None:
+    # the command leads a session of its own, signalling the group of the app-server misses it
+    with _child_liveness(tmp_path) as descriptor:
+        async with _connection(tmp_path, scenario="detached") as connection:
+            assert await connection.receive() == {"ready": True}
+        await _wait_for_child_exit(descriptor)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["replace", "remove"])
+async def test_configuration_file_errors_are_typed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    def failure(*args: object, **kwargs: object) -> None:
+        raise OSError("private path detail")
+
+    monkeypatch.setattr(os, "replace" if failing == "replace" else "unlink", failure)
+    with pytest.raises(CodexUnavailable) as raised:
+        async with _connection(tmp_path):
+            pass
+    assert "private" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_unencodable_configuration_is_typed(tmp_path: Path) -> None:
+    with pytest.raises(CodexUnavailable):
+        async with _connection(tmp_path, settings={"key": "\ud800"}):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_turn_completed_before_begin_turn_is_not_interrupted(tmp_path: Path) -> None:
+    started = asyncio.get_running_loop().time()
+    async with _connection(tmp_path, scenario="interruptible", grace=5, completed=True) as conn:
+        await conn.receive()
+        await asyncio.sleep(0.3)  # the output pump reads the end of the turn meanwhile
+        conn.begin_turn("thread", "turn")
+    assert _log(tmp_path) == ["EOF"]
+    assert asyncio.get_running_loop().time() - started < 3

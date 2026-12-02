@@ -3,7 +3,13 @@ from typing import Protocol, final, runtime_checkable
 
 from haiway import Default, Missing, State
 
-from draive.claude.credentials import ClaudeCodeCredential, ClaudeCodeResolvedCredential
+from draive.claude.credentials import (
+    ClaudeCodeApiKey,
+    ClaudeCodeCredential,
+    ClaudeCodeLocalLogin,
+    ClaudeCodeOAuthToken,
+    ClaudeCodeResolvedCredential,
+)
 from draive.claude.events import ClaudeCodeEvent
 from draive.claude.exceptions import (
     ClaudeCodeAuthenticationFailed,
@@ -11,6 +17,7 @@ from draive.claude.exceptions import (
     ClaudeCodeErrored,
     ClaudeCodeException,
     ClaudeCodeFailed,
+    ClaudeCodeHandlerFailed,
     ClaudeCodeLoginUnusable,
     ClaudeCodeOutputTooLarge,
     ClaudeCodeTimedOut,
@@ -18,7 +25,7 @@ from draive.claude.exceptions import (
     ClaudeCodeUnfinished,
 )
 from draive.claude.launch import ClaudeCodeLaunch
-from draive.claude.login import ClaudeCodeLogins
+from draive.claude.permissions import ClaudeCodePermissionHandling
 
 __all__ = (
     "ClaudeCodeAuthenticationFailed",
@@ -26,6 +33,7 @@ __all__ = (
     "ClaudeCodeErrored",
     "ClaudeCodeException",
     "ClaudeCodeFailed",
+    "ClaudeCodeHandlerFailed",
     "ClaudeCodeLoginUnusable",
     "ClaudeCodeOutputTooLarge",
     "ClaudeCodeResolving",
@@ -40,6 +48,15 @@ __all__ = (
 @runtime_checkable
 class ClaudeCodeRunning(Protocol):
     """Protocol of the run of a prepared Claude Code launch, streaming its events.
+
+    The process is driven through the ``stream-json`` input and output: the prompt is a user
+    message, the input stays open for the single turn and carries control messages - the
+    process asks to approve a tool use with a ``control_request`` of the ``can_use_tool``
+    subtype, to be answered by the permission handler of the launch (``launch.handling``, a
+    denial without one) with a ``control_response``, and withdraws it with a
+    ``control_cancel_request``. Requests of other subtypes are answered with an error, keep
+    alive lines are ignored. Stopping a turn is an ``interrupt`` control request followed by the
+    end of the input, a signal is the last resort.
 
     Implementations release the process within their own ``try``/``finally``, so ending,
     closing or finalizing the stream stops the run.
@@ -66,8 +83,22 @@ class ClaudeCodeResolving(Protocol):
     ) -> ClaudeCodeResolvedCredential: ...
 
 
-def _own_resolving() -> ClaudeCodeResolving:
-    return ClaudeCodeLogins().resolve
+async def _resolving_values(
+    credential: ClaudeCodeCredential,
+    /,
+    *,
+    binary: str,
+) -> ClaudeCodeResolvedCredential:
+    match credential:
+        case ClaudeCodeApiKey() | ClaudeCodeOAuthToken() as value:
+            return value
+
+        case ClaudeCodeLocalLogin():
+            # refreshing a login rotates its refresh token, which the scope owning the refresh
+            # has to wait for - only ``ClaudeCode`` does
+            raise ClaudeCodeUnavailable(
+                "a local login is resolved by ClaudeCode, which waits for its refreshes"
+            )
 
 
 @final
@@ -84,14 +115,17 @@ class ClaudeCodeRunner(State):
         The only credential of the runs, never part of the representation of the state.
     resolving
         Resolution of the credential for each run, prepared by ``ClaudeCode`` which waits for
-        the refreshes of a local login when its scope exits; a runner made without it gets its
-        own.
+        the refreshes of a local login when its scope exits; a runner made without it resolves
+        keys and tokens only and refuses a local login.
     base_url
         Custom API endpoint, i.e. a gateway.
+    handling
+        Handler of the tool uses Claude Code asks to approve, without one they are all denied.
     """
 
     binary: str
     running: ClaudeCodeRunning
     credential: ClaudeCodeCredential | Missing = Missing
-    resolving: ClaudeCodeResolving = Default(factory=_own_resolving)
+    resolving: ClaudeCodeResolving = Default(_resolving_values)
     base_url: str | Missing = Missing
+    handling: ClaudeCodePermissionHandling | Missing = Missing

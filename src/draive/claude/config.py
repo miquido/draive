@@ -51,6 +51,21 @@ _RESERVED_ENV_NAMES: Final[tuple[str, ...]] = (
     "NODE_OPTIONS",
     "MCP_CONNECTION_NONBLOCKING",
 )
+# settings which run commands of the host or take the credentials over, the credential of draive
+# is the only one of a run
+_RESERVED_SETTINGS: Final[tuple[str, ...]] = (
+    "apiKeyHelper",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "gcpAuthRefresh",
+    "otelHeadersHelper",
+    "proxyAuthHelper",
+    "forceLoginMethod",
+    "forceLoginOrgUUID",
+    "statusLine",
+    "fileSuggestion",
+    "hooks",
+)
 _CONNECTOR_PREFIX: Final[str] = "claude.ai "
 # settings which are lists, merged with the ones derived from the configuration
 _MERGED_SETTINGS: Final[tuple[str, ...]] = (
@@ -65,6 +80,7 @@ _MINIMAL_COMPACTION_WINDOW: Final[int] = 100_000
 def _settings(
     value: Mapping[str, BasicValue],
 ) -> Mapping[str, BasicValue]:
+    _unreserved_settings(value)
     for key in _MERGED_SETTINGS:
         configured: BasicValue | Missing = value.get(key, Missing)
         if configured is not Missing and (
@@ -87,7 +103,31 @@ def _settings(
     if sandbox is not Missing and not isinstance(sandbox, Mapping):
         raise ValueError("Setting 'sandbox' has to be a mapping")
 
+    _unreserved_settings_environment(value)
+
     return value
+
+
+def _unreserved_settings(
+    value: Mapping[str, BasicValue],
+) -> None:
+    for key in _RESERVED_SETTINGS:
+        if key in value:
+            raise ValueError(f"Setting '{key}' is reserved")
+
+
+def _unreserved_settings_environment(
+    value: Mapping[str, BasicValue],
+) -> None:
+    # the environment of the settings reaches the process as well as `env` of the configuration
+    environment: BasicValue | Missing = value.get("env", Missing)
+    if environment is not Missing:
+        if not isinstance(environment, Mapping) or not all(
+            isinstance(item, str) for item in environment.values()
+        ):
+            raise ValueError("Setting 'env' has to be a mapping of names to strings")
+
+        _unreserved_names(tuple(environment))
 
 
 def _positive_integer(
@@ -394,10 +434,14 @@ class ClaudeCodeSandbox(State, serializable=True):
     """Claude Code runs the commands of ``Bash`` within its sandbox.
 
     Commands are confined to the working and the additional directories - writes anywhere else
-    are refused by the operating system. The commands themselves are allowed by the permission
-    rules of ``allowed_tools``, i.e. ``Bash(git:*)`` - the sandbox confines what they touch. Network
-    is blocked unless ``allowed_domains`` are given. Without any field set the sandbox is minimal
-    and restrictive.
+    are refused by the operating system. Reads of the home of the user, of the directory of a
+    ``ClaudeCodeLocalLogin`` and of the directories of the other runs are refused as well, only
+    the directories of the run are readable within them: the working and the additional ones, the
+    private home, configuration and temporary ones, and ``allowed_reads``. Whatever a command needs
+    within the home, i.e. a toolchain, has to be listed there. The commands themselves are allowed
+    by the permission rules of ``allowed_tools``, i.e. ``Bash(git:*)`` - the sandbox confines what
+    they touch. Network is blocked unless ``allowed_domains`` are given. Without any field set the
+    sandbox is minimal and restrictive.
 
     Attributes
     ----------
@@ -530,9 +574,10 @@ class ClaudeCodeConfig(Configuration):
     effort
         Reasoning effort, the default of the model when not set.
     permission_mode
-        ``dontAsk`` denies everything which is not allowed, ``acceptEdits`` also accepts file
-        edits, ``plan`` only plans, ``bypassPermissions`` allows every tool - use it only
-        within an environment which is safe to be modified.
+        ``default`` asks the permission handler of ``ClaudeCode`` for everything which is not
+        allowed, ``dontAsk`` denies everything which is not allowed without asking,
+        ``acceptEdits`` also accepts file edits, ``plan`` only plans, ``bypassPermissions``
+        allows every tool - use it only within an environment which is safe to be modified.
     tools
         Built-in tools available to Claude Code, none when empty.
     allowed_tools
@@ -550,7 +595,9 @@ class ClaudeCodeConfig(Configuration):
     timeout
         Limit of the run duration in seconds, the process is terminated after it.
     stop_grace
-        Time in seconds a terminated process has to exit before it is killed.
+        Time in seconds a stopping process has for each step of its stop - the end of an
+        interrupted turn, the exit after its input closed, the exit after a termination - before
+        the next one, and a cancelled permission handler has to finish its cleanup.
     stream_deltas
         Stream the text while it is generated instead of complete text blocks.
     system_prompt
@@ -573,7 +620,11 @@ class ClaudeCodeConfig(Configuration):
         ``enabledPlugins`` are the exception - they are added to the isolating entries and the
         ones derived from ``claude_md`` and ``connectors``, so a filter of the configuration is
         never silently replaced. They have to be lists (of patterns for ``claudeMdExcludes``)
-        and a mapping of names to booleans then.
+        and a mapping of names to booleans then. Settings which run commands of the host or take
+        the credentials over are refused: ``hooks``, ``statusLine``, ``fileSuggestion``,
+        ``apiKeyHelper``, ``awsAuthRefresh``, ``awsCredentialExport``, ``gcpAuthRefresh``,
+        ``otelHeadersHelper``, ``proxyAuthHelper``, ``forceLoginMethod`` and
+        ``forceLoginOrgUUID``.
     setting_sources
         Settings Claude Code loads besides the given ones, none by default. ``project`` loads
         the ``.claude`` settings of the working directory and the ``CLAUDE.md`` of it and of its
@@ -590,7 +641,8 @@ class ClaudeCodeConfig(Configuration):
         Absolute directories Claude Code can access besides the working one.
     env
         Environment variables of the process, ``CLAUDE*``, ``ANTHROPIC_*``, ``OTEL_*`` and
-        similar are reserved.
+        similar are reserved - also within ``env`` of ``settings``, which has to be a mapping
+        of names to strings.
     inherit_env
         Names of environment variables taken from the parent process, besides ``PATH``,
         locale, proxy and certificate ones which are always inherited.
@@ -609,7 +661,9 @@ class ClaudeCodeConfig(Configuration):
 
     model: str = "sonnet"
     effort: Literal["low", "medium", "high", "xhigh", "max"] | Missing = Missing
-    permission_mode: Literal["dontAsk", "acceptEdits", "plan", "bypassPermissions"] = "dontAsk"
+    permission_mode: Literal["default", "dontAsk", "acceptEdits", "plan", "bypassPermissions"] = (
+        "dontAsk"
+    )
     tools: Sequence[str] = ()
     allowed_tools: Sequence[str] | Missing = Missing
     disallowed_tools: Sequence[str] = ()

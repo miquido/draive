@@ -45,6 +45,13 @@ from draive.claude.events import (
     ClaudeCodeUsage,
 )
 from draive.claude.launch import ClaudeCodeLaunch
+from draive.claude.permissions import (
+    ClaudeCodePermissionAllow,
+    ClaudeCodePermissionDecision,
+    ClaudeCodePermissionDeny,
+    ClaudeCodePermissionHandling,
+    ClaudeCodePermissionRequest,
+)
 from draive.claude.sessions import (
     ClaudeCodeNewSession,
     ClaudeCodeNoSession,
@@ -58,6 +65,7 @@ from draive.claude.types import (
     ClaudeCodeErrored,
     ClaudeCodeException,
     ClaudeCodeFailed,
+    ClaudeCodeHandlerFailed,
     ClaudeCodeLoginUnusable,
     ClaudeCodeOutputTooLarge,
     ClaudeCodeResolving,
@@ -91,6 +99,7 @@ __all__ = (
     "ClaudeCodeException",
     "ClaudeCodeFailed",
     "ClaudeCodeFailure",
+    "ClaudeCodeHandlerFailed",
     "ClaudeCodeLaunch",
     "ClaudeCodeLoadAdditionalClaudeMd",
     "ClaudeCodeLocalLogin",
@@ -105,6 +114,11 @@ __all__ = (
     "ClaudeCodeNoSession",
     "ClaudeCodeOAuthToken",
     "ClaudeCodeOutputTooLarge",
+    "ClaudeCodePermissionAllow",
+    "ClaudeCodePermissionDecision",
+    "ClaudeCodePermissionDeny",
+    "ClaudeCodePermissionHandling",
+    "ClaudeCodePermissionRequest",
     "ClaudeCodeProjectClaudeMd",
     "ClaudeCodeResolvedCredential",
     "ClaudeCodeResolving",

@@ -1,8 +1,11 @@
 import asyncio
 import os
-from collections.abc import Awaitable, Callable
+import shutil
+import tempfile
+from collections.abc import Callable, Coroutine
 from contextlib import AsyncExitStack
 from pathlib import Path
+from typing import Any
 
 import anyio
 import pytest
@@ -10,11 +13,11 @@ from haiway import State, ctx
 
 from draive import tool
 from draive.claude import ClaudeCodeUnavailable
-from draive.claude.tools import (  # pyright: ignore[reportPrivateUsage]
+from draive.claude.tools import (
     TOOLS_SERVER_KEY,
     TOOLS_SERVER_RULE,
     ClaudeCodeToolsBridge,
-    _reap,
+    _reap,  # pyright: ignore[reportPrivateUsage]
 )
 from draive.mcp import MCPClient
 from draive.tools import Toolbox
@@ -108,7 +111,7 @@ async def test_tools_are_served_within_the_context_of_the_scope() -> None:
                 )
                 for _ in range(2)
             ]
-            fetched = []
+            fetched: list[Any] = []
             for client in clients:
                 await stack.enter_async_context(client)
                 fetched.append(await client.tools_fetch())
@@ -165,10 +168,34 @@ async def test_serve_refuses_too_long_socket_path(
 ) -> None:
     long_directory = tmp_path / ("d" * 120)
     long_directory.mkdir()
-    monkeypatch.setattr("tempfile.tempdir", str(long_directory))
+    monkeypatch.setattr("draive.claude._storage._parent_path", lambda: long_directory / "p")
     with pytest.raises(ClaudeCodeUnavailable):
         async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0):
             pass
+
+
+@pytest.mark.asyncio
+async def test_the_directory_of_the_tools_is_within_the_private_parent(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # the sandbox of the runs hides the parent, so the sockets of the other runs are not reachable
+    base = Path(tempfile.mkdtemp(prefix="dt-", dir="/tmp"))  # short, a socket path is limited
+    parent = base / "p"
+    monkeypatch.setattr("draive.claude._storage._parent_path", lambda: parent)
+    try:
+        async with ctx.scope("test", _Marker(value="x")):
+            async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
+                args = bridge.mcp_server["args"]
+                assert isinstance(args, list)
+                directory = Path(str(args[-1])).parent
+                assert directory.parent == parent
+                assert oct(parent.stat().st_mode & 0o777) == "0o700"
+
+            assert not directory.exists()
+
+    finally:
+        shutil.rmtree(base)
 
 
 _blocked: dict[str, asyncio.Event | bool] = {}
@@ -189,8 +216,8 @@ async def blocking() -> str:
 
 
 async def _hold_with_call_in_flight(
-    holding: Callable[[asyncio.Event, list[ClaudeCodeToolsBridge]], Awaitable[None]],
-    cancelling: Callable[[asyncio.Task[None]], None],
+    holding: Callable[[asyncio.Event, list[ClaudeCodeToolsBridge]], Coroutine[Any, Any, None]],
+    cancelling: Callable[[asyncio.Task[None]], object],
 ) -> tuple[ClaudeCodeToolsBridge, str]:
     _blocked.clear()
     _blocked["started"] = asyncio.Event()
@@ -277,10 +304,11 @@ async def test_a_connection_delivered_during_the_teardown_is_closed() -> None:
 
     # the teardown has started, a connection accepted before it is delivered too late
     writer = _Writer()
-    bridge._connected(None, None, writer, None)  # type: ignore[arg-type]
+    internals: Any = bridge  # the teardown is observed through its internals
+    internals._connected(None, None, writer, None)
 
     assert writer.closed
-    assert not bridge._connections
+    assert not internals._connections
 
 
 @pytest.mark.asyncio
@@ -291,15 +319,16 @@ async def test_an_idle_connection_does_not_hold_the_teardown() -> None:
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
-            await asyncio.to_thread(client.connect, bridge._socket)
+            internals: Any = bridge  # the teardown is observed through its internals
+            await asyncio.to_thread(client.connect, internals._socket)
             await asyncio.sleep(0.1)  # accepted, never sends nor reads anything
-            directory = bridge._directory
+            directory = internals._directory
             started = time.monotonic()
 
         assert time.monotonic() - started < 3.0
         assert not os.path.exists(directory)
-        assert not bridge._connections
-        assert not bridge._writers
+        assert not internals._connections
+        assert not internals._writers
 
     finally:
         client.close()

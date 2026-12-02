@@ -1,7 +1,9 @@
 import json
 import os
+import pwd
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from haiway import Missing, ValidationError
@@ -19,11 +21,14 @@ from draive.claude import (
     ClaudeCodeSandbox,
     ClaudeCodeTelemetry,
 )
+from draive.claude import launch as launch_module
+from draive.claude._storage import parent_path
 from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.workspace import ClaudeCodeWorkspace
+from tests._claude_cli import FILES, launch_files, mcp_servers_of, prepare_arguments
 
 SESSION = "0a3b6f2e-1c9d-5e4a-8b7f-2d6c4e8a9b01"
-WORKSPACE = ClaudeCodeWorkspace(root="/private", directory="/private/work")
+WORKSPACE = ClaudeCodeWorkspace(runs="/runs", root="/private", directory="/private/work")
 
 
 def _value(arguments: Any, flag: str) -> str:
@@ -31,7 +36,7 @@ def _value(arguments: Any, flag: str) -> str:
 
 
 def test_default_arguments_isolate_and_deny_by_default() -> None:
-    arguments = ClaudeCodeLaunch.prepare_arguments(ClaudeCodeConfig())
+    arguments = prepare_arguments(ClaudeCodeConfig())
 
     assert arguments[:7] == (
         "-p",
@@ -45,7 +50,8 @@ def test_default_arguments_isolate_and_deny_by_default() -> None:
     assert _value(arguments, "--setting-sources") == ""  # an explicit empty argument
     assert "--strict-mcp-config" in arguments
     assert "--no-chrome" in arguments
-    assert _value(arguments, "--permission-prompts") == "none"
+    assert _value(arguments, "--permission-prompt-tool") == "stdio"
+    assert "--permission-prompts" not in arguments
     assert _value(arguments, "--permission-mode") == "dontAsk"
     assert _value(arguments, "--tools") == ""  # no built-in tools unless configured
     assert "--disable-slash-commands" in arguments
@@ -68,19 +74,17 @@ def test_default_arguments_isolate_and_deny_by_default() -> None:
 
 
 def test_file_tools_are_allowed_within_the_directories_of_the_run_only() -> None:
-    arguments = ClaudeCodeLaunch.prepare_arguments(ClaudeCodeConfig(tools=("Read", "Grep", "Glob")))
+    arguments = prepare_arguments(ClaudeCodeConfig(tools=("Read", "Grep", "Glob")))
 
     assert _value(arguments, "--tools") == "Read,Grep,Glob"
     assert _value(arguments, "--allowedTools") == "Read(./**),Grep(./**),Glob(./**)"
 
 
 def test_setting_sources_are_empty_unless_configured() -> None:
-    assert _value(ClaudeCodeLaunch.prepare_arguments(ClaudeCodeConfig()), "--setting-sources") == ""
+    assert _value(prepare_arguments(ClaudeCodeConfig()), "--setting-sources") == ""
     assert (
         _value(
-            ClaudeCodeLaunch.prepare_arguments(
-                ClaudeCodeConfig(setting_sources=("project", "local"))
-            ),
+            prepare_arguments(ClaudeCodeConfig(setting_sources=("project", "local"))),
             "--setting-sources",
         )
         == "project,local"
@@ -88,7 +92,7 @@ def test_setting_sources_are_empty_unless_configured() -> None:
 
 
 def test_file_tools_are_scoped_to_the_directories_of_the_run_by_default() -> None:
-    arguments = ClaudeCodeLaunch.prepare_arguments(
+    arguments = prepare_arguments(
         ClaudeCodeConfig(
             tools=("Read", "Edit", "Bash", "WebFetch"),
             additional_directories=("/data/a", "/data/b"),
@@ -109,7 +113,7 @@ def test_file_tools_are_scoped_to_the_directories_of_the_run_by_default() -> Non
 
 def test_tools_changing_files_are_allowed_by_edit_rules() -> None:
     # `Write(path)` rules never match, permissions of every tool changing files are `Edit` ones
-    arguments = ClaudeCodeLaunch.prepare_arguments(
+    arguments = prepare_arguments(
         ClaudeCodeConfig(tools=("Write", "Edit", "NotebookEdit", "Grep", "Glob"))
     )
 
@@ -121,7 +125,7 @@ def test_tools_changing_files_are_allowed_by_edit_rules() -> None:
 
 
 def test_additional_directories_are_escaped_within_rules() -> None:
-    arguments = ClaudeCodeLaunch.prepare_arguments(
+    arguments = prepare_arguments(
         ClaudeCodeConfig(
             tools=("Read",),
             additional_directories=("/data/project[12]", "/data/a*b?c", "/data/back\\slash"),
@@ -137,18 +141,18 @@ def test_additional_directories_are_escaped_within_rules() -> None:
 
 
 def test_resumed_sessions_do_not_keep_the_instructions_of_their_first_request() -> None:
-    resumed = ClaudeCodeLaunch.prepare_arguments(
+    resumed = prepare_arguments(
         ClaudeCodeConfig(), session=ClaudeCodeResumedSession(identifier=SESSION)
     )
 
     assert _value(resumed, "--system-prompt-snapshot") == "off"
     for session in (ClaudeCodeNoSession(), ClaudeCodeNewSession(identifier=SESSION)):
-        arguments = ClaudeCodeLaunch.prepare_arguments(ClaudeCodeConfig(), session=session)
+        arguments = prepare_arguments(ClaudeCodeConfig(), session=session)
         assert "--system-prompt-snapshot" not in arguments
 
 
 def test_explicit_allowed_tools_are_used_as_they_are() -> None:
-    arguments = ClaudeCodeLaunch.prepare_arguments(
+    arguments = prepare_arguments(
         ClaudeCodeConfig(tools=("Read", "Bash"), allowed_tools=("Read", "Bash(ls:*)"))
     )
 
@@ -156,31 +160,29 @@ def test_explicit_allowed_tools_are_used_as_they_are() -> None:
 
 
 def test_no_tools_is_an_explicit_empty_argument() -> None:
-    arguments = ClaudeCodeLaunch.prepare_arguments(ClaudeCodeConfig(tools=()))
+    arguments = prepare_arguments(ClaudeCodeConfig(tools=()))
 
     assert _value(arguments, "--tools") == ""
     assert "--allowedTools" not in arguments
 
 
 def test_configured_options_become_arguments() -> None:
-    arguments = ClaudeCodeLaunch.prepare_arguments(
-        ClaudeCodeConfig(
-            model="opus",
-            effort="high",
-            permission_mode="acceptEdits",
-            tools=("Read", "Edit", "Bash"),
-            allowed_tools=("Read", "Bash(git status:*)"),
-            disallowed_tools=("Bash(rm:*)",),
-            max_turns=7,
-            max_budget_usd=1.5,
-            stream_deltas=True,
-            mcp_servers={"docs": {"command": "docs-server", "args": ["--fast"]}},
-            subagents={"explorer": {"description": "explores", "prompt": "explore"}},
-            additional_directories=("/data/a", "/data/b"),
-            plugin_directories=("/plugins/p",),
-        ),
-        instructions="be careful",
+    config = ClaudeCodeConfig(
+        model="opus",
+        effort="high",
+        permission_mode="acceptEdits",
+        tools=("Read", "Edit", "Bash"),
+        allowed_tools=("Read", "Bash(git status:*)"),
+        disallowed_tools=("Bash(rm:*)",),
+        max_turns=7,
+        max_budget_usd=1.5,
+        stream_deltas=True,
+        mcp_servers={"docs": {"command": "docs-server", "args": ["--fast"]}},
+        subagents={"explorer": {"description": "explores", "prompt": "explore"}},
+        additional_directories=("/data/a", "/data/b"),
+        plugin_directories=("/plugins/p",),
     )
+    arguments = prepare_arguments(config, instructions="be careful")
 
     assert _value(arguments, "--model") == "opus"
     assert _value(arguments, "--effort") == "high"
@@ -191,10 +193,12 @@ def test_configured_options_become_arguments() -> None:
     assert _value(arguments, "--max-turns") == "7"
     assert _value(arguments, "--max-budget-usd") == "1.5"
     assert "--include-partial-messages" in arguments
-    assert json.loads(_value(arguments, "--mcp-config")) == {
-        "mcpServers": {"docs": {"command": "docs-server", "args": ["--fast"]}}
+    assert _value(arguments, "--mcp-config") == f"{FILES}/mcp.json"
+    assert mcp_servers_of(config, instructions="be careful") == {
+        "docs": {"command": "docs-server", "args": ["--fast"]}
     }
-    assert json.loads(_value(arguments, "--agents")) == {
+    assert _value(arguments, "--agents") == f"{FILES}/agents.json"
+    assert json.loads(launch_files(config, instructions="be careful")["agents.json"]) == {
         "explorer": {"description": "explores", "prompt": "explore"}
     }
     assert [arguments[i + 1] for i, a in enumerate(arguments) if a == "--add-dir"] == [
@@ -203,21 +207,99 @@ def test_configured_options_become_arguments() -> None:
     ]
     assert _value(arguments, "--plugin-dir") == "/plugins/p"
     assert "--disable-slash-commands" not in arguments  # plugins bring their own
-    assert _value(arguments, "--append-system-prompt") == "be careful"
+    assert _value(arguments, "--append-system-prompt-file") == f"{FILES}/instructions.md"
+    assert launch_files(config, instructions="be careful")["instructions.md"] == "be careful"
 
 
 def test_instructions_replace_the_system_prompt_on_request() -> None:
-    arguments = ClaudeCodeLaunch.prepare_arguments(
-        ClaudeCodeConfig(system_prompt="replace"), instructions="only me"
-    )
+    config = ClaudeCodeConfig(system_prompt="replace")
+    arguments = prepare_arguments(config, instructions="only me")
 
-    assert _value(arguments, "--system-prompt") == "only me"
-    assert "--append-system-prompt" not in arguments
+    assert _value(arguments, "--system-prompt-file") == f"{FILES}/instructions.md"
+    assert launch_files(config, instructions="only me")["instructions.md"] == "only me"
+    assert "--append-system-prompt-file" not in arguments
+
+
+def test_settings_servers_and_instructions_never_reach_the_arguments() -> None:
+    config = ClaudeCodeConfig(
+        mcp_servers={"docs": {"url": "https://docs", "headers": {"Authorization": "very-secret"}}},
+        settings={"customNote": "very-secret"},
+    )
+    arguments = prepare_arguments(config, instructions="very-secret rules")
+    files = launch_files(config, instructions="very-secret rules")
+
+    assert _value(arguments, "--settings") == f"{FILES}/settings.json"
+    assert not any("very-secret" in argument for argument in arguments)
+    assert all("very-secret" in content for content in files.values())
+    assert set(files) == {"settings.json", "mcp.json", "instructions.md"}
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "apiKeyHelper",
+        "awsAuthRefresh",
+        "awsCredentialExport",
+        "gcpAuthRefresh",
+        "otelHeadersHelper",
+        "proxyAuthHelper",
+        "forceLoginMethod",
+        "forceLoginOrgUUID",
+        "statusLine",
+        "fileSuggestion",
+        "hooks",
+    ],
+)
+def test_settings_which_run_host_commands_or_take_over_credentials_are_refused(key: str) -> None:
+    with pytest.raises(ValidationError, match=f"Setting '{key}' is reserved"):
+        ClaudeCodeConfig(settings={key: "anything"})
+
+
+def test_the_default_permission_mode_can_be_chosen() -> None:
+    arguments = prepare_arguments(ClaudeCodeConfig(permission_mode="default"))
+
+    assert _value(arguments, "--permission-mode") == "default"
+    assert _value(arguments, "--permission-prompt-tool") == "stdio"
+
+
+@pytest.mark.parametrize("instructions", ["", "rules"])
+@pytest.mark.parametrize("servers", [{}, {"docs": {"command": "docs"}}])
+@pytest.mark.parametrize("subagents", [{}, {"a": {"description": "d", "prompt": "p"}}])
+@pytest.mark.parametrize("replace", [False, True])
+def test_a_launch_references_exactly_the_files_it_carries(
+    instructions: str,
+    servers: dict[str, Any],
+    subagents: dict[str, Any],
+    replace: bool,
+) -> None:
+    config = ClaudeCodeConfig(
+        mcp_servers=servers,
+        subagents=subagents,
+        system_prompt="replace" if replace else "append",
+    )
+    arguments = prepare_arguments(config, instructions=instructions)
+    files = launch_files(config, instructions=instructions)
+
+    referenced = {
+        argument.removeprefix(f"{FILES}/")
+        for argument in arguments
+        if argument.startswith(f"{FILES}/")
+    }
+    assert referenced == set(files)
+
+
+def test_files_are_prepared_only_for_what_is_given() -> None:
+    assert set(launch_files(ClaudeCodeConfig())) == {"settings.json"}
+    assert "--mcp-config" not in prepare_arguments(ClaudeCodeConfig())
+
+
+def test_subagent_text_is_forwarded() -> None:
+    assert "--forward-subagent-text" in prepare_arguments(ClaudeCodeConfig())
 
 
 def test_new_sessions_are_started_by_their_identifier() -> None:
     session = ClaudeCodeNewSession(identifier=SESSION)
-    arguments = ClaudeCodeLaunch.prepare_arguments(ClaudeCodeConfig(), session=session)
+    arguments = prepare_arguments(ClaudeCodeConfig(), session=session)
 
     assert _value(arguments, "--session-id") == SESSION
     assert "--no-session-persistence" not in arguments
@@ -225,7 +307,7 @@ def test_new_sessions_are_started_by_their_identifier() -> None:
 
 
 def test_resumed_sessions_are_continued_by_their_identifier() -> None:
-    arguments = ClaudeCodeLaunch.prepare_arguments(
+    arguments = prepare_arguments(
         ClaudeCodeConfig(), session=ClaudeCodeResumedSession(identifier=SESSION)
     )
 
@@ -235,9 +317,7 @@ def test_resumed_sessions_are_continued_by_their_identifier() -> None:
 
 
 def test_runs_without_a_session_leave_none() -> None:
-    arguments = ClaudeCodeLaunch.prepare_arguments(
-        ClaudeCodeConfig(), session=ClaudeCodeNoSession()
-    )
+    arguments = prepare_arguments(ClaudeCodeConfig(), session=ClaudeCodeNoSession())
 
     assert "--no-session-persistence" in arguments
     assert "--session-id" not in arguments
@@ -375,30 +455,148 @@ SANDBOX = {
 }
 
 
+HOME = "/draive-home/user"  # nothing of the machine, links included
+SHARED_WRITES = ["/tmp/claude", "/private/tmp/claude"]  # writable by default, shared by all runs
+HIDDEN = {"denyRead": [HOME], "denyWrite": SHARED_WRITES}
+
+
+@pytest.fixture(autouse=True)
+def _home(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unknown(_: int) -> Any:
+        raise KeyError("no entry")
+
+    monkeypatch.setenv("HOME", HOME)
+    monkeypatch.setattr(pwd, "getpwuid", unknown)
+
+
 def test_bash_is_sandboxed_strictly_by_default() -> None:
     settings = json.loads(ClaudeCodeLaunch.prepare_settings(ClaudeCodeConfig(tools=("Bash",))))
 
-    assert settings["sandbox"] == SANDBOX
+    assert settings["sandbox"] == {**SANDBOX, "filesystem": HIDDEN}
 
 
-def test_the_sandbox_hides_other_sessions_and_keeps_the_own_one() -> None:
+def test_the_sandbox_hides_the_home_of_the_user_and_the_other_runs() -> None:
     config = ClaudeCodeConfig(
         tools=("Bash",),
         sandbox=ClaudeCodeSandbox(denied_reads=("/secret",), allowed_reads=("/shared",)),
+        additional_directories=("/data",),
+    )
+    workspace = ClaudeCodeWorkspace(
+        root="/state/runs/own",
+        directory="/state/runs/own/workspace",
+        runs="/state/runs",
     )
 
-    settings = json.loads(
-        ClaudeCodeLaunch.prepare_settings(config, isolated=("/state/runs", "/state/runs/own"))
+    settings = json.loads(ClaudeCodeLaunch.prepare_settings(config, workspace=workspace))
+
+    filesystem = settings["sandbox"]["filesystem"]
+    assert filesystem["denyRead"] == _unique("/secret", "/state/runs", *_private_parent(), HOME)
+    # only what the run is given, the files handed to the process are not among it
+    assert filesystem["allowRead"] == [
+        "/shared",
+        "/data",
+        "/state/runs/own/workspace",
+        "/state/runs/own/home",
+        "/state/runs/own/claude",
+        "/state/runs/own/tmp",
+    ]
+
+
+def test_the_working_directory_within_the_home_is_readable() -> None:
+    config = ClaudeCodeConfig(tools=("Bash",), directory=f"{HOME}/project")
+
+    filesystem = json.loads(ClaudeCodeLaunch.prepare_settings(config))["sandbox"]["filesystem"]
+
+    assert filesystem["denyRead"] == [HOME]
+    assert filesystem["allowRead"] == [f"{HOME}/project"]
+
+
+def test_the_home_is_hidden_by_every_name_it_has(tmp_path: Path) -> None:
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "home", target_is_directory=True)
+    (tmp_path / "home").mkdir()
+
+    filesystem = json.loads(ClaudeCodeLaunch.prepare_settings(ClaudeCodeConfig(tools=("Bash",))))[
+        "sandbox"
+    ]["filesystem"]
+    assert filesystem["denyRead"] == [HOME]
+
+    os.environ["HOME"] = str(link)  # restored by the fixture
+    filesystem = json.loads(ClaudeCodeLaunch.prepare_settings(ClaudeCodeConfig(tools=("Bash",))))[
+        "sandbox"
+    ]["filesystem"]
+    assert filesystem["denyRead"] == [str(link), os.path.realpath(link)]
+
+
+def test_the_root_is_never_hidden_as_a_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", "/")
+
+    sandbox = json.loads(ClaudeCodeLaunch.prepare_settings(ClaudeCodeConfig(tools=("Bash",))))[
+        "sandbox"
+    ]
+
+    assert "denyRead" not in sandbox["filesystem"]
+
+
+def test_protected_directories_are_hidden_from_commands_and_file_tools() -> None:
+    config = ClaudeCodeConfig(tools=("Read", "Bash"))
+    workspace = ClaudeCodeWorkspace(
+        runs="/runs", root="/run", directory="/run/work", protected=("/login",)
     )
 
-    assert settings["sandbox"]["filesystem"]["denyRead"] == ["/secret", "/state/runs"]
-    assert settings["sandbox"]["filesystem"]["allowRead"] == ["/shared", "/state/runs/own"]
+    filesystem = json.loads(ClaudeCodeLaunch.prepare_settings(config, workspace=workspace))[
+        "sandbox"
+    ]["filesystem"]
+    arguments = prepare_arguments(config, workspace=workspace)
+
+    assert "/login" in filesystem["denyRead"]
+    assert "/login" not in filesystem["allowRead"]
+    denied = _value(arguments, "--disallowedTools").split(",")
+    assert {"Read(//login/**)", "Edit(//login/**)", "Read(//login)", "Edit(//login)"} <= set(denied)
 
 
-def test_the_sandbox_of_a_run_without_sessions_hides_nothing() -> None:
-    settings = json.loads(ClaudeCodeLaunch.prepare_settings(ClaudeCodeConfig(tools=("Bash",))))
+@pytest.mark.parametrize(
+    ("sources", "protected"),
+    [((), False), (("user",), False), (("project",), True), (("local",), True)],
+)
+def test_project_settings_files_are_not_writable_when_loaded(
+    sources: tuple[Literal["user", "project", "local"], ...],
+    protected: bool,
+) -> None:
+    config = ClaudeCodeConfig(tools=("Edit", "Bash"), setting_sources=sources)
+    workspace = ClaudeCodeWorkspace(runs="/runs", root="/run", directory="/run/work")
+    files = ("/run/work/.claude/settings.json", "/run/work/.claude/settings.local.json")
 
-    assert "filesystem" not in settings["sandbox"]
+    filesystem = json.loads(ClaudeCodeLaunch.prepare_settings(config, workspace=workspace))[
+        "sandbox"
+    ]["filesystem"]
+    denied = set(
+        _value(prepare_arguments(config, workspace=workspace), "--disallowedTools").split(",")
+    )
+
+    for path in files:
+        assert (path in filesystem["denyWrite"]) is protected
+        assert (f"Edit(/{path})" in denied) is protected
+
+
+def test_file_tools_are_refused_what_the_sandbox_hides_from_commands() -> None:
+    parent = str(parent_path())
+    config = ClaudeCodeConfig(tools=("Read",))
+    workspace = ClaudeCodeWorkspace(
+        runs=parent, root=f"{parent}/run-abc", directory=f"{parent}/run-abc/workspace"
+    )
+
+    denied = set(
+        _value(prepare_arguments(config, workspace=workspace), "--disallowedTools").split(",")
+    )
+
+    # the other runs and the launch directories, the own root is not denied as a whole
+    assert f"Read(/{parent}/**)" not in denied
+    for tool in ("Read", "Edit"):
+        assert any(rule.startswith(f"{tool}(/{parent}/[") for rule in denied), denied
+    assert f"Read(/{parent}/run-abc/workspace/**)" not in denied
+    assert f"Read(/{parent}/run-abc/**)" not in denied
+    assert any(rule.startswith(f"Read(/{HOME}/") or rule == f"Read(/{HOME}/**)" for rule in denied)
 
 
 @pytest.mark.parametrize(
@@ -423,19 +621,38 @@ def test_default_sandbox_is_minimal() -> None:
     sandbox = _sandbox(ClaudeCodeSandbox())
 
     assert "autoAllowBashIfSandboxed" not in sandbox
-    assert not {"filesystem", "excludedCommands", "network"} & sandbox.keys()
+    assert not {"excludedCommands", "network"} & sandbox.keys()
+    assert sandbox["filesystem"] == HIDDEN
 
 
 @pytest.mark.parametrize(
     ("fields", "expected"),
     (
-        ({"allowed_writes": ("/data",)}, {"filesystem": {"allowWrite": ["/data"]}}),
-        ({"denied_writes": ("/data",)}, {"filesystem": {"denyWrite": ["/data"]}}),
-        ({"denied_reads": ("/secret",)}, {"filesystem": {"denyRead": ["/secret"]}}),
-        ({"allowed_reads": ("/secret/ok",)}, {"filesystem": {"allowRead": ["/secret/ok"]}}),
-        ({"excluded_commands": ("docker:*",)}, {"excludedCommands": ["docker:*"]}),
-        ({"allowed_domains": ("*.x.com",)}, {"network": {"allowedDomains": ["*.x.com"]}}),
-        ({"denied_domains": ("evil.com",)}, {"network": {"deniedDomains": ["evil.com"]}}),
+        (
+            {"allowed_writes": ("/data",)},
+            {"filesystem": {**HIDDEN, "allowWrite": ["/data"]}},
+        ),
+        (
+            {"denied_writes": ("/data",)},
+            {"filesystem": {**HIDDEN, "denyWrite": ["/data", *SHARED_WRITES]}},
+        ),
+        ({"denied_reads": ("/secret",)}, {"filesystem": {**HIDDEN, "denyRead": ["/secret", HOME]}}),
+        (
+            {"allowed_reads": ("/secret/ok",)},
+            {"filesystem": {**HIDDEN, "allowRead": ["/secret/ok"]}},
+        ),
+        (
+            {"excluded_commands": ("docker:*",)},
+            {"excludedCommands": ["docker:*"], "filesystem": HIDDEN},
+        ),
+        (
+            {"allowed_domains": ("*.x.com",)},
+            {"network": {"allowedDomains": ["*.x.com"]}, "filesystem": HIDDEN},
+        ),
+        (
+            {"denied_domains": ("evil.com",)},
+            {"network": {"deniedDomains": ["evil.com"]}, "filesystem": HIDDEN},
+        ),
     ),
 )
 def test_sandbox_field_maps_to_its_key(fields: dict[str, Any], expected: dict[str, Any]) -> None:
@@ -448,7 +665,8 @@ def test_sandbox_field_maps_to_its_key(fields: dict[str, Any], expected: dict[st
 )
 def test_relative_sandbox_paths_are_refused(field: str) -> None:
     with pytest.raises(ValidationError):
-        ClaudeCodeSandbox(**{field: ("relative/path",)})
+        arguments: dict[str, Any] = {field: ("relative/path",)}
+        ClaudeCodeSandbox(**arguments)
 
 
 def test_configured_sandbox_lists_are_added_to_the_derived_ones() -> None:
@@ -472,8 +690,9 @@ def test_configured_sandbox_lists_are_added_to_the_derived_ones() -> None:
     )
 
     assert settings["sandbox"]["filesystem"] == {
+        **HIDDEN,
         "allowWrite": ["/data", "/other"],
-        "denyRead": ["/secret"],
+        "denyRead": ["/secret", HOME],
     }
     assert settings["sandbox"]["network"] == {
         "allowedDomains": ["example.com", "other.com"],
@@ -491,7 +710,7 @@ def test_configured_sandbox_sections_are_passed_when_nothing_is_derived() -> Non
         )
     )
 
-    assert settings["sandbox"]["filesystem"] == {"allowWrite": ["/data"]}
+    assert settings["sandbox"]["filesystem"] == {**HIDDEN, "allowWrite": ["/data"]}
 
 
 def test_configured_sandbox_keys_are_merged_over_the_derived_ones() -> None:
@@ -504,7 +723,11 @@ def test_configured_sandbox_keys_are_merged_over_the_derived_ones() -> None:
         )
     )
 
-    assert settings["sandbox"] == {**SANDBOX, "network": {"allowedDomains": ["example.com"]}}
+    assert settings["sandbox"] == {
+        **SANDBOX,
+        "filesystem": HIDDEN,
+        "network": {"allowedDomains": ["example.com"]},
+    }
 
 
 def test_configured_sandbox_keys_win_over_the_derived_ones() -> None:
@@ -514,7 +737,7 @@ def test_configured_sandbox_keys_win_over_the_derived_ones() -> None:
         )
     )
 
-    assert settings["sandbox"] == {**SANDBOX, "enabled": False}
+    assert settings["sandbox"] == {**SANDBOX, "filesystem": HIDDEN, "enabled": False}
 
 
 def test_configured_sandbox_is_passed_without_bash() -> None:
@@ -526,7 +749,7 @@ def test_configured_sandbox_is_passed_without_bash() -> None:
 
 
 def _workspace(directory: Path) -> ClaudeCodeWorkspace:
-    return ClaudeCodeWorkspace(root=str(directory.parent), directory=str(directory))
+    return ClaudeCodeWorkspace(runs="/runs", root=str(directory.parent), directory=str(directory))
 
 
 @pytest.mark.parametrize(
@@ -738,7 +961,7 @@ def test_the_name_of_the_service_can_be_replaced_by_its_attributes() -> None:
     assert renamed["OTEL_RESOURCE_ATTRIBUTES"] == "service.name=my-agents"
 
 
-@pytest.mark.parametrize("signals", [frozenset(), set()])
+@pytest.mark.parametrize("signals", [frozenset[str](), set[str]()])
 def test_telemetry_without_a_signal_can_not_exist(signals: Any) -> None:
     with pytest.raises(ValidationError):
         ClaudeCodeTelemetry(signals=signals)
@@ -937,19 +1160,18 @@ _TOOLS_SERVER = {"command": "/usr/bin/python", "args": ["-I", "/relay.py", "/tmp
 
 
 def test_tools_server_is_added_to_the_mcp_config_and_allowed() -> None:
-    arguments = ClaudeCodeLaunch.prepare_arguments(
-        ClaudeCodeConfig(mcp_servers={"docs": {"command": "docs-server"}}),
-        tools_server=_TOOLS_SERVER,
-    )
+    config = ClaudeCodeConfig(mcp_servers={"docs": {"command": "docs-server"}})
+    arguments = prepare_arguments(config, tools_server=_TOOLS_SERVER)
 
-    assert json.loads(_value(arguments, "--mcp-config")) == {
-        "mcpServers": {"docs": {"command": "docs-server"}, "draive": _TOOLS_SERVER}
+    assert mcp_servers_of(config, tools_server=_TOOLS_SERVER) == {
+        "docs": {"command": "docs-server"},
+        "draive": _TOOLS_SERVER,
     }
     assert _value(arguments, "--allowedTools") == "mcp__draive"
 
 
 def test_tools_server_is_allowed_next_to_scoped_file_tools() -> None:
-    arguments = ClaudeCodeLaunch.prepare_arguments(
+    arguments = prepare_arguments(
         ClaudeCodeConfig(tools=("Read", "Grep", "Glob")),
         tools_server=_TOOLS_SERVER,
     )
@@ -958,24 +1180,20 @@ def test_tools_server_is_allowed_next_to_scoped_file_tools() -> None:
 
 
 def test_tools_server_is_allowed_next_to_explicit_allowed_tools() -> None:
-    arguments = ClaudeCodeLaunch.prepare_arguments(
-        ClaudeCodeConfig(
-            tools=("Read", "Bash"),
-            allowed_tools=("Read", "Bash(ls:*)"),
-            disallowed_tools=("Bash(rm:*)",),
-        ),
-        tools_server=_TOOLS_SERVER,
+    config = ClaudeCodeConfig(
+        tools=("Read", "Bash"),
+        allowed_tools=("Read", "Bash(ls:*)"),
+        disallowed_tools=("Bash(rm:*)",),
     )
+    arguments = prepare_arguments(config, tools_server=_TOOLS_SERVER)
 
     assert _value(arguments, "--allowedTools") == "Read,Bash(ls:*),mcp__draive"
     assert _value(arguments, "--disallowedTools") == "Bash(rm:*)"
-    assert json.loads(_value(arguments, "--mcp-config")) == {
-        "mcpServers": {"draive": _TOOLS_SERVER}
-    }
+    assert mcp_servers_of(config, tools_server=_TOOLS_SERVER) == {"draive": _TOOLS_SERVER}
 
 
 def test_tools_server_is_allowed_without_built_in_tools() -> None:
-    arguments = ClaudeCodeLaunch.prepare_arguments(
+    arguments = prepare_arguments(
         ClaudeCodeConfig(tools=()),
         tools_server=_TOOLS_SERVER,
     )
@@ -1003,20 +1221,17 @@ def test_tools_server_is_added_to_a_configured_allowlist() -> None:
 
 def test_tools_server_name_is_reserved() -> None:
     with pytest.raises(ValueError, match="reserved"):
-        ClaudeCodeLaunch.prepare_arguments(
+        prepare_arguments(
             ClaudeCodeConfig(mcp_servers={"draive": {"command": "other"}}),
             tools_server=_TOOLS_SERVER,
         )
 
 
 def test_configured_draive_server_is_kept_without_tools_server() -> None:
-    arguments = ClaudeCodeLaunch.prepare_arguments(
-        ClaudeCodeConfig(mcp_servers={"draive": {"command": "other"}}),
-    )
+    config = ClaudeCodeConfig(mcp_servers={"draive": {"command": "other"}})
+    arguments = prepare_arguments(config)
 
-    assert json.loads(_value(arguments, "--mcp-config")) == {
-        "mcpServers": {"draive": {"command": "other"}}
-    }
+    assert mcp_servers_of(config) == {"draive": {"command": "other"}}
     assert "--allowedTools" not in arguments
 
 
@@ -1026,56 +1241,139 @@ SHORT = f"/tmp/drv-{os.getuid()}/abcd1234"
 def test_sandboxed_bash_gets_a_short_private_temporary_directory() -> None:
     config = ClaudeCodeConfig(tools=("Bash",))
     workspace = ClaudeCodeWorkspace(
-        root="/var/folders/long/root", directory="/work", sandbox_temporary=SHORT
+        runs="/runs", root="/var/folders/long/root", directory="/work", sandbox_temporary=SHORT
     )
 
     environment = ClaudeCodeLaunch.prepare_environment(config, workspace=workspace)
-    settings = json.loads(ClaudeCodeLaunch.prepare_settings(config, short_temporary=SHORT))
+    settings = json.loads(ClaudeCodeLaunch.prepare_settings(config, workspace=workspace))
     uid = os.getuid()
 
     assert environment["CLAUDE_CODE_TMPDIR"] == SHORT
     assert environment["TMPDIR"] == "/var/folders/long/root/tmp"  # the process keeps its own
     filesystem = settings["sandbox"]["filesystem"]
-    parent = f"/tmp/drv-{uid}"
-    assert filesystem["denyRead"] == [
+    parent = os.path.dirname(SHORT)
+    assert filesystem["denyRead"] == _unique(
+        "/runs",
+        *_private_parent(),
+        HOME,
         f"/tmp/claude-{uid}",
         f"/private/tmp/claude-{uid}",
         parent,
-        f"/private{parent}",
-    ]
-    assert filesystem["allowRead"] == [SHORT, f"/private{SHORT}"]  # the own one stays readable
-    uid = os.getuid()
-    assert filesystem["denyWrite"] == [
-        "/tmp/claude",
-        "/private/tmp/claude",
-        f"/tmp/claude-{uid}",
-        f"/private/tmp/claude-{uid}",
-    ]
+        os.path.realpath(parent),
+    )
+    # the own one stays readable
+    assert {SHORT, os.path.realpath(SHORT)} <= set(filesystem["allowRead"])
+    assert filesystem["denyWrite"] == ["/tmp/claude", "/private/tmp/claude"]
     # the parent of the short directories is not denied: Claude Code orders denied writes after
     # allowed ones, so denying it would deny writing the own short directory too
     assert not any(path.endswith(f"drv-{uid}") for path in filesystem["denyWrite"])
+
+
+def _private_parent() -> list[str]:
+    parent = str(parent_path())
+    return _unique(parent, os.path.realpath(parent))
+
+
+def _unique(*paths: str) -> list[str]:
+    return list(dict.fromkeys(paths))
 
 
 def test_the_shared_temporary_directories_are_denied_next_to_the_configured_ones() -> None:
     config = ClaudeCodeConfig(
         tools=("Bash",), sandbox=ClaudeCodeSandbox(denied_reads=("/a",), denied_writes=("/b",))
     )
+    workspace = ClaudeCodeWorkspace(
+        runs="/runs", root="/run", directory="/work", sandbox_temporary=SHORT
+    )
 
-    filesystem = json.loads(ClaudeCodeLaunch.prepare_settings(config, short_temporary=SHORT))[
+    filesystem = json.loads(ClaudeCodeLaunch.prepare_settings(config, workspace=workspace))[
         "sandbox"
     ]["filesystem"]
 
     assert filesystem["denyRead"][0] == "/a"
     assert filesystem["denyWrite"][0] == "/b"
-    assert len(filesystem["denyRead"]) == 5
-    assert len(filesystem["denyWrite"]) == 5
+    assert filesystem["denyWrite"] == ["/b", "/tmp/claude", "/private/tmp/claude"]
 
 
 def test_without_the_sandbox_the_temporary_directory_stays_within_the_run() -> None:
     config = ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox())
-    workspace = ClaudeCodeWorkspace(root="/run/root", directory="/work")
+    workspace = ClaudeCodeWorkspace(runs="/runs", root="/run/root", directory="/work")
 
     environment = ClaudeCodeLaunch.prepare_environment(config, workspace=workspace)
 
     assert environment["CLAUDE_CODE_TMPDIR"] == "/run/root/tmp" == environment["TMPDIR"]
     assert "sandbox" not in json.loads(ClaudeCodeLaunch.prepare_settings(config))
+
+
+@pytest.mark.parametrize(
+    "name", ["ANTHROPIC_API_KEY", "CLAUDE_CODE_TMPDIR", "OTEL_X", "HOME", "NODE_OPTIONS"]
+)
+def test_reserved_variables_are_refused_by_env_and_by_the_env_of_settings(name: str) -> None:
+    with pytest.raises(ValidationError, match="reserved"):
+        ClaudeCodeConfig(env={name: "x"})
+
+    with pytest.raises(ValidationError, match="reserved"):
+        ClaudeCodeConfig(settings={"env": {name: "x"}})
+
+
+@pytest.mark.parametrize("value", ["text", ["A"], {"A": 1}, {"A": None}])
+def test_the_env_of_settings_is_a_mapping_of_names_to_strings(value: Any) -> None:
+    with pytest.raises(ValidationError, match="mapping of names to strings"):
+        ClaudeCodeConfig(settings={"env": value})
+
+
+def test_unreserved_variables_of_the_env_of_settings_are_passed() -> None:
+    config = ClaudeCodeConfig(settings={"env": {"MY_SETTING": "value"}})
+
+    assert json.loads(ClaudeCodeLaunch.prepare_settings(config))["env"] == {"MY_SETTING": "value"}
+
+
+def test_commands_and_servers_get_no_credentials_of_the_process() -> None:
+    environment = ClaudeCodeLaunch.prepare_environment(
+        ClaudeCodeConfig(), workspace=WORKSPACE, parent={}
+    )
+
+    assert environment["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
+    assert environment["CLAUDE_CODE_MCP_ALLOWLIST_ENV"] == "1"
+    for name in ("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "CLAUDE_CODE_MCP_ALLOWLIST_ENV"):
+        with pytest.raises(ValidationError, match="reserved"):
+            ClaudeCodeConfig(env={name: "0"})  # no configuration lifts it
+
+
+def _hidden(root: str, allowed: Sequence[str], path: str) -> bool:
+    pathspec = pytest.importorskip("pathspec")
+    patterns = vars(launch_module)["_hidden_patterns"](root, allowed)
+    # rules write absolute paths with a double slash, gitignore patterns with one
+    spec = pathspec.GitIgnoreSpec.from_lines([pattern[1:] for pattern in patterns])
+    return bool(spec.match_file(path.lstrip("/")))
+
+
+@pytest.mark.parametrize(
+    ("path", "hidden"),
+    [
+        ("/home/u/.ssh/id_rsa", True),
+        ("/home/u/secret.txt", True),
+        ("/home/u/proj", False),  # the way to the allowed one, a directory
+        ("/home/u/proj/other/f", True),
+        ("/home/u/proj/app2/f", True),
+        ("/home/u/pro/f", True),
+        ("/home/u/projx/f", True),
+        ("/home/u/proj/note.txt", True),
+        ("/home/u/proj/app/src/main.py", False),
+        ("/home/u/proj/app/.hidden", False),
+        ("/home/u/work/f", False),
+        ("/home/u/work", False),
+        ("/home/u/workshop/f", True),
+        ("/home/u/wor/f", True),
+    ],
+)
+def test_hidden_paths_leave_the_allowed_ones_reachable(path: str, hidden: bool) -> None:
+    allowed = ["/home/u/proj/app", "/home/u/work"]
+
+    assert _hidden("/home/u", allowed, path) is hidden
+
+
+def test_a_hidden_directory_without_allowed_ones_is_denied_as_a_whole() -> None:
+    patterns = vars(launch_module)["_hidden_patterns"]("/tmp/hidden", ["/other"])
+
+    assert patterns == ("//tmp/hidden/**", "//tmp/hidden")

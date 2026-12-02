@@ -36,7 +36,7 @@ def test_init_is_parsed_into_started() -> None:
                 "mcp_servers": [
                     {"name": "docs", "status": "connected"},
                     {"name": "broken", "status": "failed", "source": "claudeai"},
-                    {"name": "unknown"},
+                    {"name": "unknown"},  # no status, it is not a server which was connected
                     {"name": "claude.ai Slack", "status": "needs-auth", "source": "claudeai"},
                 ],
                 "plugins": [{"name": "cc-plugin-privacy", "path": "builtin"}],
@@ -54,7 +54,6 @@ def test_init_is_parsed_into_started() -> None:
         mcp_servers=(
             ClaudeCodeMCPServer(name="docs", status="connected"),
             ClaudeCodeMCPServer(name="broken", status="failed", source="claudeai"),
-            ClaudeCodeMCPServer(name="unknown"),  # no status is reported by every version
             ClaudeCodeMCPServer(name="claude.ai Slack", status="needs-auth", source="claudeai"),
         ),
         plugins=("cc-plugin-privacy",),
@@ -378,8 +377,6 @@ def test_failure_knows_whether_the_credential_was_rejected(
         ("pending", "pending", False),
         ("disabled", "disabled", False),
         ("something-new", "unknown", False),
-        (5, None, True),
-        (None, None, True),
     ],
 )
 def test_the_status_of_a_server_is_closed_and_decides_whether_it_is_connected(
@@ -426,3 +423,96 @@ def test_a_run_which_did_not_start_reports_its_errors() -> None:
         "Sandbox required but unavailable: bubblewrap (bwrap) not installed"
     )
     assert result.outcome.startup_failure == "sandbox_required_unavailable"
+
+
+def test_keep_alive_lines_report_nothing() -> None:
+    assert parse_events(_line({"type": "keep_alive"})) == ()
+
+
+def test_forwarded_subagent_messages_are_reported_with_their_parent() -> None:
+    events = parse_events(
+        _line(
+            {
+                "type": "assistant",
+                "parent_tool_use_id": "agent-1",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "hmm"},
+                        {"type": "text", "text": "sub"},
+                        {"type": "tool_use", "id": "t2", "name": "Read", "input": {}},
+                    ],
+                },
+            }
+        )
+    )
+    results = parse_events(
+        _line(
+            {
+                "type": "user",
+                "parent_tool_use_id": "agent-1",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "the prompt of the subagent"},
+                        {"type": "tool_result", "tool_use_id": "t2", "content": "body"},
+                    ],
+                },
+            }
+        )
+    )
+
+    assert events == (
+        ClaudeCodeText(text="sub", parent="agent-1"),
+        ClaudeCodeToolUse(identifier="t2", tool="Read", parent="agent-1"),
+    )
+    assert results == (ClaudeCodeToolResult(identifier="t2", content="body", parent="agent-1"),)
+
+
+def test_synthetic_user_messages_are_not_the_input_of_the_caller() -> None:
+    assert (
+        parse_events(
+            _line(
+                {
+                    "type": "user",
+                    "isSynthetic": True,
+                    "message": {"role": "user", "content": "Continue from where you left off."},
+                }
+            )
+        )
+        == ()
+    )
+    assert (
+        parse_events(
+            _line(
+                {
+                    "type": "user",
+                    "isSynthetic": True,
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "[Request interrupted by user]"}],
+                    },
+                }
+            )
+        )
+        == ()
+    )
+
+
+@pytest.mark.parametrize(
+    "server", [{"name": "a"}, {"name": "a", "status": 5}, {"status": "failed"}]
+)
+def test_a_server_without_a_name_or_a_status_is_not_reported(server: Any) -> None:
+    (event,) = parse_events(
+        _line(
+            {
+                "type": "system",
+                "subtype": "init",
+                "session_id": "s",
+                "mcp_servers": [server],
+            }
+        )
+    )
+
+    assert isinstance(event, ClaudeCodeStarted)
+    assert event.mcp_servers == ()

@@ -1,12 +1,15 @@
 import asyncio
 import json
+import os
+import sys
 import time
+from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from haiway import ValidationError, ctx
+from haiway import Missing, ValidationError, ctx
 
 from draive import (
     Agent,
@@ -25,8 +28,12 @@ from draive.claude import (
     ClaudeCodeErrored,
     ClaudeCodeFailed,
     ClaudeCodeFailure,
+    ClaudeCodeLocalLogin,
     ClaudeCodeMCPServer,
     ClaudeCodeOAuthToken,
+    ClaudeCodePermissionDecision,
+    ClaudeCodePermissionDeny,
+    ClaudeCodePermissionRequest,
     ClaudeCodeResult,
     ClaudeCodeRunner,
     ClaudeCodeSessions,
@@ -37,7 +44,9 @@ from draive.claude import (
     ClaudeCodeUnfinished,
     claude_code_agent,
 )
-from draive.claude.events import parse_events
+from draive.claude.credentials import ClaudeCodeCredential, ClaudeCodeResolvedCredential
+from draive.claude.events import ClaudeCodeEvent, parse_events
+from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.workspace import ClaudeCodeWorkspace
 from draive.multimodal import ArtifactContent, MultimodalContent
 from draive.utils import ProcessingEvent
@@ -139,7 +148,9 @@ async def test_agent_runs_isolated_with_its_instructions(tmp_path: Path) -> None
 
     recorded = setup.recorded()
     arguments = recorded["arguments"]
-    assert arguments[arguments.index("--append-system-prompt") + 1] == "be careful"
+    assert "--append-system-prompt-file" in arguments
+    assert recorded["instructions"] == "be careful"
+    assert "be careful" not in json.dumps(arguments)
     assert arguments[arguments.index("--model") + 1] == "opus"
     assert arguments[arguments.index("--tools") + 1] == "Read"
     assert recorded["key"] == SECRET
@@ -154,8 +165,7 @@ async def test_template_instructions_are_resolved(tmp_path: Path) -> None:
     async with setup.scope(TemplatesRepository.volatile(coder_rules="templated rules")):
         await _call(agent)
 
-    arguments = setup.recorded()["arguments"]
-    assert arguments[arguments.index("--append-system-prompt") + 1] == "templated rules"
+    assert setup.recorded()["instructions"] == "templated rules"
 
 
 @pytest.mark.asyncio
@@ -193,14 +203,16 @@ async def test_tools_are_exposed_to_the_run_as_the_draive_server(tmp_path: Path)
     async with setup.scope():
         await _call(agent)
 
-    arguments = setup.recorded()["arguments"]
-    server = json.loads(arguments[arguments.index("--mcp-config") + 1])["mcpServers"]["draive"]
+    recorded = setup.recorded()
+    arguments = recorded["arguments"]
+    server = json.loads(recorded["mcp_config"])["mcpServers"]["draive"]
+    assert "-I" not in arguments and "mcp.sock" not in json.dumps(arguments)
     assert server["args"][0] == "-I"
     assert arguments[arguments.index("--allowedTools") + 1].split(",")[-1] == "mcp__draive"
 
 
 def _started_runner(*servers: ClaudeCodeMCPServer) -> Any:
-    async def running(launch: Any) -> Any:
+    async def running(launch: Any) -> AsyncGenerator[ClaudeCodeEvent]:
         yield ClaudeCodeStarted(session_id="s", mcp_servers=servers)
 
     return running
@@ -231,12 +243,26 @@ async def test_a_draive_tools_server_which_is_not_reported_fails_the_run() -> No
             await _call(claude_code_agent("coder", tools=[read_note]))
 
 
+def _record_warnings(monkeypatch: pytest.MonkeyPatch, warnings: list[str]) -> None:
+    def recording(message: str, *_: Any, **__: Any) -> None:
+        warnings.append(message)
+
+    monkeypatch.setattr(ctx, "log_warning", recording)
+
+
+def _record_infos(monkeypatch: pytest.MonkeyPatch, records: list[dict[str, Any]]) -> None:
+    def recording(**kwargs: Any) -> None:
+        records.append(kwargs)
+
+    monkeypatch.setattr(ctx, "record_info", recording)
+
+
 @pytest.mark.asyncio
 async def test_a_failed_server_named_draive_without_tools_only_warns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     warnings: list[str] = []
-    monkeypatch.setattr(ctx, "log_warning", lambda message, *_, **__: warnings.append(message))
+    _record_warnings(monkeypatch, warnings)
     running = _started_runner(ClaudeCodeMCPServer(name="draive", status="failed"))
     async with ctx.scope(
         "test",
@@ -247,6 +273,61 @@ async def test_a_failed_server_named_draive_without_tools_only_warns(
             await _call(claude_code_agent("coder"))
 
     assert any("MCP servers" in warning and "draive" in warning for warning in warnings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("directory", "protected"),
+    [
+        ("/outside/login", "/outside/login"),
+        ("/outside/../outside/login", "/outside/login"),
+        ("login-of-the-user", os.path.join(os.getcwd(), "login-of-the-user")),
+    ],
+)
+async def test_the_directory_of_a_login_is_protected_from_the_run(
+    directory: str,
+    protected: str,
+) -> None:
+    launches: list[ClaudeCodeLaunch] = []
+
+    async def running(launch: ClaudeCodeLaunch) -> AsyncGenerator[ClaudeCodeEvent]:
+        launches.append(launch)
+        yield ClaudeCodeStarted(session_id="s", api_key_source="ANTHROPIC_API_KEY")
+
+    async def resolving(
+        _: ClaudeCodeCredential,
+        /,
+        *,
+        binary: str,
+    ) -> ClaudeCodeResolvedCredential:
+        return ClaudeCodeApiKey(value=SECRET)
+
+    login = ClaudeCodeLocalLogin(config_directory=directory)
+    async with ctx.scope(
+        "test",
+        ClaudeCodeConfig(tools=("Read", "Bash")),
+        ClaudeCodeRunner(binary="/fake", running=running, credential=login, resolving=resolving),
+    ):
+        with pytest.raises(ClaudeCodeUnfinished):  # the runner ends without a result
+            await _call(claude_code_agent("coder"))
+
+    (launch,) = launches
+    filesystem = json.loads(launch.files["settings.json"])["sandbox"]["filesystem"]
+    assert protected in filesystem["denyRead"]
+    assert protected not in filesystem.get("allowRead", ())
+    arguments = launch.arguments
+    assert f"Read(/{protected}/**)" in arguments[arguments.index("--disallowedTools") + 1]
+
+
+@pytest.mark.asyncio
+async def test_a_key_leaves_nothing_protected(tmp_path: Path) -> None:
+    setup = _Setup(tmp_path, tools=("Bash",))
+
+    async with setup.scope():
+        await _call(claude_code_agent("coder"))
+
+    arguments = setup.recorded()["arguments"]
+    assert "login" not in arguments[arguments.index("--disallowedTools") + 1]  # only what hides
 
 
 @pytest.mark.asyncio
@@ -449,7 +530,7 @@ _TOOL_LINE: dict[str, Any] = {
 
 
 def _lines_runner(lines: list[dict[str, Any]], answer: str) -> Any:
-    async def running(launch: Any) -> Any:
+    async def running(launch: Any) -> AsyncGenerator[ClaudeCodeEvent]:
         # the output as Claude Code streams it, through the parser
         for line in (
             *lines,
@@ -583,7 +664,7 @@ async def test_a_run_which_did_not_start_is_unavailable() -> None:
         }
     ]
 
-    async def running(launch: Any) -> Any:
+    async def running(launch: Any) -> AsyncGenerator[ClaudeCodeEvent]:
         for line in lines:
             for event in parse_events(json.dumps(line)):
                 yield event
@@ -601,7 +682,7 @@ async def test_a_run_which_did_not_start_is_unavailable() -> None:
 
 @pytest.mark.asyncio
 async def test_a_runner_which_ends_without_a_result_fails_the_run() -> None:
-    async def running(launch: Any) -> Any:
+    async def running(launch: Any) -> AsyncGenerator[ClaudeCodeEvent]:
         yield ClaudeCodeStarted(session_id="s")
 
     async with ctx.scope(
@@ -654,7 +735,7 @@ async def test_usage_and_cost_are_recorded_in_draive_telemetry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     records: list[dict[str, Any]] = []
-    monkeypatch.setattr(ctx, "record_info", lambda **kwargs: records.append(kwargs))
+    _record_infos(monkeypatch, records)
     setup = _Setup(tmp_path)
 
     async with setup.scope():
@@ -675,7 +756,7 @@ async def test_unknown_builtin_plugins_are_reported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     warnings: list[str] = []
-    monkeypatch.setattr(ctx, "log_warning", lambda message, *_, **__: warnings.append(message))
+    _record_warnings(monkeypatch, warnings)
     setup = _Setup(tmp_path)
     setup.binary = write_fake_claude(
         tmp_path, plugins='[{"name": "cc-plugin-new", "path": "builtin"}]'
@@ -693,7 +774,7 @@ async def test_mcp_servers_which_failed_to_connect_are_reported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     warnings: list[str] = []
-    monkeypatch.setattr(ctx, "log_warning", lambda message, *_, **__: warnings.append(message))
+    _record_warnings(monkeypatch, warnings)
     setup = _Setup(
         tmp_path,
         env={
@@ -723,7 +804,7 @@ async def test_plugins_enforced_by_the_organization_are_not_reported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     warnings: list[str] = []
-    monkeypatch.setattr(ctx, "log_warning", lambda message, *_, **__: warnings.append(message))
+    _record_warnings(monkeypatch, warnings)
     setup = _Setup(tmp_path)
     setup.binary = write_fake_claude(
         tmp_path, plugins='[{"name": "cc-plugin-sec-default", "path": "builtin"}]'
@@ -1138,7 +1219,7 @@ async def test_a_session_is_started_until_claude_code_stored_it(tmp_path: Path) 
 
 @pytest.mark.asyncio
 async def test_the_text_of_the_result_is_streamed_when_nothing_else_was(tmp_path: Path) -> None:
-    async def running(launch: Any) -> Any:
+    async def running(launch: Any) -> AsyncGenerator[ClaudeCodeEvent]:
         yield ClaudeCodeResult(
             session_id="s",
             outcome=ClaudeCodeSuccess(text="only the result says it"),
@@ -1186,9 +1267,71 @@ async def test_stored_sessions_are_found_by_their_transcript(tmp_path: Path) -> 
     transcript.parent.mkdir(parents=True)
     transcript.write_text("{}")
 
-    workspace = ClaudeCodeWorkspace(root=str(tmp_path), directory=str(tmp_path))
-    missing = ClaudeCodeWorkspace(root=str(tmp_path / "missing"), directory=str(tmp_path))
+    workspace = ClaudeCodeWorkspace(runs="/runs", root=str(tmp_path), directory=str(tmp_path))
+    missing = ClaudeCodeWorkspace(
+        runs="/runs", root=str(tmp_path / "missing"), directory=str(tmp_path)
+    )
 
     assert await workspace.has_session("abc-123")
     assert not await workspace.has_session("other")
     assert not await missing.has_session("abc-123")
+
+
+@pytest.mark.asyncio
+async def test_the_handler_of_the_runner_reaches_the_launch_and_a_fake_can_drive_it() -> None:
+    decisions: list[ClaudeCodePermissionDecision] = []
+
+    async def handling(request: ClaudeCodePermissionRequest, /) -> ClaudeCodePermissionDecision:
+        return ClaudeCodePermissionDeny(message=f"no {request.tool_name}")
+
+    async def running(launch: ClaudeCodeLaunch) -> AsyncGenerator[ClaudeCodeEvent]:
+        assert launch.handling is handling
+        if launch.handling is Missing:
+            raise AssertionError("the launch has no handler")
+
+        decisions.append(await launch.handling(ClaudeCodePermissionRequest(tool_name="Write")))
+        yield ClaudeCodeStarted(session_id="s")
+        yield ClaudeCodeResult(session_id="s", outcome=ClaudeCodeSuccess(text="ok"), turns=1)
+
+    async with ctx.scope(
+        "test",
+        ClaudeCodeConfig(),
+        ClaudeCodeRunner(binary="/fake", running=running, handling=handling),
+    ):
+        await _call(claude_code_agent("coder"))
+
+    assert decisions == [ClaudeCodePermissionDeny(message="no Write")]
+
+
+@pytest.mark.asyncio
+async def test_launches_have_no_handler_unless_the_runner_has_one() -> None:
+    handlers: list[object] = []
+
+    async def running(launch: ClaudeCodeLaunch) -> AsyncGenerator[ClaudeCodeEvent]:
+        handlers.append(launch.handling)
+        yield ClaudeCodeStarted(session_id="s")
+        yield ClaudeCodeResult(session_id="s", outcome=ClaudeCodeSuccess(text="ok"), turns=1)
+
+    async with ctx.scope(
+        "test", ClaudeCodeConfig(), ClaudeCodeRunner(binary="/fake", running=running)
+    ):
+        await _call(claude_code_agent("coder"))
+
+    assert handlers == [Missing]
+
+
+@pytest.mark.asyncio
+async def test_the_disposable_installs_the_handler_in_the_runner() -> None:
+    async def handling(request: ClaudeCodePermissionRequest, /) -> ClaudeCodePermissionDecision:
+        return ClaudeCodePermissionDeny(message="no")
+
+    credential = ClaudeCodeApiKey(value=SECRET)
+    (with_handler,) = await ClaudeCode(
+        credential=credential, binary=sys.executable, handling=handling
+    ).__aenter__()
+    (without,) = await ClaudeCode(credential=credential, binary=sys.executable).__aenter__()
+
+    assert isinstance(with_handler, ClaudeCodeRunner)
+    assert with_handler.handling is handling
+    assert isinstance(without, ClaudeCodeRunner)
+    assert without.handling is Missing

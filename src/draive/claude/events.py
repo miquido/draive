@@ -18,6 +18,7 @@ __all__ = (
     "ClaudeCodeToolUse",
     "ClaudeCodeUsage",
     "parse_events",
+    "parse_payload",
 )
 
 
@@ -40,20 +41,19 @@ class ClaudeCodeMCPServer(State):
     name
         Name of the server, connectors of the account are named ``claude.ai <Name>``.
     status
-        Status reported by Claude Code, ``unknown`` for one this version does not know and none
-        when it reports no status.
+        Status reported by Claude Code, ``unknown`` for one this version does not know.
     source
         Where the server comes from when reported, connectors of the account are ``claudeai``.
     """
 
     name: str
-    status: ClaudeCodeMCPStatus | None = None
+    status: ClaudeCodeMCPStatus
     source: str | None = None
 
     @property
     def connected(self) -> bool:
-        """Whether the server is connected, also when its status is not reported."""
-        return self.status in (None, "connected")
+        """Whether the server is connected."""
+        return self.status == "connected"
 
 
 @final
@@ -251,11 +251,34 @@ def parse_events(
     except ValueError:
         return ()
 
-    if payload is None:
-        return ()
+    return () if payload is None else parse_payload(payload)
 
+
+def parse_payload(
+    payload: Mapping[str, Any],
+    /,
+) -> Sequence[ClaudeCodeEvent]:
+    """Parse a decoded line of the Claude Code output stream into the events it carries.
+
+    Parameters
+    ----------
+    payload
+        JSON object of a line of the ``stream-json`` output.
+
+    Returns
+    -------
+    Sequence[ClaudeCodeEvent]
+        Events in the order of the line, empty when there is nothing of interest.
+    """
     parser = _PARSERS.get(payload.get("type"))
     return parser(payload) if parser is not None else ()
+
+
+def _ignored(
+    _: Mapping[str, Any],
+    /,
+) -> Sequence[ClaudeCodeEvent]:
+    return ()
 
 
 def _started(
@@ -327,6 +350,8 @@ def _tool_results(
     payload: Mapping[str, Any],
     /,
 ) -> Sequence[ClaudeCodeEvent]:
+    # only results of tools are events, whoever wrote the rest of a user message - the input of the
+    # caller and what Claude Code adds on its own (`isSynthetic`) - is not reported
     message: Mapping[str, Any] | None = _mapping(payload.get("message"))
     if message is None:
         return ()
@@ -478,12 +503,17 @@ def _mcp_servers(
     servers: list[ClaudeCodeMCPServer] = []
     for item in _sequence(items):
         entry: Mapping[str, Any] | None = _mapping(item)
-        if entry is not None and (name := _string(entry.get("name"))) is not None:
-            # a status is reported by the versions which connect the servers on start
+        if entry is None:
+            continue
+
+        name: str | None = _string(entry.get("name"))
+        status: str | None = _string(entry.get("status"))
+        # an entry without the name or the status can not be told apart from a failed server
+        if name is not None and status is not None:
             servers.append(
                 ClaudeCodeMCPServer(
                     name=name,
-                    status=_mcp_status(entry.get("status")),
+                    status=_mcp_status(status),
                     source=_string(entry.get("source")),
                 )
             )
@@ -492,13 +522,10 @@ def _mcp_servers(
 
 
 def _mcp_status(
-    value: Any,
+    value: str,
     /,
-) -> ClaudeCodeMCPStatus | None:
-    match _string(value):
-        case None:
-            return None
-
+) -> ClaudeCodeMCPStatus:
+    match value:
         case "connected" | "failed" | "needs-auth" | "pending" | "disabled" as status:
             return status
 
@@ -550,4 +577,5 @@ _PARSERS: Final[Mapping[Any, Callable[[Mapping[str, Any]], Sequence[ClaudeCodeEv
     "user": _tool_results,
     "stream_event": _delta,
     "result": _result_events,
+    "keep_alive": _ignored,  # the stream is alive, nothing was reported
 }

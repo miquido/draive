@@ -17,8 +17,9 @@ from draive.claude import (
 )
 from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.workspace import ClaudeCodeWorkspace
+from tests._claude_cli import prepare_arguments
 
-WORKSPACE = ClaudeCodeWorkspace(root="/private", directory="/private/work")
+WORKSPACE = ClaudeCodeWorkspace(runs="/runs", root="/private", directory="/private/work")
 VARIABLE = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
 _HOME = os.path.realpath(os.path.expanduser("~"))
 # always excluded, the derived and the configured entries come after them
@@ -54,8 +55,12 @@ def test_no_claude_md_is_the_default_and_changes_nothing(credential: Any) -> Non
         config, binary="/bin/claude", prompt=[], workspace=WORKSPACE, credential=credential
     )
     assert launch.arguments == ClaudeCodeLaunch.prepare_arguments(
-        explicit, directory=WORKSPACE.directory
+        explicit,
+        files_directory=WORKSPACE.launch_directory,
+        directory=WORKSPACE.directory,
+        workspace=WORKSPACE,
     )
+    assert "--mcp-config" not in launch.arguments
     assert _add_directories(launch.arguments) == ["/data"]
     assert VARIABLE not in launch.environment
     assert _settings(config) == {
@@ -84,7 +89,7 @@ def test_project_claude_md_adds_the_working_directory_and_enables_the_variable()
     assert _environment(config)[VARIABLE] == "1"
     # nothing is excluded without additional directories
     assert _settings(config, directory="/private/work")["claudeMdExcludes"] == USER_EXCLUDES
-    arguments = ClaudeCodeLaunch.prepare_arguments(config, directory="/project")
+    arguments = prepare_arguments(config, directory="/project")
     # the permissions are the ones of the working directory only
     assert arguments[arguments.index("--allowedTools") + 1] == "Read(./**),Grep(./**),Glob(./**)"
 
@@ -92,14 +97,14 @@ def test_project_claude_md_adds_the_working_directory_and_enables_the_variable()
 def test_the_working_directory_of_the_configuration_is_used_without_a_given_one() -> None:
     config = ClaudeCodeConfig(directory="/project", claude_md=ClaudeCodeProjectClaudeMd())
 
-    assert _add_directories(ClaudeCodeLaunch.prepare_arguments(config)) == ["/project"]
+    assert _add_directories(prepare_arguments(config)) == ["/project"]
 
 
 def test_the_working_directory_is_required_to_load_its_claude_md() -> None:
     config = ClaudeCodeConfig(claude_md=ClaudeCodeProjectClaudeMd())
 
     with pytest.raises(ValueError, match="working directory"):
-        ClaudeCodeLaunch.prepare_arguments(config)
+        prepare_arguments(config)
 
 
 def test_the_working_directory_is_not_added_twice() -> None:
@@ -108,7 +113,7 @@ def test_the_working_directory_is_not_added_twice() -> None:
         claude_md=ClaudeCodeProjectClaudeMd(),
     )
 
-    arguments = ClaudeCodeLaunch.prepare_arguments(config, directory="/project")
+    arguments = prepare_arguments(config, directory="/project")
 
     assert _add_directories(arguments) == ["/data", "/project/"]
     # the working directory is not an additional one when it comes to excluding
@@ -124,7 +129,7 @@ def test_permissions_of_additional_directories_are_not_changed_by_the_working_on
     config = base.updating(claude_md=ClaudeCodeProjectClaudeMd())
 
     def allowed(value: ClaudeCodeConfig) -> str:
-        arguments = ClaudeCodeLaunch.prepare_arguments(value, directory="/project")
+        arguments = prepare_arguments(value, directory="/project")
         return arguments[arguments.index("--allowedTools") + 1]
 
     assert allowed(config) == allowed(base) == "Read(./**),Read(//data/**)"
@@ -205,7 +210,7 @@ def test_the_working_directory_is_required_to_run_with_its_claude_md() -> None:
     # also what is completed after the creation, nothing of it is checked before a run
     completed = config.updating(directory="/project")
     ClaudeCodeLaunch.verify_claude_md(completed)
-    assert _add_directories(ClaudeCodeLaunch.prepare_arguments(completed)) == ["/project"]
+    assert _add_directories(prepare_arguments(completed)) == ["/project"]
 
 
 @pytest.mark.parametrize("directory", ["/data/a*b", "/data/a?b", "/data/[x]", "/data/{a,b}"])
@@ -240,7 +245,7 @@ def test_directories_are_compared_as_given() -> None:
     )
 
     # symlinks are not resolved - the real path has to be passed
-    assert _add_directories(ClaudeCodeLaunch.prepare_arguments(config, directory="/project")) == [
+    assert _add_directories(prepare_arguments(config, directory="/project")) == [
         "/link-to-project",
         "/project",
     ]

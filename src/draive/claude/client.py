@@ -14,6 +14,7 @@ from draive.claude.credentials import (
     ClaudeCodeOAuthToken,
 )
 from draive.claude.login import ClaudeCodeLogins
+from draive.claude.permissions import ClaudeCodePermissionHandling
 from draive.claude.process import run_process
 from draive.claude.types import ClaudeCodeRunner, ClaudeCodeUnavailable
 
@@ -51,6 +52,11 @@ class ClaudeCode:
         ``PATH`` when not set.
     base_url
         Custom API endpoint, i.e. a gateway.
+    handling
+        Handler of the tool uses Claude Code asks to approve, which its permission rules do not
+        decide - see ``permission_mode`` of the configuration. It runs in Python with the
+        permissions of the scope and can approve what the sandbox would not allow by itself.
+        Without it every such tool use is denied.
 
     Examples
     --------
@@ -76,6 +82,7 @@ class ClaudeCode:
         "_base_url",
         "_binary",
         "_credential",
+        "_handling",
         "_logins",
     )
 
@@ -85,6 +92,7 @@ class ClaudeCode:
         credential: ClaudeCodeCredential | None = None,
         binary: str | None = None,
         base_url: str | None = None,
+        handling: ClaudeCodePermissionHandling | None = None,
     ) -> None:
         if credential is not None:
             _verify_kind(credential, custom_endpoint=bool(base_url))
@@ -92,6 +100,7 @@ class ClaudeCode:
         self._credential: ClaudeCodeCredential | None = credential
         self._binary: str | None = binary
         self._base_url: str | None = base_url
+        self._handling: ClaudeCodePermissionHandling | None = handling
         # one per entry, made in its context so what its refreshes report reaches its scope - exits
         # can not be told apart (haiway enters and exits from different tasks), so each exit waits
         # for the refreshes of every live entry; an entry is gone once its runner is released
@@ -118,6 +127,7 @@ class ClaudeCode:
                 running=run_process,
                 credential=credential,
                 base_url=self._base_url or Missing,
+                handling=self._handling or Missing,
             ),
         )
 
