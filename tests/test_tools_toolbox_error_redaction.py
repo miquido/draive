@@ -49,7 +49,8 @@ async def test_toolbox_call_redacts_tool_failure(
     assert "RuntimeError" in str(error)
     assert SECRET not in str(error)
     assert error.__cause__ is None
-    assert error.__context__ is None
+    assert error.__suppress_context__
+    assert SECRET not in "".join(traceback.format_exception(error))
     assert SECRET not in caplog.text
 
 
