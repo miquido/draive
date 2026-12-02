@@ -1,5 +1,4 @@
 import asyncio
-import traceback
 from collections import deque
 from collections.abc import (
     AsyncGenerator,
@@ -259,7 +258,6 @@ class Toolbox(State):
                     attributes={"tool.name": tool, "tool.status": "call_error"},
                 )
                 # messages of arbitrary errors may contain secrets - only the type is kept
-                ctx.log_debug(f"Tool `{tool}` call failed:\n{_failure_trace(exc)}")
                 raise ToolException(
                     f"Tool {tool} call failed with {type(exc).__name__}",
                     tool=tool,
@@ -291,7 +289,6 @@ class Toolbox(State):
                     attributes={"tool.name": tool, "tool.status": "error"},
                 )
                 # messages of arbitrary errors may contain secrets - only the type is kept
-                ctx.log_debug(f"Tool `{tool}` call failed:\n{_failure_trace(exc)}")
                 raise ToolException(
                     f"Tool {tool} call failed with {type(exc).__name__}",
                     tool=tool,
@@ -386,10 +383,6 @@ class Toolbox(State):
                     ctx.log_error(
                         f"Tool `{request.tool}` request [{request.identifier}] failed"
                         f" due to a call error: {type(exc).__name__}",
-                    )
-                    ctx.log_debug(
-                        f"Tool `{request.tool}` request [{request.identifier}] failed:\n"
-                        f"{_failure_trace(exc)}"
                     )
                 ctx.record_info(
                     metric="tool.invocations",
@@ -513,10 +506,6 @@ class Toolbox(State):
                 ctx.log_error(
                     f"Tool `{request.tool}` request [{request.identifier}] failed"
                     f" due to an error: {type(exc).__name__}",
-                )
-                ctx.log_debug(
-                    f"Tool `{request.tool}` request [{request.identifier}] failed:\n"
-                    f"{_failure_trace(exc)}"
                 )
                 ctx.record_info(
                     metric="tool.invocations",
@@ -778,22 +767,6 @@ async def _merging_output(  # noqa: C901, PLR0912
     for output in pending.values():
         for part in output:
             yield part
-
-
-def _failure_trace(
-    error: BaseException,
-    /,
-) -> str:
-    # the type and frames of a failure only - its message and locals may contain secrets
-    return "\n".join(
-        (
-            type(error).__name__,
-            *(
-                f'  File "{frame.filename}", line {frame.lineno}, in {frame.name}'
-                for frame in traceback.extract_tb(error.__traceback__)
-            ),
-        )
-    )
 
 
 def _truncated(message: str, /, *, limit: int = 500) -> str:
