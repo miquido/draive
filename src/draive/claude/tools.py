@@ -2,16 +2,17 @@ import asyncio
 import contextvars
 import os
 import re
-import shutil
 import sys
 import tempfile
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager, suppress
+from pathlib import Path
 from typing import TYPE_CHECKING, Final, Self, final
 
 from haiway import BasicValue, ctx
 
 from draive.claude._completion import completed
+from draive.claude._storage import remove_tree
 from draive.claude.exceptions import ClaudeCodeUnavailable
 from draive.tools import Toolbox
 
@@ -45,14 +46,17 @@ class ClaudeCodeToolsBridge:
     script, started by Claude Code, connects its stdio to it.
     """
 
-    __slots__ = ("_connections", "_directory", "_socket", "_stopping", "_writers")
+    __slots__ = ("_connections", "_directory", "_grace", "_socket", "_stopping", "_writers")
 
     def __init__(
         self,
         directory: str,
         /,
+        *,
+        grace: float,
     ) -> None:
         self._directory: Final[str] = directory
+        self._grace: Final[float] = grace
         self._socket: Final[str] = os.path.join(directory, "mcp.sock")
         self._connections: Final[set[asyncio.Task[None]]] = set()
         self._stopping: bool = False
@@ -103,13 +107,21 @@ class ClaudeCodeToolsBridge:
         cls,
         toolbox: Toolbox,
         /,
+        *,
+        grace: float,
     ) -> AsyncGenerator[Self]:
         """Serve tools until the context exits, within the current context.
+
+        Calls in flight are cancelled when the context exits. The exit waits for them at most
+        the grace, the ones which are still cleaning up then are left to a background task which
+        reports their failures by type.
 
         Parameters
         ----------
         toolbox
             Tools to be served.
+        grace
+            Time the exit waits for the cancelled calls, in seconds - nothing when zero.
 
         Raises
         ------
@@ -126,7 +138,7 @@ class ClaudeCodeToolsBridge:
 
         server: MCPServer = MCPServer(name=TOOLS_SERVER_KEY, tools=toolbox)
         directory: str = tempfile.mkdtemp(prefix="draive-mcp-")  # owned from here on
-        bridge: Self = cls(directory)
+        bridge: Self = cls(directory, grace=grace)
         listening: asyncio.Server | None = None
         try:
             if len(os.fsencode(bridge._socket)) > _SOCKET_LIMIT:
@@ -175,13 +187,27 @@ class ClaudeCodeToolsBridge:
             for writer in tuple(self._writers):
                 writer.transport.abort()
 
-            await asyncio.gather(*connections, return_exceptions=True)
+            if connections and self._grace > 0:
+                await asyncio.wait(connections, timeout=self._grace)
+
+            # a call which does not finish its cleanup is not to hold the run any longer
+            for connection in connections:
+                if connection.done():
+                    if not connection.cancelled():
+                        connection.exception()  # retrieved, the connection reported it
+
+                else:
+                    ctx.spawn_background(_reap, connection)
+
             if listening is not None:
                 with suppress(Exception):
                     await asyncio.wait_for(listening.wait_closed(), _CLOSE_LIMIT)
 
         finally:
-            await asyncio.to_thread(shutil.rmtree, self._directory, True)
+            if not await asyncio.to_thread(remove_tree, Path(self._directory)):
+                ctx.log_warning(
+                    f"Claude Code could not remove the directory of its tools {self._directory}"
+                )
 
     def _connected(
         self,
@@ -217,7 +243,9 @@ class ClaudeCodeToolsBridge:
             pass  # the relay ended with its run, nothing waits for the answers
 
         except* Exception as exc:
-            ctx.log_error("Claude Code tools connection failed", exception=exc)
+            # the message can carry what the tool handled, the types only
+            failures: str = ", ".join(type(error).__name__ for error in exc.exceptions)
+            ctx.log_error(f"Claude Code tools connection failed with {failures}")
 
         finally:
             self._writers.discard(writer)
@@ -228,6 +256,18 @@ class ClaudeCodeToolsBridge:
 
             except Exception:
                 writer.transport.abort()
+
+
+async def _reap(
+    connection: asyncio.Task[None],
+    /,
+) -> None:
+    await asyncio.wait((connection,))
+    if not connection.cancelled() and (error := connection.exception()) is not None:
+        # the message can carry what the tool handled, the type only
+        ctx.log_error(
+            f"Claude Code tools connection failed during cleanup with {type(error).__name__}"
+        )
 
 
 async def _serve_connection(

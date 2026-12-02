@@ -7,7 +7,6 @@ from uuid import UUID, uuid4
 
 import pytest
 from haiway import ValidationError, ctx
-from haiway.context.types import ContextStateMissing
 
 from draive import (
     Agent,
@@ -349,9 +348,10 @@ async def test_resumable_sessions_continue_the_session_of_the_thread(tmp_path: P
         assert "--session-id" not in arguments
         assert second["text"] == "two"
         # the same directories every time, sessions are stored by them
-        assert second["directory"] == first["directory"] == str(state / "workspace")
-        assert second["environment"]["HOME"] == str(state / "home")
-        assert second["environment"]["CLAUDE_CONFIG_DIR"] == str(state / "claude")
+        root = state.resolve() / "runs" / session
+        assert second["directory"] == first["directory"] == str(root / "workspace")
+        assert second["environment"]["HOME"] == str(root / "home")
+        assert second["environment"]["CLAUDE_CONFIG_DIR"] == str(root / "claude")
 
         other = uuid4()
         await _call(agent, "other", other)
@@ -801,7 +801,7 @@ async def test_abandoning_the_call_stops_the_run(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_the_agent_requires_claude_code_within_the_scope() -> None:
     async with ctx.scope("test", ClaudeCodeConfig()):
-        with pytest.raises(ContextStateMissing):
+        with pytest.raises(ClaudeCodeUnavailable, match="Enter a ClaudeCode disposable"):
             await _call(claude_code_agent("coder"))
 
 
@@ -971,14 +971,11 @@ async def test_a_run_on_any_other_authentication_is_stopped(
         with pytest.raises(ClaudeCodeUnavailable, match="instead of the provided API key"):
             async for chunk in claude_code_agent("coder").call(input="hello"):
                 chunks.append(chunk)
+                # the failure is reported once the process is gone, not before
+                assert not alive(int((tmp_path / "child.pid").read_text()))
 
-    assert chunks == []  # nothing of the run reached the consumer
-    child = int((tmp_path / "child.pid").read_text())
-    deadline = time.monotonic() + 5
-    while alive(child) and time.monotonic() < deadline:
-        await asyncio.sleep(0.05)
-
-    assert not alive(child)
+    # nothing of the run reached the consumer, but the failure
+    assert [chunk.event for chunk in chunks] == ["claude_code.failed"]
 
 
 @pytest.mark.asyncio
@@ -1129,7 +1126,7 @@ async def test_a_session_is_started_until_claude_code_stored_it(tmp_path: Path) 
         with pytest.raises(ClaudeCodeFailed):
             await _call(agent, "hello", thread)
 
-        for transcript in (state / "claude").rglob("*.jsonl"):
+        for transcript in state.rglob("*.jsonl"):
             transcript.unlink()  # nothing was stored by the run
 
         with pytest.raises(ClaudeCodeFailed):
@@ -1169,14 +1166,18 @@ async def test_a_relative_state_directory_is_resolved_for_the_process(
     monkeypatch.chdir(tmp_path / "work")
     setup = _Setup(tmp_path, sessions=ClaudeCodeSessions(state_directory="relative-state"))
 
+    thread = uuid4()
     async with setup.scope():
-        await _call(setup.agent("coder"))
+        await _call(setup.agent("coder"), thread=thread)
 
     recorded = setup.recorded()
     expected = (tmp_path / "work" / "relative-state").resolve()
-    assert recorded["directory"] == str(expected / "workspace")
-    assert recorded["environment"]["HOME"] == str(expected / "home")
-    assert recorded["environment"]["CLAUDE_CONFIG_DIR"] == str(expected / "claude")
+    root = (
+        expected / "runs" / ClaudeCodeSessions.identifier(setup.agent("coder").identity.uri, thread)
+    )
+    assert recorded["directory"] == str(root / "workspace")
+    assert recorded["environment"]["HOME"] == str(root / "home")
+    assert recorded["environment"]["CLAUDE_CONFIG_DIR"] == str(root / "claude")
 
 
 @pytest.mark.asyncio

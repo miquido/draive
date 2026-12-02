@@ -22,12 +22,16 @@ from mcp.types import (
     TextResourceContents,
 )
 
-from draive.mcp.server import MCPServer, _convert_multimodal_content  # pyright: ignore[reportPrivateUsage]
+from draive.mcp.server import (  # pyright: ignore[reportPrivateUsage]
+    MCPServer,
+    _convert_multimodal_content,
+    _model_message,
+)
 from draive.multimodal import ArtifactContent, MultimodalContent
 from draive.multimodal import TextContent as DraiveTextContent
 from draive.resources import ResourceContent, ResourceReference
 from draive.resources.template import resource
-from draive.tools import tool
+from draive.tools import ToolArgumentsException, ToolException, tool
 
 _CONTEXT: Any = SimpleNamespace(lifespan_context=())
 
@@ -134,6 +138,67 @@ async def test_call_tool_failures_are_reported_as_error_results(
     assert result.is_error
     assert isinstance(result.content[0], TextContent)
     assert message in result.content[0].text
+
+
+@tool
+async def leaking(value: int) -> str:
+    """Fails with a secret within its message."""
+
+    raise RuntimeError(f"{_SECRET} rejected")
+
+
+_SECRET = "sk-secret-token-0123"
+
+
+@pytest.mark.asyncio
+async def test_call_tool_failures_leak_nothing_to_the_model_or_the_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server = MCPServer(name="tools", tools=[leaking])
+
+    with caplog.at_level("DEBUG"):
+        async with ctx.scope("test"):
+            result: CallToolResult = await _handler(server, "tools/call")(
+                _CONTEXT,
+                CallToolRequestParams(name="leaking", arguments={"value": 1}),
+            )
+
+    assert result.is_error
+    assert isinstance(result.content[0], TextContent)
+    assert result.content[0].text == "Tool leaking call failed with RuntimeError"
+    assert any("MCP tool 'leaking' call failed with" in m for m in caplog.messages)
+    assert _SECRET not in caplog.text  # no record at all, tracebacks included
+    assert _SECRET not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_call_tool_invalid_arguments_are_described_to_the_model() -> None:
+    server = MCPServer(name="tools", tools=[add])
+
+    async with ctx.scope("test"):
+        result: CallToolResult = await _handler(server, "tools/call")(
+            _CONTEXT,
+            CallToolRequestParams(name="add", arguments={"a": "x", "b": 1}),
+        )
+
+    assert result.is_error
+    assert isinstance(result.content[0], TextContent)
+    assert result.content[0].text.startswith("Invalid arguments of tool `add`")
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    (
+        (ToolArgumentsException("Invalid argument .a", tool="t"), "Invalid argument .a"),
+        (ToolException("Requested unknown tool t", tool="t"), "Requested unknown tool t"),
+        (RuntimeError(f"{_SECRET}"), "Tool execution failed"),
+    ),
+)
+def test_model_message_is_the_message_of_tool_exceptions_only(
+    exc: BaseException,
+    expected: str,
+) -> None:
+    assert _model_message(exc) == expected
 
 
 @pytest.mark.asyncio

@@ -240,7 +240,7 @@ a run never starts with an invalid one:
 | `permission_mode`                                            | `dontAsk`                  | `dontAsk`, `acceptEdits`, `plan`, `bypassPermissions`                                                                       |
 | `tools`, `allowed_tools`, `disallowed_tools`                 | none                       | available tools, allowed ones (the available when not set, file tools within the directories of the run only), denied rules |
 | `max_turns`, `max_budget_usd`                                | none                       | limits of a run                                                                                                             |
-| `timeout`, `stop_grace`                                      | 30 min, 10 s               | the process is killed after the deadline, a stopped one has the grace to exit                                               |
+| `timeout`, `stop_grace`                                      | 30 min, 10 s               | the call is stopped after the deadline, preparation included, a stopped process has the grace to exit                       |
 | `directory`, `additional_directories`                        | temporary directory        | working directory (removed after the run when temporary) and more accessible directories                                    |
 | `mcp_servers`, `subagents`, `plugin_directories`, `settings` | none                       | what Claude Code is given, nothing else is loaded (unless account connectors are on)                                        |
 | `connectors`                                                 | `ClaudeCodeNoConnectors()` | account connectors, see [Account connectors and local login](#account-connectors-and-local-login)                           |
@@ -345,6 +345,26 @@ The sandbox does not replace a container for agents which must not reach anythin
 machine. Run agents which have `Bash` within a container or a disposable environment, as
 [Stopping runs](#stopping-runs) recommends.
 
+The sandboxed `Bash` takes its temporary files from a directory which Claude Code derives from
+`CLAUDE_CODE_TMPDIR` only when the path is at most 44 bytes, and from `/tmp/claude-<uid>` - shared
+by all runs and the interactive Claude Code of the user - otherwise. Each run with `Bash` within the
+default `ClaudeCodeSandbox` therefore gets a short directory `/tmp/drv-<uid>/<random>` (owner only),
+and is refused with `ClaudeCodeUnavailable` if the path would exceed the limit, which draive
+enforces for the current version of Claude Code. The parent `/tmp/drv-<uid>` is created when missing
+and verified before every use - a link, or a directory of another user, is refused, as `/tmp` is
+writable by everybody. Only the directory of the run is removed with it, also when it fails or is
+cancelled. The process of Claude Code keeps its own private `tmp` of the session, and without the
+sandbox the temporary files stay within the directories of the run.
+
+The sessions run as one user, so only the sandbox keeps their temporary files apart: it denies
+reading `/tmp/drv-<uid>` except for the directory of the run, reading and writing
+`/tmp/claude-<uid>`, and writing the fixed `/tmp/claude`. With the default sandbox, the temporary
+files of other sessions and of Claude Code itself are out of reach of the sandboxed `Bash`, and in
+reach of `Bash` without the sandbox. Writes to other runs' short directories are refused only
+because `/tmp` is not writable by default: `allowed_writes` covering `/tmp` makes them, and the
+parent `/tmp/drv-<uid>`, writable, though still unreadable, since Claude Code applies denied writes
+after allowed ones and the parent can not be denied without denying the run's own directory.
+
 ## draive tools
 
 `tools=` gives the run draive tools, the ones of `ClaudeCodeConfig.tools` stay the built-in tools of
@@ -373,12 +393,30 @@ Without the [sandbox](#sandboxing) `Bash` commands can reach that socket and cal
 directly, so `disallowed_tools` rules for draive tools are not enforced against `Bash` - pass only
 the tools the run may use.
 
+A tool which fails is reported to the model by the toolbox without the message of its exception,
+which can carry secrets: `ToolArgumentsException` is described as it is - its message never contains
+the arguments - any other failure as `Tool <name> call failed with <ExceptionType>` and an unknown
+tool as `Requested unknown tool <name>`. Anything else which reaches the server is answered with
+`Tool execution failed`. Only the type of the exception is logged. This is the behavior of
+`MCPServer` in general. The calls in flight are cancelled when the run ends, and waited for at most
+`stop_grace`: a tool which still cleans up then is left to a background task, which reports its
+failure by type, instead of holding the call back. Such a cleanup can outlive the call, and with it
+the lock of the session - it may overlap a resumed session.
+
 Only tools with `response` handling are supported, as only the results returned to the model map to
 MCP - other tools are refused when the agent is created. So are names with characters other than
 letters, digits, `_` and `-`, and names longer than 115 characters - Claude Code silently drops the
 tools with longer ones.
 
 ## Stopping runs
+
+`timeout` limits the whole call, not only the process: it starts with the call and covers resolving
+the instructions template, waiting for the session of the thread, preparing the directories, serving
+the draive tools and resolving the credential. The process gets what is left, so the call takes
+`timeout`, plus up to `stop_grace` for stopping the process, up to `stop_grace` for the cleanup of
+the tool calls in flight and a brief local cleanup. A step which does not finish in time raises
+`ClaudeCodeTimedOut` before the process is started. A loader or a resolution which blocks the event
+loop can not be interrupted.
 
 A run ends with its result. Everything else - the deadline, abandoning the call, cancelling the
 task, a failure of the consumer - terminates the process (`SIGTERM`), which lets Claude Code stop
@@ -405,21 +443,25 @@ The text of the agent is streamed as text parts, its blocks apart as paragraphs.
 reported as `ProcessingEvent`s: `claude_code.tool_use` and `claude_code.tool_result` for each tool
 use, `claude_code.subagent_text` for the subagents and `claude_code.result` at the end, with the
 cost, turns and duration. A failed run raises a variant of `ClaudeCodeFailed`, while a run which can
-not start - authentication, connectors, login resolution - raises `ClaudeCodeUnavailable` instead,
-and its variant `ClaudeCodeLoginUnusable` when a `ClaudeCodeLocalLogin` gives no valid token - its
-credentials file is missing, unreadable or malformed, or its token has expired and could not be
-refreshed - so logging in again (`claude /login` as the user of the login) is what helps. Each
-variant of `ClaudeCodeFailed` carries only what is known of its kind: `ClaudeCodeErrored` for an
-error the run reported - an API failure, an exhausted limit - with its `failure` (`reason`,
-`api_error_status`, `api_error_type`, `terminal_reason`) and its variant
-`ClaudeCodeAuthenticationFailed` when the API rejected the credential (HTTP 401 or
-`authentication_error`) - a `ClaudeCodeLocalLogin` token which was revoked or rotated by another
-process fails like that, and refreshing the login and running again may help, `ClaudeCodeTimedOut`,
-`ClaudeCodeEnded` for a process which ended without a result (`exit_code` and a redacted tail of the
-error output), `ClaudeCodeUnfinished` for an output which ended without a result while no exit of
-the process is known - it kept running, or a custom runner ended its stream (a redacted tail of the
-error output) - and `ClaudeCodeOutputTooLarge`. All have the `session_id` when the run reported one.
-Text and images are accepted as input.
+not start - authentication, connectors, login resolution, a missing `ClaudeCode` disposable - raises
+`ClaudeCodeUnavailable` instead, and its variant `ClaudeCodeLoginUnusable` when a
+`ClaudeCodeLocalLogin` gives no valid token - its credentials file is missing, unreadable or
+malformed, or its token has expired and could not be refreshed - so logging in again
+(`claude /login` as the user of the login) is what helps. Each variant of `ClaudeCodeFailed` carries
+only what is known of its kind: `ClaudeCodeErrored` for an error the run reported - an API failure,
+an exhausted limit - with its `failure` (`reason`, `api_error_status`, `api_error_type`,
+`terminal_reason`) and its variant `ClaudeCodeAuthenticationFailed` when the API rejected the
+credential (HTTP 401 or `authentication_error`) - a `ClaudeCodeLocalLogin` token which was revoked
+or rotated by another process fails like that, and refreshing the login and running again may help,
+`ClaudeCodeTimedOut`, `ClaudeCodeEnded` for a process which ended without a result (`exit_code` and
+a redacted tail of the error output), `ClaudeCodeUnfinished` for an output which ended without a
+result while no exit of the process is known - it kept running, or a custom runner ended its stream
+(a redacted tail of the error output) - and `ClaudeCodeOutputTooLarge`. All have the `session_id`
+when the run reported one. Text and images are accepted as input.
+
+Before a `ClaudeCodeException` is raised by the call, the failure is recorded (`claude_code.failed`)
+and yielded as the `ProcessingEvent` `claude_code.failed` with the type of the exception as its
+`error` meta. A call which is closed while its cleanup fails raises the failure without the event.
 
 ## Context and memory
 
@@ -431,6 +473,29 @@ Without them every call is a fresh session and nothing is kept.
 With `ClaudeCodeSessions` the session of each thread is kept in the state directory and resumed by
 its next call, with the whole context Claude Code had - tool use, compaction and prompt caching
 included. The session of an interrupted run is resumed too.
+
+Every session - an agent and its thread - runs within directories of its own, under
+`<state_directory>/runs/<session key>/`: `home`, `claude` (the configuration directory with the
+transcripts), `tmp` and `workspace` (the working directory unless `directory` is configured), all
+accessible only by their owner. Nothing is shared between threads or agents, so what a run leaves in
+its home, temporary or working directory is not placed within another thread's. The sessions run as
+one user though: the isolation between them holds for the file tools and for `Bash` within the
+default `ClaudeCodeSandbox`, which denies reading `<state_directory>/runs` except for the root of
+the session. With `ClaudeCodeNoSandbox` a `Bash` command can read every session of the state
+directory. A configured `directory` is yours and shared by every run which uses it. The state
+directory itself is not changed by draive, a call warns when it is accessible by its group or
+others. The session key is `ClaudeCodeSessions.identifier(agent_uri, thread)`. Earlier versions
+shared one `home`, `claude`, `tmp` and `workspace` directly within the state directory for every
+thread. They are not read anymore, so the sessions kept there start fresh, and the first call of a
+process logs a warning while all four directories exist. Delete them: they may hold the data of
+several threads, and nothing is migrated or deleted for you.
+
+Calls of the same session wait for each other - an exclusive `flock` of
+`<state_directory>/runs/<session key>.lock` is held for the whole call, the wait counts into
+`timeout`. Calls of other sessions run concurrently. The lock works between processes sharing the
+state directory, which has to be on a filesystem with a working `flock` - not NFS. A call which runs
+the same agent in the same thread from within a run, i.e. a tool delegating to it, waits for the
+lock of its own caller until `timeout`.
 
 ```python
 coder = claude_code_agent("coder", sessions=ClaudeCodeSessions(state_directory="/var/lib/agent"))

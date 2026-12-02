@@ -1,19 +1,23 @@
 import asyncio
 import os
-import shutil
+import stat
 import tempfile
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import final
+from typing import Final, final
 
-from haiway import Missing, State
+from haiway import Missing, State, ctx
 
 from draive.claude._completion import completed
-from draive.claude.config import ClaudeCodeConfig
-from draive.claude.sessions import ClaudeCodeSessions
+from draive.claude._storage import ClaudeCodeSessionRoot, private_directory, remove_tree
+from draive.claude.config import ClaudeCodeConfig, ClaudeCodeSandbox
+from draive.claude.exceptions import ClaudeCodeUnavailable
 
 __all__ = ("ClaudeCodeWorkspace",)
+
+_CLAUDE_TEMPORARY: Final[str] = "/claude-"
+_TEMPORARY_LIMIT: Final[int] = 44  # of Claude Code, longer paths are not used
 
 
 @final
@@ -26,6 +30,10 @@ class ClaudeCodeWorkspace(State):
         Directory holding the private ones.
     directory
         Working directory of the process.
+    runs
+        Directory holding the roots of all sessions, when the run is a part of them.
+    sandbox_temporary
+        Short directory of the temporary files of sandboxed ``Bash``, when it is sandboxed.
     """
 
     @classmethod
@@ -33,20 +41,23 @@ class ClaudeCodeWorkspace(State):
     async def prepare(
         cls,
         config: ClaudeCodeConfig,
-        sessions: ClaudeCodeSessions | None,
+        session: ClaudeCodeSessionRoot | None,
         /,
     ) -> AsyncGenerator[ClaudeCodeWorkspace]:
         """Prepare the directories of a run.
 
-        Runs without sessions get private temporary directories removed after the run, runs with
-        them live within the state directory of the sessions and are kept.
+        Runs without a session get private temporary directories removed after the run, runs
+        with one live within its root in the state directory of the sessions and are kept.
+        Every session gets directories of its own, nothing is shared with other threads or
+        agents.
 
         Parameters
         ----------
         config
             Configuration of the run.
-        sessions
-            Sessions kept by Claude Code, when the run is a part of them.
+        session
+            Place of the session of the run within the state directory, when it is a part of
+            sessions.
 
         Yields
         ------
@@ -55,29 +66,40 @@ class ClaudeCodeWorkspace(State):
 
         Raises
         ------
+        ClaudeCodeUnavailable
+            When the directories can not be created.
         ValueError
             When the configured working directory does not exist.
         """
-        if sessions is not None:
-            # resolved, as the process changes its working directory
-            yield await asyncio.to_thread(
-                _prepared,
-                Path(sessions.state_directory).resolve(),
-                config.directory,
+        if session is not None:
+            prepared_session: ClaudeCodeWorkspace = await _prepared(
+                session.directory, config.directory, runs=session.runs
             )
+            async with _sandbox_temporary(config) as short:
+                yield prepared_session.updating(sandbox_temporary=short)
+
             return
 
         root: str = tempfile.mkdtemp(prefix="draive-claude-")  # owned from here on
         try:
-            yield await asyncio.to_thread(_prepared, Path(root), config.directory)
+            prepared: ClaudeCodeWorkspace = await _prepared(Path(root), config.directory)
+
+        except BaseException:
+            await completed(asyncio.create_task(asyncio.to_thread(remove_tree, Path(root))))
+            raise
+
+        try:
+            async with _sandbox_temporary(config) as short:
+                yield prepared.updating(sandbox_temporary=short)
 
         finally:
-            await completed(
-                asyncio.create_task(asyncio.to_thread(shutil.rmtree, root, ignore_errors=True))
-            )
+            if not await completed(asyncio.create_task(asyncio.to_thread(remove_tree, Path(root)))):
+                ctx.log_warning(f"Claude Code could not remove its temporary directory {root}")
 
     root: str
     directory: str
+    runs: str | Missing = Missing
+    sandbox_temporary: str | Missing = Missing
 
     @property
     def home(self) -> str:
@@ -131,6 +153,68 @@ class ClaudeCodeWorkspace(State):
         return await asyncio.to_thread(_reaches_user_agents, self.directory)
 
 
+@asynccontextmanager
+async def _sandbox_temporary(
+    config: ClaudeCodeConfig,
+    /,
+) -> AsyncGenerator[str | Missing]:
+    # sandboxed `Bash` uses its temporary directory of `CLAUDE_CODE_TMPDIR` only when the joined
+    # path is short, and silently falls back to a `/tmp` one shared with everyone otherwise
+    if not isinstance(config.sandbox, ClaudeCodeSandbox) or "Bash" not in config.tools:
+        yield Missing
+        return
+
+    try:
+        # literally under /tmp, the limit counts its spelling and not the real path
+        path: str = await asyncio.to_thread(_short_temporary)
+
+    except OSError as exc:
+        raise ClaudeCodeUnavailable(
+            f"Claude Code could not prepare temporary files of its sandbox: {exc.strerror}"
+        ) from None
+
+    try:
+        if len(path) + len(_CLAUDE_TEMPORARY) + len(str(os.getuid())) > _TEMPORARY_LIMIT:
+            raise ClaudeCodeUnavailable(
+                "the temporary directory of the sandbox is too long for Claude Code,"
+                " it would use a directory shared with other runs"
+            )
+
+        yield path
+
+    finally:
+        if not await completed(asyncio.create_task(asyncio.to_thread(remove_tree, Path(path)))):
+            ctx.log_warning(f"Claude Code could not remove its temporary directory {path}")
+
+
+def _temporary_parent() -> str:
+    return f"/tmp/drv-{os.getuid()}"  # nosec: B108
+
+
+def _short_temporary() -> str:
+    # all of them within a directory of the user, which the sandbox hides - their owner is the
+    # same, so only the sandbox keeps the runs apart
+    uid: int = os.getuid()
+    parent: str = _temporary_parent()
+    try:
+        os.mkdir(parent, 0o700)
+
+    except FileExistsError:
+        pass
+
+    # /tmp is writable by everybody, the directory could have been created by someone else
+    info: os.stat_result = os.lstat(parent)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+        raise ClaudeCodeUnavailable(
+            "the shared temporary directory of draive sandboxes is not owned by the current user"
+        )
+
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        os.chmod(parent, 0o700)
+
+    return tempfile.mkdtemp(dir=parent)
+
+
 def _reaches_user_agents(
     directory: str,
     /,
@@ -161,9 +245,26 @@ def _transcript_exists(
     return any(Path(config_directory, "projects").glob(f"*/{session_id}.jsonl"))
 
 
-def _prepared(
+async def _prepared(
     root: Path,
     directory: str | Missing,
+    /,
+    *,
+    runs: Path | None = None,
+) -> ClaudeCodeWorkspace:
+    try:
+        return await asyncio.to_thread(_prepare_directories, root, directory, runs)
+
+    except OSError as exc:
+        raise ClaudeCodeUnavailable(
+            f"Claude Code could not prepare its directories: {exc.strerror}"
+        ) from None
+
+
+def _prepare_directories(
+    root: Path,
+    directory: str | Missing,
+    runs: Path | None,
     /,
 ) -> ClaudeCodeWorkspace:
     working: Path
@@ -175,9 +276,18 @@ def _prepared(
         if not working.is_dir():
             raise ValueError(f"Claude Code directory '{directory}' has to be an existing directory")
 
-    workspace: ClaudeCodeWorkspace = ClaudeCodeWorkspace(root=str(root), directory=str(working))
-    for path in (workspace.home, workspace.config_directory, workspace.temporary_directory):
-        Path(path).mkdir(mode=0o700, parents=True, exist_ok=True)
+    workspace: ClaudeCodeWorkspace = ClaudeCodeWorkspace(
+        root=str(root),
+        directory=str(working),
+        runs=Missing if runs is None else str(runs),
+    )
+    for path in (
+        workspace.root,
+        workspace.home,
+        workspace.config_directory,
+        workspace.temporary_directory,
+    ):
+        private_directory(Path(path))
 
-    working.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_directory(working)
     return workspace

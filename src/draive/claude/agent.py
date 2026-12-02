@@ -1,12 +1,18 @@
+import asyncio
 import json
-from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
-from contextlib import asynccontextmanager
-from typing import Final, final
+from collections.abc import AsyncGenerator, Awaitable, Iterable, Mapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager
+from typing import Final, final, overload
 from urllib.parse import quote
 
 from haiway import BasicValue, Meta, MetaValues, Missing, State, ctx
 
 from draive.agents import Agent, AgentIdentity, AgentMessage, AgentThread
+from draive.claude._storage import (
+    ClaudeCodeSessionRoot,
+    prepare_session_root,
+    session_lock,
+)
 from draive.claude.config import (
     ClaudeCodeAccountConnectors,
     ClaudeCodeConfig,
@@ -39,6 +45,7 @@ from draive.claude.types import (
     ClaudeCodeErrored,
     ClaudeCodeException,
     ClaudeCodeRunner,
+    ClaudeCodeTimedOut,
     ClaudeCodeUnavailable,
     ClaudeCodeUnfinished,
 )
@@ -76,6 +83,30 @@ class _Streamed(State):
     result: ClaudeCodeResult | None = None
 
 
+@overload
+def claude_code_agent(
+    agent: AgentIdentity,
+    *,
+    instructions: Template | str = "",
+    sessions: ClaudeCodeSessions | None = None,
+    config: ClaudeCodeConfig | None = None,
+    tools: Toolbox | Iterable[Tool] = Toolbox.empty,
+) -> Agent: ...
+
+
+@overload
+def claude_code_agent(
+    agent: str,
+    *,
+    description: str = "",
+    instructions: Template | str = "",
+    sessions: ClaudeCodeSessions | None = None,
+    config: ClaudeCodeConfig | None = None,
+    tools: Toolbox | Iterable[Tool] = Toolbox.empty,
+    meta: Meta | MetaValues | None = None,
+) -> Agent: ...
+
+
 def claude_code_agent(
     agent: AgentIdentity | str,
     *,
@@ -94,8 +125,17 @@ def claude_code_agent(
     ``claude_code.tool_use``, ``claude_code.tool_result`` and ``claude_code.result``.
 
     With ``sessions`` Claude Code keeps the session of each thread in the state directory and
-    resumes it with the whole context it had - tool use, compaction and prompt caching. Without
-    it every call is a fresh session and nothing is kept.
+    resumes it with the whole context it had - tool use, compaction and prompt caching. Every
+    session has home, configuration, temporary and working directories of its own, and calls of
+    the same session wait for each other. Without sessions every call is a fresh session and
+    nothing is kept.
+
+    The timeout of the configuration limits the whole call, also the preparation before the
+    process starts - the process gets what is left of it.
+
+    Failures of tools are reported to the model without their details, except for the arguments
+    which do not match the tool. A failed call yields the ``claude_code.failed`` event before it
+    raises.
 
     The call is an async generator, close it when it is left early, i.e. with ``ctx.closing``.
 
@@ -105,7 +145,7 @@ def claude_code_agent(
         Identity of the agent, or its name. The identity made of a name is stable, so agents
         of the same name share the sessions of their threads, also after a restart.
     description
-        Description of the agent, ignored when an identity is given.
+        Description of the agent, only with a name.
     instructions
         Instructions of the agent, appended to the system prompt of Claude Code, or replacing
         it according to the configuration.
@@ -120,7 +160,7 @@ def claude_code_agent(
         within the process and the context of the agent, only the tools with ``response`` handling
         are supported. Requires the ``mcp`` extra.
     meta
-        Metadata of the identity, ignored when an identity is given.
+        Metadata of the identity, only with a name.
 
     Returns
     -------
@@ -132,7 +172,8 @@ def claude_code_agent(
     ClaudeCodeUnavailable
         When called without the ``ClaudeCode`` disposable, or the executable can not be started.
     ClaudeCodeFailed
-        When the run failed, timed out or reported an error.
+        When the run failed or reported an error, ``ClaudeCodeTimedOut`` when it, or its
+        preparation, did not finish within the timeout.
     ValueError
         When the message or the working directory is not supported, or a tool can not be exposed
         to Claude Code - its handling is not ``response`` or its name is not accepted.
@@ -153,101 +194,267 @@ def claude_code_agent(
         else agent
     )
 
-    async def executing(
+    def executing(
         message: AgentMessage,
     ) -> AsyncGenerator[_Chunk]:
-        async with ctx.scope("agent.claude_code"):
-            thread: AgentThread = _current_thread()
-            resolved: ClaudeCodeConfig = config or ctx.state(ClaudeCodeConfig)
-            runner: ClaudeCodeRunner = ctx.state(ClaudeCodeRunner)
-            text: str = await _resolved(instructions)
-            async with (
-                _serving(toolbox) as tools_server,
-                ClaudeCodeWorkspace.prepare(resolved, sessions) as workspace,
-            ):
-                if "project" in resolved.setting_sources and await workspace.reaches_user_agents():
-                    ctx.log_warning(
-                        "Claude Code loads the subagents of ~/.claude of the user as the ones of"
-                        " the project, the working directory is within the home and outside of"
-                        " a git repository"
-                    )
-
-                session: ClaudeCodeSession = await _session(
-                    sessions,
-                    identity=identity,
-                    thread=thread,
-                    workspace=workspace,
-                )
-                streamed: _Streamed = _Streamed()
-                # every run gets a token which is valid now
-                credential: ClaudeCodeResolvedCredential | Missing = (
-                    Missing
-                    if runner.credential is Missing
-                    else await runner.resolving(runner.credential, binary=runner.binary)
-                )
-                stream = runner.running(
-                    ClaudeCodeLaunch.of(
-                        resolved,
-                        binary=runner.binary,
-                        prompt=prompt_blocks(message.content),
-                        workspace=workspace,
-                        instructions=text,
-                        session=session,
-                        credential=credential,
-                        tools_server=tools_server,
-                        base_url=None if runner.base_url is Missing else runner.base_url,
-                        # inside of the scope of the agent, so the run continues its trace
-                        trace_context=ctx.trace_context(),
-                        resource_attributes={
-                            "draive.agent": identity.name,
-                            "draive.agent.uri": identity.uri,
-                            "draive.thread": str(thread.identifier),
-                        },
-                    )
-                )
-                try:
-                    async for event in stream:
-                        if isinstance(event, ClaudeCodeStarted):
-                            _verify_authentication(event, credential)
-                            _report_started(
-                                resolved,
-                                event,
-                                resolved.connectors,
-                                tools_server=tools_server is not None,
-                            )
-
-                        chunks, streamed = _step(event, streamed)
-                        for chunk in chunks:
-                            yield chunk
-
-                finally:
-                    await stream.aclose()
-
-                result: ClaudeCodeResult = _concluded(streamed)
-                match result.outcome:
-                    case ClaudeCodeFailure() as failure:
-                        raise _failed(failure, session_id=result.session_id)
-
-                    case ClaudeCodeSuccess(text=answer):
-                        if not streamed.text.strip() and answer:
-                            yield TextContent.of(answer)  # nothing else carried the text
-
-                        yield _summary(result)
+        return _executing(
+            message,
+            identity=identity,
+            instructions=instructions,
+            sessions=sessions,
+            config=config,
+            toolbox=toolbox,
+        )
 
     return Agent(identity, executing)
+
+
+async def _executing(
+    message: AgentMessage,
+    /,
+    *,
+    identity: AgentIdentity,
+    instructions: Template | str,
+    sessions: ClaudeCodeSessions | None,
+    config: ClaudeCodeConfig | None,
+    toolbox: Toolbox,
+) -> AsyncGenerator[_Chunk]:
+    async with ctx.scope("agent.claude_code"):
+        stack: AsyncExitStack = AsyncExitStack()
+        stream: AsyncGenerator[ClaudeCodeEvent] | None = None
+        raised: ClaudeCodeException | None = None
+        try:
+            runner: ClaudeCodeRunner = _installed_runner()
+            resolved: ClaudeCodeConfig = _resolved_config(config)
+            # everything before the process counts, it gets what is left
+            budget: _Budget = _Budget.of(resolved.timeout)
+            thread: AgentThread = _current_thread()
+            prepared: _Prepared = await _prepare(
+                stack,
+                budget,
+                runner,
+                resolved,
+                identity=identity,
+                thread=thread,
+                instructions=instructions,
+                sessions=sessions,
+                toolbox=toolbox,
+                message=message,
+            )
+            credential: ClaudeCodeResolvedCredential | Missing = prepared.launch.credential
+            tools_server: bool = prepared.tools_server
+            streamed: _Streamed = _Streamed()
+            stream = runner.running(prepared.launch)
+            async for event in stream:
+                if isinstance(event, ClaudeCodeStarted):
+                    _verify_authentication(event, credential)
+                    _report_started(
+                        resolved,
+                        event,
+                        resolved.connectors,
+                        tools_server=tools_server,
+                    )
+
+                chunks, streamed = _step(event, streamed)
+                for chunk in chunks:
+                    yield chunk
+
+            result: ClaudeCodeResult = _concluded(streamed)
+            match result.outcome:
+                case ClaudeCodeFailure() as failure:
+                    raise _failed(failure, session_id=result.session_id)
+
+                case ClaudeCodeSuccess(text=answer):
+                    if not streamed.text.strip() and answer:
+                        yield TextContent.of(answer)  # nothing else carried the text
+
+                    yield _summary(result)
+
+        except ClaudeCodeException as exc:
+            raised = exc  # reported once the run is released, see below
+
+        finally:
+            await _released(stream, stack, raised)
+
+        if raised is not None:
+            # after the process, the tools and the lock are released - a consumer holding on to
+            # the event does not keep them, and nothing is yielded while the call is closed
+            ctx.record_info(attributes={"claude_code.failed": True})
+            yield ProcessingEvent.of("claude_code.failed", meta={"error": type(raised).__name__})
+            raise raised
+
+
+async def _released(
+    stream: AsyncGenerator[ClaudeCodeEvent] | None,
+    stack: AsyncExitStack,
+    failure: ClaudeCodeException | None,
+    /,
+) -> None:
+    try:
+        try:
+            if stream is not None:
+                await stream.aclose()
+
+        finally:
+            await stack.aclose()
+
+    except Exception as cleanup:
+        if failure is None:
+            raise
+
+        # the failure of the call is the one to report
+        failure.add_note(f"Cleanup failed with {type(cleanup).__name__}")
+
+
+@final
+class _Prepared(State):
+    """Everything before the process, the launch and what is reported of it."""
+
+    launch: ClaudeCodeLaunch
+    tools_server: bool
+
+
+async def _prepare(
+    stack: AsyncExitStack,
+    budget: _Budget,
+    runner: ClaudeCodeRunner,
+    config: ClaudeCodeConfig,
+    /,
+    *,
+    identity: AgentIdentity,
+    thread: AgentThread,
+    instructions: Template | str,
+    sessions: ClaudeCodeSessions | None,
+    toolbox: Toolbox,
+    message: AgentMessage,
+) -> _Prepared:
+    text: str = await budget.within(_resolved(instructions))
+    root: ClaudeCodeSessionRoot | None = (
+        None if sessions is None else sessions.root(identity.uri, thread.identifier)
+    )
+    if root is not None:
+        await budget.within(prepare_session_root(root))
+        # held until the run is over, the next call of the thread continues it
+        await budget.within(stack.enter_async_context(session_lock(root)))
+
+    workspace: ClaudeCodeWorkspace = await budget.within(
+        stack.enter_async_context(ClaudeCodeWorkspace.prepare(config, root))
+    )
+    tools_server: Mapping[str, BasicValue] | None = await budget.within(
+        stack.enter_async_context(_serving(toolbox, config.stop_grace))
+    )
+    if "project" in config.setting_sources and await budget.within(workspace.reaches_user_agents()):
+        ctx.log_warning(
+            "Claude Code loads the subagents of ~/.claude of the user as the ones of"
+            " the project, the working directory is within the home and outside of"
+            " a git repository"
+        )
+
+    session: ClaudeCodeSession = await budget.within(_session(root, workspace=workspace))
+    # every run gets a token which is valid now
+    credential: ClaudeCodeResolvedCredential | Missing = (
+        Missing
+        if runner.credential is Missing
+        else await budget.within(runner.resolving(runner.credential, binary=runner.binary))
+    )
+    return _Prepared(
+        launch=ClaudeCodeLaunch.of(
+            config,
+            binary=runner.binary,
+            prompt=prompt_blocks(message.content),
+            workspace=workspace,
+            instructions=text,
+            session=session,
+            credential=credential,
+            tools_server=tools_server,
+            budget=budget.remaining(),
+            base_url=None if runner.base_url is Missing else runner.base_url,
+            # inside of the scope of the agent, so the run continues its trace
+            trace_context=ctx.trace_context(),
+            resource_attributes={
+                "draive.agent": identity.name,
+                "draive.agent.uri": identity.uri,
+                "draive.thread": str(thread.identifier),
+            },
+        ),
+        tools_server=tools_server is not None,
+    )
+
+
+@final
+class _Budget:
+    """The time of a call, started with it."""
+
+    __slots__ = ("_deadline", "_timeout")
+
+    def __init__(
+        self,
+        deadline: float,
+        timeout: float,
+        /,
+    ) -> None:
+        self._deadline: float = deadline
+        self._timeout: float = timeout
+
+    @classmethod
+    def of(
+        cls,
+        timeout: float,
+        /,
+    ) -> _Budget:
+        return cls(asyncio.get_running_loop().time() + timeout, timeout)
+
+    def remaining(self) -> float:
+        left: float = self._deadline - asyncio.get_running_loop().time()
+        if left <= 0:
+            raise ClaudeCodeTimedOut(timeout=self._timeout)
+
+        return left
+
+    async def within[Result](
+        self,
+        awaiting: Awaitable[Result],
+        /,
+    ) -> Result:
+        # cancelling a step runs the cleanup of the context managers it enters
+        limit: asyncio.Timeout = asyncio.timeout_at(self._deadline)
+        try:
+            async with limit:
+                return await awaiting
+
+        except TimeoutError:
+            if limit.expired():
+                raise ClaudeCodeTimedOut(timeout=self._timeout) from None
+
+            raise
 
 
 @asynccontextmanager
 async def _serving(
     toolbox: Toolbox,
+    grace: float,
     /,
 ) -> AsyncGenerator[Mapping[str, BasicValue] | None]:
     if not toolbox.tools:
         yield None
         return
 
-    async with ClaudeCodeToolsBridge.serve(toolbox) as bridge:
+    async with ClaudeCodeToolsBridge.serve(toolbox, grace=grace) as bridge:
         yield bridge.mcp_server
+
+
+def _installed_runner() -> ClaudeCodeRunner:
+    if not ctx.contains_state(ClaudeCodeRunner):
+        raise ClaudeCodeUnavailable("Enter a ClaudeCode disposable before calling the agent")
+
+    return ctx.state(ClaudeCodeRunner)
+
+
+def _resolved_config(
+    config: ClaudeCodeConfig | None,
+    /,
+) -> ClaudeCodeConfig:
+    return config or ctx.state(ClaudeCodeConfig)
 
 
 def _current_thread() -> AgentThread:
@@ -268,22 +475,19 @@ async def _resolved(
 
 
 async def _session(
-    sessions: ClaudeCodeSessions | None,
+    root: ClaudeCodeSessionRoot | None,
     /,
     *,
-    identity: AgentIdentity,
-    thread: AgentThread,
     workspace: ClaudeCodeWorkspace,
 ) -> ClaudeCodeSession:
-    if sessions is None:
+    if root is None:
         return ClaudeCodeNoSession()
 
-    identifier: str = ClaudeCodeSessions.identifier(identity.uri, thread.identifier)
     # also a session which did not finish is stored, and can not be started again
-    if await workspace.has_session(identifier):
-        return ClaudeCodeResumedSession(identifier=identifier)
+    if await workspace.has_session(root.identifier):
+        return ClaudeCodeResumedSession(identifier=root.identifier)
 
-    return ClaudeCodeNewSession(identifier=identifier)
+    return ClaudeCodeNewSession(identifier=root.identifier)
 
 
 def _step(
