@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.124.0
+
+### Added
+
+- `draive.codex` adds `Codex`, `CodexConfig` and `codex_agent` to run the Codex app-server as a managed
+  Draive agent with isolated process directories, read-only sandboxing, no sandboxed network access
+  and disabled optional capabilities by default. Project instructions and settings are separate
+  opt-ins.
+- Typed sandbox variants and raw configuration overrides control native execution; persistent native
+  sessions, Draive dynamic tools, API key and externally managed ChatGPT token authentication,
+  streamed output and lifecycle errors are supported.
+- A [Codex agent guide](docs/guides/Codex.md) and opt-in real CLI smoke tests using a local mock
+  Responses API, including sandbox checks.
+
 ## 0.123.0
 
 ### Added

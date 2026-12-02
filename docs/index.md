@@ -25,6 +25,8 @@ hidden global state.
     System One API decision servers (TypeSafe Jev, Ollama, gateways, OpenJev).
 - A Claude Code agent (`draive.claude`) running the `claude` executable as a fully managed, isolated
     process, authenticated by your key or token only.
+- A [Codex agent](guides/Codex.md) (`draive.codex`) with managed app-server processes, native
+    threads, Draive tools and explicit sandbox settings.
 - Storage and infrastructure integrations for Postgres, Qdrant, SurrealDB, MCP, AWS, RabbitMQ, and
     OpenTelemetry.
 

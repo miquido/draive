@@ -171,6 +171,16 @@ only Claude Code installed.
 from draive.claude import ClaudeCode, ClaudeCodeConfig, claude_code_agent
 ```
 
+- Codex:
+
+Run the `codex` app-server as a managed agent with bare defaults, explicit sandbox settings, native
+conversation threads and Draive tools. It needs no Python extra, only the Codex CLI on a POSIX
+platform. See [Codex agents](docs/guides/Codex.md) for scoped examples and configuration.
+
+```python
+from draive.codex import Codex, CodexConfig, codex_agent
+```
+
 - VLLM:
 
 Use VLLM services through OpenAI client.
