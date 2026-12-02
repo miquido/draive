@@ -117,3 +117,50 @@ async def test_toolbox_call_propagates_cancellation() -> None:
     with pytest.raises(asyncio.CancelledError):
         async with ctx.scope("test"):
             await Toolbox.of(_cancelled).call("_cancelled", {"value": "x"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", [_failing, _stream_failing], ids=["coroutine", "generator"])
+async def test_toolbox_call_logs_failure_frames_at_debug(
+    failing: object,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    toolbox = Toolbox.of(failing)  # pyright: ignore[reportArgumentType]
+    name: str = next(iter(toolbox.tools))
+
+    with pytest.raises(ToolException):
+        async with ctx.scope("test"):
+            await toolbox.call(name, {"value": "x"})
+
+    debug = "\n".join(
+        record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG
+    )
+    assert "RuntimeError" in debug
+    assert f"in {name}" in debug  # the frame of the failing tool body
+    assert __file__.rsplit("/", 1)[-1] in debug
+    assert SECRET not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_toolbox_handle_logs_failure_frames_at_debug(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    toolbox = Toolbox.of(_failing)
+    name: str = next(iter(toolbox.tools))
+
+    async with ctx.scope("test"):
+        _ = [
+            response
+            async for response in toolbox.handle(
+                [ModelToolRequest.of("request", tool=name, arguments={"value": "x"})]
+            )
+        ]
+
+    debug = "\n".join(
+        record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG
+    )
+    assert "RuntimeError" in debug
+    assert f"in {name}" in debug
+    assert SECRET not in caplog.text
