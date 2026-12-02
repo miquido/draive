@@ -115,7 +115,7 @@ async def test_call_tool_returns_text_content() -> None:
     (
         ("add", {"a": "x", "b": 1}, "Validation"),
         ("missing", {}, "unknown tool"),
-        ("failing", {"value": 1}, "tool exploded"),
+        ("failing", {"value": 1}, "Tool failing call failed with RuntimeError"),
     ),
 )
 async def test_call_tool_failures_are_reported_as_error_results(

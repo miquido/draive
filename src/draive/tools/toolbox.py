@@ -1,4 +1,5 @@
 import asyncio
+import traceback
 from collections import deque
 from collections.abc import (
     AsyncGenerator,
@@ -10,7 +11,7 @@ from collections.abc import (
     Sequence,
 )
 from itertools import chain
-from typing import Any, ClassVar, Literal, Self, final, overload
+from typing import Any, ClassVar, Self, final, overload
 
 from haiway import (
     BasicValue,
@@ -220,29 +221,49 @@ class Toolbox(State):
             Aggregated non-event output produced by the tool.
         """
         async with ctx.scope(f"tool.{tool}"):
-            if arguments is None:
-                arguments = {}
-
             requested_tool: Tool | None = self.tools.get(tool)
             if requested_tool is None:
-                _record_tool_invocation(tool, status="unknown")
+                ctx.record_info(
+                    metric="tool.invocations",
+                    value=1,
+                    unit="count",
+                    kind="counter",
+                    attributes={"tool.name": tool, "tool.status": "unknown"},
+                )
                 raise ToolException(
                     f"Requested unknown tool {tool}",
                     tool=tool,
-                )
+                ) from None
 
             accumulator: MutableSequence[MultimodalContentPart] = []
-
             tool_stream: AsyncGenerator[ToolOutputChunk]
             try:
-                tool_stream = requested_tool.call(**arguments)
+                tool_stream = requested_tool.call(**(arguments or {}))
+
+            except ToolArgumentsException:
+                ctx.record_info(
+                    metric="tool.invocations",
+                    value=1,
+                    unit="count",
+                    kind="counter",
+                    attributes={"tool.name": tool, "tool.status": "call_error"},
+                )
+                raise  # describes the invalid argument only
 
             except Exception as exc:
-                _record_tool_invocation(tool, status="call_error")
+                ctx.record_info(
+                    metric="tool.invocations",
+                    value=1,
+                    unit="count",
+                    kind="counter",
+                    attributes={"tool.name": tool, "tool.status": "call_error"},
+                )
+                # messages of arbitrary errors may contain secrets - only the type is kept
+                ctx.log_debug(f"Tool `{tool}` call failed:\n{_failure_trace(exc)}")
                 raise ToolException(
-                    f"Tool {tool} call failed due to an error: {exc}",
+                    f"Tool {tool} call failed with {type(exc).__name__}",
                     tool=tool,
-                ) from exc
+                ) from None
 
             try:
                 async for chunk in tool_stream:
@@ -251,17 +272,41 @@ class Toolbox(State):
 
                     accumulator.append(chunk)
 
+            except ToolArgumentsException:
+                ctx.record_info(
+                    metric="tool.invocations",
+                    value=1,
+                    unit="count",
+                    kind="counter",
+                    attributes={"tool.name": tool, "tool.status": "error"},
+                )
+                raise  # describes the invalid argument only
+
             except Exception as exc:
-                _record_tool_invocation(tool, status="error")
+                ctx.record_info(
+                    metric="tool.invocations",
+                    value=1,
+                    unit="count",
+                    kind="counter",
+                    attributes={"tool.name": tool, "tool.status": "error"},
+                )
+                # messages of arbitrary errors may contain secrets - only the type is kept
+                ctx.log_debug(f"Tool `{tool}` call failed:\n{_failure_trace(exc)}")
                 raise ToolException(
-                    f"Tool {tool} call failed due to an error: {exc}",
+                    f"Tool {tool} call failed with {type(exc).__name__}",
                     tool=tool,
-                ) from exc
+                ) from None
 
             finally:
                 await tool_stream.aclose()  # release the tool stream
 
-            _record_tool_invocation(tool, status="success")
+            ctx.record_info(
+                metric="tool.invocations",
+                value=1,
+                unit="count",
+                kind="counter",
+                attributes={"tool.name": tool, "tool.status": "success"},
+            )
             return MultimodalContent.of(*accumulator)
 
     def handle(
@@ -300,14 +345,20 @@ class Toolbox(State):
             order=tuple(request.identifier for request in requests),
         )
 
-    async def response_stream(  # noqa: C901, PLR0912
+    async def response_stream(  # noqa: C901, PLR0912, PLR0915
         self,
         request: ModelToolRequest,
     ) -> AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart]:
         tool: Tool | None = self.tools.get(request.tool)
         if tool is None:
             ctx.log_error(f"Requested unknown tool `{request.tool}` [{request.identifier}]")
-            _record_tool_invocation(request.tool, status="unknown")
+            ctx.record_info(
+                metric="tool.invocations",
+                value=1,
+                unit="count",
+                kind="counter",
+                attributes={"tool.name": request.tool, "tool.status": "unknown"},
+            )
             yield ModelToolResponse(
                 identifier=request.identifier,
                 tool=request.tool,
@@ -324,12 +375,29 @@ class Toolbox(State):
                 tool_stream = tool.call(**request.arguments)
 
             except Exception as exc:
-                ctx.log_error(
-                    f"Tool `{request.tool}` request [{request.identifier}] failed"
-                    f" due to a call error: {exc}",
-                    exception=exc,
+                if isinstance(exc, ToolArgumentsException):
+                    ctx.log_error(
+                        f"Tool `{request.tool}` request [{request.identifier}] failed"
+                        f" due to a call error: {exc}",
+                        exception=exc,
+                    )
+
+                else:  # message and traceback of arbitrary errors may contain secrets
+                    ctx.log_error(
+                        f"Tool `{request.tool}` request [{request.identifier}] failed"
+                        f" due to a call error: {type(exc).__name__}",
+                    )
+                    ctx.log_debug(
+                        f"Tool `{request.tool}` request [{request.identifier}] failed:\n"
+                        f"{_failure_trace(exc)}"
+                    )
+                ctx.record_info(
+                    metric="tool.invocations",
+                    value=1,
+                    unit="count",
+                    kind="counter",
+                    attributes={"tool.name": request.tool, "tool.status": "call_error"},
                 )
-                _record_tool_invocation(request.tool, status="call_error")
                 yield ModelToolResponse(
                     identifier=request.identifier,
                     tool=request.tool,
@@ -373,7 +441,13 @@ class Toolbox(State):
                                 )
                             )
 
-                _record_tool_invocation(request.tool, status="success")
+                ctx.record_info(
+                    metric="tool.invocations",
+                    value=1,
+                    unit="count",
+                    kind="counter",
+                    attributes={"tool.name": request.tool, "tool.status": "success"},
+                )
                 yield ModelToolResponse(
                     identifier=request.identifier,
                     tool=request.tool,
@@ -392,7 +466,13 @@ class Toolbox(State):
                     " from within",
                     exception=exc,
                 )
-                _record_tool_invocation(request.tool, status="error")
+                ctx.record_info(
+                    metric="tool.invocations",
+                    value=1,
+                    unit="count",
+                    kind="counter",
+                    attributes={"tool.name": request.tool, "tool.status": "error"},
+                )
                 yield ModelToolResponse(
                     identifier=request.identifier,
                     tool=request.tool,
@@ -411,7 +491,13 @@ class Toolbox(State):
                     f" invalid arguments: {exc}",
                     exception=exc,
                 )
-                _record_tool_invocation(request.tool, status="error")
+                ctx.record_info(
+                    metric="tool.invocations",
+                    value=1,
+                    unit="count",
+                    kind="counter",
+                    attributes={"tool.name": request.tool, "tool.status": "error"},
+                )
                 yield ModelToolResponse(
                     identifier=request.identifier,
                     tool=request.tool,
@@ -423,12 +509,22 @@ class Toolbox(State):
                 )
 
             except Exception as exc:
+                # message and traceback of arbitrary errors may contain secrets
                 ctx.log_error(
                     f"Tool `{request.tool}` request [{request.identifier}] failed"
-                    f" due to an error: {exc}",
-                    exception=exc,
+                    f" due to an error: {type(exc).__name__}",
                 )
-                _record_tool_invocation(request.tool, status="error")
+                ctx.log_debug(
+                    f"Tool `{request.tool}` request [{request.identifier}] failed:\n"
+                    f"{_failure_trace(exc)}"
+                )
+                ctx.record_info(
+                    metric="tool.invocations",
+                    value=1,
+                    unit="count",
+                    kind="counter",
+                    attributes={"tool.name": request.tool, "tool.status": "error"},
+                )
                 yield ModelToolResponse(
                     identifier=request.identifier,
                     tool=request.tool,
@@ -684,6 +780,22 @@ async def _merging_output(  # noqa: C901, PLR0912
             yield part
 
 
+def _failure_trace(
+    error: BaseException,
+    /,
+) -> str:
+    # the type and frames of a failure only - its message and locals may contain secrets
+    return "\n".join(
+        (
+            type(error).__name__,
+            *(
+                f'  File "{frame.filename}", line {frame.lineno}, in {frame.name}'
+                for frame in traceback.extract_tb(error.__traceback__)
+            ),
+        )
+    )
+
+
 def _truncated(message: str, /, *, limit: int = 500) -> str:
     if len(message) <= limit:
         return message
@@ -720,26 +832,3 @@ async def _ordering_responses(
     for waiting in held.values():
         for response in waiting:
             yield response
-
-
-type _ToolInvocationStatus = Literal["success", "error", "call_error", "unknown"]
-
-
-def _record_tool_invocation(
-    tool: str,
-    /,
-    *,
-    status: _ToolInvocationStatus,
-) -> None:
-    # failures are handled within the tool scope, so the scope itself never
-    # reports them - the counter makes them visible next to the scope duration
-    ctx.record_info(
-        metric="tool.invocations",
-        value=1,
-        unit="count",
-        kind="counter",
-        attributes={
-            "tool.name": tool,
-            "tool.status": status,
-        },
-    )
