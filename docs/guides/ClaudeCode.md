@@ -235,8 +235,9 @@ The settings, the MCP servers and the instructions reach the process as files (`
 `--mcp-config` and `--system-prompt-file` or `--append-system-prompt-file`), not as arguments, which
 anybody on the machine can read from the process list. The files are written readable by their owner
 only (`0600`) within a directory of the run which the sandbox of `Bash` never reads, and removed
-after the process. `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` and `CLAUDE_CODE_MCP_ALLOWLIST_ENV` are set,
-so the commands and the MCP servers of a run get no credentials of the parent process.
+after the process. `CLAUDE_CODE_MCP_ALLOWLIST_ENV` is set, and on macOS
+`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` as well, so the commands and the MCP servers of a run get no
+credentials of the parent process (see [Sandboxing](#sandboxing) for Linux).
 
 `ClaudeCodeConfig` is a regular configuration state. It refuses what can not work when it is created
 (`ValidationError`) - non-positive limits, relative directories, reserved environment variables and
@@ -398,15 +399,21 @@ commands unsandboxed. The draive tools keep working - the relay of [draive tools
 a process of Claude Code outside of the sandbox, which confines the commands of `Bash` only.
 
 Linux needs `bubblewrap` and `socat` (Claude Code uses it for the network proxy of the sandbox)
-installed, and unprivileged user namespaces. Hosts and containers which restrict them, i.e. Ubuntu
-23.10 and newer with the AppArmor restriction or hardened kernels, can not start the sandbox and the
-run fails there, before its first turn, with `ClaudeCodeUnavailable` carrying the reason Claude Code
-gives (i.e. `bubblewrap (bwrap) not installed`). Opt out with `sandbox=ClaudeCodeNoSandbox()` within
-a container which isolates the run already:
+installed, and unprivileged user namespaces. `bwrap` and `socat` must be found within the `PATH` of
+the run, otherwise the run is refused before launch with `ClaudeCodeUnavailable`. Hosts and
+containers which restrict user namespaces, i.e. Ubuntu 23.10 and newer with the AppArmor restriction
+or hardened kernels, can not start the sandbox and the run fails there, at its first `Bash` command,
+with `ClaudeCodeUnavailable` carrying the reason Claude Code gives. Opt out with
+`sandbox=ClaudeCodeNoSandbox()` within a container which isolates the run already:
 
 ```python
 ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox())
 ```
+
+A sandbox which can not start is detected from the failure messages of Claude Code. Claude Code
+gives no reliable signal when an installed `bwrap` fails in some other way, i.e. a broken binary
+which just exits with 1: such a command fails as an ordinary tool error and the run is not refused.
+It never runs unsandboxed.
 
 Additional keys of the sandbox are given in `settings["sandbox"]` (a mapping). It is merged over the
 derived keys one by one, the configured ones win - `{"enabled": False}` switches the sandbox off,
@@ -436,24 +443,39 @@ and is refused with `ClaudeCodeUnavailable` if the path would exceed the limit, 
 enforces for the current version of Claude Code. The parent `/tmp/drv-<uid>` is created when missing
 and verified before every use - a link, or a directory of another user, is refused, as `/tmp` is
 writable by everybody. Only the directory of the run is removed with it, also when it fails or is
-cancelled. The process of Claude Code keeps its own private `tmp` of the session, and without the
-sandbox the temporary files stay within the directories of the run.
+cancelled. Runs of a session get such a directory as well, as Claude Code creates the Unix sockets
+of the Linux sandbox within it and the path of a socket is limited in length; the state of a session
+persists only within its home and configuration directories, not within the temporary one.
 
 The same parent holds the other directories of a run which have to be short or private: the root of
 a run without a session (`run-*`, with its home, configuration, temporary and - unless `directory`
 is configured - working directories), the sockets of the [draive tools](#draive-tools) (`mcp-*`) and
-the files handed to the process (`launch-*` for a run with a session, `launch` within the root
-otherwise) - the launch directory is always there, and the sandbox never allows reading it. The root
-of a run with a session stays in the state directory.
+the files handed to the process and the temporary directory of the process (`launch-*` and `tmp-*`
+for a run with a session, `launch` and `tmp` within the root otherwise) - the launch directory is
+always there, and the sandbox never allows reading it. The root of a run with a session stays in the
+state directory.
 
 The runs are of one user, so only the sandbox keeps their temporary files apart: it denies reading
-`/tmp/drv-<uid>` except for the private directories of the run, reading `/tmp/claude-<uid>`, and
-writing the fixed `/tmp/claude`. With the default sandbox, the temporary files of other sessions and
-of Claude Code itself are out of reach of the sandboxed `Bash`, and in reach of `Bash` without the
-sandbox. Writes to other runs' short directories are refused only because `/tmp` is not writable by
-default: `allowed_writes` covering `/tmp` makes them, and the parent `/tmp/drv-<uid>`, writable,
-though still unreadable, since Claude Code applies denied writes after allowed ones and the parent
-can not be denied without denying the run's own directory.
+`/tmp/drv-<uid>` except for the private directories of the run, reading `/tmp/claude-<uid>`, and -
+outside of Linux, where the sandbox mounts `/tmp` read-only - writing the fixed `/tmp/claude`. With
+the default sandbox, the temporary files of other sessions and of Claude Code itself are out of
+reach of the sandboxed `Bash`, and in reach of `Bash` without the sandbox. Writes to other runs'
+short directories are refused only because `/tmp` is not writable by default: `allowed_writes`
+covering `/tmp` makes them, and the parent `/tmp/drv-<uid>`, writable, though still unreadable,
+since Claude Code applies denied writes after allowed ones and the parent can not be denied without
+denying the run's own directory.
+
+On Linux `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is not set. With it the sandbox of Claude Code lets
+commands write the host's `/tmp`, `/var`, `/opt`, `/home` and others, and makes concurrent runs
+race. Without it sandboxed commands can write only the directories of the run. The consequence is
+that on Linux the variables named in `inherit_env`, `CLAUDE_CONFIG_DIR` and
+`CLAUDE_CODE_MESSAGING_TOKEN` are visible to sandboxed commands (the variables of `env` are on every
+platform), so do not put secrets in `inherit_env` unless the commands may see them. API keys and
+OAuth tokens are never visible on any platform, as they are handed over through a file descriptor.
+macOS keeps the scrub.
+
+When `directory` is given, Claude Code leaves a `.claude/` directory in it (`.claude/.cc-writes` on
+Linux). A working directory managed by draive is removed with the run.
 
 ## draive tools
 

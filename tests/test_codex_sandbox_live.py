@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from uuid import uuid4
 
@@ -33,6 +33,14 @@ pytestmark = [
         reason="requires DRAIVE_CODEX_SMOKE=1 and an installed codex CLI",
     ),
 ]
+
+
+@pytest.fixture
+def sandbox_root() -> Iterator[Path]:
+    # outside of /tmp, which the workspace sandbox opens on Linux while its probes need to be
+    # refused - a temporary directory of the pytest lives within it
+    with tempfile.TemporaryDirectory(prefix="draive-sandbox-smoke-", dir=Path.home()) as base:
+        yield Path(base)
 
 
 def sandbox_for(
@@ -102,10 +110,10 @@ def _assert_probe_output(
         ),
     ],
 )
-async def test_native_sandbox(tmp_path: Path, case: str, expected: set[str]) -> None:
-    work = tmp_path / "work"
-    outside = tmp_path / "outside"
-    extra = tmp_path / "extra"
+async def test_native_sandbox(sandbox_root: Path, case: str, expected: set[str]) -> None:
+    work = sandbox_root / "work"
+    outside = sandbox_root / "outside"
+    extra = sandbox_root / "extra"
     for directory in (work, outside, extra):
         directory.mkdir()
     (work / "outside-link").symlink_to(outside, target_is_directory=True)
@@ -148,7 +156,7 @@ async def test_native_sandbox(tmp_path: Path, case: str, expected: set[str]) -> 
                     ),
                 ),
             ):
-                sessions = CodexSessions(state_directory=str(tmp_path / "state"))
+                sessions = CodexSessions(state_directory=str(sandbox_root / "state"))
                 thread = uuid4()
                 base = codex_config(work, provider)
                 sandbox = sandbox_for(case, extra)
@@ -162,7 +170,7 @@ async def test_native_sandbox(tmp_path: Path, case: str, expected: set[str]) -> 
                     ),
                 )
                 run_tmp = (
-                    tmp_path
+                    sandbox_root
                     / "state"
                     / "runs"
                     / sessions.identifier(agent.identity.uri, thread)
@@ -252,8 +260,8 @@ def _exec_call(command: str) -> tuple[dict[str, object], ...]:
     )
 
 
-async def test_shell_commands_resolve_through_the_minimal_path(tmp_path: Path) -> None:
-    work = tmp_path / "work"
+async def test_shell_commands_resolve_through_the_minimal_path(sandbox_root: Path) -> None:
+    work = sandbox_root / "work"
     work.mkdir()
     (work / "listed_by_relative_command.txt").write_text("content")
     async with (
@@ -309,8 +317,8 @@ def _stubborn_codex(directory: Path) -> str:
     return str(executable)
 
 
-async def test_killed_app_server_leaves_no_command_behind(tmp_path: Path) -> None:
-    work = tmp_path / "work"
+async def test_killed_app_server_leaves_no_command_behind(sandbox_root: Path) -> None:
+    work = sandbox_root / "work"
     work.mkdir()
     duration = 2000 + os.getpid() % 1000  # distinguishes the command among other processes
     # commands which survive the hangup of their terminal, as detached commands do
@@ -323,7 +331,7 @@ async def test_killed_app_server_leaves_no_command_behind(tmp_path: Path) -> Non
             "smoke",
             disposables=(
                 Codex(
-                    binary=_stubborn_codex(tmp_path),
+                    binary=_stubborn_codex(sandbox_root),
                     credential=CodexApiKey(value="smoke-not-real"),
                 ),
             ),

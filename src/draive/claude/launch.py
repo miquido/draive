@@ -2,6 +2,8 @@ import json
 import os
 import pwd
 import re
+import shutil
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from os.path import join, normpath, realpath
 from typing import Annotated, Any, Final, Self, cast, final
@@ -53,6 +55,9 @@ _ALLOWED_SERVER_NAME: Final[re.Pattern[str]] = re.compile(r"^[a-zA-Z0-9_-]+$")
 _GLOB_CHARACTERS: Final[str] = "*?[]{}"
 
 _NO_SESSION: Final[ClaudeCodeNoSession] = ClaudeCodeNoSession()
+
+# what the sandbox of Claude Code runs on within Linux - the executable and its package
+_SANDBOX_TOOLS: Final[Sequence[tuple[str, str]]] = (("bwrap", "bubblewrap"), ("socat", "socat"))
 
 # files of a launch, written by the run to its private directory
 _SETTINGS_FILE: Final[str] = "settings.json"
@@ -249,14 +254,24 @@ class ClaudeCodeLaunch(State):
         Raises
         ------
         ClaudeCodeUnavailable
-            When account connectors are enabled and the credential can not use them, or the
-            configuration of connectors or ``CLAUDE.md`` can not work.
+            When account connectors are enabled and the credential can not use them, the
+            configuration of connectors or ``CLAUDE.md`` can not work, or the sandbox can not
+            start for its tools missing.
         ValueError
             When ``tools_server`` is given and the configured MCP servers use the ``draive`` name.
         """
         cls.verify_connectors(config, credential)
         cls.verify_allowed_servers(config)
         cls.verify_claude_md(config)
+        environment: Mapping[str, str] = cls.prepare_environment(
+            config,
+            workspace=workspace,
+            base_url=base_url,
+            trace_context=trace_context,
+            resource_attributes=resource_attributes,
+            credential=credential,
+        )
+        cls.verify_sandbox(config, environment)
         return cls(
             binary=binary,
             arguments=cls.prepare_arguments(
@@ -276,14 +291,7 @@ class ClaudeCodeLaunch(State):
                 workspace=workspace,
             ),
             files_directory=workspace.launch_directory,
-            environment=cls.prepare_environment(
-                config,
-                workspace=workspace,
-                base_url=base_url,
-                trace_context=trace_context,
-                resource_attributes=resource_attributes,
-                credential=credential,
-            ),
+            environment=environment,
             directory=workspace.directory,
             prompt=json.dumps(
                 {"type": "user", "message": {"role": "user", "content": list(prompt)}},
@@ -634,11 +642,14 @@ class ClaudeCodeLaunch(State):
                 "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
                 "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS": "1",
                 "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS": "1",
-                # the commands and the MCP servers of a run get no credentials of the process
-                "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1",
                 "CLAUDE_CODE_MCP_ALLOWLIST_ENV": "1",
             }
         )
+        if not _is_linux():
+            # the commands get no credentials of the process - not set on Linux, where the
+            # scrubbing profile of the sandbox opens host-wide writable roots (/tmp, /var, /home...)
+            environment["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
+
         if base_url:
             environment["ANTHROPIC_BASE_URL"] = base_url
 
@@ -733,6 +744,41 @@ class ClaudeCodeLaunch(State):
                 raise ClaudeCodeUnavailable(
                     "account connectors need a ClaudeCodeLocalLogin, an API key or a token of"
                     f" `claude setup-token` has no '{_CONNECTORS_SCOPE}' scope"
+                )
+
+    @staticmethod
+    def verify_sandbox(
+        config: ClaudeCodeConfig,
+        environment: Mapping[str, str],
+        /,
+    ) -> None:
+        """Refuse a sandbox which can not start for its tools missing.
+
+        Claude Code builds its sandbox of bubblewrap and relays the network of its commands with
+        socat on Linux, and it fails every command - or itself - without either of them.
+
+        Parameters
+        ----------
+        config
+            Configuration of the run.
+        environment
+            Environment of the process, its ``PATH`` is where the tools are looked up.
+
+        Raises
+        ------
+        ClaudeCodeUnavailable
+            When the commands of ``Bash`` are sandboxed, on Linux, and ``bwrap`` or ``socat`` is
+            not found within the ``PATH`` of the process.
+        """
+        if not _is_linux() or not config.sandboxes_bash:
+            return
+
+        path: str = environment.get("PATH", os.defpath)
+        for tool, package in _SANDBOX_TOOLS:
+            if shutil.which(tool, path=path) is None:
+                raise ClaudeCodeUnavailable(
+                    f"the sandbox of Claude Code needs '{tool}' (package '{package}') within the"
+                    " PATH of the process, install it or use ClaudeCodeNoSandbox()"
                 )
 
     @staticmethod
@@ -1016,10 +1062,19 @@ def _shared_writes() -> tuple[str, ...]:
     # of its runs of the user - a command could leave files for the others. Denied writes win
     # over the allowed ones. The per-uid directory is not writable unless it is the configured
     # temporary one, which is a short private one here, and so is not listed
+    if _is_linux():
+        # a denied path which does not exist is created within the host by every process as a stub,
+        # and removed again - runs would race for it
+        return ()
+
     return (
         "/tmp/claude",  # nosec: B108
         "/private/tmp/claude",
     )
+
+
+def _is_linux() -> bool:
+    return sys.platform.startswith("linux")
 
 
 def _read_scopes(
@@ -1078,7 +1133,7 @@ def _sandbox_settings(
     workspace: ClaudeCodeWorkspace | None,
     /,
 ) -> Mapping[str, Any]:
-    if "Bash" not in config.tools:
+    if not config.sandboxes_bash:
         return {}
 
     match config.sandbox:

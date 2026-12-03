@@ -642,18 +642,21 @@ class ClaudeCodeConfig(Configuration):
     env
         Environment variables of the process, ``CLAUDE*``, ``ANTHROPIC_*``, ``OTEL_*`` and
         similar are reserved - also within ``env`` of ``settings``, which has to be a mapping
-        of names to strings.
+        of names to strings. These variables also reach the commands of the sandboxed ``Bash``.
     inherit_env
         Names of environment variables taken from the parent process, besides ``PATH``,
-        locale, proxy and certificate ones which are always inherited.
+        locale, proxy and certificate ones which are always inherited. On Linux these variables
+        also reach the commands of the sandboxed ``Bash``.
     compaction
         Whether Claude Code compacts the context of a session when it grows, and when.
     sandbox
         Whether Claude Code runs the commands of ``Bash`` within its sandbox, confined to the
         working and the additional directories. Applies when ``Bash`` is among ``tools``. It is
-        strict - a blocked command is never rerun outside of the sandbox and a run fails when the
-        sandbox can not start. Linux needs bubblewrap, socat and unprivileged user namespaces,
-        hosts or containers without them need ``ClaudeCodeNoSandbox()``. Additional keys of the
+        strict - a blocked command is never rerun outside of the sandbox and a run fails with
+        ``ClaudeCodeUnavailable`` when the sandbox can not start. Linux needs ``bwrap`` and
+        ``socat`` within the ``PATH`` of the run, otherwise ``ClaudeCodeUnavailable`` is raised,
+        and unprivileged user namespaces - hosts or containers without them need
+        ``ClaudeCodeNoSandbox()``. Additional keys of the
         sandbox can be given in ``settings["sandbox"]`` (a mapping), merged over the derived ones.
     telemetry
         Export of the Claude Code telemetry, none when not set.
@@ -695,3 +698,13 @@ class ClaudeCodeConfig(Configuration):
     compaction: ClaudeCodeAutoCompaction | ClaudeCodeNoCompaction = ClaudeCodeAutoCompaction()
     sandbox: ClaudeCodeSandbox | ClaudeCodeNoSandbox = ClaudeCodeSandbox()
     telemetry: ClaudeCodeTelemetry | Missing = Missing
+
+    @property
+    def sandboxes_bash(self) -> bool:
+        """Whether the commands of ``Bash`` run within the sandbox of Claude Code."""
+        if not isinstance(self.sandbox, ClaudeCodeSandbox) or "Bash" not in self.tools:
+            return False
+
+        # the settings are merged over the derived ones, so they can switch the sandbox off
+        configured: BasicValue | Missing = self.settings.get("sandbox", Missing)
+        return not (isinstance(configured, Mapping) and configured.get("enabled") is False)

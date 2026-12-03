@@ -179,17 +179,36 @@ async def test_run_marker_reaches_server_and_commands(tmp_path: Path) -> None:
     assert RUN_MARKER_VARIABLE in entry["environment_names"]
     policy = tomllib.loads(entry["config"])["shell_environment_policy"]
     assert policy["inherit"] == "all"
-    assert set(policy["set"]) == {RUN_MARKER_VARIABLE}
+    assert set(policy["set"]) == {RUN_MARKER_VARIABLE, "TMPDIR"}
     assert len(policy["set"][RUN_MARKER_VARIABLE]) == 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"shell_environment_policy": {"set": {"TMPDIR": "/elsewhere"}}},
+        {"shell_environment_policy.set.TMPDIR": "/elsewhere"},
+        {"shell_environment_policy": {"set": {RUN_MARKER_VARIABLE: "forged"}}},
+    ],
+)
+async def test_managed_policy_variables_are_rejected(
+    tmp_path: Path, settings: dict[str, Any]
+) -> None:
+    with pytest.raises(ValueError, match="managed by Draive"):
+        await _run(tmp_path, _config(tmp_path).updating(settings=settings))
+    assert not (tmp_path / "events").exists()
 
 
 @pytest.mark.asyncio
 async def test_default_policy_sets_path_and_marker(tmp_path: Path) -> None:
     await _run(tmp_path, _config(tmp_path))
-    policy = tomllib.loads(_events(tmp_path)[0]["config"])["shell_environment_policy"]
+    entry = _events(tmp_path)[0]
+    policy = tomllib.loads(entry["config"])["shell_environment_policy"]
     assert policy["inherit"] == "none"
     assert policy["set"]["PATH"] == "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     assert RUN_MARKER_VARIABLE in policy["set"]
+    assert policy["set"]["TMPDIR"] == entry["tmpdir"]  # the commands share it with the app-server
 
 
 @pytest.mark.asyncio

@@ -20,6 +20,8 @@ from draive.claude.events import (
     ClaudeCodeFailure,
     ClaudeCodeResult,
     ClaudeCodeStarted,
+    ClaudeCodeToolResult,
+    ClaudeCodeToolUse,
     parse_payload,
 )
 from draive.claude.launch import ClaudeCodeLaunch
@@ -51,6 +53,13 @@ _STDERR_TAIL: Final[int] = 8 * 1024
 _OUTPUT_DRAIN: Final[float] = 1.0
 # the turn ended by an interrupt - reported as a failed result
 _INTERRUPTED: Final[tuple[str, ...]] = ("aborted_streaming", "aborted_tools")
+# a sandbox which could not start is reported by the result of the run when it is missing, when it
+# is broken every command fails with this text as its whole result instead
+_SANDBOX_FAILURES: Final[tuple[str, ...]] = (
+    "Sandbox is required but failed to initialize",
+    "Sandbox is enabled but failed to initialize",
+)
+_SANDBOX_REASON_LIMIT: Final[int] = 300
 
 
 @final
@@ -59,6 +68,7 @@ class _Observed(State):
 
     started: str | None = None
     result: ClaudeCodeResult | None = None
+    commands: Sequence[str] = ()  # identifiers of the uses of `Bash`
 
     @property
     def session_id(self) -> str | None:
@@ -71,10 +81,19 @@ class _Observed(State):
     ) -> _Observed:
         match event:
             case ClaudeCodeStarted():
-                return _Observed(started=event.session_id, result=self.result)
+                return _Observed(
+                    started=event.session_id, result=self.result, commands=self.commands
+                )
 
             case ClaudeCodeResult():
-                return _Observed(started=self.started, result=event)
+                return _Observed(started=self.started, result=event, commands=self.commands)
+
+            case ClaudeCodeToolUse(identifier=identifier, tool="Bash"):
+                return _Observed(
+                    started=self.started,
+                    result=self.result,
+                    commands=(*self.commands, identifier),
+                )
 
             case _:
                 return self
@@ -704,7 +723,7 @@ async def _ended(
     stderr_task: asyncio.Task[None],
     stderr_tail: bytearray,
     /,
-) -> ClaudeCodeFailed:
+) -> ClaudeCodeFailed | ClaudeCodeUnavailable:
     if handlers.failure is not None:
         return ClaudeCodeHandlerFailed(error=handlers.failure, session_id=observed.session_id)
 
@@ -724,11 +743,29 @@ async def _ended(
     except TimeoutError:
         pass  # held open by a child, what was read is what there is
 
-    return ClaudeCodeEnded(
-        exit_code=exit_code,
-        stderr=stderr_tail.decode(errors="replace").strip(),
-        session_id=observed.session_id,
-    )
+    stderr: str = stderr_tail.decode(errors="replace").strip()
+    return ClaudeCodeEnded(exit_code=exit_code, stderr=stderr, session_id=observed.session_id)
+
+
+def _verify_sandbox(
+    event: ClaudeCodeEvent,
+    observed: _Observed,
+    /,
+) -> None:
+    # the text is the whole result of a command which was refused, whatever a command printed
+    # follows the exit code of it instead - results of the other tools are theirs
+    if (
+        not isinstance(event, ClaudeCodeToolResult)
+        or not event.failed
+        or event.identifier not in observed.commands
+    ):
+        return
+
+    content: str = event.content.strip()
+    if any(content.startswith(failure) for failure in _SANDBOX_FAILURES):
+        raise ClaudeCodeUnavailable(
+            f"the sandbox of Claude Code failed to start: {content[:_SANDBOX_REASON_LIMIT]}"
+        )
 
 
 def _interrupted(
@@ -834,7 +871,7 @@ async def run_process(
     Raises
     ------
     ClaudeCodeUnavailable
-        When the process can not be started.
+        When the process can not be started or its sandbox can not start.
     ClaudeCodeFailed
         When the process timed out, its permission handler failed, it ended without reporting a
         result or its output was not readable.
@@ -884,6 +921,7 @@ async def run_process(
 
             for event in parse_payload(payload):
                 observed = observed.after(event)
+                _verify_sandbox(event, observed)
                 if isinstance(event, ClaudeCodeResult):
                     await _concluded(event, launch, stopper, handlers, reaper, input)
 

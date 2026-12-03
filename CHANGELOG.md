@@ -20,6 +20,9 @@
 - Opt-in Claude Code smoke tests (`DRAIVE_CLAUDE_SMOKE=1`) running the real CLI against a local stub
   Messages API, covering sandbox reads, run isolation, environment scrubbing, approvals,
   interrupts and process cleanup.
+- `draive.claude` sandboxing on Linux: a run with sandboxed `Bash` is refused with
+  `ClaudeCodeUnavailable` when `bwrap` or `socat` is not on its `PATH`, and a sandbox which fails to
+  start fails the run with it too.
 
 ### Changed
 
@@ -43,6 +46,13 @@
   messages become `codex.commentary` events instead of answer text, a managed workspace is its own
   project root (no parent walk), more default-on Codex features are disabled, tool calls outside an
   active turn are rejected and file errors are translated to typed exceptions.
+- `draive.claude` on Linux does not set `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`, whose profile opens
+  host-wide writable roots (`/tmp`, `/var`, `/home`...) and makes concurrent runs race; the
+  `inherit_env` variables are visible to sandboxed commands there, credentials never are. Every run,
+  sessions included, gets a short private temporary directory (`/tmp/drv-<uid>`) for the sockets of
+  the sandbox. Claude Code leaves `.claude/` in a caller's working directory.
+- `draive.codex` hands commands the private temporary directory as `TMPDIR` through
+  `shell_environment_policy.set`; setting `TMPDIR` or the run marker there raises `ValueError`.
 - Both integrations reap the process tree of a run (snapshots before every stop step, plus an
   environment marker on Linux); on macOS a process detaching before any snapshot can survive.
 

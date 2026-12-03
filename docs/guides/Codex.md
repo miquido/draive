@@ -71,7 +71,9 @@ CodexConfig(
 ```
 
 A `shell_environment_policy` table in `settings` replaces the whole default table, including
-`inherit = "none"` and the path. Draive adds its run marker to `set` either way.
+`inherit = "none"` and the path. Draive adds its run marker and `TMPDIR`, the private temporary
+directory of the run, to `set` either way. Setting either of them in
+`settings["shell_environment_policy"]["set"]` raises `ValueError` when the run starts.
 
 Codex enables some tools per model rather than per feature flag: current models run in code mode and
 advertise patching and experimental tools from their catalog entry. Each call therefore reads the
@@ -122,7 +124,9 @@ config = CodexConfig(
 The working directory must exist. `writable_roots` add directories to the workspace; they do not
 replace it. The two exclusion settings keep `/tmp` and the process's `TMPDIR` from being added as
 writable roots automatically. Set them to `False` when those locations should also be writable.
-Sandbox restrictions are sent explicitly for every turn, including resumed conversations.
+Commands get the private temporary directory of the run as `TMPDIR`, but whether it is writable is
+still decided by `exclude_tmpdir`. Sandbox restrictions are sent explicitly for every turn,
+including resumed conversations.
 
 Codex's
 [protected paths](https://learn.chatgpt.com/docs/agent-approvals-security#protected-paths-in-writable-roots)

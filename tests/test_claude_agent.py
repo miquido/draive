@@ -50,9 +50,19 @@ from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.workspace import ClaudeCodeWorkspace
 from draive.multimodal import ArtifactContent, MultimodalContent
 from draive.utils import ProcessingEvent
-from tests._claude_cli import alive, write_fake_claude
+from tests._claude_cli import alive, write_fake_claude, write_fake_sandbox_tools
 
 SECRET = "sk-ant-api03-secret-credential"
+
+
+@pytest.fixture(autouse=True)
+def _sandbox_tools(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    # Linux refuses a sandboxed `Bash` without them, whatever the host has installed
+    tools: str = write_fake_sandbox_tools(tmp_path_factory.mktemp("sandbox"))
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ.get('PATH', os.defpath)}")
 
 
 class _Setup:

@@ -653,8 +653,10 @@ async def _within[Result](awaitable: Awaitable[Result], *, deadline: float) -> R
         raise CodexTimedOut("Codex timed out reading project files") from None
 
 
-def _marked_policy(policy: BasicValue | None, marker: str) -> BasicValue:
-    # the marker reaches every command through the policy, which survives inherit "none"
+def _marked_policy(policy: BasicValue | None, marker: str, temporary: str) -> BasicValue:
+    # the marker and the temporary directory reach every command through the policy, which
+    # survives inherit "none" - on Linux the writable temporary root derives from the command
+    # environment, `excludeTmpdirEnvVar` still decides whether it is writable at all
     if policy is None:
         policy = {}
     if not isinstance(policy, Mapping):
@@ -662,7 +664,10 @@ def _marked_policy(policy: BasicValue | None, marker: str) -> BasicValue:
     variables = policy.get("set", {})
     if not isinstance(variables, Mapping):
         raise ValueError("Codex shell_environment_policy.set must be a table")
-    return {**policy, "set": {**variables, RUN_MARKER_VARIABLE: marker}}
+    for name in (RUN_MARKER_VARIABLE, "TMPDIR"):
+        if name in variables:
+            raise ValueError(f"Codex shell_environment_policy.set.{name} is managed by Draive")
+    return {**policy, "set": {**variables, RUN_MARKER_VARIABLE: marker, "TMPDIR": temporary}}
 
 
 async def _storage[Result](awaitable: Awaitable[Result]) -> Result:
@@ -703,7 +708,7 @@ async def _staged(
     }
     settings.update(options)
     settings["shell_environment_policy"] = _marked_policy(
-        options.get("shell_environment_policy"), marker
+        options.get("shell_environment_policy"), marker, temporary
     )
     files: dict[str, str] = {}
     if "model_catalog_json" not in options:

@@ -8,6 +8,7 @@ assert on the results the executable sends back with its next request.
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,7 @@ from draive.claude import (
     ClaudeCodeSessions,
     ClaudeCodeTelemetry,
     ClaudeCodeTimedOut,
+    ClaudeCodeUnavailable,
     claude_code_agent,
 )
 from draive.claude._storage import private_parent
@@ -416,6 +418,15 @@ def _outcome(run: _Run, step: int) -> str:
     return run.results[step]
 
 
+def _outputs(
+    outcome: str,
+) -> list[tuple[str, str]]:
+    # the output of every command of a script which ends each with `echo status=$?`, paired with
+    # its status
+    parts = re.split(r"status=(\d+)\n?", outcome)
+    return [(parts[index], parts[index + 1]) for index in range(0, len(parts) - 1, 2)]
+
+
 @pytest.fixture
 def canary() -> Any:
     """A file with random content within the real home of the user."""
@@ -506,15 +517,22 @@ async def test_concurrent_runs_do_not_see_each_other(
     await asyncio.gather(_call(stub, "RUN-ONE"), _call(stub, "RUN-TWO"))
 
     for run in (first, second):
+        assert run.other is not None
+        other = os.path.basename(run.other.root)
         outcome = _outcome(run, 1)
-        # the root of the other run, the directory of them all and the files handed to the process
-        # are all refused - and nothing of them was listed or read
-        lines = [line for line in outcome.splitlines() if line and not line.startswith("status=")]
-        assert len(lines) == 3, outcome
-        for refused, command in zip(lines, ("ls", "ls", "cat"), strict=True):
-            assert refused.startswith(f"{command}: "), outcome
-            assert any(message in refused for message in _DENIED), outcome
+        listing_other, listing_parent, settings, listing_workspace = _outputs(outcome)
+        # the root of the other run and the files handed to the process are refused
+        for refused, command in ((listing_other, "ls"), (settings, "cat")):
+            assert refused[0].startswith(f"{command}: "), outcome
+            assert any(message in refused[0] for message in _DENIED), outcome
+            assert refused[1] != "0", outcome
 
+        # the directory of them all is refused or shows nothing of the other run - where the
+        # sandbox hides it behind its own, only the directories of the run are listed
+        assert other not in listing_parent[0], outcome
+        assert listing_parent[1] != "0" or os.path.basename(run.root) in listing_parent[0], outcome
+        # the empty files the sandbox places in the working directory are not the point
+        assert other not in listing_workspace[0], outcome
         assert "enabledPlugins" not in outcome
 
     # both were in flight, and had their own directories, at the same time
@@ -538,6 +556,7 @@ async def test_commands_get_no_credentials_of_the_process(
         stub,
         "RUN-ENV",
         inherit_env=("DRAIVE_LIVE_SERVICE_TOKEN",),
+        env={"DRAIVE_LIVE_CONFIGURED": "configured-value"},
         telemetry=ClaudeCodeTelemetry(
             endpoint="http://127.0.0.1:9",
             headers="authorization=configured-otel-secret",
@@ -548,13 +567,20 @@ async def test_commands_get_no_credentials_of_the_process(
     assert "PATH=" in environment  # the output is the environment of the command
     for secret in (
         "parent-secret-value",
-        "inherited-token-value",
         "parent-otel-secret",
         "configured-otel-secret",
         "dummy",  # the key of the run
     ):
         assert secret not in environment
     assert "OTEL_EXPORTER_OTLP_HEADERS" not in environment
+    if sys.platform.startswith("linux"):
+        # the scrubbing of Claude Code is not used there, the inherited ones reach the commands
+        assert "inherited-token-value" in environment
+    else:
+        assert "inherited-token-value" not in environment
+
+    # observed on both platforms, the variables of `env` are meant for the commands
+    assert "configured-value" in environment
     assert "DRAIVE_CLAUDE_RUN=" in environment  # what finds the leftovers of a run
 
 
@@ -592,7 +618,13 @@ async def test_the_directories_the_sandbox_shares_between_runs_are_not_writable(
     stub: _Stub,
 ) -> None:
     # they can belong to a Claude Code of the user running now, only what the test writes is removed
-    shared = (Path("/tmp/claude"), Path(f"/tmp/claude-{os.getuid()}"))
+    # on Linux the sandbox has private ones, a write may succeed there but never reaches the host
+    shared = (
+        Path("/tmp/claude"),
+        Path(f"/tmp/claude-{os.getuid()}"),
+        Path("/tmp"),
+        Path("/var/tmp"),
+    )
     existing = [directory.exists() for directory in shared]
     name = f"draive-live-{uuid.uuid4().hex}"
     run = stub.add(
@@ -622,8 +654,9 @@ async def test_the_directories_the_sandbox_shares_between_runs_are_not_writable(
                     directory.rmdir()
 
     assert not written
-    for result in run.results:
-        assert result.strip().splitlines()[-1] != "0", run.results
+    if not sys.platform.startswith("linux"):
+        for result in run.results[:2]:
+            assert result.strip().splitlines()[-1] != "0", run.results
 
 
 @pytest.mark.asyncio
@@ -1016,3 +1049,46 @@ async def test_a_deadline_during_a_command_times_out_through_an_interrupt_and_th
     assert chunks, "the session resumed and answered"
     resumed = [request for request in stub.requests if request.get("tools")][before:]
     assert "first" in json.dumps(resumed[-1]["messages"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="bubblewrap is a Linux sandbox")
+async def test_a_sandbox_which_can_not_start_is_refused_before_the_run(
+    stub: _Stub,
+    tmp_path: Path,
+) -> None:
+    empty = tmp_path / "bin"
+    empty.mkdir()
+    run = stub.add(_Run("RUN-NO-BWRAP", (lambda _: "echo ran",)))
+
+    with pytest.raises(ClaudeCodeUnavailable, match="bwrap"):
+        await _call(stub, "RUN-NO-BWRAP", env={"PATH": str(empty)})
+
+    assert not run.results  # the process was never started
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="bubblewrap is a Linux sandbox")
+async def test_a_failing_sandbox_never_runs_the_command_unsandboxed(
+    stub: _Stub,
+    tmp_path: Path,
+) -> None:
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    for name in ("bwrap", "socat"):
+        (fake / name).write_text("#!/bin/sh\necho 'bwrap: failed on purpose' >&2\nexit 1\n")
+        (fake / name).chmod(0o755)
+
+    marker = tmp_path / "unsandboxed"
+    stub.add(_Run("RUN-BAD-BWRAP", (lambda _: f"touch {marker}; echo status=$?",)))
+
+    # a failing `bwrap` produces no text of a failed sandbox to turn into `ClaudeCodeUnavailable`,
+    # so whatever the outcome of the run is, the property is the command never ran unsandboxed
+    with suppress(ClaudeCodeUnavailable):
+        await _call(
+            stub,
+            "RUN-BAD-BWRAP",
+            env={"PATH": f"{fake}:{os.environ['PATH']}"},
+        )
+
+    assert not marker.exists()

@@ -359,7 +359,9 @@ class CodexConfig(Configuration):
     settings
         Raw Codex settings applied last. Nested tables replace the corresponding
         default table; dotted keys override individual nested values. Stored in a
-        private configuration file rather than process arguments.
+        private configuration file rather than process arguments. The run marker and
+        ``TMPDIR`` in ``shell_environment_policy.set`` are managed by Draive, setting
+        them raises ``ValueError`` when the run starts.
     environment
         Explicit app-server environment variables. HOME, CODEX_HOME, TMPDIR and
         authentication names are reserved. Native shell inheritance is controlled

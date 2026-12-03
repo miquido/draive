@@ -95,6 +95,34 @@ async def test_tools_are_reported_between_texts(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_sandbox_which_failed_to_start_fails_the_run_as_unavailable(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ClaudeCodeUnavailable, match="Failed to create bridge sockets"):
+        await _events(launch_for(write_fake_claude(tmp_path), tmp_path, "sandbox_failed"))
+
+
+@pytest.mark.asyncio
+async def test_a_command_printing_the_text_of_a_failed_sandbox_does_not_fail_the_run(
+    tmp_path: Path,
+) -> None:
+    events = await _events(launch_for(write_fake_claude(tmp_path), tmp_path, "command_failed"))
+
+    assert isinstance(events[-1], ClaudeCodeResult)
+    assert [event.failed for event in events if isinstance(event, ClaudeCodeToolResult)] == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_tool_other_than_bash_printing_the_text_of_a_failed_sandbox_does_not_fail_the_run(
+    tmp_path: Path,
+) -> None:
+    events = await _events(launch_for(write_fake_claude(tmp_path), tmp_path, "other_tool_failed"))
+
+    assert isinstance(events[-1], ClaudeCodeResult)
+    assert [event.failed for event in events if isinstance(event, ClaudeCodeToolResult)] == [True]
+
+
+@pytest.mark.asyncio
 async def test_the_prompt_is_sent_through_the_input_and_not_the_arguments(tmp_path: Path) -> None:
     await _events(launch_for(write_fake_claude(tmp_path), tmp_path, prompt="PROMPT-MARKER"))
 

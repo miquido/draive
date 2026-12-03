@@ -36,6 +36,8 @@ from draive.utils import ProcessingEvent
 from tests.test_claude_agent import _call, _Setup  # pyright: ignore[reportPrivateUsage]
 
 _ISOLATED = ("directory", "HOME", "TMPDIR", "CLAUDE_CONFIG_DIR")
+# kept with the session, the temporary directory is a short one of the run
+_KEPT = ("directory", "HOME", "CLAUDE_CONFIG_DIR")
 
 
 def _places(recorded: Any) -> dict[str, str]:
@@ -69,10 +71,17 @@ async def test_every_session_runs_within_directories_of_its_own(tmp_path: Path) 
 
         assert not set(runs[label].values()) & set(runs["first"].values())
 
-    assert runs["again"] == runs["first"]  # the same thread continues where it was
+    for name in _KEPT:  # the same thread continues where it was
+        assert runs["again"][name] == runs["first"][name]
+
+    for label in runs:  # the temporary files are the ones of the run, never within the state
+        assert Path(runs[label]["TMPDIR"]).parent == _parent()
+        assert not Path(runs[label]["TMPDIR"]).exists()
+
+    assert len({places["TMPDIR"] for places in runs.values()}) == len(runs)
     root = Path(runs["first"]["HOME"]).parent
     assert root.parent == state.resolve() / "runs"
-    for path in (state, state / "runs", root, *(Path(place) for place in runs["first"].values())):
+    for path in (state, state / "runs", root, *(Path(runs["first"][name]) for name in _KEPT)):
         assert stat.S_IMODE(path.stat().st_mode) == 0o700
 
 
@@ -660,6 +669,43 @@ async def test_runs_with_sessions_launch_within_the_private_parent_of_the_user(
         assert not Path(workspace.root).is_relative_to(_parent())
 
     assert not launch.exists()  # the session is kept, its launch directory is not
+
+
+@pytest.mark.asyncio
+async def test_runs_with_sessions_get_a_short_temporary_directory_removed_with_the_run(
+    tmp_path: Path,
+) -> None:
+    root = _root(tmp_path / "state")
+    config = ClaudeCodeConfig(tools=("Bash",))
+    async with ClaudeCodeWorkspace.prepare(config, root) as workspace:
+        temporary = Path(workspace.temporary_directory)
+        # the sockets of the sandbox are created within it, a path of the state is too long for them
+        assert temporary.parent == _parent()
+        assert stat.S_IMODE(temporary.stat().st_mode) == 0o700
+        assert not temporary.is_relative_to(tmp_path)
+        assert not (Path(workspace.root) / "tmp").exists()
+        assert len(workspace.temporary_directory) + len("/claude-socks-0123456789abcdef.sock") < 108
+
+    assert not temporary.exists()
+    assert _short_directories() == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config",
+    (
+        ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox()),
+        ClaudeCodeConfig(tools=("Bash",), settings={"sandbox": {"enabled": False}}),
+        ClaudeCodeConfig(tools=("Read",)),
+    ),
+)
+async def test_no_short_temporary_directory_is_made_without_a_sandboxed_bash(
+    config: ClaudeCodeConfig,
+) -> None:
+    async with ClaudeCodeWorkspace.prepare(config, None) as workspace:
+        assert workspace.sandbox_temporary is Missing
+
+    assert _short_directories() == set()
 
 
 @pytest.mark.asyncio

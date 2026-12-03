@@ -261,6 +261,38 @@ elif scenario == "tools":
     assistant({{"type": "text", "text": "done"}})
     result(result="done")
 
+elif scenario in ("sandbox_failed", "command_failed", "other_tool_failed"):
+    assistant(
+        {{
+            "type": "tool_use",
+            "id": "t1",
+            "name": "mcp__server__tool" if scenario == "other_tool_failed" else "Bash",
+            "input": {{"command": "ls"}},
+        }}
+    )
+    failure = "Sandbox is required but failed to initialize: Failed to create bridge sockets"
+    emit(
+        {{
+            "type": "user",
+            "message": {{
+                "role": "user",
+                "content": [
+                    {{
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "is_error": True,
+                        # a command can print anything, its output follows its exit code
+                        "content": failure
+                        if scenario in ("sandbox_failed", "other_tool_failed")
+                        else "Exit code 1\\n" + failure,
+                    }}
+                ],
+            }},
+        }}
+    )
+    assistant({{"type": "text", "text": "done"}})
+    result(result="done")
+
 elif scenario == "permission":
     response = ask("req-1", permission(os.environ.get("FAKE_CLAUDE_TOOL", "Write")))
     body = response.get("response") or {{}}
@@ -426,6 +458,21 @@ while sys.stdin.readline():
     pass
 finish()
 """
+
+
+def write_fake_sandbox_tools(
+    directory: Path,
+    /,
+) -> str:
+    """Write fake ``bwrap`` and ``socat``, returns the directory to put on the ``PATH``."""
+    binaries: Path = directory / "sandbox-tools"
+    binaries.mkdir(exist_ok=True)
+    for name in ("bwrap", "socat"):
+        executable: Path = binaries / name
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+
+    return str(binaries)
 
 
 def write_fake_claude(

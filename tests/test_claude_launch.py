@@ -20,6 +20,7 @@ from draive.claude import (
     ClaudeCodeResumedSession,
     ClaudeCodeSandbox,
     ClaudeCodeTelemetry,
+    ClaudeCodeUnavailable,
 )
 from draive.claude import launch as launch_module
 from draive.claude._storage import parent_path
@@ -456,6 +457,14 @@ SANDBOX = {
 
 
 HOME = "/draive-home/user"  # nothing of the machine, links included
+
+
+@pytest.fixture(autouse=True)
+def _not_linux(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the settings of the sandbox differ on Linux, which the tests of it select explicitly
+    monkeypatch.setattr(launch_module, "_is_linux", lambda: False)
+
+
 SHARED_WRITES = ["/tmp/claude", "/private/tmp/claude"]  # writable by default, shared by all runs
 HIDDEN = {"denyRead": [HOME], "denyWrite": SHARED_WRITES}
 
@@ -733,11 +742,23 @@ def test_configured_sandbox_keys_are_merged_over_the_derived_ones() -> None:
 def test_configured_sandbox_keys_win_over_the_derived_ones() -> None:
     settings = json.loads(
         ClaudeCodeLaunch.prepare_settings(
-            ClaudeCodeConfig(tools=("Bash",), settings={"sandbox": {"enabled": False}})
+            ClaudeCodeConfig(tools=("Bash",), settings={"sandbox": {"failIfUnavailable": False}})
         )
     )
 
-    assert settings["sandbox"] == {**SANDBOX, "filesystem": HIDDEN, "enabled": False}
+    assert settings["sandbox"] == {
+        **SANDBOX,
+        "filesystem": HIDDEN,
+        "failIfUnavailable": False,
+    }
+
+
+def test_a_sandbox_switched_off_by_the_settings_derives_nothing() -> None:
+    config = ClaudeCodeConfig(tools=("Bash",), settings={"sandbox": {"enabled": False}})
+    settings = json.loads(ClaudeCodeLaunch.prepare_settings(config))
+
+    assert not config.sandboxes_bash
+    assert settings["sandbox"] == {"enabled": False}
 
 
 def test_configured_sandbox_is_passed_without_bash() -> None:
@@ -1328,12 +1349,20 @@ def test_unreserved_variables_of_the_env_of_settings_are_passed() -> None:
     assert json.loads(ClaudeCodeLaunch.prepare_settings(config))["env"] == {"MY_SETTING": "value"}
 
 
-def test_commands_and_servers_get_no_credentials_of_the_process() -> None:
+@pytest.mark.parametrize("linux", [False, True])
+def test_commands_and_servers_get_no_credentials_of_the_process(
+    monkeypatch: pytest.MonkeyPatch,
+    linux: bool,
+) -> None:
+    monkeypatch.setattr(launch_module, "_is_linux", lambda: linux)
     environment = ClaudeCodeLaunch.prepare_environment(
         ClaudeCodeConfig(), workspace=WORKSPACE, parent={}
     )
 
-    assert environment["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
+    # on Linux its profile opens host-wide writable roots to the sandbox
+    assert ("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB" in environment) is not linux
+    if not linux:
+        assert environment["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
     assert environment["CLAUDE_CODE_MCP_ALLOWLIST_ENV"] == "1"
     for name in ("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "CLAUDE_CODE_MCP_ALLOWLIST_ENV"):
         with pytest.raises(ValidationError, match="reserved"):
@@ -1377,3 +1406,58 @@ def test_a_hidden_directory_without_allowed_ones_is_denied_as_a_whole() -> None:
     patterns = vars(launch_module)["_hidden_patterns"]("/tmp/hidden", ["/other"])
 
     assert patterns == ("//tmp/hidden/**", "//tmp/hidden")
+
+
+def test_no_shared_path_which_does_not_exist_is_denied_on_linux(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # every process creates a stub in place of a denied path which does not exist, and removes it
+    monkeypatch.setattr(launch_module, "_is_linux", lambda: True)
+    config = ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeSandbox(denied_writes=("/b",)))
+
+    filesystem = json.loads(ClaudeCodeLaunch.prepare_settings(config))["sandbox"]["filesystem"]
+
+    assert filesystem["denyWrite"] == ["/b"]
+
+
+@pytest.mark.parametrize("missing", ["bwrap", "socat"])
+def test_a_sandbox_without_its_tools_on_the_path_is_refused_on_linux(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    missing: str,
+) -> None:
+    monkeypatch.setattr(launch_module, "_is_linux", lambda: True)
+    for tool in ("bwrap", "socat"):
+        if tool != missing:
+            executable = tmp_path / tool
+            executable.write_text("#!/bin/sh\n")
+            executable.chmod(0o755)
+
+    config = ClaudeCodeConfig(tools=("Bash",))
+
+    with pytest.raises(ClaudeCodeUnavailable, match=f"needs '{missing}'"):
+        ClaudeCodeLaunch.verify_sandbox(config, {"PATH": str(tmp_path)})
+
+    executable = tmp_path / missing
+    executable.write_text("#!/bin/sh\n")
+    executable.chmod(0o755)
+    ClaudeCodeLaunch.verify_sandbox(config, {"PATH": str(tmp_path)})  # found now
+
+
+@pytest.mark.parametrize(
+    ("config", "linux"),
+    (
+        (ClaudeCodeConfig(tools=("Bash",)), False),
+        (ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox()), True),
+        (ClaudeCodeConfig(tools=("Read",)), True),
+        (ClaudeCodeConfig(tools=("Bash",), settings={"sandbox": {"enabled": False}}), True),
+    ),
+)
+def test_tools_of_the_sandbox_are_not_needed_where_there_is_none(
+    monkeypatch: pytest.MonkeyPatch,
+    config: ClaudeCodeConfig,
+    linux: bool,
+) -> None:
+    monkeypatch.setattr(launch_module, "_is_linux", lambda: linux)
+
+    ClaudeCodeLaunch.verify_sandbox(config, {"PATH": "/nowhere"})
