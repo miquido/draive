@@ -1083,5 +1083,108 @@ async def test_lines_waiting_for_a_slow_reader_are_delivered_in_order_and_not_dr
             process.kill()
             await process.wait()
 
-    lines = received.read_bytes().split(b"\n")
-    assert lines[1:3] == [b"second", b"third"]
+    assert received.read_bytes() == b"a" * 3_000_000 + b"\nsecond\nthird\n"
+
+
+@pytest.mark.asyncio
+async def test_a_denial_with_text_which_can_not_be_encoded_is_still_delivered(
+    tmp_path: Path,
+) -> None:
+    async def handling(request: ClaudeCodePermissionRequest, /) -> ClaudeCodePermissionDecision:
+        return ClaudeCodePermissionDeny(message="bad \udcff text")
+
+    (reply,) = _replies(await _events(_permission_launch(tmp_path, handling)))
+
+    assert reply["response"] == {"behavior": "deny", "message": "bad \udcff text"}
+
+
+@pytest.mark.asyncio
+async def test_a_decision_which_can_not_be_sent_fails_the_run_promptly(tmp_path: Path) -> None:
+    async def handling(request: ClaudeCodePermissionRequest, /) -> ClaudeCodePermissionDecision:
+        return ClaudeCodePermissionAllow(updated_input={"value": 10**5000})  # too long to encode
+
+    started = time.monotonic()
+    with pytest.raises(ClaudeCodeHandlerFailed) as raised:
+        await _events(_permission_launch(tmp_path, handling))
+
+    assert raised.value.error == "ValueError"
+    assert time.monotonic() - started < 10  # not left waiting for the deadline
+    assert await _eventually((tmp_path / "eof.txt").exists)
+
+
+@pytest.mark.asyncio
+async def test_a_request_reaching_the_host_after_the_stop_is_denied_without_the_handler(
+    tmp_path: Path,
+) -> None:
+    requests: list[str] = []
+
+    async def handling(request: ClaudeCodePermissionRequest, /) -> ClaudeCodePermissionDecision:
+        requests.append(request.tool_name)
+        await asyncio.sleep(60)
+        return ClaudeCodePermissionAllow()
+
+    with pytest.raises(ClaudeCodeTimedOut):
+        await _events(
+            _permission_launch(
+                tmp_path,
+                handling,
+                scenario="permission_late",
+                timeout=1.0,
+                grace=5.0,
+            )
+        )
+
+    assert requests == ["Write"]  # the first one only
+    (late,) = [
+        line["response"]
+        for line in _received(tmp_path)
+        if line["type"] == "control_response" and line["response"]["request_id"] == "req-2"
+    ]
+    assert late["response"] == {"behavior": "deny", "message": DENIED_WITHOUT_HANDLER}
+
+
+@pytest.mark.asyncio
+async def test_a_pending_handler_is_cancelled_when_the_result_arrives(tmp_path: Path) -> None:
+    cancelled = asyncio.Event()
+    asked = asyncio.Event()
+
+    async def handling(request: ClaudeCodePermissionRequest, /) -> ClaudeCodePermissionDecision:
+        asked.set()
+        try:
+            await asyncio.sleep(60)
+
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+        return ClaudeCodePermissionAllow()
+
+    launch = _permission_launch(tmp_path, handling, scenario="permission_unanswered")
+    async for event in run_process(launch):
+        if isinstance(event, ClaudeCodeResult):
+            await asyncio.sleep(0.2)  # the run is not finished, the consumer holds the result
+            assert asked.is_set()
+            assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_the_cleanup_of_a_cancelled_handler_is_not_cut_short_by_a_second_cancellation(
+    tmp_path: Path,
+) -> None:
+    cleaned = asyncio.Event()
+
+    async def handling(request: ClaudeCodePermissionRequest, /) -> ClaudeCodePermissionDecision:
+        try:
+            await asyncio.sleep(60)
+
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.5)  # the cleanup
+            cleaned.set()
+            raise
+
+        return ClaudeCodePermissionAllow()
+
+    with pytest.raises(ClaudeCodeTimedOut):
+        await _events(_permission_launch(tmp_path, handling, timeout=1.0))
+
+    assert cleaned.is_set()

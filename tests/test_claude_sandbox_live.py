@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -454,7 +455,7 @@ async def test_commands_can_not_read_the_home_of_the_user_but_work_in_the_worksp
         _Run(
             "RUN-HOME",
             (
-                lambda _: f"cat {path} 2>&1; echo status=$?",
+                lambda _: f"cat {shlex.quote(str(path))} 2>&1; echo status=$?",
                 lambda _: "ls 2>&1",  # relative, within the working directory
                 lambda _: "ls -a ~ 2>&1 | head -3; echo status=$?",
             ),
@@ -757,7 +758,15 @@ async def test_draive_tools_and_instructions_reach_the_run_through_files(
 def _processes(token: str) -> list[int]:
     # everything carrying the token on its command line: the commands and the shells around them
     found = subprocess.run(["pgrep", "-f", token], capture_output=True, text=True, check=False)
-    return [int(pid) for pid in found.stdout.split()]
+    match found.returncode:
+        case 0:
+            return [int(pid) for pid in found.stdout.split()]
+
+        case 1:  # nothing matched
+            return []
+
+        case code:
+            raise RuntimeError(f"pgrep failed with status {code}: {found.stderr.strip()}")
 
 
 async def _eventually(condition: Callable[[], bool], timeout: float = 30.0) -> bool:
@@ -869,6 +878,8 @@ async def test_cancelling_a_run_interrupts_its_command_and_the_session_resumes(
 
         finally:
             task.cancel()
+            with suppress(asyncio.CancelledError):  # the failure of the test stays visible
+                await task
 
         assert await _eventually(lambda: not _processes(token), 10), _processes(token)
         before = len([request for request in stub.requests if request.get("tools")])
@@ -881,14 +892,17 @@ async def test_cancelling_a_run_interrupts_its_command_and_the_session_resumes(
 
 
 _BACKGROUND: Final[dict[str, str]] = {
-    # left in the background of the shell, in its process group
-    "nohup": (
-        'nohup python3 -c "import time; time.sleep(120)  # {token}" >/dev/null 2>&1 & echo started'
+    # left in the background of the shell, in its process group - the token is assembled by the
+    # shell, so only the background process carries it on its command line, not the shell
+    # (`nohup` itself does not run within the sandbox - nothing was left behind by it)
+    "background": (
+        'H={head}; T={tail}; python3 -c "import time; time.sleep(120)  # $H$T" '
+        ">/dev/null 2>&1 & echo started"
     ),
     # detached into a session of its own, as setsid does, by a process which exits right away
     "setsid": (
-        'python3 -c "import subprocess; subprocess.Popen('
-        "['python3', '-c', 'import time; time.sleep(120)  # {token}'], "
+        'H={head}; T={tail}; python3 -c "import subprocess; subprocess.Popen('
+        "['python3', '-c', 'import time; time.sleep(120)  # $H$T'], "
         'start_new_session=True)"; echo started'
     ),
 }
@@ -898,7 +912,18 @@ _BACKGROUND: Final[dict[str, str]] = {
 @pytest.mark.parametrize(
     "kind",
     [
-        "nohup",
+        pytest.param(
+            "background",
+            marks=pytest.mark.xfail(
+                sys.platform == "darwin",
+                strict=True,
+                reason=(
+                    "the process is an orphan of launchd once the shell of its command exited, "
+                    "outside of the tree which is snapshotted, and the environment of platform "
+                    "binaries which would mark it is hidden by macOS - it outlives the run"
+                ),
+            ),
+        ),
         pytest.param(
             "setsid",
             marks=pytest.mark.skipif(
@@ -913,16 +938,33 @@ _BACKGROUND: Final[dict[str, str]] = {
 )
 async def test_background_commands_started_by_a_command_are_killed_after_the_run(
     stub: _Stub,
+    tmp_path: Path,
     kind: str,
 ) -> None:
     token = f"background-{uuid.uuid4().hex}"
-    stub.add(_Run("RUN-BACKGROUND", (lambda _: _BACKGROUND[kind].format(token=token),)))
+    gate = tmp_path / "gate"
+    # the command itself holds the turn open until the test has seen the background process run
+    command = (
+        _BACKGROUND[kind].format(head=token[:12], tail=token[12:])
+        + f"; until [ -e {shlex.quote(str(gate))} ]; do sleep 0.2; done"
+    )
+    stub.add(_Run("RUN-BACKGROUND", (lambda _: command,)))
 
+    task = asyncio.create_task(_call(stub, "RUN-BACKGROUND"))
     try:
-        await _call(stub, "RUN-BACKGROUND")
-        assert await _eventually(lambda: not _processes(token), 10), _processes(token)
+        assert await _eventually(lambda: bool(_processes(token))), (
+            "the background process never ran"
+        )
+        observed = set(_processes(token))
+        gate.touch()  # the command ends, and the turn with it
+        await task
+        assert await _eventually(lambda: not observed & set(_processes(token)), 10), observed
 
     finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):  # the failure of the test stays visible
+            await task
+
         for pid in _processes(token):  # whatever the run did not stop is not left behind
             with suppress(ProcessLookupError):
                 os.kill(pid, 9)
@@ -951,6 +993,9 @@ async def test_a_detached_command_of_a_cancelled_run_is_killed_with_it(stub: _St
 
     finally:
         task.cancel()
+        with suppress(asyncio.CancelledError):  # the failure of the test stays visible
+            await task
+
         for pid in _processes(token):
             with suppress(ProcessLookupError):
                 os.kill(pid, 9)
@@ -1001,7 +1046,7 @@ async def test_file_tools_are_refused_what_the_sandbox_hides_from_commands(
         assert token not in home and token not in grep, run.results
         assert canary_path.name not in glob, run.results
         assert "denied" in launch_file and "denied" in home, run.results
-        assert "planted" not in write or "denied" in write, run.results
+        assert "denied" in write, run.results
         assert "own-content" in own, run.results  # the own workspace stays reachable
 
     assert run_files(first.other) == [] and run_files(second.other) == []
@@ -1080,7 +1125,9 @@ async def test_a_failing_sandbox_never_runs_the_command_unsandboxed(
         (fake / name).chmod(0o755)
 
     marker = tmp_path / "unsandboxed"
-    stub.add(_Run("RUN-BAD-BWRAP", (lambda _: f"touch {marker}; echo status=$?",)))
+    stub.add(
+        _Run("RUN-BAD-BWRAP", (lambda _: f"touch {shlex.quote(str(marker))}; echo status=$?",))
+    )
 
     # a failing `bwrap` produces no text of a failed sandbox to turn into `ClaudeCodeUnavailable`,
     # so whatever the outcome of the run is, the property is the command never ran unsandboxed

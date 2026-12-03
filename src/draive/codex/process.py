@@ -6,13 +6,14 @@ import signal
 import sys
 import tempfile
 from collections.abc import AsyncGenerator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Final, cast, final
 
-from haiway import BasicValue, ctx
+from haiway import BasicValue
 
 from draive.codex._completion import completed
+from draive.codex.sessions import Commit
 from draive.codex.types import (
     CodexFailed,
     CodexOutputTooLarge,
@@ -71,6 +72,7 @@ class CodexConnection:
         self._grace = stop_grace
         self._turn: tuple[str, str] | None = None
         self._turn_ended = asyncio.Event()
+        self._output_ended = False
         self._completed_turns: set[str] = set()
         self._messages: asyncio.Queue[bytes | CodexFailed] = asyncio.Queue()
         self._reaper = ProcessReaper(process.pid, marker=(RUN_MARKER_VARIABLE, marker))
@@ -92,8 +94,9 @@ class CodexConnection:
 
     def begin_turn(self, thread: str, turn: str) -> None:
         self._turn = (thread, turn)
-        if turn in self._completed_turns:
-            self._turn_ended.set()  # its end was read before the caller got to know the turn
+        if self._output_ended or turn in self._completed_turns:
+            # its end was read before the caller got to know the turn, or nothing else will arrive
+            self._turn_ended.set()
         else:
             self._turn_ended.clear()
 
@@ -157,6 +160,7 @@ class CodexConnection:
                 self._watch(line)
                 self._messages.put_nowait(line)
         finally:
+            self._output_ended = True
             self._turn_ended.set()  # nothing else will arrive
 
     def _watch(self, line: bytes) -> None:
@@ -263,7 +267,7 @@ async def _drain(stderr: asyncio.StreamReader) -> None:
         pass
 
 
-def _write_config(directory: str, files: Mapping[str, str]) -> None:
+def _write_config(directory: str, files: Mapping[str, str], commit: Commit) -> None:
     root = Path(directory)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     for name, content in files.items():
@@ -271,7 +275,8 @@ def _write_config(directory: str, files: Mapping[str, str]) -> None:
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as file:
                 file.write(content)
-            os.replace(temporary, root / name)
+            if not commit.replace(temporary, root / name):
+                return  # abandoned, the directory belongs to someone else by now
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
@@ -396,7 +401,8 @@ async def _discard(directory: str, files: Sequence[str], writing: asyncio.Task[N
 
 async def _stage(directory: str, files: Mapping[str, str], *, deadline: float) -> None:
     names = tuple(files)
-    writing = asyncio.create_task(asyncio.to_thread(_write_config, directory, files))
+    commit = Commit()
+    writing = asyncio.create_task(asyncio.to_thread(_write_config, directory, files, commit))
     try:
         done, _ = await asyncio.wait(
             (writing,), timeout=max(0.0, deadline - asyncio.get_running_loop().time())
@@ -405,7 +411,15 @@ async def _stage(directory: str, files: Mapping[str, str], *, deadline: float) -
         await completed(asyncio.create_task(_discard(directory, names, writing)))
         raise
     if not done:
-        ctx.spawn_background(_discard, directory, names, writing)
+        # the directory is reused by the next run of the session, so the abandoned write must
+        # not land in it anymore - once abandoned the worker replaces nothing, what it already
+        # replaced is removed here, still within the session lock
+        try:
+            if not commit.abandon():  # replacing right now, which is quick
+                with suppress(Exception):
+                    await completed(writing)
+        finally:
+            await _remove(directory, names, "Unable to remove the Codex configuration")
         raise CodexTimedOut("Codex timed out preparing its configuration")
     try:
         writing.result()

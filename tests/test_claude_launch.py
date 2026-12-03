@@ -1402,6 +1402,14 @@ def test_hidden_paths_leave_the_allowed_ones_reachable(path: str, hidden: bool) 
     assert _hidden("/home/u", allowed, path) is hidden
 
 
+@pytest.mark.parametrize("name", ["projéct", "projÉct", "proj\u4e2d", "proj\U0001f600"[:4] + "ß"])
+def test_a_non_ascii_allowed_name_is_not_hidden(name: str) -> None:
+    allowed = [f"/home/user/{name}"]
+
+    assert _hidden("/home/user", allowed, f"/home/user/{name}/file") is False
+    assert _hidden("/home/user", allowed, "/home/user/other/file") is True
+
+
 def test_a_hidden_directory_without_allowed_ones_is_denied_as_a_whole() -> None:
     patterns = vars(launch_module)["_hidden_patterns"]("/tmp/hidden", ["/other"])
 

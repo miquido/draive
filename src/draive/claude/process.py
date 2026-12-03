@@ -321,10 +321,11 @@ class _Input:
 
     async def send(
         self,
-        payload: Mapping[str, Any],
+        payload: Mapping[str, BasicValue],
         /,
     ) -> None:
-        await self.line(json.dumps(payload, ensure_ascii=False))
+        # escaped to ASCII, text which can not be encoded - a lone surrogate - would not be sent
+        await self.line(json.dumps(payload))
 
     async def line(
         self,
@@ -362,10 +363,10 @@ class _Input:
         request_id: str,
         /,
         *,
-        response: Mapping[str, Any] | None = None,
+        response: Mapping[str, BasicValue] | None = None,
         error: str | None = None,
     ) -> None:
-        body: dict[str, Any] = {"request_id": request_id}
+        body: dict[str, BasicValue] = {"request_id": request_id}
         if error is None:
             body["subtype"] = "success"
             body["response"] = response if response is not None else {}
@@ -402,7 +403,8 @@ async def _abandon(
     # cleanup finishing within the grace period stays inside the scope of the run, anything
     # slower is handed over to background supervision
     for task in tasks:
-        task.cancel()
+        if not task.cancelling():  # a second cancellation would cut its cleanup short
+            task.cancel()
 
     if not tasks:
         return
@@ -419,17 +421,17 @@ async def _abandon(
 def _permission_response(
     decision: ClaudeCodePermissionAllow | ClaudeCodePermissionDeny,
     /,
-) -> Mapping[str, Any]:
+) -> Mapping[str, BasicValue]:
     match decision:
         case ClaudeCodePermissionAllow():
-            allowed: dict[str, Any] = {"behavior": "allow"}
+            allowed: dict[str, BasicValue] = {"behavior": "allow"}
             if decision.updated_input is not Missing:
                 allowed["updatedInput"] = dict(decision.updated_input)
 
             return allowed
 
         case ClaudeCodePermissionDeny():
-            denied: dict[str, Any] = {"behavior": "deny", "message": decision.message}
+            denied: dict[str, BasicValue] = {"behavior": "deny", "message": decision.message}
             if decision.interrupt:
                 denied["interrupt"] = True
 
@@ -480,7 +482,7 @@ def _nothing() -> None:
 class _Handlers:
     """Permission requests in flight, each decided by the handler in its own task."""
 
-    __slots__ = ("_grace", "_handling", "_input", "_tasks", "failure", "stopping")
+    __slots__ = ("_grace", "_handling", "_input", "_stopped", "_tasks", "failure", "stopping")
 
     def __init__(
         self,
@@ -494,6 +496,7 @@ class _Handlers:
         self._input: _Input = input
         self._grace: float = grace
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._stopped: bool = False
         self.failure: str | None = None
         # ends the turn once a handler failed, set by the owner of the stop
         self.stopping: Callable[[], None] = _nothing
@@ -517,7 +520,7 @@ class _Handlers:
             },
         )
         handling: ClaudeCodePermissionHandling | Missing = self._handling
-        if handling is Missing:
+        if self._stopped or handling is Missing:  # a request buffered before the stop
             await self._decided(
                 request_id,
                 request,
@@ -557,8 +560,15 @@ class _Handlers:
             else:
                 match decision:
                     case ClaudeCodePermissionAllow() | ClaudeCodePermissionDeny():
-                        await self._decided(request_id, request, decision)
-                        return
+                        try:
+                            await self._decided(request_id, request, decision)
+
+                        except Exception as exc:
+                            # an answer which can not be sent leaves the process waiting for it
+                            failure = type(exc).__name__
+
+                        else:
+                            return
 
                     case _:  # a handler returning anything else
                         failure = "InvalidDecision"
@@ -588,12 +598,18 @@ class _Handlers:
         request_id: str,
         /,
     ) -> None:
-        if (task := self._tasks.get(request_id)) is not None:
+        if (task := self._tasks.get(request_id)) is not None and not task.cancelling():
             task.cancel()
 
     def cancel(self) -> None:
         for task in tuple(self._tasks.values()):
-            task.cancel()
+            if not task.cancelling():  # a second cancellation would cut its cleanup short
+                task.cancel()
+
+    def stop(self) -> None:
+        """The turn is being stopped, nothing is to be approved anymore."""
+        self._stopped = True
+        self.cancel()
 
     async def abandon(self) -> None:
         await _abandon(tuple(self._tasks.values()), grace=self._grace)
@@ -829,6 +845,7 @@ async def _concluded(
     /,
 ) -> None:
     stopper.settle()
+    handlers.cancel()  # nothing is asked anymore, the turn is over
     if handlers.failure is not None:
         raise ClaudeCodeHandlerFailed(error=handlers.failure, session_id=result.session_id)
 
@@ -904,7 +921,7 @@ async def run_process(
         reaper,
         timeout=launch.budget,
         grace=launch.grace,
-        on_stop=handlers.cancel,
+        on_stop=handlers.stop,
     )
     handlers.stopping = stopper.stop
     observed: _Observed = _Observed()

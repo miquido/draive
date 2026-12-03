@@ -1434,29 +1434,33 @@ def _other_characters(
 ) -> str:
     # the matcher of the rules has no negated classes - `[^.]` and `[!.]` both match a dot - and
     # ignores the case, so the class lists every other character in either case, printable ASCII
-    # by ranges and the rest as one
-    hidden: frozenset[str] = frozenset(
-        variant for char in excluded for variant in (char, char.lower(), char.upper())
-    ) | {"/"}
-    kept: list[int] = [code for code in range(0x20, 0x7F) if chr(code) not in hidden]
+    # and the rest of the basic plane, all by ranges of what is not hidden
+    hidden: frozenset[int] = frozenset(
+        ord(variant)
+        for char in excluded
+        for variant in (char, char.lower(), char.upper())
+        if len(variant) == 1
+    ) | {ord("/")}
+    # the spans are split around the few hidden characters, never walked character by character
     ranges: list[tuple[int, int]] = []
-    for code in kept:
-        if ranges and ranges[-1][1] == code - 1:
-            ranges[-1] = (ranges[-1][0], code)
+    for first, last in ((0x20, 0x7E), (0x80, 0xFFFF)):
+        start: int = first
+        for code in sorted(code for code in hidden if first <= code <= last):
+            if start < code:
+                ranges.append((start, code - 1))
 
-        else:
-            ranges.append((code, code))
+            start = code + 1
+
+        if start <= last:
+            ranges.append((start, last))
 
     def written(code: int) -> str:
         char: str = chr(code)
         return f"\\{char}" if char in "\\[]^-" else char
 
-    return (
-        "".join(
-            written(first) if first == last else f"{written(first)}-{written(last)}"
-            for first, last in ranges
-        )
-        + f"{chr(0x80)}-{chr(0xFFFF)}"
+    return "".join(
+        written(first) if first == last else f"{written(first)}-{written(last)}"
+        for first, last in ranges
     )
 
 

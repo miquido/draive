@@ -4,7 +4,7 @@ import tomllib
 from collections.abc import AsyncGenerator, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import pytest
 from haiway import BasicValue
@@ -345,3 +345,55 @@ async def test_turn_completed_before_begin_turn_is_not_interrupted(tmp_path: Pat
         conn.begin_turn("thread", "turn")
     assert _log(tmp_path) == ["EOF"]
     assert asyncio.get_running_loop().time() - started < 3
+
+
+@pytest.mark.asyncio
+async def test_turn_begun_after_the_output_ended_is_not_interrupted(tmp_path: Path) -> None:
+    started = asyncio.get_running_loop().time()
+    async with _connection(tmp_path, scenario="closed", grace=5) as connection:
+        with pytest.raises(CodexFailed):
+            await connection.receive()  # the output ended while the process still listens
+        connection.begin_turn("thread", "turn")
+    assert _log(tmp_path) == ["EOF"]
+    assert asyncio.get_running_loop().time() - started < 3
+
+
+@pytest.mark.asyncio
+async def test_abandoned_config_write_never_lands_in_the_reused_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    original = os.fdopen
+
+    def delayed_fdopen(descriptor: int, mode: str, *, encoding: str) -> IO[str]:
+        started.set()
+        release.wait(5)
+        return original(descriptor, mode, encoding=encoding)
+
+    monkeypatch.setattr(os, "fdopen", delayed_fdopen)
+    config = tmp_path / "config"
+    try:
+        with pytest.raises(CodexTimedOut):
+            async with _connection(tmp_path, timeout=0.2):
+                pass
+        assert started.is_set()
+        # the next run of the session already owns the directory while the worker still waits
+        (config / "config.toml").write_text("next = true\n")
+        release.set()
+        await asyncio.to_thread(_until_quiet, config)
+        assert (config / "config.toml").read_text() == "next = true\n"
+        assert [path.name for path in config.iterdir()] == ["config.toml"]
+    finally:
+        release.set()
+
+
+def _until_quiet(directory: Path) -> None:
+    import time
+
+    deadline = time.monotonic() + 3
+    while any(path.name.startswith(".config-") for path in directory.iterdir()):
+        assert time.monotonic() < deadline, "the abandoned worker did not finish"
+        time.sleep(0.02)

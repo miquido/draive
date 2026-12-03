@@ -1345,3 +1345,25 @@ async def test_the_disposable_installs_the_handler_in_the_runner() -> None:
     assert with_handler.handling is handling
     assert isinstance(without, ClaudeCodeRunner)
     assert without.handling is Missing
+
+
+@pytest.mark.asyncio
+async def test_a_falsy_handler_is_still_installed_in_the_runner() -> None:
+    class FalsyHandler:
+        def __bool__(self) -> bool:
+            return False
+
+        async def __call__(
+            self,
+            request: ClaudeCodePermissionRequest,
+            /,
+        ) -> ClaudeCodePermissionDecision:
+            return ClaudeCodePermissionDeny(message="no")
+
+    handling = FalsyHandler()
+    (runner,) = await ClaudeCode(
+        credential=ClaudeCodeApiKey(value=SECRET), binary=sys.executable, handling=handling
+    ).__aenter__()
+
+    assert isinstance(runner, ClaudeCodeRunner)
+    assert runner.handling is handling
