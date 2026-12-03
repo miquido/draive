@@ -184,8 +184,9 @@ enables live search. `directory` must be an absolute path.
 Trust covers the working directory and its project root, resolved with `project_root_markers`, so a
 working directory inside a repository still loads the repository's `.codex/config.toml`. A workspace
 managed by Draive, i.e. when `directory` is not set, is its own project root and trust: Draive does
-not walk its parents for markers, so whatever encloses it is neither trusted nor read for
-instructions.
+not walk its parents for markers, and it hands Codex an empty `project_root_markers`, which a
+configured value can not override, so whatever encloses it - i.e. a repository holding the state
+directory - is neither trusted nor read for instructions or `.codex/config.toml`.
 
 `CodexProjectInstructions` reads regular `AGENTS.override.md` or `AGENTS.md` files from the
 repository root down to the working directory. Outside a repository, only the working directory is

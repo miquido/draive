@@ -288,7 +288,8 @@ class CodexTrustedProject(State, serializable=True):
     """Trust the project and let Codex load its settings natively.
 
     Trust applies to the working directory and its project root, resolved with
-    ``project_root_markers`` (``.git`` by default).
+    ``project_root_markers`` (``.git`` by default). A workspace managed by Draive,
+    used when no directory is configured, is always its own project root.
 
     Attributes
     ----------

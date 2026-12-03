@@ -107,12 +107,20 @@ async def test_reaper_kills_snapshot_after_root_exit() -> None:
         await _until(lambda: len(_sleepers(process.pid)) >= 3)
         reaper = ProcessReaper(process.pid, marker=(_MARKER, "reaper"))
         await reaper.snapshot()
-        victims = _sleepers(process.pid)
-        process.kill()
-        process.wait()
-        await _until(lambda: all(_alive(pid) for pid in victims))  # still orphaned and alive
-        await reaper.kill()
-        await _until(lambda: not any(_alive(pid) for pid in victims))
+        # identities are kept before the root exits, the victims are cleaned up independently
+        # of the reaper under test
+        victims = {identity.pid: identity for identity in descendant_processes(process.pid)}
+        sleepers = _sleepers(process.pid)
+        try:
+            process.kill()
+            process.wait()
+            await _until(lambda: all(_alive(pid) for pid in sleepers))  # orphaned and alive
+            await reaper.kill()
+            await _until(lambda: not any(_alive(pid) for pid in sleepers))
+        finally:
+            for identity in victims.values():
+                with suppress(ProcessLookupError, PermissionError):
+                    os.kill(identity.pid, signal.SIGKILL)
 
 
 @pytest.mark.asyncio
@@ -133,13 +141,51 @@ async def test_reaper_ignores_reused_identifier(monkeypatch: pytest.MonkeyPatch)
         sleeper.wait()
 
 
+@pytest.mark.asyncio
+async def test_reaper_keeps_the_latest_identity_of_a_reused_identifier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeper = subprocess.Popen(["/bin/sleep", "60"])
+    try:
+        current = next(
+            identity for identity in _descendants_of_self() if identity.pid == sleeper.pid
+        )
+        snapshots = iter(
+            (
+                # an earlier process which held this identifier
+                [ProcessIdentity(pid=sleeper.pid, pgid=sleeper.pid, started=1)],
+                [current],
+            )
+        )
+
+        def descendants(root: int, /) -> list[ProcessIdentity]:
+            return next(snapshots)
+
+        monkeypatch.setattr("draive.utils.processes.descendant_processes", descendants)
+        reaper = ProcessReaper(os.getpid())
+        await reaper.snapshot()
+        await reaper.snapshot()
+        await reaper.kill()
+        await _until(lambda: sleeper.poll() is not None)
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+
+
+def _descendants_of_self() -> list[ProcessIdentity]:
+    return list(descendant_processes(os.getpid()))
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="environment markers need /proc")
 @pytest.mark.asyncio
 async def test_marked_processes_found_on_linux() -> None:
     with _tree("marked") as process:
         await _until(lambda: len(marked_processes(_MARKER, "marked")) >= 3)
-        assert process.pid in marked_processes(_MARKER, "marked")
-        assert os.getpid() not in marked_processes(_MARKER, "marked")
+        found = {identity.pid: identity for identity in marked_processes(_MARKER, "marked")}
+        assert process.pid in found
+        assert found[process.pid].pgid == process.pid
+        assert found[process.pid].started > 0
+        assert os.getpid() not in found
 
 
 def test_marked_processes_are_not_reported_on_macos() -> None:
@@ -157,10 +203,11 @@ async def test_reaper_records_nothing_once_root_identifier_is_reused(
         await _until(lambda: len(_sleepers(process.pid)) >= 3)
         reaper = ProcessReaper(process.pid)
         # the identifier now belongs to a process which started later
-        monkeypatch.setattr(
-            "draive.utils.processes._identity",
-            lambda pid: ProcessIdentity(pid=pid, pgid=pid, started=1),
-        )
+
+        def later(pid: int) -> ProcessIdentity:
+            return ProcessIdentity(pid=pid, pgid=pid, started=1)
+
+        monkeypatch.setattr("draive.utils.processes._identity", later)
         await reaper.snapshot()
         await reaper.kill()
         assert all(_alive(pid) for pid in _sleepers(process.pid))

@@ -26,6 +26,13 @@ if scenario in ("ordered", "interruptible"):
             print(json.dumps({"method": "turn/completed", "params": {"turn": turn}}), flush=True)
     log("EOF")
     sys.exit(0)
+if scenario == "closed":
+    os.close(1)  # the output ends, the process lives on and listens
+    for line in sys.stdin:
+        if json.loads(line).get("method") == "turn/interrupt":
+            log("interrupt")
+    log("EOF")
+    sys.exit(0)
 if scenario in ("hang", "detached"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     descriptor = os.open(os.environ["CHILD"], os.O_WRONLY | os.O_NONBLOCK)

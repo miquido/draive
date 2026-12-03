@@ -467,8 +467,10 @@ denying the run's own directory.
 
 On Linux `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is not set. With it the sandbox of Claude Code lets
 commands write the host's `/tmp`, `/var`, `/opt`, `/home` and others, and makes concurrent runs
-race. Without it sandboxed commands can write only the directories of the run. The consequence is
-that on Linux the variables named in `inherit_env`, `CLAUDE_CONFIG_DIR` and
+race. Without it the host filesystem is read-only to sandboxed commands except for the directories
+of the run; the sandbox mounts private, empty in-memory directories over the home of the user and
+`/tmp/claude-<uid>`, which accept writes that never reach the host and are gone with the command.
+The consequence is that on Linux the variables named in `inherit_env`, `CLAUDE_CONFIG_DIR` and
 `CLAUDE_CODE_MESSAGING_TOKEN` are visible to sandboxed commands (the variables of `env` are on every
 platform), so do not put secrets in `inherit_env` unless the commands may see them. API keys and
 OAuth tokens are never visible on any platform, as they are handed over through a file descriptor.

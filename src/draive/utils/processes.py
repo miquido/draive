@@ -187,7 +187,7 @@ def descendant_processes(root: int, /) -> Sequence[ProcessIdentity]:
     return found
 
 
-def marked_processes(variable: str, value: str, /) -> Sequence[int]:
+def marked_processes(variable: str, value: str, /) -> Sequence[ProcessIdentity]:
     """Find processes carrying ``variable=value`` within their environment.
 
     Reads ``/proc``, where the environment of a process is exact, so it is available on
@@ -204,22 +204,25 @@ def marked_processes(variable: str, value: str, /) -> Sequence[int]:
 
     Returns
     -------
-    Sequence[int]
-        Identifiers of the matching processes, the current one excluded.
+    Sequence[ProcessIdentity]
+        Identities of the matching processes, the current one excluded.
     """
     proc = Path("/proc")
     if sys.platform == "darwin" or not (proc / "self" / "environ").exists():
         return ()
 
     needle = f"{variable}={value}".encode()
-    found: list[int] = []
+    found: list[ProcessIdentity] = []
     for entry in proc.iterdir():
         if not entry.name.isdigit() or int(entry.name) == os.getpid():
             continue
 
+        if (inspected := _linux_entry(int(entry.name))) is None:
+            continue  # gone or not inspectable
+
         try:
             if needle in (entry / "environ").read_bytes().split(b"\0"):
-                found.append(int(entry.name))
+                found.append(inspected.identity)
 
         except OSError:
             continue  # gone or not ours
@@ -236,7 +239,7 @@ def _fresh(identity: ProcessIdentity) -> ProcessIdentity | None:
     return current
 
 
-def _kill(identities: Iterable[ProcessIdentity], marked: Iterable[int]) -> None:
+def _kill(identities: Iterable[ProcessIdentity], marked: Iterable[ProcessIdentity]) -> None:
     own_group = os.getpgrp()
     for identity in identities:
         if (current := _fresh(identity)) is None:
@@ -252,9 +255,12 @@ def _kill(identities: Iterable[ProcessIdentity], marked: Iterable[int]) -> None:
         except ProcessLookupError, PermissionError:
             continue
 
-    for pid in marked:
+    for identity in marked:
+        if (current := _fresh(identity)) is None:
+            continue
+
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(current.pid, signal.SIGKILL)
 
         except ProcessLookupError, PermissionError:
             continue
@@ -294,7 +300,7 @@ class ProcessReaper:
     async def snapshot(self) -> None:
         """Remember the current descendants of the root, while it is still the same process."""
         for identity in await asyncio.to_thread(self._descendants):
-            self._known.setdefault(identity.pid, identity)
+            self._known[identity.pid] = identity  # the latest, an identifier can be reused
 
     async def kill(self) -> None:
         """SIGKILL remembered descendants, their own groups and marked processes.

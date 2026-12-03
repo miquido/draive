@@ -17,7 +17,7 @@ from draive.codex._callbacks import CallbackExpired, callback_result
 from draive.codex._catalog import CATALOG_FILE, minimal_catalog
 from draive.codex._cleanup import remove_tree
 from draive.codex._completion import completed
-from draive.codex.config import CodexProjectInstructions, CodexTrustedProject
+from draive.codex.config import CodexConfig, CodexProjectInstructions, CodexTrustedProject
 from draive.codex.credentials import CodexApiKey, CodexChatGPTToken
 from draive.codex.instructions import project_instructions, project_root
 from draive.codex.process import RUN_MARKER_VARIABLE, CodexConnection, bundled_catalog, connect
@@ -382,7 +382,7 @@ def _thread_options(
                 }
             ]
     options.update(config.thread_options)
-    options["config"] = config.options()
+    options["config"] = _options(config)
     _prefer_permissions(
         options, "sandbox", profiles=(config.thread_options,), overrides=config.thread_options
     )
@@ -653,6 +653,16 @@ async def _within[Result](awaitable: Awaitable[Result], *, deadline: float) -> R
         raise CodexTimedOut("Codex timed out reading project files") from None
 
 
+def _options(config: CodexConfig) -> Mapping[str, BasicValue]:
+    options = config.options()
+    if config.directory is not None:
+        return options
+    # a managed workspace is a project of its own, Codex must not search the directories above
+    # it, which can belong to a host repository, for instructions and settings - the caller
+    # cannot change that, neither in the staged settings nor in the thread overrides
+    return {**options, "project_root_markers": []}
+
+
 def _marked_policy(policy: BasicValue | None, marker: str, temporary: str) -> BasicValue:
     # the marker and the temporary directory reach every command through the policy, which
     # survives inherit "none" - on Linux the writable temporary root derives from the command
@@ -690,7 +700,7 @@ async def _staged(
     deadline: float,
 ) -> tuple[Mapping[str, BasicValue], Mapping[str, str]]:
     config = request.config
-    options = config.options()
+    options = _options(config)
     trust: BasicValue = {
         "trust_level": "trusted" if isinstance(config.project, CodexTrustedProject) else "untrusted"
     }

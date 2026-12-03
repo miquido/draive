@@ -21,6 +21,7 @@ from draive.codex import (
     CodexNoSandbox,
     CodexReadOnlySandbox,
     CodexSessions,
+    CodexTrustedProject,
     CodexWorkspaceSandbox,
     codex_agent,
 )
@@ -324,7 +325,7 @@ async def test_killed_app_server_leaves_no_command_behind(sandbox_root: Path) ->
     # commands which survive the hangup of their terminal, as detached commands do
     command = f"sleep {duration}"
     started = f"nohup {command} </dev/null >/dev/null 2>&1"
-    survivors: list[int] = []
+    recorded: dict[int, str] = {}  # pid -> command, for the cleanup of whatever was started
     async with (
         live_provider() as provider,
         ctx.scope(
@@ -369,6 +370,9 @@ async def test_killed_app_server_leaves_no_command_behind(sandbox_root: Path) ->
                     ),
                     0,
                 )
+                for pid in (server, sleeper):
+                    if pid:
+                        recorded[pid] = processes[pid][1]
                 if server and sleeper:
                     break
                 await asyncio.sleep(0.1)
@@ -381,12 +385,42 @@ async def test_killed_app_server_leaves_no_command_behind(sandbox_root: Path) ->
             assert not survivors
             assert server not in _processes()
         finally:
-            for pid in (server, *survivors):
-                if pid:
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+            current = _processes()
+            victims = {
+                pid for pid, text in recorded.items() if current.get(pid, (0, None))[1] == text
+            } | {pid for pid, (_, text) in current.items() if text.endswith(command)}
+            for pid in victims:  # recorded ones only while the identifier was not reused
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("settings", [{}, {"project_root_markers": [".git"]}])
+async def test_managed_workspace_ignores_the_enclosing_repository(
+    sandbox_root: Path, settings: Mapping[str, BasicValue]
+) -> None:
+    # the state directory of a session, and the managed workspace within it, can sit inside a
+    # repository of the host, which Codex would otherwise find through its default root markers
+    repository = sandbox_root / "repository"
+    (repository / ".git").mkdir(parents=True)
+    (repository / "AGENTS.md").write_text("HOST_REPOSITORY_MARKER")
+    async with (
+        live_provider() as provider,
+        ctx.scope("smoke", disposables=(Codex(credential=CodexApiKey(value="smoke-not-real")),)),
+    ):
+        config = codex_config(repository, provider)
+        agent = codex_agent(
+            "managed",
+            config=config.updating(
+                directory=None,
+                project=CodexTrustedProject(),
+                settings={**config.settings, **settings},
+            ),
+            sessions=CodexSessions(state_directory=str(repository / "state")),
+        )
+        _ = [chunk async for chunk in agent.call(thread=uuid4(), input="SMOKE_PROMPT")]
+    assert "HOST_REPOSITORY_MARKER" not in json.dumps(provider.requests[0])

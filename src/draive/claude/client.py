@@ -127,7 +127,7 @@ class ClaudeCode:
                 running=run_process,
                 credential=credential,
                 base_url=self._base_url or Missing,
-                handling=self._handling or Missing,
+                handling=Missing if self._handling is None else self._handling,
             ),
         )
 

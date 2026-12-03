@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import shutil
@@ -326,13 +327,24 @@ async def test_shell_on_default_model_advertises_only_direct_execution(tmp_path:
 
 
 async def test_disabled_features_are_known_to_the_installed_codex() -> None:
-    import subprocess
-
     binary = shutil.which("codex")
     assert binary is not None
-    listing = subprocess.run(
-        [binary, "features", "list"], capture_output=True, check=True, text=True, timeout=30
-    ).stdout
+    process = await asyncio.create_subprocess_exec(
+        binary,
+        "features",
+        "list",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), timeout=30)
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    assert process.returncode == 0
+    listing = output.decode()
     stages = {columns[0]: columns[1:-1] for columns in map(str.split, listing.splitlines())}
     features = CodexConfig().options()["features"]
     assert isinstance(features, dict)

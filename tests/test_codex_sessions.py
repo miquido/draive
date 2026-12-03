@@ -239,3 +239,40 @@ async def test_timed_out_save_cannot_replace_the_record_later(
     await asyncio.sleep(0.6)
     assert not path.exists()
     assert not list(tmp_path.glob(".thread-*"))
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancellation_keeps_waiting_for_the_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    original = os.replace
+
+    def delayed_replace(source: str, destination: str | os.PathLike[str]) -> None:
+        started.set()
+        release.wait(5)
+        original(source, destination)
+
+    monkeypatch.setattr(os, "replace", delayed_replace)
+    path = tmp_path / "thread.json"
+    task = asyncio.create_task(save_session(path, "native", tools_hash="t", instructions_hash="i"))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        task.cancel()
+        await asyncio.sleep(0)  # the caller starts waiting for the worker
+        task.cancel()  # again, before anything else got to run
+        await asyncio.sleep(0.1)
+        assert not task.done()  # the session stays owned while the worker writes
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        assert await read_session(path, tools_hash="t", instructions_hash="i") == "native"
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

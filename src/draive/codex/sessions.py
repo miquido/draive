@@ -5,7 +5,7 @@ import os
 import tempfile
 import threading
 from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any, cast, final
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -205,7 +205,7 @@ async def save_session(
     deadline: float | None = None,
 ) -> None:
     timeout = _remaining(deadline)  # before the worker exists, an expired deadline starts nothing
-    commit = _Commit()
+    commit = Commit()
     writing = asyncio.create_task(
         asyncio.to_thread(
             _save_session, path, identifier, tools_hash, instructions_hash, pending, commit
@@ -214,8 +214,10 @@ async def save_session(
     try:
         done, _ = await asyncio.wait((writing,), timeout=timeout)
     except asyncio.CancelledError:
-        # a cancelled caller still gets a consistent record
-        await asyncio.gather(completed(writing), return_exceptions=True)
+        # a cancelled caller still gets a consistent record, waited for by the caller itself:
+        # a child task could be cancelled before it starts, releasing the session too early
+        with suppress(Exception):
+            await completed(writing)
         raise
     if not done:
         if commit.abandon():
@@ -223,12 +225,13 @@ async def save_session(
             # holder of the session lock once this one is released
             writing.add_done_callback(_discard_result)
             raise TimeoutError("Codex session deadline expired while saving the thread mapping")
-        await asyncio.gather(completed(writing), return_exceptions=True)  # replacing right now
+        with suppress(Exception):  # replacing right now, the result is read below
+            await completed(writing)
     writing.result()
 
 
 @final
-class _Commit:
+class Commit:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._abandoned = False
@@ -264,7 +267,7 @@ def _save_session(
     tools_hash: str,
     instructions_hash: str,
     pending: bool,
-    commit: _Commit,
+    commit: Commit,
 ) -> None:
     descriptor, temporary = tempfile.mkstemp(prefix=".thread-", dir=path.parent)
     try:

@@ -4,6 +4,7 @@ import os
 import stat
 import time
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -26,7 +27,7 @@ from draive.codex import (
 from draive.codex.process import RUN_MARKER_VARIABLE, bundled_catalog
 from draive.codex.types import CodexOutputTooLarge
 from draive.multimodal import MultimodalContentPart, TextContent
-from draive.tools import tool
+from draive.tools import Tool, Toolbox, tool
 from draive.utils import ProcessingEvent
 from tests._codex_agent_cli import write_fake_agent_codex
 
@@ -46,7 +47,8 @@ async def _run(
     config: CodexConfig,
     *,
     credential: CodexApiKey | CodexChatGPTToken | None = None,
-    **options: Any,
+    sessions: CodexSessions | None = None,
+    tools: Toolbox | Iterable[Tool] = Toolbox.empty,
 ) -> list[MultimodalContentPart | ProcessingEvent]:
     async with ctx.scope(
         "test",
@@ -59,7 +61,9 @@ async def _run(
     ):
         return [
             chunk
-            async for chunk in codex_agent("lifecycle", config=config, **options).call(input="hi")
+            async for chunk in codex_agent(
+                "lifecycle", sessions=sessions, config=config, tools=tools
+            ).call(input="hi")
         ]
 
 
@@ -167,6 +171,27 @@ async def test_tool_call_requires_matching_thread_and_turn(
             _config(tmp_path, "tool_ids", OVERRIDE=json.dumps(override)),
             tools=(read_marker,),
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [{}, {"project_root_markers": [".git"]}])
+async def test_managed_workspace_stops_the_project_root_search(
+    tmp_path: Path, settings: dict[str, Any]
+) -> None:
+    await _run(tmp_path, _config(tmp_path).updating(settings=settings))
+    events = _events(tmp_path)
+    assert tomllib.loads(events[0]["config"])["project_root_markers"] == []
+    start = next(e["params"] for e in events if e.get("method") == "thread/start")
+    assert start["config"]["project_root_markers"] == []  # the thread overrides agree
+
+
+@pytest.mark.asyncio
+async def test_configured_directory_keeps_the_project_root_markers(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config = _config(tmp_path).updating(directory=str(workspace))
+    await _run(tmp_path, config)
+    assert "project_root_markers" not in tomllib.loads(_events(tmp_path)[0]["config"])
 
 
 @pytest.mark.asyncio

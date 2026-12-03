@@ -34,7 +34,7 @@ async def threaded[Result](
     cleanup: Callable[[Result], None],
 ) -> Result:
     # a thread can not be cancelled - when the caller is, what the thread made is still released
-    # once it is done, by a cleanup which has to be quick as it runs within the event loop
+    # once it is done, by a cleanup running in a worker thread nobody waits for
     future: asyncio.Future[Result] = asyncio.ensure_future(asyncio.to_thread(call))
     try:
         return await asyncio.shield(future)
@@ -50,4 +50,4 @@ def _release[Result](
     /,
 ) -> None:
     if not done.cancelled() and done.exception() is None:
-        cleanup(done.result())
+        asyncio.get_running_loop().run_in_executor(None, cleanup, done.result())

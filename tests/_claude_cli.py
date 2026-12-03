@@ -311,6 +311,39 @@ elif scenario == "permission_cancel":
     assistant({{"type": "text", "text": "withdrawn"}})
     result(result="withdrawn")
 
+elif scenario == "permission_unanswered":
+    # the turn ends while a request is still waiting for its answer
+    emit({{"type": "control_request", "request_id": "req-1", "request": permission()}})
+    time.sleep(float(os.environ.get("FAKE_CLAUDE_CANCEL_AFTER", "0.5")))
+    assistant({{"type": "text", "text": "unanswered"}})
+    result(result="unanswered")
+    while sys.stdin.readline():
+        pass
+    finish()
+
+elif scenario == "permission_late":
+    # a request written before the interrupt was read, which reaches the host after the stop
+    emit({{"type": "control_request", "request_id": "req-1", "request": permission()}})
+    time.sleep(float(os.environ.get("FAKE_CLAUDE_LATE_AFTER", "2.0")))
+    emit({{"type": "control_request", "request_id": "req-2", "request": permission()}})
+    while True:
+        incoming = sys.stdin.readline()
+        if not incoming:
+            finish()
+        if received:
+            with open(received, "a") as file:
+                file.write(incoming)
+        payload = json.loads(incoming)
+        if (
+            payload.get("type") == "control_response"
+            and payload["response"]["request_id"] == "req-2"
+        ):
+            break
+    aborted()
+    while sys.stdin.readline():
+        pass
+    finish()
+
 elif scenario == "unknown_control":
     response = ask("req-9", {{"subtype": "elicitation", "message": "?"}})
     assistant({{"type": "text", "text": "reply: " + json.dumps(response, sort_keys=True)}})
