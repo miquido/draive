@@ -47,6 +47,8 @@ async def callback_result[Result](
             raise CallbackFailed(failure)
 
     loop = asyncio.get_running_loop()
+    # not ctx.spawn: a spawned task is awaited by the scope at its exit, and the caller's scope
+    # must not wait for an abandoned callback which is still cleaning up
     task = asyncio.create_task(invoke())
     try:
         done, _ = await asyncio.wait((task,), timeout=max(0, deadline - loop.time()))

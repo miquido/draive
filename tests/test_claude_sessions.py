@@ -2,6 +2,7 @@ import asyncio
 import os
 import stat
 import tempfile
+import threading
 import time
 import typing
 from collections.abc import AsyncGenerator, Generator
@@ -12,6 +13,8 @@ from uuid import uuid4
 import pytest
 from haiway import Meta, Missing, ctx
 
+import draive.claude._storage as storage
+import draive.claude.workspace as workspace_module
 from draive import AgentIdentity, Template, TemplatesRepository
 from draive.claude import (
     ClaudeCodeConfig,
@@ -26,7 +29,6 @@ from draive.claude import (
     ClaudeCodeTimedOut,
     ClaudeCodeUnavailable,
     claude_code_agent,
-    workspace,
 )
 from draive.claude._storage import ClaudeCodeSessionRoot, remove_tree, session_lock
 from draive.claude.workspace import ClaudeCodeWorkspace
@@ -34,6 +36,8 @@ from draive.utils import ProcessingEvent
 from tests.test_claude_agent import _call, _Setup  # pyright: ignore[reportPrivateUsage]
 
 _ISOLATED = ("directory", "HOME", "TMPDIR", "CLAUDE_CONFIG_DIR")
+# kept with the session, the temporary directory is a short one of the run
+_KEPT = ("directory", "HOME", "CLAUDE_CONFIG_DIR")
 
 
 def _places(recorded: Any) -> dict[str, str]:
@@ -67,10 +71,17 @@ async def test_every_session_runs_within_directories_of_its_own(tmp_path: Path) 
 
         assert not set(runs[label].values()) & set(runs["first"].values())
 
-    assert runs["again"] == runs["first"]  # the same thread continues where it was
+    for name in _KEPT:  # the same thread continues where it was
+        assert runs["again"][name] == runs["first"][name]
+
+    for label in runs:  # the temporary files are the ones of the run, never within the state
+        assert Path(runs[label]["TMPDIR"]).parent == _parent()
+        assert not Path(runs[label]["TMPDIR"]).exists()
+
+    assert len({places["TMPDIR"] for places in runs.values()}) == len(runs)
     root = Path(runs["first"]["HOME"]).parent
     assert root.parent == state.resolve() / "runs"
-    for path in (state, state / "runs", root, *(Path(place) for place in runs["first"].values())):
+    for path in (state, state / "runs", root, *(Path(runs["first"][name]) for name in _KEPT)):
         assert stat.S_IMODE(path.stat().st_mode) == 0o700
 
 
@@ -371,7 +382,10 @@ async def test_a_failed_removal_of_a_temporary_root_is_logged(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr("draive.claude.workspace.remove_tree", lambda root: False)
+    def failing(root: Path) -> bool:
+        return False
+
+    monkeypatch.setattr("draive.claude.workspace.remove_tree", failing)
 
     with caplog.at_level("WARNING"):
         async with ctx.scope("test"):
@@ -386,45 +400,6 @@ async def test_a_failed_removal_of_a_temporary_root_is_logged(
 def test_a_session_root_needs_a_uuid(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         ClaudeCodeSessionRoot(str(tmp_path), "../escape")
-
-
-@pytest.mark.asyncio
-async def test_the_legacy_shared_layout_is_reported_once_and_left_alone(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    state = tmp_path / "state"
-    for name in ("home", "claude", "tmp", "workspace"):
-        (state / name).mkdir(parents=True)
-
-    (state / "home" / "kept").write_text("x")
-    setup = _Setup(tmp_path, sessions=ClaudeCodeSessions(state_directory=str(state)))
-
-    with caplog.at_level("WARNING"):
-        async with setup.scope():
-            await _call(setup.agent("coder"), "hello", uuid4())
-            await _call(setup.agent("coder"), "hello", uuid4())
-
-    assert caplog.text.count("Legacy shared Claude Code session state found") == 1
-    assert str(state.resolve()) in caplog.text
-    assert (state / "home" / "kept").read_text() == "x"
-    assert "--resume" not in setup.recorded()["arguments"]
-
-
-@pytest.mark.asyncio
-async def test_a_partial_legacy_layout_is_not_reported(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    state = tmp_path / "state"
-    (state / "home").mkdir(parents=True)  # a directory of the user, not the whole layout
-    setup = _Setup(tmp_path, sessions=ClaudeCodeSessions(state_directory=str(state)))
-
-    with caplog.at_level("WARNING"):
-        async with setup.scope():
-            await _call(setup.agent("coder"), "hello", uuid4())
-
-    assert "Legacy shared" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -549,13 +524,13 @@ def _own_parent(monkeypatch: pytest.MonkeyPatch) -> Generator[Path]:
     # never the real parent of the user, a run or a test of another process could be using it
     base = Path(tempfile.mkdtemp(prefix="dt-", dir="/tmp"))
     parent = base / "p"  # short enough for the limit of Claude Code
-    monkeypatch.setattr("draive.claude.workspace._temporary_parent", lambda: str(parent))
+    monkeypatch.setattr("draive.claude._storage._parent_path", lambda: parent)
     yield parent
     remove_tree(base)
 
 
 def _parent() -> Path:
-    return Path(workspace._temporary_parent())  # pyright: ignore[reportPrivateUsage]
+    return storage._parent_path()  # pyright: ignore[reportPrivateUsage]
 
 
 def _short_directories() -> set[str]:
@@ -664,3 +639,125 @@ async def test_a_symlink_in_place_of_the_shared_parent_is_refused(tmp_path: Path
 
     finally:
         _parent().unlink()
+
+
+@pytest.mark.asyncio
+async def test_runs_without_sessions_live_within_the_private_parent_of_the_user() -> None:
+    async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace:
+        root = Path(workspace.root)
+        assert root.parent == _parent()
+        assert stat.S_IMODE(_parent().stat().st_mode) == 0o700
+        assert stat.S_IMODE(root.stat().st_mode) == 0o700
+        # the sandbox hides the parent, which holds the roots of all runs
+        assert workspace.runs == str(_parent())
+        assert Path(workspace.directory) == root / "workspace"
+        assert workspace.launch_directory == str(root / "launch")
+
+    assert not root.exists()
+    assert _short_directories() == set()
+
+
+@pytest.mark.asyncio
+async def test_runs_with_sessions_launch_within_the_private_parent_of_the_user(
+    tmp_path: Path,
+) -> None:
+    root = _root(tmp_path / "state")
+    async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), root) as workspace:
+        launch = Path(workspace.launch_directory)
+        assert launch.parent == _parent()  # the root of the session is not within it
+        assert stat.S_IMODE(launch.stat().st_mode) == 0o700
+        assert not Path(workspace.root).is_relative_to(_parent())
+
+    assert not launch.exists()  # the session is kept, its launch directory is not
+
+
+@pytest.mark.asyncio
+async def test_runs_with_sessions_get_a_short_temporary_directory_removed_with_the_run(
+    tmp_path: Path,
+) -> None:
+    root = _root(tmp_path / "state")
+    config = ClaudeCodeConfig(tools=("Bash",))
+    async with ClaudeCodeWorkspace.prepare(config, root) as workspace:
+        temporary = Path(workspace.temporary_directory)
+        # the sockets of the sandbox are created within it, a path of the state is too long for them
+        assert temporary.parent == _parent()
+        assert stat.S_IMODE(temporary.stat().st_mode) == 0o700
+        assert not temporary.is_relative_to(tmp_path)
+        assert not (Path(workspace.root) / "tmp").exists()
+        assert len(workspace.temporary_directory) + len("/claude-socks-0123456789abcdef.sock") < 108
+
+    assert not temporary.exists()
+    assert _short_directories() == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config",
+    (
+        ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox()),
+        ClaudeCodeConfig(tools=("Bash",), settings={"sandbox": {"enabled": False}}),
+        ClaudeCodeConfig(tools=("Read",)),
+    ),
+)
+async def test_no_short_temporary_directory_is_made_without_a_sandboxed_bash(
+    config: ClaudeCodeConfig,
+) -> None:
+    async with ClaudeCodeWorkspace.prepare(config, None) as workspace:
+        assert workspace.sandbox_temporary is Missing
+
+    assert _short_directories() == set()
+
+
+@pytest.mark.asyncio
+async def test_a_working_directory_which_does_not_exist_leaves_no_root() -> None:
+    with pytest.raises(ValueError, match="existing directory"):
+        async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(directory="/missing/work"), None):
+            pass
+
+    assert _short_directories() == set()
+
+
+async def _gone(parent: Path) -> bool:
+    for _ in range(100):
+        if not list(parent.glob("*")):
+            return True
+
+        await asyncio.sleep(0.05)
+
+    return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preparing", ["_create_run", "_short_temporary"])
+async def test_a_preparation_cancelled_in_its_thread_leaves_nothing_behind(
+    monkeypatch: pytest.MonkeyPatch,
+    preparing: str,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    original = getattr(workspace_module, preparing)
+
+    def blocked(*arguments: Any) -> Any:
+        started.set()
+        release.wait(10)
+        result = original(*arguments)  # the thread finishes what it started
+        finished.set()
+        return result
+
+    monkeypatch.setattr(f"draive.claude.workspace.{preparing}", blocked)
+
+    async def prepare() -> None:
+        async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(tools=("Bash",)), None):
+            pass
+
+    task = asyncio.create_task(prepare())
+    assert await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert await asyncio.to_thread(finished.wait, 5)
+    assert await _gone(_parent())

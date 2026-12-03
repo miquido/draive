@@ -1,6 +1,10 @@
 import asyncio
+from collections.abc import Callable
 
-__all__ = ("completed",)
+__all__ = (
+    "completed",
+    "threaded",
+)
 
 
 async def completed[Result](
@@ -21,3 +25,29 @@ async def completed[Result](
         raise asyncio.CancelledError
 
     return task.result()
+
+
+async def threaded[Result](
+    call: Callable[[], Result],
+    /,
+    *,
+    cleanup: Callable[[Result], None],
+) -> Result:
+    # a thread can not be cancelled - when the caller is, what the thread made is still released
+    # once it is done, by a cleanup which has to be quick as it runs within the event loop
+    future: asyncio.Future[Result] = asyncio.ensure_future(asyncio.to_thread(call))
+    try:
+        return await asyncio.shield(future)
+
+    except asyncio.CancelledError:
+        future.add_done_callback(lambda done: _release(done, cleanup))
+        raise
+
+
+def _release[Result](
+    done: asyncio.Future[Result],
+    cleanup: Callable[[Result], None],
+    /,
+) -> None:
+    if not done.cancelled() and done.exception() is None:
+        cleanup(done.result())

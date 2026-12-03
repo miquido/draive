@@ -1,7 +1,7 @@
 from collections.abc import Mapping, Sequence
 from math import isfinite
 from os.path import isabs
-from typing import Annotated, Literal, final
+from typing import Annotated, Final, Literal, final
 
 from haiway import BasicValue, Configuration, Default, State, Verifier
 
@@ -17,6 +17,8 @@ __all__ = (
     "CodexTrustedProject",
     "CodexWorkspaceSandbox",
 )
+
+_SHELL_PATH: Final[str] = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 
 def _absolute_roots(value: Sequence[str]) -> Sequence[str]:
@@ -332,9 +334,15 @@ class CodexConfig(Configuration):
         waiting for a session lock, configuration staging, execution and client
         callbacks; defaults to 600.
     stop_grace
-        Seconds to wait after SIGTERM before killing the remaining process group,
-        and for cancelled application callbacks to finish cleanup; defaults to 2.
-        Cleanup can extend beyond the invocation deadline.
+        Seconds granted to each teardown step, and to cancelled application callbacks
+        to finish cleanup; defaults to 2. Teardown interrupts an active turn and waits
+        for it to end, closes the app-server input and waits for it to exit, sends
+        SIGTERM and waits again, then kills the process group and every command
+        found as a descendant of the app-server or, on Linux, carrying the run marker.
+        A command which detaches after the last descendant snapshot, or which was
+        orphaned by an app-server crash Draive never signalled, can survive on macOS,
+        where platform binaries hide their environment. Cleanup can extend beyond the
+        invocation deadline.
     max_output_bytes
         Maximum cumulative app-server stdout bytes, including protocol messages;
         defaults to 16 MiB. Stderr is drained without being included in exceptions.
@@ -351,7 +359,9 @@ class CodexConfig(Configuration):
     settings
         Raw Codex settings applied last. Nested tables replace the corresponding
         default table; dotted keys override individual nested values. Stored in a
-        private configuration file rather than process arguments.
+        private configuration file rather than process arguments. The run marker and
+        ``TMPDIR`` in ``shell_environment_policy.set`` are managed by Draive, setting
+        them raises ``ValueError`` when the run starts.
     environment
         Explicit app-server environment variables. HOME, CODEX_HOME, TMPDIR and
         authentication names are reserved. Native shell inheritance is controlled
@@ -360,9 +370,7 @@ class CodexConfig(Configuration):
         Raw thread start/resume overrides. Top-level thread identity, persistence
         and ``cwd`` fields are managed by Draive. ``developerInstructions`` is
         rejected with ``ValueError`` on resume, as instructions are fixed per
-        native thread. Its
-        ``config`` table overlays ``settings``. Native environment options can
-        affect command locations.
+        native thread. Native environment options can affect command locations.
     turn_options
         Raw turn start overrides; top-level ``threadId`` and ``cwd`` are reserved.
     experimental_api
@@ -418,6 +426,32 @@ class CodexConfig(Configuration):
             (
                 "shell_tool",
                 "unified_exec",
+                # background processes and daemons
+                "daemon_auto_start",
+                "daemon_updates",
+                "in_app_updates",
+                "in_app_local_automation",
+                # services other than the model API, host configuration and proxies
+                "system_proxy_fallback",
+                "remote_plugin",
+                "plugin_sharing",
+                "api_key_cyber_access_programs",
+                "in_app_browser",
+                "in_app_voice",
+                "in_app_dictation",
+                "in_app_chat",
+                "browser_use_external",
+                "browser_use_full_cdp_access",
+                "browser_annotation_api",
+                # state shared across sessions
+                "mcp_connection_sharing",
+                "mcp_oauth_refresh_coordination",
+                # additional tools and agents
+                "multi_agent",
+                # approvals which do not come from the caller
+                "guardian_approval",
+                # retries which do not end by the invocation deadline
+                "unbounded_connection_retries",
                 "apps",
                 "plugins",
                 "memories",
@@ -454,7 +488,8 @@ class CodexConfig(Configuration):
                 "experimental_request_user_input": {"enabled": False},
             },
             "web_search": self.web_search,
-            "shell_environment_policy": {"inherit": "none"},
+            # commands get no inherited environment, only a minimal fixed search path
+            "shell_environment_policy": {"inherit": "none", "set": {"PATH": _SHELL_PATH}},
             "allow_login_shell": False,
             "skills": {"include_instructions": False, "bundled": {"enabled": False}},
             "memories": {"generate_memories": False, "use_memories": False},

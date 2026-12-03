@@ -1,0 +1,396 @@
+import asyncio
+import json
+import os
+import stat
+import time
+import tomllib
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from haiway import ctx
+
+from draive.codex import (
+    Codex,
+    CodexApiKey,
+    CodexChatGPTToken,
+    CodexConfig,
+    CodexFailed,
+    CodexProtocolError,
+    CodexSessions,
+    CodexTimedOut,
+    CodexUnavailable,
+    codex_agent,
+)
+from draive.codex.process import RUN_MARKER_VARIABLE, bundled_catalog
+from draive.codex.types import CodexOutputTooLarge
+from draive.multimodal import MultimodalContentPart, TextContent
+from draive.tools import tool
+from draive.utils import ProcessingEvent
+from tests._codex_agent_cli import write_fake_agent_codex
+
+
+def _config(path: Path, scenario: str = "text", **environment: str) -> CodexConfig:
+    return CodexConfig(
+        environment={"SCENARIO": scenario, "EVENT_LOG": str(path / "events"), **environment}
+    )
+
+
+def _events(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in (path / "events").read_text().splitlines()]
+
+
+async def _run(
+    path: Path,
+    config: CodexConfig,
+    *,
+    credential: CodexApiKey | CodexChatGPTToken | None = None,
+    **options: Any,
+) -> list[MultimodalContentPart | ProcessingEvent]:
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(
+                binary=write_fake_agent_codex(path),
+                credential=credential or CodexApiKey(value="dummy"),
+            ),
+        ),
+    ):
+        return [
+            chunk
+            async for chunk in codex_agent("lifecycle", config=config, **options).call(input="hi")
+        ]
+
+
+def _names(chunks: list[MultimodalContentPart | ProcessingEvent]) -> list[str]:
+    return [chunk.event for chunk in chunks if isinstance(chunk, ProcessingEvent)]
+
+
+def _text(chunks: list[MultimodalContentPart | ProcessingEvent]) -> str:
+    return "".join(chunk.text for chunk in chunks if isinstance(chunk, TextContent))
+
+
+@pytest.mark.asyncio
+async def test_commentary_is_progress_not_answer(tmp_path: Path) -> None:
+    chunks = await _run(tmp_path, _config(tmp_path, "commentary"))
+    assert _text(chunks) == "Answer"
+    commentary = [
+        chunk
+        for chunk in chunks
+        if isinstance(chunk, ProcessingEvent) and chunk.event == "codex.commentary"
+    ]
+    assert len(commentary) == 1
+    assert commentary[0].meta["text"] == "Looking"
+
+
+@pytest.mark.asyncio
+async def test_null_phase_stays_answer(tmp_path: Path) -> None:
+    chunks = await _run(tmp_path, _config(tmp_path, "text"))
+    assert _text(chunks) == "Hello\n\nWorld"
+    assert "codex.commentary" not in _names(chunks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "error"),
+    [
+        ("badid", CodexProtocolError),
+        ("terminal_error", CodexFailed),
+        ("login_failed", CodexUnavailable),
+        ("diverge", CodexProtocolError),
+        ("interrupted", CodexFailed),
+    ],
+)
+async def test_protocol_failures_are_typed_and_redacted(
+    tmp_path: Path, scenario: str, error: type[Exception]
+) -> None:
+    with pytest.raises(error) as raised:
+        await _run(tmp_path, _config(tmp_path, scenario))
+    assert "secret" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_retried_error_does_not_fail_the_turn(tmp_path: Path) -> None:
+    chunks = await _run(tmp_path, _config(tmp_path, "retry_error"))
+    assert "codex.result" in _names(chunks)
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_token_login_enables_experimental_api(tmp_path: Path) -> None:
+    await _run(
+        tmp_path,
+        _config(tmp_path),
+        credential=CodexChatGPTToken(access_token="token", account_id="account", plan_type="plus"),
+    )
+    events = _events(tmp_path)
+    initialize = next(e["params"] for e in events if e.get("method") == "initialize")
+    assert initialize["capabilities"] == {"experimentalApi": True}
+    login = next(e["login"] for e in events if "login" in e)
+    assert login == {
+        "type": "chatgptAuthTokens",
+        "accessToken": "token",
+        "chatgptAccountId": "account",
+        "chatgptPlanType": "plus",
+    }
+
+
+@pytest.mark.asyncio
+async def test_api_key_login_keeps_experimental_api_off(tmp_path: Path) -> None:
+    await _run(tmp_path, _config(tmp_path))
+    events = _events(tmp_path)
+    initialize = next(e["params"] for e in events if e.get("method") == "initialize")
+    assert initialize["capabilities"] == {"experimentalApi": False}
+    assert next(e["login"] for e in events if "login" in e)["type"] == "apiKey"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"turnId": None},
+        {"threadId": None},
+        {"turnId": "other-turn"},
+        {"threadId": "other-thread"},
+    ],
+)
+async def test_tool_call_requires_matching_thread_and_turn(
+    tmp_path: Path, override: dict[str, str | None]
+) -> None:
+    @tool(name="read_marker")
+    async def read_marker() -> str:
+        pytest.fail("tool called for a mismatched request")
+
+    with pytest.raises(CodexProtocolError):
+        await _run(
+            tmp_path,
+            _config(tmp_path, "tool_ids", OVERRIDE=json.dumps(override)),
+            tools=(read_marker,),
+        )
+
+
+@pytest.mark.asyncio
+async def test_run_marker_reaches_server_and_commands(tmp_path: Path) -> None:
+    await _run(
+        tmp_path,
+        _config(tmp_path).updating(settings={"shell_environment_policy": {"inherit": "all"}}),
+    )
+    entry = _events(tmp_path)[0]
+    assert RUN_MARKER_VARIABLE in entry["environment_names"]
+    policy = tomllib.loads(entry["config"])["shell_environment_policy"]
+    assert policy["inherit"] == "all"
+    assert set(policy["set"]) == {RUN_MARKER_VARIABLE, "TMPDIR"}
+    assert len(policy["set"][RUN_MARKER_VARIABLE]) == 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"shell_environment_policy": {"set": {"TMPDIR": "/elsewhere"}}},
+        {"shell_environment_policy.set.TMPDIR": "/elsewhere"},
+        {"shell_environment_policy": {"set": {RUN_MARKER_VARIABLE: "forged"}}},
+    ],
+)
+async def test_managed_policy_variables_are_rejected(
+    tmp_path: Path, settings: dict[str, Any]
+) -> None:
+    with pytest.raises(ValueError, match="managed by Draive"):
+        await _run(tmp_path, _config(tmp_path).updating(settings=settings))
+    assert not (tmp_path / "events").exists()
+
+
+@pytest.mark.asyncio
+async def test_default_policy_sets_path_and_marker(tmp_path: Path) -> None:
+    await _run(tmp_path, _config(tmp_path))
+    entry = _events(tmp_path)[0]
+    policy = tomllib.loads(entry["config"])["shell_environment_policy"]
+    assert policy["inherit"] == "none"
+    assert policy["set"]["PATH"] == "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    assert RUN_MARKER_VARIABLE in policy["set"]
+    assert policy["set"]["TMPDIR"] == entry["tmpdir"]  # the commands share it with the app-server
+
+
+@pytest.mark.asyncio
+async def test_cancelled_consumer_interrupts_turn_and_kills_process(tmp_path: Path) -> None:
+    started = asyncio.Event()
+
+    async def consume() -> None:
+        async with ctx.scope(
+            "test",
+            disposables=(
+                Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="k")),
+            ),
+        ):
+            async for chunk in codex_agent("held", config=_config(tmp_path, "hold")).call(
+                input="hi"
+            ):
+                if isinstance(chunk, ProcessingEvent) and chunk.event == "codex.started":
+                    started.set()
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(started.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    events = _events(tmp_path)
+    interrupt = next(e for e in events if e.get("method") == "turn/interrupt")
+    assert interrupt["params"]["turnId"] == "turn-1"
+    with pytest.raises(ProcessLookupError):
+        os.kill(events[0]["pid"], 0)
+
+
+@pytest.mark.asyncio
+async def test_timeout_interrupts_turn(tmp_path: Path) -> None:
+    with pytest.raises(CodexTimedOut):
+        await _run(tmp_path, _config(tmp_path, "hold").updating(timeout=1.0, stop_grace=0.5))
+    events = _events(tmp_path)
+    assert any(e.get("method") == "turn/interrupt" for e in events)
+    with pytest.raises(ProcessLookupError):
+        os.kill(events[0]["pid"], 0)
+
+
+@pytest.mark.asyncio
+async def test_early_stream_close_kills_process(tmp_path: Path) -> None:
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="k")),
+        ),
+    ):
+        stream = codex_agent("early", config=_config(tmp_path, "hold")).call(input="hi")
+        async for chunk in stream:
+            if isinstance(chunk, ProcessingEvent) and chunk.event == "codex.started":
+                break
+        await stream.aclose()
+    pid = _events(tmp_path)[0]["pid"]
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+async def _catalog(path: Path, scenario: str, *, timeout: float, limit: int) -> None:
+    await bundled_catalog(
+        binary=write_fake_agent_codex(path),
+        home=str(path),
+        config_directory=str(path),
+        temporary_directory=str(path),
+        environment={"CATALOG": scenario, "CATALOG_PID": str(path / "pid")},
+        deadline=asyncio.get_running_loop().time() + timeout,
+        max_output_bytes=limit,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "error"), [("hang", CodexTimedOut), ("large", CodexOutputTooLarge)]
+)
+async def test_bundled_catalog_is_bounded_and_killed(
+    tmp_path: Path, scenario: str, error: type[Exception]
+) -> None:
+    with pytest.raises(error):
+        await _catalog(tmp_path, scenario, timeout=0.5, limit=1000)
+    pid = int((tmp_path / "pid").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+@pytest.mark.asyncio
+async def test_config_staging_error_emits_failure_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failure(*args: object, **kwargs: object) -> None:
+        raise OSError("private detail")
+
+    monkeypatch.setattr(os, "replace", failure)
+    events: list[str] = []
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="k")),
+        ),
+    ):
+        with pytest.raises(CodexUnavailable):
+            async for chunk in codex_agent("staging", config=_config(tmp_path)).call(input="hi"):
+                if isinstance(chunk, ProcessingEvent):
+                    events.append(chunk.event)
+    assert events == ["codex.failed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["save", "read"])
+async def test_session_record_errors_are_typed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    sessions = CodexSessions(state_directory=str(tmp_path / "state"))
+    thread = uuid4()
+    if failing == "save":
+
+        def failure(*args: object) -> None:
+            raise OSError("private detail")
+
+        monkeypatch.setattr("draive.codex.sessions._save_session", failure)
+    else:
+        record = (
+            tmp_path
+            / "state"
+            / "threads"
+            / f"{CodexSessions.identifier('agent://codex/failing', thread)}.json"
+        )
+        record.mkdir(parents=True)  # reading a directory fails with an OSError
+    events: list[str] = []
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="k")),
+        ),
+    ):
+        with pytest.raises(CodexUnavailable) as raised:
+            async for chunk in codex_agent(
+                "failing", sessions=sessions, config=_config(tmp_path)
+            ).call(thread=thread, input="hi"):
+                if isinstance(chunk, ProcessingEvent):
+                    events.append(chunk.event)
+    assert "private" not in str(raised.value)
+    assert events[-1] == "codex.failed"
+
+
+@pytest.mark.asyncio
+async def test_slow_session_record_obeys_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def slow(*args: object) -> None:
+        time.sleep(1.0)
+
+    monkeypatch.setattr("draive.codex.sessions._save_session", slow)
+    started = time.monotonic()
+    with pytest.raises(CodexTimedOut):
+        await _run(
+            tmp_path,
+            _config(tmp_path).updating(timeout=0.3),
+            sessions=CodexSessions(state_directory=str(tmp_path / "state")),
+        )
+    assert time.monotonic() - started < 0.8
+
+
+@pytest.mark.asyncio
+async def test_reused_session_directories_are_cleared_and_private(tmp_path: Path) -> None:
+    sessions = CodexSessions(state_directory=str(tmp_path / "state"))
+    thread = uuid4()
+    agent = codex_agent("reuse", sessions=sessions, config=_config(tmp_path))
+    run = Path(tmp_path / "state" / "runs" / CodexSessions.identifier(agent.identity.uri, thread))
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="k")),
+        ),
+    ):
+        _ = [chunk async for chunk in agent.call(thread=thread, input="first")]
+        for name in ("home", "codex", "tmp"):
+            (run / name).chmod(0o777)
+        (run / "tmp" / "leftover").write_text("previous run")
+        (run / "tmp" / "directory").mkdir()
+        (run / "tmp" / "directory" / "nested").write_text("previous run")
+        _ = [chunk async for chunk in agent.call(thread=thread, input="second")]
+    assert list((run / "tmp").iterdir()) == []
+    for name in ("home", "codex", "tmp"):
+        assert stat.S_IMODE((run / name).stat().st_mode) == 0o700

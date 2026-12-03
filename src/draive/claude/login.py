@@ -4,13 +4,14 @@ import fcntl
 import json
 import os
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Final, cast, final
 
 from haiway import ValidationError, ctx
 
+from draive.claude._completion import threaded
 from draive.claude.credentials import (
     DEFAULT_LOGIN_DIRECTORY,
     ClaudeCodeAccessToken,
@@ -391,29 +392,6 @@ def _refresh_environment(
     return environment
 
 
-async def _in_thread[Result](
-    call: Callable[[str], Result],
-    argument: str,
-    /,
-    *,
-    cleanup: Callable[[Result], None],
-) -> Result:
-    # a thread can not be cancelled - when the caller is, its result is still released
-    future: asyncio.Future[Result] = asyncio.ensure_future(asyncio.to_thread(call, argument))
-    try:
-        return await asyncio.shield(future)
-
-    except asyncio.CancelledError:
-        future.add_done_callback(
-            lambda done: (
-                cleanup(done.result())
-                if not done.cancelled() and done.exception() is None
-                else None
-            )
-        )
-        raise
-
-
 def _release(
     descriptor: int | None,
     /,
@@ -426,7 +404,7 @@ def _lock_attempt(
     path: str,
     /,
 ) -> int | None:
-    descriptor: int = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    descriptor: int = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
@@ -462,9 +440,8 @@ class _FileLock:
         deadline: float = loop.time() + self._timeout
         while True:
             try:
-                descriptor: int | None = await _in_thread(
-                    _lock_attempt,
-                    self._path,
+                descriptor: int | None = await threaded(
+                    partial(_lock_attempt, self._path),
                     cleanup=_release,
                 )
 

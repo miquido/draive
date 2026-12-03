@@ -1,14 +1,18 @@
 import json
 import os
+import pwd
 import re
-from collections.abc import Mapping, Sequence
-from os.path import join, normpath
+import shutil
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from os.path import join, normpath, realpath
 from typing import Annotated, Any, Final, Self, cast, final
 from urllib.parse import quote
 from uuid import uuid4
 
 from haiway import BasicValue, Missing, Sensitive, State, Verifier
 
+from draive.claude._storage import parent_path
 from draive.claude.config import (
     ClaudeCodeAccountConnectors,
     ClaudeCodeAllConnectors,
@@ -32,6 +36,7 @@ from draive.claude.credentials import (
     ClaudeCodeResolvedCredential,
 )
 from draive.claude.exceptions import ClaudeCodeUnavailable
+from draive.claude.permissions import ClaudeCodePermissionHandling
 from draive.claude.sessions import (
     ClaudeCodeNewSession,
     ClaudeCodeNoSession,
@@ -51,6 +56,18 @@ _GLOB_CHARACTERS: Final[str] = "*?[]{}"
 
 _NO_SESSION: Final[ClaudeCodeNoSession] = ClaudeCodeNoSession()
 
+# what the sandbox of Claude Code runs on within Linux - the executable and its package
+_SANDBOX_TOOLS: Final[Sequence[tuple[str, str]]] = (("bwrap", "bubblewrap"), ("socat", "socat"))
+
+# files of a launch, written by the run to its private directory
+_SETTINGS_FILE: Final[str] = "settings.json"
+# the rules of the file tools hiding what the sandbox hides from commands, the ones of ``Edit``
+# apply to every tool which changes files
+_FILE_TOOL_RULES: Final[tuple[str, ...]] = ("Read", "Edit")
+_MCP_FILE: Final[str] = "mcp.json"
+_INSTRUCTIONS_FILE: Final[str] = "instructions.md"
+_AGENTS_FILE: Final[str] = "agents.json"
+
 # Claude Code registers these plugins on its own - each is disabled, a later version might add
 # more which are reported by the started run
 _BUILTIN_PLUGIN_PREFIX: Final[str] = "cc-plugin-"
@@ -68,6 +85,7 @@ _BUILTIN_PLUGINS: Final[Sequence[str]] = (
     "cc-plugin-sec-default",
     "cc-plugin-telemetry",
     "cc-plugin-tips",
+    "cc-plugin-verbs",
     "cc-plugin-you-should-know",
 )
 
@@ -120,7 +138,14 @@ class ClaudeCodeLaunch(State):
     binary
         Absolute path of the executable.
     arguments
-        Arguments of the executable, no credentials among them.
+        Arguments of the executable, no credentials among them - the settings, the MCP servers
+        and the instructions can carry some, they are handed over within ``files``.
+    files
+        Contents of the files within ``files_directory`` which the arguments point to, by their
+        names. The run writes them readable by the user only before starting the process and
+        removes them after it, they are never a part of the representation.
+    files_directory
+        Directory of the files, private to the run and never readable by its sandbox.
     environment
         Environment of the process without the credential descriptor and the marker, which the
         run adds. Values such as telemetry headers can be sensitive, it is never a part of the
@@ -140,11 +165,17 @@ class ClaudeCodeLaunch(State):
         Limit of the process duration in seconds, what is left of ``timeout`` after the
         preparation.
     grace
-        Time a terminated process has to exit before it is killed, in seconds.
+        Time a stopping process has to take each step of its stop - the end of an interrupted turn,
+        the exit after its input closed, the exit after a termination - before the next one, in
+        seconds.
+    handling
+        Handler of the permission requests of the process, every request is denied without it.
     """
 
     binary: str
     arguments: Sequence[str]
+    files: Annotated[Mapping[str, str], Sensitive()]
+    files_directory: str
     environment: Annotated[Mapping[str, str], Sensitive()]
     directory: str
     prompt: str
@@ -153,6 +184,7 @@ class ClaudeCodeLaunch(State):
     timeout: float
     budget: float
     grace: float
+    handling: ClaudeCodePermissionHandling | Missing = Missing
 
     @property
     def redactions(self) -> Sequence[str]:
@@ -222,35 +254,44 @@ class ClaudeCodeLaunch(State):
         Raises
         ------
         ClaudeCodeUnavailable
-            When account connectors are enabled and the credential can not use them, or the
-            configuration of connectors or ``CLAUDE.md`` can not work.
+            When account connectors are enabled and the credential can not use them, the
+            configuration of connectors or ``CLAUDE.md`` can not work, or the sandbox can not
+            start for its tools missing.
         ValueError
             When ``tools_server`` is given and the configured MCP servers use the ``draive`` name.
         """
         cls.verify_connectors(config, credential)
         cls.verify_allowed_servers(config)
         cls.verify_claude_md(config)
+        environment: Mapping[str, str] = cls.prepare_environment(
+            config,
+            workspace=workspace,
+            base_url=base_url,
+            trace_context=trace_context,
+            resource_attributes=resource_attributes,
+            credential=credential,
+        )
+        cls.verify_sandbox(config, environment)
         return cls(
             binary=binary,
             arguments=cls.prepare_arguments(
                 config,
+                files_directory=workspace.launch_directory,
                 instructions=instructions,
                 session=session,
                 directory=workspace.directory,
                 tools_server=tools_server,
-                isolated=_isolated(workspace),
-                short_temporary=None
-                if workspace.sandbox_temporary is Missing
-                else workspace.sandbox_temporary,
-            ),
-            environment=cls.prepare_environment(
-                config,
                 workspace=workspace,
-                base_url=base_url,
-                trace_context=trace_context,
-                resource_attributes=resource_attributes,
-                credential=credential,
             ),
+            files=cls.prepare_files(
+                config,
+                instructions=instructions,
+                directory=workspace.directory,
+                tools_server=tools_server,
+                workspace=workspace,
+            ),
+            files_directory=workspace.launch_directory,
+            environment=environment,
             directory=workspace.directory,
             prompt=json.dumps(
                 {"type": "user", "message": {"role": "user", "content": list(prompt)}},
@@ -327,8 +368,7 @@ class ClaudeCodeLaunch(State):
         *,
         directory: str | None = None,
         tools_server: Mapping[str, BasicValue] | None = None,
-        isolated: tuple[str, str] | None = None,
-        short_temporary: str | None = None,
+        workspace: ClaudeCodeWorkspace | None = None,
     ) -> str:
         """Prepare the isolating ``--settings`` JSON, configured settings are merged over it.
 
@@ -338,7 +378,10 @@ class ClaudeCodeLaunch(State):
         starts with the ``CLAUDE.md`` of the user. The ``sandbox`` derived from ``sandbox`` of
         the configuration, when ``Bash`` is among the tools, is merged with the configured one
         key by key, the configured keys win - except lists within its ``filesystem`` and
-        ``network``, which the configured entries are added to.
+        ``network``, which the configured entries are added to. Reads of the home of the user,
+        of the protected directories and of the directories of the other runs are denied by
+        it, except for the directories of this run - the working and the additional ones, the
+        private ones of ``workspace`` and the ``allowed_reads`` of the configuration.
 
         Parameters
         ----------
@@ -349,9 +392,9 @@ class ClaudeCodeLaunch(State):
         tools_server
             MCP server entry of the draive tools, allowed next to the configured servers when
             connectors are allowed by an allowlist.
-        isolated
-            Directory holding the roots of all sessions and the root of this one, the sandbox
-            of ``Bash`` denies reading the former except for the latter.
+        workspace
+            Directories of the run, the sandbox of ``Bash`` denies reading the ones holding the
+            roots of all runs except for the root of this one, and the protected ones.
 
         Returns
         -------
@@ -382,7 +425,7 @@ class ClaudeCodeLaunch(State):
         for key, value in derived.items():
             settings[key] = _merged_list(value, config.settings.get(key, Missing))
 
-        sandbox: Mapping[str, Any] = _sandbox_settings(config, isolated, short_temporary)
+        sandbox: Mapping[str, Any] = _sandbox_settings(config, directory, workspace)
         if sandbox:
             settings["sandbox"] = _merged_sandbox(
                 sandbox,
@@ -392,16 +435,75 @@ class ClaudeCodeLaunch(State):
         return json.dumps(settings, separators=(",", ":"), default=_json_value)
 
     @staticmethod
-    def prepare_arguments(
+    def prepare_files(
         config: ClaudeCodeConfig,
         /,
         *,
         instructions: str = "",
+        directory: str | None = None,
+        tools_server: Mapping[str, BasicValue] | None = None,
+        workspace: ClaudeCodeWorkspace | None = None,
+    ) -> Mapping[str, str]:
+        """Prepare the contents of the files the arguments point to.
+
+        They carry what the process list must not show - the settings, the MCP servers which
+        can have headers and the instructions, which also exceed the limit of an argument.
+
+        Parameters
+        ----------
+        config
+            Configuration of the run.
+        instructions
+            Instructions of the agent, no file is prepared without them.
+        directory
+            Working directory of the run, see ``prepare_settings``.
+        tools_server
+            MCP server entry of the draive tools, added under the reserved ``draive`` name and
+            allowed.
+        workspace
+            Directories of the run, see ``prepare_settings``.
+
+        Returns
+        -------
+        Mapping[str, str]
+            Contents of the files by their names.
+
+        Raises
+        ------
+        ValueError
+            When ``tools_server`` is given and the configured MCP servers use the ``draive`` name,
+            or ``CLAUDE.md`` is loaded without a working directory.
+        """
+        builders: Mapping[str, Callable[[], str]] = {
+            _SETTINGS_FILE: lambda: ClaudeCodeLaunch.prepare_settings(
+                config,
+                directory=directory,
+                tools_server=tools_server,
+                workspace=workspace,
+            ),
+            _MCP_FILE: lambda: json.dumps(
+                {"mcpServers": _servers(config, tools_server)},
+                separators=(",", ":"),
+                default=_json_value,
+            ),
+            _INSTRUCTIONS_FILE: lambda: instructions,
+            _AGENTS_FILE: lambda: json.dumps(
+                config.subagents, separators=(",", ":"), default=_json_value
+            ),
+        }
+        return {name: builders[name]() for name in _file_names(config, instructions, tools_server)}
+
+    @staticmethod
+    def prepare_arguments(
+        config: ClaudeCodeConfig,
+        /,
+        *,
+        files_directory: str,
+        instructions: str = "",
         session: ClaudeCodeSession = _NO_SESSION,
         directory: str | None = None,
         tools_server: Mapping[str, BasicValue] | None = None,
-        isolated: tuple[str, str] | None = None,
-        short_temporary: str | None = None,
+        workspace: ClaudeCodeWorkspace | None = None,
     ) -> Sequence[str]:
         """Prepare the arguments running Claude Code headless within the given configuration.
 
@@ -409,6 +511,8 @@ class ClaudeCodeLaunch(State):
         ----------
         config
             Configuration of the run.
+        files_directory
+            Directory of the files the arguments point to, see ``prepare_files``.
         instructions
             Instructions of the agent, added to or replacing the system prompt.
         session
@@ -416,12 +520,11 @@ class ClaudeCodeLaunch(State):
         directory
             Working directory of the run, ``directory`` of the configuration when not given. Needed
             only when the ``CLAUDE.md`` of the working directory is loaded.
-        isolated
-            Directory holding the roots of all sessions and the root of this one, see
-            ``prepare_settings``.
         tools_server
             MCP server entry of the draive tools, added under the reserved ``draive`` name and
             allowed.
+        protected
+            Directories the run never reads, ``protected`` of the workspace.
 
         Returns
         -------
@@ -434,6 +537,7 @@ class ClaudeCodeLaunch(State):
             When ``tools_server`` is given and the configured MCP servers use the ``draive`` name,
             or ``CLAUDE.md`` is loaded without a working directory.
         """
+        names: Sequence[str] = _file_names(config, instructions, tools_server)
         arguments: list[str] = [
             "-p",
             "--input-format",
@@ -444,17 +548,13 @@ class ClaudeCodeLaunch(State):
             "--setting-sources",
             ",".join(config.setting_sources),
             "--settings",
-            ClaudeCodeLaunch.prepare_settings(
-                config,
-                directory=directory,
-                tools_server=tools_server,
-                isolated=isolated,
-                short_temporary=short_temporary,
-            ),
+            join(files_directory, _SETTINGS_FILE),
             *_connector_arguments(config),
+            "--forward-subagent-text",
             "--no-chrome",
-            "--permission-prompts",
-            "none",
+            # the host answers what the rules do not decide, see ``ClaudeCodePermissionHandling``
+            "--permission-prompt-tool",
+            "stdio",
             "--permission-mode",
             config.permission_mode,
             "--model",
@@ -462,15 +562,17 @@ class ClaudeCodeLaunch(State):
             "--tools",
             ",".join(config.tools),
             *_plugin_arguments(config),
-            *_permission_arguments(config, tools_server),
-            *_extension_arguments(config, directory, tools_server),
+            *_permission_arguments(config, tools_server, directory, workspace),
+            *_extension_arguments(config, directory, names, files_directory),
             *_session_arguments(session),
         ]
-        if instructions:
+        if _INSTRUCTIONS_FILE in names:
             flag: str = (
-                "--system-prompt" if config.system_prompt == "replace" else "--append-system-prompt"
+                "--system-prompt-file"
+                if config.system_prompt == "replace"
+                else "--append-system-prompt-file"
             )
-            arguments.extend((flag, instructions))
+            arguments.extend((flag, join(files_directory, _INSTRUCTIONS_FILE)))
 
         if config.max_turns is not Missing:
             arguments.extend(("--max-turns", str(config.max_turns)))
@@ -540,8 +642,14 @@ class ClaudeCodeLaunch(State):
                 "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
                 "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS": "1",
                 "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS": "1",
+                "CLAUDE_CODE_MCP_ALLOWLIST_ENV": "1",
             }
         )
+        if not _is_linux():
+            # the commands get no credentials of the process - not set on Linux, where the
+            # scrubbing profile of the sandbox opens host-wide writable roots (/tmp, /var, /home...)
+            environment["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
+
         if base_url:
             environment["ANTHROPIC_BASE_URL"] = base_url
 
@@ -636,6 +744,41 @@ class ClaudeCodeLaunch(State):
                 raise ClaudeCodeUnavailable(
                     "account connectors need a ClaudeCodeLocalLogin, an API key or a token of"
                     f" `claude setup-token` has no '{_CONNECTORS_SCOPE}' scope"
+                )
+
+    @staticmethod
+    def verify_sandbox(
+        config: ClaudeCodeConfig,
+        environment: Mapping[str, str],
+        /,
+    ) -> None:
+        """Refuse a sandbox which can not start for its tools missing.
+
+        Claude Code builds its sandbox of bubblewrap and relays the network of its commands with
+        socat on Linux, and it fails every command - or itself - without either of them.
+
+        Parameters
+        ----------
+        config
+            Configuration of the run.
+        environment
+            Environment of the process, its ``PATH`` is where the tools are looked up.
+
+        Raises
+        ------
+        ClaudeCodeUnavailable
+            When the commands of ``Bash`` are sandboxed, on Linux, and ``bwrap`` or ``socat`` is
+            not found within the ``PATH`` of the process.
+        """
+        if not _is_linux() or not config.sandboxes_bash:
+            return
+
+        path: str = environment.get("PATH", os.defpath)
+        for tool, package in _SANDBOX_TOOLS:
+            if shutil.which(tool, path=path) is None:
+                raise ClaudeCodeUnavailable(
+                    f"the sandbox of Claude Code needs '{tool}' (package '{package}') within the"
+                    " PATH of the process, install it or use ClaudeCodeNoSandbox()"
                 )
 
     @staticmethod
@@ -769,6 +912,17 @@ def _working_directory(
     raise ValueError("Loading CLAUDE.md of the working directory needs the working directory")
 
 
+def _working_or_none(
+    config: ClaudeCodeConfig,
+    directory: str | None,
+    /,
+) -> str | None:
+    if directory is not None:
+        return directory
+
+    return None if config.directory is Missing else config.directory
+
+
 def _derived_settings(
     config: ClaudeCodeConfig,
     directory: str | None,
@@ -859,9 +1013,33 @@ def _connector_settings(
 def _spellings(
     path: str,
     /,
-) -> tuple[str, str]:
-    # /tmp is a link on macOS, the sandbox sees either of the spellings
-    return (path, f"/private{path}")
+) -> tuple[str, ...]:
+    # a path can be a link, /tmp is one on macOS - the sandbox sees either of the spellings
+    return tuple(dict.fromkeys((path, realpath(path))))
+
+
+def _unique(
+    paths: Sequence[str],
+    /,
+) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(paths))
+
+
+def _home_directories() -> tuple[str, ...]:
+    homes: list[str] = [os.path.expanduser("~")]
+    try:
+        homes.append(pwd.getpwuid(os.getuid()).pw_dir)
+
+    except KeyError:
+        pass  # the user has no entry, the environment is what there is
+
+    # the root is not a home to hide, nothing could be read within the run then
+    return tuple(
+        spelling
+        for home in dict.fromkeys(homes)
+        if os.path.isabs(home) and realpath(home) != os.sep
+        for spelling in _spellings(home)
+    )
 
 
 def _shared_reads(
@@ -880,39 +1058,87 @@ def _shared_reads(
 
 
 def _shared_writes() -> tuple[str, ...]:
-    # the fixed directory of older versions of Claude Code and the shared per-uid one, unused
-    # while a short directory is - the parent of the short ones can not be denied: Claude Code
-    # orders denied writes after allowed ones, which would deny the own short directory too
-    uid = os.getuid()
+    # the sandbox of Claude Code makes this directory writable by default, it is shared by all
+    # of its runs of the user - a command could leave files for the others. Denied writes win
+    # over the allowed ones. The per-uid directory is not writable unless it is the configured
+    # temporary one, which is a short private one here, and so is not listed
+    if _is_linux():
+        # a denied path which does not exist is created within the host by every process as a stub,
+        # and removed again - runs would race for it
+        return ()
+
     return (
         "/tmp/claude",  # nosec: B108
         "/private/tmp/claude",
-        f"/tmp/claude-{uid}",  # nosec: B108
-        f"/private/tmp/claude-{uid}",
     )
 
 
-def _isolated(
-    workspace: ClaudeCodeWorkspace,
-    /,
-) -> tuple[str, str] | None:
-    if workspace.runs is Missing:
-        return None
+def _is_linux() -> bool:
+    return sys.platform.startswith("linux")
 
-    return (workspace.runs, workspace.root)
+
+def _read_scopes(
+    config: ClaudeCodeConfig,
+    sandbox: ClaudeCodeSandbox,
+    directory: str | None,
+    workspace: ClaudeCodeWorkspace | None,
+    /,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    # nothing of the user is readable but what the run is given - the home with its keys, a login
+    # and the directories of the other runs. The own directories take precedence as allowed reads
+    # do within the denied ones. The only owner of what is hidden, the sandbox of ``Bash`` and the
+    # rules of the file tools are derived from it
+    working: str | None = _working_or_none(
+        config, workspace.directory if directory is None and workspace else directory
+    )
+    own: list[str] = [
+        *config.additional_directories,
+        *(() if working is None else (working,)),
+    ]
+    runs: Sequence[str] = ()
+    protected: Sequence[str] = ()
+    short_temporary: str | None = None
+    if workspace is not None:
+        # the launch directory of the root is not among them, what it holds is not for the
+        # commands
+        own.extend((workspace.home, workspace.config_directory, workspace.temporary_directory))
+        runs = (*_spellings(workspace.runs), *_spellings(str(parent_path())))
+        protected = tuple(spelling for path in workspace.protected for spelling in _spellings(path))
+        if workspace.sandbox_temporary is not Missing:
+            short_temporary = workspace.sandbox_temporary
+            own.append(short_temporary)
+
+    return (
+        _unique(
+            (
+                *sandbox.denied_reads,
+                *runs,
+                *_home_directories(),
+                *protected,
+                *(_shared_reads(short_temporary) if short_temporary else ()),
+            )
+        ),
+        _unique(
+            (
+                *sandbox.allowed_reads,
+                *(spelling for path in own for spelling in _spellings(path)),
+            )
+        ),
+    )
 
 
 def _sandbox_settings(
     config: ClaudeCodeConfig,
-    isolated: tuple[str, str] | None,
-    short_temporary: str | None,
+    directory: str | None,
+    workspace: ClaudeCodeWorkspace | None,
     /,
 ) -> Mapping[str, Any]:
-    if "Bash" not in config.tools:
+    if not config.sandboxes_bash:
         return {}
 
     match config.sandbox:
         case ClaudeCodeSandbox() as sandbox:
+            denied_reads, allowed_reads = _read_scopes(config, sandbox, directory, workspace)
             # strict - nothing runs outside of the sandbox, nor without it
             settings: dict[str, Any] = {
                 "enabled": True,
@@ -925,25 +1151,18 @@ def _sandbox_settings(
                     ("allowWrite", sandbox.allowed_writes),
                     (
                         "denyWrite",
-                        (*sandbox.denied_writes, *(_shared_writes() if short_temporary else ())),
-                    ),
-                    # the other sessions are not readable, the own one is - it takes precedence
-                    (
-                        "denyRead",
                         (
-                            *sandbox.denied_reads,
-                            *(isolated[:1] if isolated else ()),
-                            *(_shared_reads(short_temporary) if short_temporary else ()),
+                            *sandbox.denied_writes,
+                            *_shared_writes(),
+                            *(
+                                spelling
+                                for path in _project_settings(config, directory, workspace)
+                                for spelling in _spellings(path)
+                            ),
                         ),
                     ),
-                    (
-                        "allowRead",
-                        (
-                            *sandbox.allowed_reads,
-                            *(isolated[1:] if isolated else ()),
-                            *(_spellings(short_temporary) if short_temporary else ()),
-                        ),
-                    ),
+                    ("denyRead", denied_reads),
+                    ("allowRead", allowed_reads),
                 )
                 if paths
             }
@@ -1067,6 +1286,8 @@ def _plugin_arguments(
 def _permission_arguments(
     config: ClaudeCodeConfig,
     tools_server: Mapping[str, BasicValue] | None,
+    directory: str | None,
+    workspace: ClaudeCodeWorkspace | None,
     /,
 ) -> Sequence[str]:
     allowed: Sequence[str] = (
@@ -1079,44 +1300,229 @@ def _permission_arguments(
     if allowed:
         arguments.extend(("--allowedTools", ",".join(allowed)))
 
-    if config.disallowed_tools:
-        arguments.extend(("--disallowedTools", ",".join(config.disallowed_tools)))
+    # the file tools do not run within the sandbox, they are refused what it hides as well
+    denied: Sequence[str] = (
+        *config.disallowed_tools,
+        *_file_tool_denials(config, directory, workspace),
+        *(
+            f"Edit({_file_pattern(spelling)})"
+            for path in _project_settings(config, directory, workspace)
+            for spelling in _spellings(path)
+        ),
+    )
+    if denied:
+        arguments.extend(("--disallowedTools", ",".join(denied)))
 
     return tuple(arguments)
+
+
+def _project_settings(
+    config: ClaudeCodeConfig,
+    directory: str | None,
+    workspace: ClaudeCodeWorkspace | None,
+    /,
+) -> Sequence[str]:
+    # settings files of the working directory are loaded by project and local sources, a run
+    # writing them would configure the later runs of its session with keys - hooks, helpers -
+    # which the verified settings refuse
+    if not {"project", "local"} & set(config.setting_sources):
+        return ()
+
+    working: str | None = _working_or_none(config, directory)
+    if working is None and workspace is not None:
+        working = workspace.directory
+
+    if working is None:
+        return ()
+
+    root: str = join(working, ".claude")
+    return (join(root, "settings.json"), join(root, "settings.local.json"))
+
+
+def _file_names(
+    config: ClaudeCodeConfig,
+    instructions: str,
+    tools_server: Mapping[str, BasicValue] | None,
+    /,
+) -> Sequence[str]:
+    # the only place deciding which files a launch carries, its arguments reference these
+    return tuple(
+        name
+        for name, carried in (
+            (_SETTINGS_FILE, True),
+            (_MCP_FILE, bool(_servers(config, tools_server))),
+            (_INSTRUCTIONS_FILE, bool(instructions)),
+            (_AGENTS_FILE, bool(config.subagents)),
+        )
+        if carried
+    )
+
+
+def _file_tool_denials(
+    config: ClaudeCodeConfig,
+    directory: str | None,
+    workspace: ClaudeCodeWorkspace | None,
+    /,
+) -> Sequence[str]:
+    if workspace is None:
+        return ()
+
+    denied: Sequence[str]
+    allowed: Sequence[str]
+    match config.sandbox:
+        case ClaudeCodeSandbox() as sandbox:
+            denied, allowed = _read_scopes(config, sandbox, directory, workspace)
+
+        case ClaudeCodeNoSandbox():  # only what is never for the run
+            denied = tuple(
+                spelling for path in workspace.protected for spelling in _spellings(path)
+            )
+            allowed = ()
+
+    return tuple(
+        f"{tool}({pattern})"
+        for root in denied
+        for pattern in _hidden_patterns(normpath(root), tuple(normpath(path) for path in allowed))
+        for tool in _FILE_TOOL_RULES
+    )
+
+
+def _hidden_patterns(
+    root: str,
+    allowed: Sequence[str],
+    /,
+) -> Sequence[str]:
+    # a denied rule wins over an allowed one, so a directory which holds an allowed one can not
+    # be denied as a whole: everything within it but the path to the allowed ones is
+    if root in allowed:
+        return ()
+
+    inside: list[str] = [
+        path[len(root) :].lstrip("/") for path in allowed if path.startswith(root.rstrip("/") + "/")
+    ]
+    if not inside:
+        return (_directory_pattern(root), _file_pattern(root))
+
+    patterns: list[str] = []
+    names: dict[str, list[str]] = {}
+    for relative in inside:
+        head, _, rest = relative.partition("/")
+        names.setdefault(head, []).append(rest)
+
+    base: str = _escaped_pattern(root.rstrip("/"))
+    for pattern in _siblings_except(tuple(names)):
+        patterns.extend(
+            (
+                _file_pattern(f"{base}/{pattern}", True),
+                _directory_pattern(f"{base}/{pattern}", True),
+            )
+        )
+
+    for name, rests in names.items():
+        if "" in rests:  # the directory itself is allowed
+            continue
+
+        child: str = f"{root.rstrip('/')}/{name}"
+        patterns.extend(_hidden_patterns(child, [f"{child}/{rest}" for rest in rests]))
+
+    return tuple(patterns)
+
+
+def _other_characters(
+    excluded: Sequence[str],
+    /,
+) -> str:
+    # the matcher of the rules has no negated classes - `[^.]` and `[!.]` both match a dot - and
+    # ignores the case, so the class lists every other character in either case, printable ASCII
+    # by ranges and the rest as one
+    hidden: frozenset[str] = frozenset(
+        variant for char in excluded for variant in (char, char.lower(), char.upper())
+    ) | {"/"}
+    kept: list[int] = [code for code in range(0x20, 0x7F) if chr(code) not in hidden]
+    ranges: list[tuple[int, int]] = []
+    for code in kept:
+        if ranges and ranges[-1][1] == code - 1:
+            ranges[-1] = (ranges[-1][0], code)
+
+        else:
+            ranges.append((code, code))
+
+    def written(code: int) -> str:
+        char: str = chr(code)
+        return f"\\{char}" if char in "\\[]^-" else char
+
+    return (
+        "".join(
+            written(first) if first == last else f"{written(first)}-{written(last)}"
+            for first, last in ranges
+        )
+        + f"{chr(0x80)}-{chr(0xFFFF)}"
+    )
+
+
+def _siblings_except(
+    names: Sequence[str],
+    /,
+) -> Sequence[str]:
+    # patterns matching every name but the given ones, glob patterns can not negate - they differ
+    # in a character or in the length
+    kept: frozenset[str] = frozenset(names)
+    patterns: list[str] = []
+
+    def walk(prefix: str) -> None:
+        followers: list[str] = sorted(
+            {
+                name[len(prefix)]
+                for name in kept
+                if name.startswith(prefix) and len(name) > len(prefix)
+            }
+        )
+        literal: str = _escaped_pattern(prefix)
+        if prefix and prefix not in kept:
+            patterns.append(literal)  # a name which is a part of a kept one
+
+        if followers:
+            patterns.append(f"{literal}[{_other_characters(followers)}]*")
+
+        elif prefix in kept:
+            patterns.append(f"{literal}?*")  # longer names
+
+        for char in followers:
+            walk(prefix + char)
+
+    walk("")
+    return patterns
+
+
+def _servers(
+    config: ClaudeCodeConfig,
+    tools_server: Mapping[str, BasicValue] | None,
+    /,
+) -> Mapping[str, Mapping[str, BasicValue]]:
+    if tools_server is None:
+        return config.mcp_servers
+
+    if TOOLS_SERVER_KEY in config.mcp_servers:
+        raise ValueError(
+            f"The MCP server name '{TOOLS_SERVER_KEY}' is reserved for the draive tools"
+        )
+
+    return {**config.mcp_servers, TOOLS_SERVER_KEY: tools_server}
 
 
 def _extension_arguments(
     config: ClaudeCodeConfig,
     directory: str | None,
-    tools_server: Mapping[str, BasicValue] | None,
+    names: Sequence[str],
+    files_directory: str,
     /,
 ) -> Sequence[str]:
-    servers: Mapping[str, Mapping[str, BasicValue]] = config.mcp_servers
-    if tools_server is not None:
-        if TOOLS_SERVER_KEY in servers:
-            raise ValueError(
-                f"The MCP server name '{TOOLS_SERVER_KEY}' is reserved for the draive tools"
-            )
-
-        servers = {**servers, TOOLS_SERVER_KEY: tools_server}
-
     arguments: list[str] = []
-    if servers:
-        arguments.extend(
-            (
-                "--mcp-config",
-                json.dumps(
-                    {"mcpServers": servers},
-                    separators=(",", ":"),
-                    default=_json_value,
-                ),
-            )
-        )
+    if _MCP_FILE in names:
+        arguments.extend(("--mcp-config", join(files_directory, _MCP_FILE)))
 
-    if config.subagents:
-        arguments.extend(
-            ("--agents", json.dumps(config.subagents, separators=(",", ":"), default=_json_value))
-        )
+    if _AGENTS_FILE in names:
+        arguments.extend(("--agents", join(files_directory, _AGENTS_FILE)))
 
     for additional in config.additional_directories:
         arguments.extend(("--add-dir", additional))
@@ -1177,9 +1583,19 @@ def _scoped_tools(
 def _directory_pattern(
     directory: str,
     /,
+    escaped: bool = False,
 ) -> str:
     # rules are gitignore patterns, absolute paths are written with a double slash within them
-    return f"//{_escaped_pattern(directory).lstrip('/')}/**"
+    return f"{_file_pattern(directory, escaped)}/**"
+
+
+def _file_pattern(
+    path: str,
+    /,
+    escaped: bool = False,
+) -> str:
+    # a path made of patterns already is not escaped again
+    return f"//{(path if escaped else _escaped_pattern(path)).lstrip('/')}"
 
 
 def _credential_environment(

@@ -13,6 +13,48 @@
   streamed output and lifecycle errors are supported.
 - A [Codex agent guide](docs/guides/Codex.md) and opt-in real CLI smoke tests using a local mock
   Responses API, including sandbox checks.
+- `draive.claude` runtime permission handling: `ClaudeCode(handling=...)` takes a typed
+  `ClaudeCodePermissionHandling` deciding each tool call that is not pre-allowed
+  (`ClaudeCodePermissionAllow` / `ClaudeCodePermissionDeny`); without a handler every prompt is
+  denied. Handler failures raise `ClaudeCodeHandlerFailed`. `permission_mode` accepts `"default"`.
+- Opt-in Claude Code smoke tests (`DRAIVE_CLAUDE_SMOKE=1`) running the real CLI against a local stub
+  Messages API, covering sandbox reads, run isolation, environment scrubbing, approvals,
+  interrupts and process cleanup.
+- `draive.claude` sandboxing on Linux: a run with sandboxed `Bash` is refused with
+  `ClaudeCodeUnavailable` when `bwrap` or `socat` is not on its `PATH`, and a sandbox which fails to
+  start fails the run with it too.
+
+### Changed
+
+- Only the latest CLIs are supported: Claude Code 2.1.334 and codex-cli 0.173.0. Legacy code paths
+  (the shared Claude Code session layout and its warning, unversioned MCP server statuses, session
+  records without hashes) are removed.
+- `draive.claude` drives the CLI over the stream-json control protocol: the prompt is a stream-json
+  message, permission prompts reach the host (`--permission-prompt-tool stdio`), and stopping a run
+  (cancellation, deadline, closing the stream) interrupts the turn first, then closes input,
+  terminates and kills, so an interrupted run's session stays resumable.
+- `draive.claude` sandboxing: Bash and the file tools can not read the real home, the login's
+  config directory or other runs; run roots, launch files and tool sockets live in a private
+  `/tmp/drv-<uid>` parent. Settings, MCP config, instructions and subagents are passed as 0600 files
+  instead of arguments. Subprocess environments are scrubbed (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`,
+  `CLAUDE_CODE_MCP_ALLOWLIST_ENV`). `settings["env"]` is validated like `env`, and settings keys
+  running host commands or taking over the credential (`hooks`, `apiKeyHelper` and similar) are
+  rejected. With project or local setting sources the workspace's `.claude/settings*.json` are not
+  writable. Subagent text is forwarded.
+- `draive.codex` stops runs in order - `turn/interrupt`, input EOF, SIGTERM, SIGKILL - and then kills
+  the commands the app-server left behind. Shell commands get a minimal `PATH`, commentary-phase
+  messages become `codex.commentary` events instead of answer text, a managed workspace is its own
+  project root (no parent walk), more default-on Codex features are disabled, tool calls outside an
+  active turn are rejected and file errors are translated to typed exceptions.
+- `draive.claude` on Linux does not set `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`, whose profile opens
+  host-wide writable roots (`/tmp`, `/var`, `/home`...) and makes concurrent runs race; the
+  `inherit_env` variables are visible to sandboxed commands there, credentials never are. Every run,
+  sessions included, gets a short private temporary directory (`/tmp/drv-<uid>`) for the sockets of
+  the sandbox. Claude Code leaves `.claude/` in a caller's working directory.
+- `draive.codex` hands commands the private temporary directory as `TMPDIR` through
+  `shell_environment_policy.set`; setting `TMPDIR` or the run marker there raises `ValueError`.
+- Both integrations reap the process tree of a run (snapshots before every stop step, plus an
+  environment marker on Linux); on macOS a process detaching before any snapshot can survive.
 
 ## 0.123.0
 

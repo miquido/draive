@@ -89,18 +89,20 @@ async def test_mapping_persists_across_session_objects(tmp_path: Path) -> None:
     first = CodexSessions(state_directory=str(tmp_path))
     key = first.identifier("agent://first", THREAD)
     async with session_lock(Path(first.state_directory), key) as path:
-        assert await read_session(path) is None
-        await save_session(path, "native-thread")
+        assert await read_session(path, tools_hash="t", instructions_hash="i") is None
+        await save_session(path, "native-thread", tools_hash="t", instructions_hash="i")
 
     second = CodexSessions(state_directory=str(tmp_path))
     async with session_lock(
         Path(second.state_directory), second.identifier("agent://first", THREAD)
     ) as path:
-        assert await read_session(path) == "native-thread"
-        await save_session(path, "new-native-thread")
+        assert await read_session(path, tools_hash="t", instructions_hash="i") == "native-thread"
+        await save_session(path, "new-native-thread", tools_hash="t", instructions_hash="i")
 
     async with session_lock(tmp_path, key) as path:
-        assert await read_session(path) == "new-native-thread"
+        assert (
+            await read_session(path, tools_hash="t", instructions_hash="i") == "new-native-thread"
+        )
 
 
 @pytest.mark.asyncio
@@ -112,7 +114,7 @@ async def test_invalid_mapping_is_rejected(tmp_path: Path, contents: str) -> Non
     path = tmp_path / "mapping.json"
     path.write_text(contents)
     with pytest.raises(ValueError, match="stored Codex thread mapping is invalid"):
-        await read_session(path)
+        await read_session(path, tools_hash="t", instructions_hash="i")
 
 
 @pytest.mark.asyncio
@@ -177,19 +179,63 @@ async def test_cancellation_during_open_closes_descriptor(
 @pytest.mark.asyncio
 async def test_tool_fingerprint_persists_and_rejects_changes(tmp_path: Path) -> None:
     async with session_lock(tmp_path, str(THREAD)) as path:
-        await save_session(path, "native-thread", tools_hash="first-hash")
-        assert await read_session(path, tools_hash="first-hash") == "native-thread"
+        await save_session(path, "native-thread", tools_hash="first-hash", instructions_hash="i")
+        assert (
+            await read_session(path, tools_hash="first-hash", instructions_hash="i")
+            == "native-thread"
+        )
         with pytest.raises(ValueError, match="start a new Draive thread"):
-            await read_session(path, tools_hash="different-hash")
+            await read_session(path, tools_hash="different-hash", instructions_hash="i")
 
     async with session_lock(tmp_path, str(THREAD)) as path:
-        assert await read_session(path, tools_hash="first-hash") == "native-thread"
+        assert (
+            await read_session(path, tools_hash="first-hash", instructions_hash="i")
+            == "native-thread"
+        )
 
 
 @pytest.mark.asyncio
-async def test_legacy_mapping_without_tool_fingerprint_requires_new_thread(tmp_path: Path) -> None:
-    async with session_lock(tmp_path, str(THREAD)) as path:
-        await save_session(path, "native-thread")
-        assert await read_session(path) == "native-thread"
-        with pytest.raises(ValueError, match="start a new Draive thread"):
-            await read_session(path, tools_hash="first-hash")
+async def test_expired_deadline_starts_no_session_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "mapping.json"
+    path.write_text("{}")
+    expired = asyncio.get_running_loop().time() - 1
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("worker started after the deadline")
+
+    monkeypatch.setattr(Path, "read_text", unexpected)
+    monkeypatch.setattr("draive.codex.sessions._save_session", unexpected)
+    with pytest.raises(TimeoutError):
+        await read_session(path, tools_hash="t", instructions_hash="i", deadline=expired)
+    with pytest.raises(TimeoutError):
+        await save_session(path, "id", tools_hash="t", instructions_hash="i", deadline=expired)
+
+
+@pytest.mark.asyncio
+async def test_timed_out_save_cannot_replace_the_record_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import time
+
+    path = tmp_path / "mapping.json"
+    original = os.fsync
+
+    def slow(descriptor: int) -> None:
+        time.sleep(0.4)
+        original(descriptor)
+
+    monkeypatch.setattr(os, "fsync", slow)
+    with pytest.raises(TimeoutError):
+        await save_session(
+            path,
+            "id",
+            tools_hash="t",
+            instructions_hash="i",
+            deadline=asyncio.get_running_loop().time() + 0.1,
+        )
+    await asyncio.sleep(0.6)
+    assert not path.exists()
+    assert not list(tmp_path.glob(".thread-*"))

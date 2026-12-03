@@ -1,30 +1,32 @@
+import json
 import os
 import shlex
 import stat
 import subprocess
 import sys
-import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from uuid import uuid4
+from typing import Any
 
 from haiway import Missing
 
 from draive.claude import (
     ClaudeCodeApiKey,
     ClaudeCodeConfig,
-    ClaudeCodeCredential,
     ClaudeCodeLaunch,
     ClaudeCodeNoSession,
+    ClaudeCodeResolvedCredential,
     ClaudeCodeSession,
 )
-from draive.claude.process import marked_processes
 from draive.claude.workspace import ClaudeCodeWorkspace
 
 SECRET = "sk-ant-api03-secret-credential"
 
 # a fake `claude` executable speaking the stream-json protocol, the scenario is selected by
-# FAKE_CLAUDE_SCENARIO and whatever it received is written to FAKE_CLAUDE_RECORD
+# FAKE_CLAUDE_SCENARIO and whatever it received is written to FAKE_CLAUDE_RECORD, every line of
+# its input to FAKE_CLAUDE_RECEIVED. Like Claude Code it stays alive after the result until its
+# input ends, which FAKE_CLAUDE_EOF reports with a file; an interrupt of the turn is answered
+# by the scenarios which read their input (`message()`), the others ignore their input
 _SCRIPT = """\
 #!{python}
 import json, os, signal, subprocess, sys, time, uuid
@@ -44,6 +46,20 @@ def after(flag):
     return arguments[arguments.index(flag) + 1] if flag in arguments else None
 
 
+def contents(flag):
+    path = after(flag)
+    return open(path).read() if path else None
+
+
+def mode(flag):
+    path = after(flag)
+    return oct(os.stat(path).st_mode & 0o777) if path else None
+
+
+directory_mode = oct(os.stat(os.path.dirname(after("--settings"))).st_mode & 0o777)
+settings = contents("--settings")
+mcp_config = contents("--mcp-config")
+instructions = contents("--append-system-prompt-file") or contents("--system-prompt-file")
 session = after("--session-id") or after("--resume") or str(uuid.uuid4())
 if "--no-session-persistence" not in arguments and os.environ.get("CLAUDE_CONFIG_DIR"):
     # the transcript is written while the session runs, a finished one or not
@@ -57,6 +73,11 @@ if record:
         json.dump(
             {{
                 "arguments": arguments,
+                "settings": settings,
+                "mcp_config": mcp_config,
+                "instructions": instructions,
+                "file_modes": [mode("--settings"), mode("--mcp-config")],
+                "directory_mode": directory_mode,
                 "environment": dict(os.environ),
                 "line": line,
                 "key": key,
@@ -104,7 +125,92 @@ def assistant(*blocks, **fields):
     emit({{"type": "assistant", "message": message, **fields}})
 
 
-if scenario in ("hang", "orphans"):  # children of the process, to be stopped with it
+pending = None
+received = os.environ.get("FAKE_CLAUDE_RECEIVED")
+
+
+def finish():
+    # the input has ended, as the host ends it after the result
+    marker = os.environ.get("FAKE_CLAUDE_EOF")
+    if marker:
+        with open(marker, "w") as file:
+            file.write("eof")
+    sys.exit(0)
+
+
+def message():
+    # the next line of the input, an interrupt ends the turn and the process waits for its end
+    incoming = sys.stdin.readline()
+    if not incoming:
+        finish()
+    if received:
+        with open(received, "a") as file:
+            file.write(incoming)
+    payload = json.loads(incoming)
+    request = payload.get("request") or {{}}
+    if payload.get("type") == "control_request" and request.get("subtype") == "interrupt":
+        if pending:
+            emit({{"type": "control_cancel_request", "request_id": pending}})
+        emit(
+            {{
+                "type": "control_response",
+                "response": {{
+                    "subtype": "success",
+                    "request_id": payload["request_id"],
+                    "response": {{}},
+                }},
+            }}
+        )
+        aborted()
+        while sys.stdin.readline():
+            pass
+        finish()
+    return payload
+
+
+def aborted():
+    result(
+        subtype="error_during_execution",
+        is_error=True,
+        terminal_reason="aborted_tools",
+        result="",
+    )
+
+
+def ask(request_id, request):
+    # a request of the process to the host, answered by a control response
+    global pending
+    pending = request_id
+    emit({{"type": "control_request", "request_id": request_id, "request": request}})
+    while True:
+        reply = message()
+        if reply.get("type") == "control_response":
+            pending = None
+            return reply["response"]
+
+
+def permission(name="Write"):
+    request = {{
+        "subtype": "can_use_tool",
+        "tool_name": name,
+        "display_name": name,
+        "input": json.loads(os.environ.get("FAKE_CLAUDE_INPUT", "{{}}")),
+        "description": "fake request",
+        "permission_suggestions": [],
+        "decision_reason": "fake reason",
+        "tool_use_id": "t1",
+    }}
+    if os.environ.get("FAKE_CLAUDE_NO_TOOL_USE_ID"):
+        del request["tool_use_id"]
+    return request
+
+
+if received:
+    with open(received, "a") as file:
+        file.write(line)
+
+# children of the process, to be stopped with it
+if scenario in ("hang", "orphans", "interruptible"):
     detached = bool(os.environ.get("FAKE_CLAUDE_DETACH"))
     children = [subprocess.Popen(["sleep", "300"], start_new_session=detached)]
     if scenario == "orphans":  # one in the group and one which left it, both outlive the process
@@ -128,7 +234,7 @@ emit(
         if "FAKE_CLAUDE_MCP" in os.environ
         else [
             {{"name": name, "status": "connected"}}
-            for name in json.loads(after("--mcp-config") or "{{}}").get("mcpServers", {{}})
+            for name in json.loads(mcp_config or "{{}}").get("mcpServers", {{}})
         ],
         "plugins": {plugins},
     }}
@@ -154,6 +260,72 @@ elif scenario == "tools":
     )
     assistant({{"type": "text", "text": "done"}})
     result(result="done")
+
+elif scenario in ("sandbox_failed", "command_failed", "other_tool_failed"):
+    assistant(
+        {{
+            "type": "tool_use",
+            "id": "t1",
+            "name": "mcp__server__tool" if scenario == "other_tool_failed" else "Bash",
+            "input": {{"command": "ls"}},
+        }}
+    )
+    failure = "Sandbox is required but failed to initialize: Failed to create bridge sockets"
+    emit(
+        {{
+            "type": "user",
+            "message": {{
+                "role": "user",
+                "content": [
+                    {{
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "is_error": True,
+                        # a command can print anything, its output follows its exit code
+                        "content": failure
+                        if scenario in ("sandbox_failed", "other_tool_failed")
+                        else "Exit code 1\\n" + failure,
+                    }}
+                ],
+            }},
+        }}
+    )
+    assistant({{"type": "text", "text": "done"}})
+    result(result="done")
+
+elif scenario == "permission":
+    response = ask("req-1", permission(os.environ.get("FAKE_CLAUDE_TOOL", "Write")))
+    body = response.get("response") or {{}}
+    if body.get("behavior") == "deny" and body.get("interrupt"):
+        aborted()
+    else:
+        assistant({{"type": "text", "text": "reply: " + json.dumps(response, sort_keys=True)}})
+        result(result="decided")
+
+elif scenario == "permission_cancel":
+    pending = "req-1"
+    emit({{"type": "control_request", "request_id": "req-1", "request": permission()}})
+    time.sleep(float(os.environ.get("FAKE_CLAUDE_CANCEL_AFTER", "0.3")))
+    emit({{"type": "control_cancel_request", "request_id": "req-1"}})
+    pending = None
+    assistant({{"type": "text", "text": "withdrawn"}})
+    result(result="withdrawn")
+
+elif scenario == "unknown_control":
+    response = ask("req-9", {{"subtype": "elicitation", "message": "?"}})
+    assistant({{"type": "text", "text": "reply: " + json.dumps(response, sort_keys=True)}})
+    result(result="answered")
+
+elif scenario == "keep_alive":
+    emit({{"type": "keep_alive"}})
+    assistant({{"type": "text", "text": "alive"}})
+    emit({{"type": "keep_alive"}})
+    result(result="alive")
+
+elif scenario == "interruptible":
+    assistant({{"type": "text", "text": "working"}})
+    while True:
+        message()
 
 elif scenario == "deltas":
     for part in ("hel", "lo"):
@@ -280,7 +452,27 @@ elif scenario == "hang":
     assistant({{"type": "text", "text": "working"}})
     while True:
         time.sleep(0.1)
+
+# the turn is over, the process lives until its input ends
+while sys.stdin.readline():
+    pass
+finish()
 """
+
+
+def write_fake_sandbox_tools(
+    directory: Path,
+    /,
+) -> str:
+    """Write fake ``bwrap`` and ``socat``, returns the directory to put on the ``PATH``."""
+    binaries: Path = directory / "sandbox-tools"
+    binaries.mkdir(exist_ok=True)
+    for name in ("bwrap", "socat"):
+        executable: Path = binaries / name
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+
+    return str(binaries)
 
 
 def write_fake_claude(
@@ -310,7 +502,8 @@ def launch_for(
     scenario: str = "echo",
     *,
     prompt: str = "hello",
-    credential: ClaudeCodeCredential | Missing = ClaudeCodeApiKey(value=SECRET),  # noqa: B008
+    instructions: str = "",
+    credential: ClaudeCodeResolvedCredential | Missing = ClaudeCodeApiKey(value=SECRET),  # noqa: B008
     session: ClaudeCodeSession = ClaudeCodeNoSession(),  # noqa: B008
     timeout: float = 30.0,
     grace: float = 2.0,
@@ -333,26 +526,13 @@ def launch_for(
         ),
         binary=binary,
         prompt=({"type": "text", "text": prompt},),
-        workspace=ClaudeCodeWorkspace(root=str(directory), directory=str(directory / "work")),
+        instructions=instructions,
+        workspace=ClaudeCodeWorkspace(
+            runs="/runs", root=str(directory), directory=str(directory / "work")
+        ),
         session=session,
         credential=credential,
     )
-
-
-def environment_listing_available() -> bool:
-    """Whether processes can be found by the marker in their environment on this platform."""
-    marker = uuid4().hex
-    child = subprocess.Popen(
-        ["sleep", "30"],
-        env={**os.environ, "DRAIVE_CLAUDE_RUN": marker},
-    )
-    try:
-        time.sleep(0.3)
-        return child.pid in marked_processes(marker)
-
-    finally:
-        child.kill()
-        child.wait()
 
 
 def alive(
@@ -374,3 +554,42 @@ def alive(
         check=False,
     ).stdout.strip()
     return bool(state) and not state.startswith("Z")
+
+
+FILES = "/private/files"
+
+
+def prepare_arguments(
+    config: ClaudeCodeConfig,
+    /,
+    **arguments: Any,
+) -> Sequence[str]:
+    """Arguments of a launch within the fixed directory of files."""
+    return ClaudeCodeLaunch.prepare_arguments(config, files_directory=FILES, **arguments)
+
+
+def launch_files(
+    config: ClaudeCodeConfig,
+    /,
+    **arguments: Any,
+) -> Mapping[str, str]:
+    """Contents of the files of a launch by their names."""
+    return ClaudeCodeLaunch.prepare_files(config, **arguments)
+
+
+def settings_of(
+    config: ClaudeCodeConfig,
+    /,
+    **arguments: Any,
+) -> Any:
+    """Parsed settings of a launch."""
+    return json.loads(ClaudeCodeLaunch.prepare_settings(config, **arguments))
+
+
+def mcp_servers_of(
+    config: ClaudeCodeConfig,
+    /,
+    **arguments: Any,
+) -> Any:
+    """Parsed MCP servers handed over within the files of a launch."""
+    return json.loads(ClaudeCodeLaunch.prepare_files(config, **arguments)["mcp.json"])["mcpServers"]

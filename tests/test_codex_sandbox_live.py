@@ -3,9 +3,11 @@ import json
 import os
 import shlex
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from uuid import uuid4
 
@@ -31,6 +33,14 @@ pytestmark = [
         reason="requires DRAIVE_CODEX_SMOKE=1 and an installed codex CLI",
     ),
 ]
+
+
+@pytest.fixture
+def sandbox_root() -> Iterator[Path]:
+    # outside of /tmp, which the workspace sandbox opens on Linux while its probes need to be
+    # refused - a temporary directory of the pytest lives within it
+    with tempfile.TemporaryDirectory(prefix="draive-sandbox-smoke-", dir=Path.home()) as base:
+        yield Path(base)
 
 
 def sandbox_for(
@@ -100,10 +110,10 @@ def _assert_probe_output(
         ),
     ],
 )
-async def test_native_sandbox(tmp_path: Path, case: str, expected: set[str]) -> None:
-    work = tmp_path / "work"
-    outside = tmp_path / "outside"
-    extra = tmp_path / "extra"
+async def test_native_sandbox(sandbox_root: Path, case: str, expected: set[str]) -> None:
+    work = sandbox_root / "work"
+    outside = sandbox_root / "outside"
+    extra = sandbox_root / "extra"
     for directory in (work, outside, extra):
         directory.mkdir()
     (work / "outside-link").symlink_to(outside, target_is_directory=True)
@@ -146,7 +156,7 @@ async def test_native_sandbox(tmp_path: Path, case: str, expected: set[str]) -> 
                     ),
                 ),
             ):
-                sessions = CodexSessions(state_directory=str(tmp_path / "state"))
+                sessions = CodexSessions(state_directory=str(sandbox_root / "state"))
                 thread = uuid4()
                 base = codex_config(work, provider)
                 sandbox = sandbox_for(case, extra)
@@ -160,7 +170,7 @@ async def test_native_sandbox(tmp_path: Path, case: str, expected: set[str]) -> 
                     ),
                 )
                 run_tmp = (
-                    tmp_path
+                    sandbox_root
                     / "state"
                     / "runs"
                     / sessions.identifier(agent.identity.uri, thread)
@@ -223,3 +233,160 @@ print("SANDBOX_RESULT=" + json.dumps(results), flush=True)
     finally:
         server.close()
         await server.wait_closed()
+
+
+def _processes() -> dict[int, tuple[int, str]]:
+    output = subprocess.run(
+        ["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, check=True
+    ).stdout
+    processes: dict[int, tuple[int, str]] = {}
+    for line in output.splitlines():
+        pid, ppid, command = line.split(None, 2)
+        processes[int(pid)] = (int(ppid), command)
+    return processes
+
+
+def _exec_call(command: str) -> tuple[dict[str, object], ...]:
+    return (
+        {
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_1",
+            "name": "exec_command",
+            "arguments": json.dumps(
+                {"cmd": command, "yield_time_ms": 30000, "max_output_tokens": 3000}
+            ),
+        },
+    )
+
+
+async def test_shell_commands_resolve_through_the_minimal_path(sandbox_root: Path) -> None:
+    work = sandbox_root / "work"
+    work.mkdir()
+    (work / "listed_by_relative_command.txt").write_text("content")
+    async with (
+        live_provider() as provider,
+        ctx.scope(
+            "smoke",
+            disposables=(Codex(credential=CodexApiKey(value="smoke-not-real")),),
+        ),
+    ):
+        provider.responses.append(_exec_call("ls"))
+        agent = codex_agent("path", config=codex_config(work, provider).updating(shell=True))
+        _ = [chunk async for chunk in agent.call(input="list the directory")]
+    output = "\n".join(
+        str(item["output"])
+        for item in provider.requests[1]["input"]
+        if item.get("type") == "function_call_output"
+    )
+    assert "listed_by_relative_command.txt" in output
+    assert "not found" not in output
+
+
+def _stubborn_codex(directory: Path) -> str:
+    # an app-server which ignores interrupts, its input ending and SIGTERM (blocked for the
+    # real one too, as its own handler would shut it down gracefully), so only
+    # the final SIGKILL of the escalation ends it, without any chance to clean up its commands
+    real = shutil.which("codex")
+    assert real is not None
+    script = directory / "stubborn_codex.py"
+    script.write_text(
+        "import os, signal, subprocess, sys, threading, time\n"
+        f"if sys.argv[1:2] != ['app-server']:\n"
+        f"    os.execv({real!r}, [{real!r}, *sys.argv[1:]])\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "block = lambda: signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})\n"
+        f"child = subprocess.Popen([{real!r}, *sys.argv[1:]], stdin=subprocess.PIPE,\n"
+        "                         preexec_fn=block)\n"
+        "def forward():\n"
+        "    for line in sys.stdin.buffer:\n"
+        "        if b'turn/interrupt' not in line:\n"
+        "            child.stdin.write(line)\n"
+        "            child.stdin.flush()\n"
+        "threading.Thread(target=forward, daemon=True).start()\n"
+        "while True:\n"
+        "    time.sleep(1)\n",
+        encoding="utf-8",
+    )
+    executable = directory / "stubborn-codex"
+    executable.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n',
+        encoding="utf-8",
+    )
+    executable.chmod(0o755)
+    return str(executable)
+
+
+async def test_killed_app_server_leaves_no_command_behind(sandbox_root: Path) -> None:
+    work = sandbox_root / "work"
+    work.mkdir()
+    duration = 2000 + os.getpid() % 1000  # distinguishes the command among other processes
+    # commands which survive the hangup of their terminal, as detached commands do
+    command = f"sleep {duration}"
+    started = f"nohup {command} </dev/null >/dev/null 2>&1"
+    survivors: list[int] = []
+    async with (
+        live_provider() as provider,
+        ctx.scope(
+            "smoke",
+            disposables=(
+                Codex(
+                    binary=_stubborn_codex(sandbox_root),
+                    credential=CodexApiKey(value="smoke-not-real"),
+                ),
+            ),
+        ),
+    ):
+        provider.responses.append(_exec_call(started))
+        agent = codex_agent(
+            "kill",
+            config=codex_config(work, provider).updating(shell=True, stop_grace=0.3),
+        )
+
+        async def consume() -> None:
+            async for _ in agent.call(input="run the command"):
+                pass
+
+        task = asyncio.create_task(consume())
+        server = 0
+        try:
+            sleeper = 0
+            for _ in range(200):
+                processes = _processes()
+                server = next(
+                    (
+                        pid
+                        for pid, (ppid, text) in processes.items()
+                        if ppid == os.getpid() and "app-server" in text
+                    ),
+                    0,
+                )
+                sleeper = next(
+                    (
+                        pid
+                        for pid, (_, text) in processes.items()
+                        if text.endswith(f"sleep {duration}")
+                    ),
+                    0,
+                )
+                if server and sleeper:
+                    break
+                await asyncio.sleep(0.1)
+            assert server and sleeper, "the command did not start"
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(0.3)
+            survivors = [pid for pid, (_, text) in _processes().items() if text.endswith(command)]
+            assert not survivors
+            assert server not in _processes()
+        finally:
+            for pid in (server, *survivors):
+                if pid:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 import tempfile
+import threading
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -120,7 +121,7 @@ def _remaining(deadline: float | None) -> float | None:
         return None
     remaining = deadline - asyncio.get_running_loop().time()
     if remaining <= 0:
-        raise TimeoutError("Codex session deadline expired during lock setup")
+        raise TimeoutError("Codex session deadline expired")
     return remaining
 
 
@@ -151,31 +152,40 @@ async def _acquire(descriptor: int) -> None:
 
 
 async def read_session(
-    path: Path, *, tools_hash: str | None = None, instructions_hash: str | None = None
+    path: Path,
+    *,
+    tools_hash: str,
+    instructions_hash: str,
+    deadline: float | None = None,
 ) -> str | None:
-    record = await _read_record(path)
+    record = await _read_record(path, deadline=deadline)
     if record is None:
         return None
     identifier = record.get("thread_id")
-    if tools_hash is not None and record.get("tools_hash") != tools_hash:
+    if not isinstance(identifier, str) or not identifier:
+        raise ValueError("The stored Codex thread mapping is invalid")
+    if record.get("tools_hash") != tools_hash:
         raise ValueError("Codex session tools changed; start a new Draive thread")
-    if instructions_hash is not None and record.get("instructions_hash") != instructions_hash:
+    if record.get("instructions_hash") != instructions_hash:
         raise ValueError("Codex session instructions changed; start a new Draive thread")
-    if isinstance(identifier, str) and identifier:
-        return identifier
-    raise ValueError("The stored Codex thread mapping is invalid")
+    return identifier
 
 
-async def pending_session(path: Path) -> bool:
-    record = await _read_record(path)
+async def pending_session(path: Path, *, deadline: float | None = None) -> bool:
+    record = await _read_record(path, deadline=deadline)
     return record is not None and record.get("pending") is True
 
 
-async def _read_record(path: Path) -> Mapping[str, Any] | None:
+async def _read_record(path: Path, *, deadline: float | None) -> Mapping[str, Any] | None:
+    timeout = _remaining(deadline)  # before the worker exists, an expired deadline starts nothing
     try:
-        text = await asyncio.to_thread(path.read_text, encoding="utf-8")
+        text = await asyncio.wait_for(
+            asyncio.to_thread(path.read_text, encoding="utf-8"), timeout=timeout
+        )
     except FileNotFoundError:
         return None
+    except UnicodeDecodeError:
+        raise ValueError("The stored Codex thread mapping is invalid") from None
     try:
         value: Any = json.loads(text)
     except ValueError:
@@ -189,25 +199,72 @@ async def save_session(
     path: Path,
     identifier: str,
     *,
-    tools_hash: str | None = None,
-    instructions_hash: str | None = None,
+    tools_hash: str,
+    instructions_hash: str,
     pending: bool = False,
+    deadline: float | None = None,
 ) -> None:
-    await completed(
-        asyncio.create_task(
-            asyncio.to_thread(
-                _save_session, path, identifier, tools_hash, instructions_hash, pending
-            )
+    timeout = _remaining(deadline)  # before the worker exists, an expired deadline starts nothing
+    commit = _Commit()
+    writing = asyncio.create_task(
+        asyncio.to_thread(
+            _save_session, path, identifier, tools_hash, instructions_hash, pending, commit
         )
     )
+    try:
+        done, _ = await asyncio.wait((writing,), timeout=timeout)
+    except asyncio.CancelledError:
+        # a cancelled caller still gets a consistent record
+        await asyncio.gather(completed(writing), return_exceptions=True)
+        raise
+    if not done:
+        if commit.abandon():
+            # the worker can no longer replace the record, which belongs to the next
+            # holder of the session lock once this one is released
+            writing.add_done_callback(_discard_result)
+            raise TimeoutError("Codex session deadline expired while saving the thread mapping")
+        await asyncio.gather(completed(writing), return_exceptions=True)  # replacing right now
+    writing.result()
+
+
+@final
+class _Commit:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._abandoned = False
+
+    def abandon(self) -> bool:
+        if not self._lock.acquire(blocking=False):
+            return False  # the record is being replaced
+
+        try:
+            self._abandoned = True
+            return True
+
+        finally:
+            self._lock.release()
+
+    def replace(self, source: str, destination: Path) -> bool:
+        with self._lock:
+            if self._abandoned:
+                return False
+
+            os.replace(source, destination)
+            return True
+
+
+def _discard_result(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        task.exception()
 
 
 def _save_session(
     path: Path,
     identifier: str,
-    tools_hash: str | None,
-    instructions_hash: str | None,
+    tools_hash: str,
+    instructions_hash: str,
     pending: bool,
+    commit: _Commit,
 ) -> None:
     descriptor, temporary = tempfile.mkstemp(prefix=".thread-", dir=path.parent)
     try:
@@ -223,7 +280,7 @@ def _save_session(
             )
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temporary, path)
+        commit.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)

@@ -84,7 +84,10 @@ def test_default_options_and_overrides() -> None:
     assert options["project_doc_max_bytes"] == 0
     assert options["web_search"] == "disabled"
     assert options["cli_auth_credentials_store"] == "ephemeral"
-    assert options["shell_environment_policy"] == {"inherit": "none"}
+    assert options["shell_environment_policy"] == {
+        "inherit": "none",
+        "set": {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
+    }
     assert options["tools"] == {
         "update_plan": {"enabled": False},
         "experimental_request_user_input": {"enabled": False},
@@ -214,3 +217,27 @@ def test_project_context_controls_instruction_limit(
         assert options["project_doc_max_bytes"] == 0
     else:
         assert "project_doc_max_bytes" not in options
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "daemon_auto_start",
+        "daemon_updates",
+        "system_proxy_fallback",
+        "unbounded_connection_retries",
+        "multi_agent",
+        "remote_plugin",
+        "plugin_sharing",
+        "guardian_approval",
+        "apps",
+        "browser_use",
+        "browser_use_external",
+        "browser_use_full_cdp_access",
+        "mcp_connection_sharing",
+    ],
+)
+def test_background_networked_and_self_approving_features_are_disabled(name: str) -> None:
+    features = CodexConfig().options()["features"]
+    assert isinstance(features, dict)
+    assert features[name] is False

@@ -2,7 +2,7 @@
 
 `draive.codex` runs the [Codex app-server](https://learn.chatgpt.com/docs/app-server) as a draive
 `Agent`. It speaks the executable's bidirectional JSON protocol directly and needs no additional
-Python dependency. The implementation targets the protocol of Codex CLI 0.172.0; dynamic tools and
+Python dependency. The implementation is verified with codex-cli 0.173.0; dynamic tools and
 externally managed ChatGPT tokens use its experimental API. A POSIX platform and the `codex`
 executable are required.
 
@@ -39,16 +39,51 @@ instructions are off by default.
 The default configuration selects read-only sandboxing, blocks sandboxed network access and uses the
 `never` approval policy. Shell execution, web search, planning, user-input tools, account apps,
 plugins, memory, hooks, subagents, browser/computer tools, image generation, remote model discovery
-and skill catalog instructions are disabled through Codex configuration.
+and skill catalog instructions are disabled through Codex configuration. So are the features which
+start background processes, reach services other than the model API, share state between sessions or
+act without the caller:
+
+- daemons and updaters (`daemon_auto_start`, `daemon_updates`, `in_app_updates`,
+    `in_app_local_automation`),
+- the system proxy fallback, remote plugins and plugin sharing (`system_proxy_fallback`,
+    `remote_plugin`, `plugin_sharing`), the in-app browser, voice, dictation and chat, the external
+    and full-CDP browser use, the browser annotation API and the cyber access programs of API keys,
+- MCP connection sharing and OAuth refresh coordination across sessions,
+- `multi_agent` (together with `agents.enabled = false`) and `guardian_approval`, so no approval
+    comes from anywhere but the caller,
+- `unbounded_connection_retries`, so connection retries end with the invocation deadline.
+
+Codex 0.173.0 deprecates `[features].multi_agent` - it only controls the V1 fallback, while
+`[agents].enabled = false` disables the subagent tools - and can report it with a `configWarning`
+notification. Draive keeps both disabled and ignores notifications it does not handle, so the
+warning is not surfaced.
+
+Commands of the shell get no inherited environment and a fixed search path,
+`PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, so tools installed elsewhere (a Homebrew
+prefix, a version manager) are not found. Override it through `settings`, a dotted key changes the
+path and keeps the rest of the policy:
+
+```python
+CodexConfig(
+    shell=True,
+    settings={"shell_environment_policy.set.PATH": "/opt/homebrew/bin:/usr/bin:/bin"},
+)
+```
+
+A `shell_environment_policy` table in `settings` replaces the whole default table, including
+`inherit = "none"` and the path. Draive adds its run marker and `TMPDIR`, the private temporary
+directory of the run, to `set` either way. Setting either of them in
+`settings["shell_environment_policy"]["set"]` raises `ValueError` when the run starts.
 
 Codex enables some tools per model rather than per feature flag: current models run in code mode and
 advertise patching and experimental tools from their catalog entry. Each call therefore reads the
 executable's bundled model catalog and stages a copy in the private Codex home that selects direct
-tool mode and removes experimental tools and `apply_patch` from every model. `apply_patch` is kept
-when the shell is enabled. Codex keeps its native model instructions, which can still mention tools
-that are not offered. Setting `settings["model_catalog_json"]` replaces the staged catalog,
-including these restrictions. These defaults describe the targeted CLI version; newer versions can
-introduce additional capabilities.
+tool mode and removes experimental tools from every model, and `apply_patch` unless the shell is
+enabled - `shell=True`, or `features.shell_tool` set to true through `settings` - in which case each
+model keeps the patching its catalog entry declares. Codex keeps its native model instructions,
+which can still mention tools that are not offered. Setting `settings["model_catalog_json"]`
+replaces the staged catalog, including these restrictions. These defaults are verified with
+codex-cli 0.173.0.
 
 Host-managed Codex policy is outside this isolation. Codex merges `/etc/codex/config.toml`,
 `/etc/codex/managed_config.toml`, `/etc/codex/requirements.toml` and macOS managed preferences
@@ -89,7 +124,9 @@ config = CodexConfig(
 The working directory must exist. `writable_roots` add directories to the workspace; they do not
 replace it. The two exclusion settings keep `/tmp` and the process's `TMPDIR` from being added as
 writable roots automatically. Set them to `False` when those locations should also be writable.
-Sandbox restrictions are sent explicitly for every turn, including resumed conversations.
+Commands get the private temporary directory of the run as `TMPDIR`, but whether it is writable is
+still decided by `exclude_tmpdir`. Sandbox restrictions are sent explicitly for every turn,
+including resumed conversations.
 
 Codex's
 [protected paths](https://learn.chatgpt.com/docs/agent-approvals-security#protected-paths-in-writable-roots)
@@ -131,8 +168,8 @@ calling scope and share the run's deadline.
 ## Configuration and advanced control
 
 `CodexConfig` can be passed as `config=` to the factory or bound in the scope. It controls the
-model, reasoning effort, working directory, sandbox, approvals, timeout, termination grace, output
-byte limit and explicit process environment. `shell=True` enables shell tools; `web_search="live"`
+model, reasoning effort, working directory, sandbox, approvals, timeout, `stop_grace`, output byte
+limit and explicit process environment. `shell=True` enables shell tools; `web_search="live"`
 enables live search. `directory` must be an absolute path.
 
 `project` selects how much of the project Codex sees:
@@ -145,7 +182,10 @@ enables live search. `directory` must be an absolute path.
 | `CodexTrustedProject(instructions=False)` | Codex trusts the project and loads its settings, without instructions.   |
 
 Trust covers the working directory and its project root, resolved with `project_root_markers`, so a
-working directory inside a repository still loads the repository's `.codex/config.toml`.
+working directory inside a repository still loads the repository's `.codex/config.toml`. A workspace
+managed by Draive, i.e. when `directory` is not set, is its own project root and trust: Draive does
+not walk its parents for markers, so whatever encloses it is neither trusted nor read for
+instructions.
 
 `CodexProjectInstructions` reads regular `AGENTS.override.md` or `AGENTS.md` files from the
 repository root down to the working directory. Outside a repository, only the working directory is
@@ -282,23 +322,28 @@ async def conversation() -> None:
 ```
 
 Codex assigns the native thread ID. Draive stores its mapping before starting the first turn, so
-failed and interrupted conversations can resume when Codex has persisted their state. Codex does not
-immediately persist a new, empty thread: a fresh mapping remains pending until Draive receives a
-successful `turn/start` response. On resume, finding native state commits the mapping before the
-next turn starts. If a pending thread has no native rollout, Draive creates a fresh native thread on
-retry. Missing state for a committed mapping fails instead of silently discarding history. Dynamic
-tool declarations and instructions are persisted by Codex: changing either requires a new Draive
-thread, and the adapter rejects a mismatch.
+failed and interrupted conversations can resume when Codex has persisted their state. A mapping
+records the hashes of the tools and of the instructions of its thread, both are required: a record
+which lacks either is treated as changed and raises `ValueError` until a new Draive thread is
+started. Codex does not immediately persist a new, empty thread: a fresh mapping remains pending
+until Draive receives a successful `turn/start` response. On resume, finding native state commits
+the mapping before the next turn starts. If a pending thread has no native rollout, Draive creates a
+fresh native thread on retry. Missing state for a committed mapping fails instead of silently
+discarding history. Dynamic tool declarations and instructions are persisted by Codex: changing
+either requires a new Draive thread, and the adapter rejects a mismatch.
 
 Text streams as `TextContent`; completed items do not repeat already streamed deltas. Processing
 events report `codex.started`, `codex.tool_use`, `codex.tool_result`, `codex.item_started`,
-`codex.item_completed`, `codex.usage` and `codex.result`. Native tool activity (commands, file
-changes, MCP and subagent calls, web search, image viewing and generation) uses the tool events;
-other native items, such as plans or context compaction, use the item events. Tool and item events
-carry `tool`, `identifier`, `status` and `failed`, without complete native request or response
-bodies. Token usage is also recorded through the standard model usage metrics with provider `codex`.
-A stream that ends without `codex.result` fails with `CodexFailed`. Inputs and Draive tool outputs
-support text and inline images; hidden artifacts are skipped.
+`codex.item_completed`, `codex.commentary`, `codex.usage` and `codex.result`. Native tool activity
+(commands, file changes, MCP and subagent calls, web search, image viewing and generation) uses the
+tool events; other native items, such as plans or context compaction, use the item events. Tool and
+item events carry `tool`, `identifier`, `status` and `failed`, without complete native request or
+response bodies. `codex.commentary` reports the progress narration of the model, an agent message of
+the commentary phase, once it is completed, with its `identifier` and `text` as meta - it is not
+streamed as `TextContent` and is not part of the answer. Token usage is also recorded through the
+standard model usage metrics with provider `codex`. A stream that ends without `codex.result` fails
+with `CodexFailed`. Inputs and Draive tool outputs support text and inline images; hidden artifacts
+are skipped.
 
 `CodexUnavailable` reports missing setup, rejected app-server login or rejected thread
 configuration. `CodexFailed` reports execution failure, including provider authentication errors
@@ -311,14 +356,30 @@ Agents created with `codex_agent` emit a `codex.failed` processing event before 
 text. Input validation errors (`ValueError`) and failures raised while the consumer closes the
 stream propagate without the event; `CodexRunner.running` itself never emits it.
 
-Closing the execution stream stops the process group. Cancellation while awaiting its next chunk
-triggers the same cleanup. Use `ctx.closing` as in the first example to also close the stream when
-the consumer leaves iteration early or is cancelled elsewhere in its own code. The invocation
-deadline includes template resolution, session-lock setup and waiting, process preparation, and
-application callbacks. It runs even when a consumer pauses between chunks. Cleanup sends SIGTERM,
-waits up to `stop_grace`, then sends SIGKILL to the remaining process group and removes ephemeral
-directories. Commands that deliberately detach from that process group can outlive it; use an
-external container when the whole workload must be disposable.
+Closing the execution stream stops the app-server and what it started. Cancellation while awaiting
+its next chunk triggers the same cleanup. Use `ctx.closing` as in the first example to also close
+the stream when the consumer leaves iteration early or is cancelled elsewhere in its own code. The
+invocation deadline includes template resolution, session-lock setup and waiting, process
+preparation, and application callbacks. It runs even when a consumer pauses between chunks. Teardown
+takes the steps in order, giving each up to `stop_grace` to end:
+
+1. `turn/interrupt` of the active turn, waiting for the turn to complete (skipped when no turn is
+    active),
+1. the end of the app-server input (stdin EOF), waiting for it to exit,
+1. SIGTERM to the process group, waiting for it to exit,
+1. SIGKILL to the process group, then SIGKILL to the snapshotted descendants of the app-server and,
+    on Linux, to every process carrying the run marker, and the removal of ephemeral directories.
+
+Codex runs its commands in sessions or process groups of their own, which a signal to the group of
+the app-server never reaches. Draive snapshots the descendants of the app-server before each step,
+while it is still their parent, and kills them once it is gone. The marker reaches every command
+through the shell environment policy. On macOS platform binaries hide their environment, so only the
+snapshots are used there: a command which detaches after the last snapshot, or whose spawner exits
+before any snapshot, can outlive the invocation. Use an external container when the whole workload
+must be disposable.
+
+`stop_grace` (2 seconds by default) is the time each teardown step above is given, and also the time
+cancelled application callbacks have to finish their cleanup.
 
 On timeout or cancellation, application callbacks are cancelled in their own context scope, and the
 invocation waits up to `stop_grace` for their cleanup. Cleanup finishing within that period
@@ -344,8 +405,8 @@ endpoint. They inspect actual model requests and force native tool calls, then v
 and local HTTP traffic. They do not call a remote model or use your login. The sandbox tests need to
 run outside another restrictive sandbox: macOS Seatbelt can refuse nested sandbox creation.
 
-On macOS with CLI 0.172.0 the checks cover bare tool exposure, configuration overrides, instruction
-loading, native persistence, Draive tools, permission profiles, workspace and additional roots,
-temporary-directory controls, network access, symlink/relative-path attempts, and denied or
+On macOS with codex-cli 0.173.0 the checks cover bare tool exposure, configuration overrides,
+instruction loading, native persistence, Draive tools, permission profiles, workspace and additional
+roots, temporary-directory controls, network access, symlink/relative-path attempts, and denied or
 explicitly approved escalation. The external-sandbox and unsandboxed cases are controls with host
 access, limited to disposable test paths. Ordinary unit-test runs skip these live cases.

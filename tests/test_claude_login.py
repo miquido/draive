@@ -662,12 +662,34 @@ def test_an_access_token_needs_a_timezone() -> None:
     assert ClaudeCodeAccessToken(value=TOKEN, scopes=(), expires_at=datetime.now(UTC))
 
 
-def test_a_runner_made_without_resolving_gets_its_own() -> None:
+@pytest.mark.asyncio
+async def test_a_runner_made_without_resolving_resolves_keys_and_refuses_a_login() -> None:
     runner = ClaudeCodeRunner(binary="/bin/claude", running=_never_running)
+    key = ClaudeCodeApiKey(value="key")
 
     assert isinstance(runner.resolving, ClaudeCodeResolving)
     assert runner.updating(binary="/bin/other").resolving is runner.resolving
-    assert runner.to_mapping()["resolving"] == runner.resolving
+    assert await runner.resolving(key, binary="/bin/claude") is key
+    # refreshes of a login are waited for by `ClaudeCode` only, nothing here would drain them
+    with pytest.raises(ClaudeCodeUnavailable, match="resolved by ClaudeCode"):
+        await runner.resolving(ClaudeCodeLocalLogin(), binary="/bin/claude")
+
+
+@pytest.mark.asyncio
+async def test_the_lock_of_the_refresh_is_never_a_link(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.write_text("untouched")
+    directory = _login_directory(tmp_path, expires_in_ms=-60_000)
+    (directory / ".login-refresh.lock").symlink_to(target)
+
+    async with ctx.scope("test"):
+        with pytest.raises(ClaudeCodeLoginUnusable, match="lock of the login refresh"):
+            await ClaudeCodeLogins().resolve(
+                ClaudeCodeLocalLogin(config_directory=str(directory)),
+                binary=_fake_binary(tmp_path),
+            )
+
+    assert target.read_text() == "untouched"
 
 
 def _combined_binary(root: Path) -> str:
@@ -1307,13 +1329,13 @@ async def test_the_filters_of_connectors_reach_the_run_with_the_configured_serve
     ):
         _ = [chunk async for chunk in claude_code_agent("coder").call(input="hello")]
 
-    arguments = json.loads(record.read_text())["arguments"]
-    settings = json.loads(arguments[arguments.index("--settings") + 1])
+    recorded = json.loads(record.read_text())
+    settings = json.loads(recorded["settings"])
     assert settings["allowedMcpServers"] == [
         {"serverUrl": "https://mcp.slack.com/*"},
         {"serverName": "docs"},
     ]
-    assert "docs" in arguments[arguments.index("--mcp-config") + 1]
+    assert "docs" in recorded["mcp_config"]
 
 
 @pytest.mark.asyncio

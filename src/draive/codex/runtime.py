@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import tempfile
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Mapping, Sequence
@@ -8,6 +9,7 @@ from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Final, NamedTuple, cast, final
+from uuid import uuid4
 
 from haiway import BasicValue, ctx
 
@@ -18,7 +20,7 @@ from draive.codex._completion import completed
 from draive.codex.config import CodexProjectInstructions, CodexTrustedProject
 from draive.codex.credentials import CodexApiKey, CodexChatGPTToken
 from draive.codex.instructions import project_instructions, project_root
-from draive.codex.process import CodexConnection, bundled_catalog, connect
+from draive.codex.process import RUN_MARKER_VARIABLE, CodexConnection, bundled_catalog, connect
 from draive.codex.sessions import (
     bounded_mkdir,
     pending_session,
@@ -75,10 +77,18 @@ async def _workspace(
             ctx.log_warning("Unable to fully remove the Codex workspace")
 
 
+def _private(path: Path) -> None:
+    path.mkdir(mode=0o700, exist_ok=True)
+    path.chmod(0o700)  # reused directories stay private as well
+
+
 def _directories(root: Path, configured: str | None) -> tuple[str, str, str, str]:
     home, config, temporary = (root / name for name in ("home", "codex", "tmp"))
+    # nothing of a previous run may be found in the temporary directory
+    if os.path.lexists(temporary) and not remove_tree(temporary):
+        raise OSError("Unable to clear the Codex temporary directory")
     for path in (home, config, temporary):
-        path.mkdir(mode=0o700, exist_ok=True)
+        _private(path)
     if configured is None:
         directory = root / "workspace"
         directory.mkdir(mode=0o700, exist_ok=True)
@@ -218,11 +228,12 @@ class _RPC:
         await self.connection.send({"id": identifier, "result": result})
 
     async def tool(self, parameters: Mapping[str, Any]) -> Mapping[str, Any]:
-        if parameters.get("threadId") != self.thread_id:
+        # both identifiers are required by the protocol, a missing one is a mismatch
+        if self.thread_id is None or parameters.get("threadId") != self.thread_id:
             raise CodexProtocolError(
                 "Tool request for an unexpected thread", thread_id=self.thread_id
             )
-        if self.turn_id is not None and parameters.get("turnId") != self.turn_id:
+        if self.turn_id is None or parameters.get("turnId") != self.turn_id:
             raise CodexProtocolError(
                 "Tool request for an unexpected turn", thread_id=self.thread_id
             )
@@ -372,9 +383,25 @@ def _thread_options(
             ]
     options.update(config.thread_options)
     options["config"] = config.options()
-    if options.get("permissions") is not None and "sandbox" not in config.thread_options:
-        options.pop("sandbox", None)
+    _prefer_permissions(
+        options, "sandbox", profiles=(config.thread_options,), overrides=config.thread_options
+    )
     return options
+
+
+def _prefer_permissions(
+    options: dict[str, Any],
+    sandbox_key: str,
+    *,
+    profiles: Sequence[Mapping[str, BasicValue]],
+    overrides: Mapping[str, BasicValue],
+) -> None:
+    # a named permissions profile cannot be combined with the sandbox derived by Draive,
+    # only a sandbox which the caller asked for explicitly is kept (and rejected natively)
+    if sandbox_key not in overrides and any(
+        profile.get("permissions") is not None for profile in profiles
+    ):
+        options.pop(sandbox_key, None)
 
 
 async def _start_thread(rpc: _RPC, directory: str, saved: str | None, mapping: Path | None) -> str:
@@ -382,7 +409,9 @@ async def _start_thread(rpc: _RPC, directory: str, saved: str | None, mapping: P
     try:
         started = await rpc.call("thread/resume" if saved else "thread/start", options)
     except _ThreadMissing:
-        if mapping is None or not await pending_session(mapping):
+        if mapping is None or not await _storage(
+            pending_session(mapping, deadline=rpc.connection.deadline)
+        ):
             raise
         return await _start_thread(rpc, directory, None, mapping)
     identifier = _object(started.get("thread"), "thread").get("id")
@@ -394,12 +423,17 @@ async def _start_thread(rpc: _RPC, directory: str, saved: str | None, mapping: P
         raise CodexProtocolError("Codex resumed an unexpected thread", thread_id=saved)
     rpc.thread_id = identifier
     if mapping is not None:
-        await save_session(
-            mapping,
-            identifier,
-            tools_hash=_tools_hash(rpc.request),
-            instructions_hash=_instructions_hash(rpc.request),
-            pending=saved is None or await pending_session(mapping),
+        deadline = rpc.connection.deadline
+        await _storage(
+            save_session(
+                mapping,
+                identifier,
+                tools_hash=_tools_hash(rpc.request),
+                instructions_hash=_instructions_hash(rpc.request),
+                pending=saved is None
+                or await _storage(pending_session(mapping, deadline=deadline)),
+                deadline=deadline,
+            )
         )
     return identifier
 
@@ -425,18 +459,20 @@ async def _start_turn(
         if not isinstance(value, Sequence) or isinstance(value, str | bytes):
             raise ValueError("Codex turn input must be a sequence of content items")
         options["input"] = ({"type": "text", "text": guidance}, *value)
-    if options.get("permissions") is not None and "sandboxPolicy" not in config.turn_options:
-        options.pop("sandboxPolicy", None)
-    elif (
-        config.thread_options.get("permissions") is not None
-        and "sandboxPolicy" not in config.turn_options
-    ):
-        options.pop("sandboxPolicy", None)
+    _prefer_permissions(
+        options,
+        "sandboxPolicy",
+        profiles=(config.turn_options, config.thread_options),
+        overrides=config.turn_options,
+    )
     turn = _object((await rpc.call("turn/start", options)).get("turn"), "turn")
     identifier = turn.get("id")
     if not isinstance(identifier, str) or not identifier:
         raise CodexProtocolError("Codex did not return a turn identifier", thread_id=rpc.thread_id)
+    if rpc.thread_id is None:
+        raise CodexProtocolError("Codex turn started without a thread")
     rpc.turn_id = identifier
+    rpc.connection.begin_turn(rpc.thread_id, identifier)
     return identifier
 
 
@@ -446,6 +482,7 @@ class _Output:
         self.turn = turn
         self.model = model
         self.streamed: dict[str, str] = {}
+        self.commentary: set[str] = set()
         self.last_item: str | None = None
         self.finished = False
         self.failure: str | None = None
@@ -463,6 +500,8 @@ class _Output:
         identifier, delta = params.get("itemId"), params.get("delta")
         if not isinstance(identifier, str) or not isinstance(delta, str):
             raise CodexProtocolError("Invalid Codex text delta", thread_id=self.thread)
+        if identifier in self.commentary:
+            return ()  # progress narration is reported when completed, not as an answer
         self.streamed[identifier] = self.streamed.get(identifier, "") + delta
         return self._text(identifier, delta)
 
@@ -483,6 +522,19 @@ class _Output:
     ) -> Sequence[MultimodalContentPart | ProcessingEvent]:
         item = _object(params.get("item"), "item")
         kind = item.get("type")
+        if kind == "agentMessage" and item.get("phase") == "commentary":
+            identifier = item.get("id")
+            if not isinstance(identifier, str):
+                raise CodexProtocolError("Invalid Codex text item", thread_id=self.thread)
+            self.commentary.add(identifier)
+            if method != "item/completed":
+                return ()
+            return (
+                ProcessingEvent.of(
+                    "codex.commentary",
+                    meta={"identifier": identifier, "text": str(item.get("text", ""))},
+                ),
+            )
         if kind == "agentMessage" and method == "item/completed":
             return self._completed_text(item)
         if kind in ("agentMessage", "userMessage", "reasoning", "dynamicToolCall"):
@@ -578,11 +630,14 @@ async def _project_guidance(
 ) -> str:
     if not isinstance(request.config.project, CodexProjectInstructions):
         return ""
-    if mapping is not None and not await pending_session(mapping):
+    if mapping is not None and not await _storage(pending_session(mapping, deadline=deadline)):
         return ""  # instruction-only context is a snapshot stored in the initial user message
     try:
         return await _within(
-            project_instructions(directory, request.config.options()), deadline=deadline
+            project_instructions(
+                directory, request.config.options(), managed=request.config.directory is None
+            ),
+            deadline=deadline,
         )
     except OSError:
         raise CodexUnavailable("Unable to read Codex project instructions") from None
@@ -598,60 +653,121 @@ async def _within[Result](awaitable: Awaitable[Result], *, deadline: float) -> R
         raise CodexTimedOut("Codex timed out reading project files") from None
 
 
+def _marked_policy(policy: BasicValue | None, marker: str, temporary: str) -> BasicValue:
+    # the marker and the temporary directory reach every command through the policy, which
+    # survives inherit "none" - on Linux the writable temporary root derives from the command
+    # environment, `excludeTmpdirEnvVar` still decides whether it is writable at all
+    if policy is None:
+        policy = {}
+    if not isinstance(policy, Mapping):
+        raise ValueError("Codex shell_environment_policy must be a table")
+    variables = policy.get("set", {})
+    if not isinstance(variables, Mapping):
+        raise ValueError("Codex shell_environment_policy.set must be a table")
+    for name in (RUN_MARKER_VARIABLE, "TMPDIR"):
+        if name in variables:
+            raise ValueError(f"Codex shell_environment_policy.set.{name} is managed by Draive")
+    return {**policy, "set": {**variables, RUN_MARKER_VARIABLE: marker, "TMPDIR": temporary}}
+
+
+async def _storage[Result](awaitable: Awaitable[Result]) -> Result:
+    try:
+        return await awaitable
+    except TimeoutError:  # an OSError as well, it has to be told apart first
+        raise CodexTimedOut("Codex timed out accessing session storage") from None
+    except OSError, UnicodeError:
+        raise CodexUnavailable("Unable to access Codex session storage") from None
+
+
+async def _staged(
+    request: CodexRequest,
+    *,
+    directory: str,
+    home: str,
+    config_directory: str,
+    temporary: str,
+    marker: str,
+    deadline: float,
+) -> tuple[Mapping[str, BasicValue], Mapping[str, str]]:
+    config = request.config
+    options = config.options()
+    trust: BasicValue = {
+        "trust_level": "trusted" if isinstance(config.project, CodexTrustedProject) else "untrusted"
+    }
+    settings: dict[str, BasicValue] = {
+        "projects": dict.fromkeys(
+            {
+                directory,
+                await _within(
+                    project_root(directory, options, managed=config.directory is None),
+                    deadline=deadline,
+                ),
+            },
+            trust,
+        )
+    }
+    settings.update(options)
+    settings["shell_environment_policy"] = _marked_policy(
+        options.get("shell_environment_policy"), marker, temporary
+    )
+    files: dict[str, str] = {}
+    if "model_catalog_json" not in options:
+        features = options.get("features")
+        catalog = await bundled_catalog(
+            binary=request.binary,
+            home=home,
+            config_directory=config_directory,
+            temporary_directory=temporary,
+            environment=config.environment,
+            deadline=deadline,
+            max_output_bytes=config.max_output_bytes,
+        )
+        files[CATALOG_FILE] = json.dumps(
+            minimal_catalog(
+                catalog,
+                # file patching ships with the shell opt-in
+                patching=isinstance(features, Mapping) and features.get("shell_tool") is True,
+            )
+        )
+        settings["model_catalog_json"] = str(Path(config_directory) / CATALOG_FILE)
+    return settings, files
+
+
 async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
     # an explicit turn input replaces the prompt entirely
     prompt = () if "input" in request.config.turn_options else input_parts(request.content)
     deadline = asyncio.get_running_loop().time() + request.config.timeout
     async with _workspace(request, deadline) as (root, mapping):
         try:
-            directory, home, config_directory, temporary = await asyncio.to_thread(
-                _directories, root, request.config.directory
+            directory, home, config_directory, temporary = await _within(
+                asyncio.to_thread(_directories, root, request.config.directory),
+                deadline=deadline,
             )
-            saved = (
-                await read_session(
+        except OSError:
+            raise CodexUnavailable("Unable to prepare Codex workspace") from None
+        saved = (
+            await _storage(
+                read_session(
                     mapping,
                     tools_hash=_tools_hash(request),
                     instructions_hash=_instructions_hash(request),
+                    deadline=deadline,
                 )
-                if mapping is not None
-                else None
             )
-        except OSError:
-            raise CodexUnavailable("Unable to prepare Codex workspace or session storage") from None
+            if mapping is not None
+            else None
+        )
         config = request.config
-        options = config.options()
-        trust: BasicValue = {
-            "trust_level": "trusted"
-            if isinstance(config.project, CodexTrustedProject)
-            else "untrusted"
-        }
-        settings: dict[str, BasicValue] = {
-            "projects": dict.fromkeys(
-                {directory, await _within(project_root(directory, options), deadline=deadline)},
-                trust,
-            )
-        }
-        settings.update(options)
-        files: dict[str, str] = {}
-        if "model_catalog_json" not in options:
-            features = options.get("features")
-            catalog = await bundled_catalog(
-                binary=request.binary,
-                home=home,
-                config_directory=config_directory,
-                temporary_directory=temporary,
-                environment=config.environment,
-                deadline=deadline,
-                max_output_bytes=config.max_output_bytes,
-            )
-            files[CATALOG_FILE] = json.dumps(
-                minimal_catalog(
-                    catalog,
-                    # file patching ships with the shell opt-in
-                    patching=isinstance(features, Mapping) and features.get("shell_tool") is True,
-                )
-            )
-            settings["model_catalog_json"] = str(Path(config_directory) / CATALOG_FILE)
+        marker = uuid4().hex
+        settings, files = await _staged(
+            request,
+            directory=directory,
+            home=home,
+            config_directory=config_directory,
+            temporary=temporary,
+            marker=marker,
+            deadline=deadline,
+        )
         async with connect(
             binary=request.binary,
             directory=directory,
@@ -663,6 +779,7 @@ async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart 
             stop_grace=config.stop_grace,
             max_output_bytes=config.max_output_bytes,
             deadline=deadline,
+            marker=marker,
             files=files,
         ) as connection:
             rpc = _RPC(connection, request)
@@ -673,18 +790,24 @@ async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart 
                     thread_id, await _start_turn(rpc, prompt, directory, mapping), rpc.model
                 )
                 if mapping is not None:
-                    await save_session(
-                        mapping,
-                        thread_id,
-                        tools_hash=_tools_hash(request),
-                        instructions_hash=_instructions_hash(request),
+                    await _storage(
+                        save_session(
+                            mapping,
+                            thread_id,
+                            tools_hash=_tools_hash(request),
+                            instructions_hash=_instructions_hash(request),
+                            deadline=deadline,
+                        )
                     )
                 yield ProcessingEvent.of("codex.started", meta={"thread": thread_id})
                 while not output.finished:
                     notification = await rpc.next()
                     while rpc.events:
                         yield rpc.events.popleft()
-                    for chunk in output.step(notification):
+                    chunks = output.step(notification)
+                    if output.finished:
+                        connection.end_turn()  # nothing is left to interrupt
+                    for chunk in chunks:
                         yield chunk
                 if output.failure is not None:
                     raise CodexFailed(output.failure, thread_id=thread_id)

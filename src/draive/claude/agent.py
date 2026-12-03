@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from collections.abc import AsyncGenerator, Awaitable, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Final, final, overload
@@ -19,7 +20,7 @@ from draive.claude.config import (
     ClaudeCodeConnectors,
     ClaudeCodeNoConnectors,
 )
-from draive.claude.credentials import ClaudeCodeResolvedCredential
+from draive.claude.credentials import ClaudeCodeLocalLogin, ClaudeCodeResolvedCredential
 from draive.claude.events import (
     ClaudeCodeDelta,
     ClaudeCodeEvent,
@@ -340,6 +341,7 @@ async def _prepare(
     workspace: ClaudeCodeWorkspace = await budget.within(
         stack.enter_async_context(ClaudeCodeWorkspace.prepare(config, root))
     )
+    workspace = workspace.updating(protected=_protected_directories(runner))
     tools_server: Mapping[str, BasicValue] | None = await budget.within(
         stack.enter_async_context(_serving(toolbox, config.stop_grace))
     )
@@ -376,7 +378,7 @@ async def _prepare(
                 "draive.agent.uri": identity.uri,
                 "draive.thread": str(thread.identifier),
             },
-        ),
+        ).updating(handling=runner.handling),
         tools_server=tools_server is not None,
     )
 
@@ -441,6 +443,17 @@ async def _serving(
 
     async with ClaudeCodeToolsBridge.serve(toolbox, grace=grace) as bridge:
         yield bridge.mcp_server
+
+
+def _protected_directories(
+    runner: ClaudeCodeRunner,
+    /,
+) -> Sequence[str]:
+    # the refresh token of a login is never to be read by the run, whatever it can execute
+    if isinstance(runner.credential, ClaudeCodeLocalLogin):
+        return (os.path.abspath(os.path.expanduser(runner.credential.config_directory)),)
+
+    return ()
 
 
 def _installed_runner() -> ClaudeCodeRunner:

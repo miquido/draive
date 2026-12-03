@@ -6,11 +6,31 @@ from pathlib import Path
 _SCRIPT = """\
 import json, os, signal, subprocess, sys, time
 scenario = os.environ.get("SCENARIO", "echo")
-if scenario == "hang":
+def log(value):
+    with open(os.environ["LOG"], "a") as f:
+        f.write(value + "\\n")
+if scenario in ("ordered", "interruptible"):
+    def terminated(*args):
+        log("SIGTERM")
+        sys.exit(1)
+    signal.signal(signal.SIGTERM, terminated)
+    print(json.dumps({"ready": True}), flush=True)
+    if os.environ.get("COMPLETED"):
+        done = {"id": "turn", "status": "completed"}
+        print(json.dumps({"method": "turn/completed", "params": {"turn": done}}), flush=True)
+    for line in sys.stdin:
+        message = json.loads(line)
+        if message.get("method") == "turn/interrupt" and scenario == "interruptible":
+            log("interrupt")
+            turn = {"id": message["params"]["turnId"], "status": "interrupted"}
+            print(json.dumps({"method": "turn/completed", "params": {"turn": turn}}), flush=True)
+    log("EOF")
+    sys.exit(0)
+if scenario in ("hang", "detached"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     descriptor = os.open(os.environ["CHILD"], os.O_WRONLY | os.O_NONBLOCK)
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
-                     pass_fds=(descriptor,))
+                     pass_fds=(descriptor,), start_new_session=scenario == "detached")
     os.close(descriptor)
     print(json.dumps({"ready": True}), flush=True)
     while True:

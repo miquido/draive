@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Final, Self, final
 from haiway import BasicValue, ctx
 
 from draive.claude._completion import completed
-from draive.claude._storage import remove_tree
+from draive.claude._storage import private_parent, remove_tree
 from draive.claude.exceptions import ClaudeCodeUnavailable
 from draive.tools import Toolbox
 
@@ -137,7 +137,16 @@ class ClaudeCodeToolsBridge:
             ) from exc
 
         server: MCPServer = MCPServer(name=TOOLS_SERVER_KEY, tools=toolbox)
-        directory: str = tempfile.mkdtemp(prefix="draive-mcp-")  # owned from here on
+        try:
+            # within the directory of the user which the sandbox of the runs hides, owned from
+            # here on
+            directory: str = tempfile.mkdtemp(prefix="mcp-", dir=private_parent())
+
+        except OSError as exc:
+            raise ClaudeCodeUnavailable(
+                f"Claude Code could not prepare the directory of its tools: {exc.strerror}"
+            ) from None
+
         bridge: Self = cls(directory, grace=grace)
         listening: asyncio.Server | None = None
         try:

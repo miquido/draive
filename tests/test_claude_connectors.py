@@ -18,8 +18,9 @@ from draive.claude import (
 )
 from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.workspace import ClaudeCodeWorkspace
+from tests._claude_cli import mcp_servers_of, prepare_arguments
 
-WORKSPACE = ClaudeCodeWorkspace(root="/private", directory="/private/work")
+WORKSPACE = ClaudeCodeWorkspace(runs="/runs", root="/private", directory="/private/work")
 TOKEN = "sk-ant-oat01-access-token-value"
 
 
@@ -42,7 +43,7 @@ def _environment(
 
 def test_connectors_are_off_by_default() -> None:
     assert ClaudeCodeConfig().connectors == ClaudeCodeNoConnectors()
-    assert "--strict-mcp-config" in ClaudeCodeLaunch.prepare_arguments(ClaudeCodeConfig())
+    assert "--strict-mcp-config" in prepare_arguments(ClaudeCodeConfig())
     assert "MCP_CONNECTION_NONBLOCKING" not in _environment(ClaudeCodeConfig())
 
 
@@ -56,7 +57,7 @@ def test_account_connectors_are_not_strict(
 ) -> None:
     config = ClaudeCodeConfig(connectors=connectors)
 
-    assert "--strict-mcp-config" not in ClaudeCodeLaunch.prepare_arguments(config)
+    assert "--strict-mcp-config" not in prepare_arguments(config)
     environment = _environment(config)
     assert environment.get("MCP_CONNECTION_NONBLOCKING") == ("0" if waiting else None)
 
@@ -67,10 +68,10 @@ def test_account_connectors_keep_the_configured_servers() -> None:
         mcp_servers={"docs": {"type": "http", "url": "https://docs.example"}},
     )
 
-    arguments = ClaudeCodeLaunch.prepare_arguments(config)
+    arguments = prepare_arguments(config)
 
     assert "--strict-mcp-config" not in arguments
-    assert "docs" in arguments[arguments.index("--mcp-config") + 1]
+    assert "docs" in mcp_servers_of(config)
 
 
 def test_access_tokens_declare_their_scopes_and_never_leak() -> None:
@@ -204,8 +205,9 @@ def test_the_tools_server_is_allowed_next_to_the_allowed_connectors() -> None:
     allowed = json.loads(ClaudeCodeLaunch.prepare_settings(config, tools_server=tools_server))[
         "allowedMcpServers"
     ]
-    arguments = ClaudeCodeLaunch.prepare_arguments(config, tools_server=tools_server)
-    servers = json.loads(arguments[arguments.index("--mcp-config") + 1])["mcpServers"]
+    arguments = prepare_arguments(config, tools_server=tools_server)
+    servers = mcp_servers_of(config, tools_server=tools_server)
+    assert "--mcp-config" in arguments
 
     assert allowed == [
         {"serverUrl": "https://mcp.slack.com/*"},

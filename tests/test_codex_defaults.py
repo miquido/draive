@@ -104,7 +104,10 @@ def test_default_native_settings() -> None:
     assert expected <= set(features)
     assert all(value is False for value in features.values())
     assert options["allow_login_shell"] is False
-    assert options["shell_environment_policy"] == {"inherit": "none"}
+    assert options["shell_environment_policy"] == {
+        "inherit": "none",
+        "set": {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
+    }
     assert options["web_search"] == "disabled"
     assert options["cli_auth_credentials_store"] == "ephemeral"
     assert options["project_doc_max_bytes"] == 0

@@ -55,6 +55,7 @@ async def test_literal_top_level_settings_cannot_inject_toml(tmp_path: Path) -> 
         deadline=asyncio.get_running_loop().time() + 2,
         stop_grace=0.1,
         max_output_bytes=100000,
+        marker="test-marker",
     ):
         assert tomllib.loads((tmp_path / "config" / "config.toml").read_text()) == settings
 
@@ -542,6 +543,36 @@ async def test_directory_preparation_obeys_deadline(
     def stalled(
         self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
     ) -> None:
+        time.sleep(0.6)
+        original_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", stalled)
+    started = time.monotonic()
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
+        ),
+    ):
+        with pytest.raises(CodexTimedOut):
+            _ = [
+                chunk
+                async for chunk in codex_agent(
+                    "stalled", config=_config(tmp_path).updating(timeout=0.1)
+                ).call(input="hello")
+            ]
+    assert time.monotonic() - started < 0.5
+
+
+@pytest.mark.asyncio
+async def test_session_lock_directory_preparation_obeys_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_mkdir = Path.mkdir
+
+    def stalled(
+        self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+    ) -> None:
         time.sleep(0.5)
         original_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
 
@@ -583,7 +614,7 @@ async def test_expired_deadline_before_lock_open_opens_nothing(
 async def test_stalled_project_root_discovery_obeys_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def stalled(directory: str, options: Mapping[str, BasicValue]) -> str:
+    async def stalled(directory: str, options: Mapping[str, BasicValue], *, managed: bool) -> str:
         await asyncio.sleep(5)
         return directory
 

@@ -323,3 +323,56 @@ async def test_shell_on_default_model_advertises_only_direct_execution(tmp_path:
     assert "functions.exec_command" in names
     assert not {name for name in names if "spawn_agent" in name or "collaboration" in name}
     assert not {name for name in names if name.rpartition(".")[2] == "exec"}
+
+
+async def test_disabled_features_are_known_to_the_installed_codex() -> None:
+    import subprocess
+
+    binary = shutil.which("codex")
+    assert binary is not None
+    listing = subprocess.run(
+        [binary, "features", "list"], capture_output=True, check=True, text=True, timeout=30
+    ).stdout
+    stages = {columns[0]: columns[1:-1] for columns in map(str.split, listing.splitlines())}
+    features = CodexConfig().options()["features"]
+    assert isinstance(features, dict)
+    for name in features:
+        assert name in stages, f"unknown feature {name}"
+        assert stages[name] != ["removed"], f"removed feature {name}"
+
+
+async def test_commentary_phase_is_progress_not_answer(tmp_path: Path) -> None:
+    from draive.utils import ProcessingEvent
+
+    async with (
+        live_provider() as provider,
+        ctx.scope("smoke", disposables=(Codex(credential=CodexApiKey(value="smoke-not-real")),)),
+    ):
+        provider.responses.append(
+            (
+                {
+                    "type": "message",
+                    "id": "msg_commentary",
+                    "role": "assistant",
+                    "status": "completed",
+                    "phase": "commentary",
+                    "content": [
+                        {"type": "output_text", "text": "PROGRESS_NOTE", "annotations": []}
+                    ],
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "name": "exec_command",
+                    "arguments": json.dumps({"cmd": "ls"}),
+                },
+            )
+        )
+        agent = codex_agent(
+            "commentary", config=codex_config(tmp_path, provider).updating(shell=True)
+        )
+        chunks = [chunk async for chunk in agent.call(input="SMOKE_PROMPT")]
+    assert "".join(c.text for c in chunks if isinstance(c, TextContent)) == "SMOKE_OK"
+    notes = [c for c in chunks if isinstance(c, ProcessingEvent) and c.event == "codex.commentary"]
+    assert [note.meta["text"] for note in notes] == ["PROGRESS_NOTE"]
