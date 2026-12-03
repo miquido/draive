@@ -8,7 +8,6 @@ assert on the results the executable sends back with its next request.
 import asyncio
 import json
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -18,7 +17,7 @@ import uuid
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Final, cast
+from typing import Any, Final
 
 import pytest
 import pytest_asyncio
@@ -32,331 +31,31 @@ from draive.claude import (
     ClaudeCodeLocalLogin,
     ClaudeCodePermissionAllow,
     ClaudeCodePermissionDecision,
-    ClaudeCodePermissionHandling,
     ClaudeCodePermissionRequest,
+    ClaudeCodeSandbox,
     ClaudeCodeSessions,
     ClaudeCodeTelemetry,
     ClaudeCodeTimedOut,
     ClaudeCodeUnavailable,
     claude_code_agent,
 )
-from draive.claude._storage import private_parent
+from tests._claude_live_stub import Run, Stub, call, outputs
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("DRAIVE_CLAUDE_SMOKE") != "1" or shutil.which("claude") is None,
     reason="live runs of Claude Code need DRAIVE_CLAUDE_SMOKE=1 and claude on the PATH",
 )
 
-_DEBUG: Final[bool] = bool(os.environ.get("DRAIVE_CLAUDE_SMOKE_DEBUG"))
 _DENIED: Final[tuple[str, ...]] = (
     ("Operation not permitted",)
     if sys.platform == "darwin"
-    else ("Operation not permitted", "Permission denied", "No such file or directory")
-)
-
-
-class _Run:
-    """A scripted conversation of the model with a run, found by the marker of its prompt."""
-
-    def __init__(
-        self,
-        marker: str,
-        steps: Sequence[Callable[[_Run], str | tuple[str, dict[str, Any]]]],
-        *,
-        barriers: frozenset[int] = frozenset(),
-    ) -> None:
-        self.marker: str = marker
-        self.steps: Sequence[Callable[[_Run], str | tuple[str, dict[str, Any]]]] = steps
-        self.barriers: frozenset[int] = barriers
-        self.results: list[str] = []
-        self.systems: list[str] = []
-        self.other: _Run | None = None
-
-    @property
-    def root(self) -> str:
-        # the working directory of a run without one is `<root>/workspace`
-        return os.path.dirname(self.results[0].strip())
-
-
-class _Stub:
-    """Speaks the streaming Messages API, answers every request of a scripted run in turn."""
-
-    def __init__(self) -> None:
-        self.runs: list[_Run] = []
-        self.requests: list[dict[str, Any]] = []
-        self._server: asyncio.Server | None = None
-        self._arrivals: dict[int, set[str]] = {}
-        self._released: dict[int, asyncio.Event] = {}
-        self.at_release: dict[int, list[str]] = {}
-
-    @property
-    def url(self) -> str:
-        assert self._server is not None
-        return f"http://127.0.0.1:{self._server.sockets[0].getsockname()[1]}"
-
-    async def __aenter__(self) -> _Stub:
-        self._server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
-        return self
-
-    async def __aexit__(self, *_: object) -> None:
-        assert self._server is not None
-        self._server.close()
-        await self._server.wait_closed()
-
-    def add(self, run: _Run) -> _Run:
-        self.runs.append(run)
-        return run
-
-    async def _serve(
-        self,
-        reader: asyncio.StreamReader,
-        writer: asyncio.StreamWriter,
-    ) -> None:
-        try:
-            head = await reader.readuntil(b"\r\n\r\n")
-            lines = head.decode().split("\r\n")
-            method, path, _ = lines[0].split(" ", 2)
-            headers = {
-                name.lower(): value.strip()
-                for name, _, value in (line.partition(":") for line in lines[1:] if line)
-            }
-            body = b""
-            if headers.get("transfer-encoding") == "chunked":
-                while (size := int((await reader.readline()).strip() or b"0", 16)) > 0:
-                    body += await reader.readexactly(size)
-                    await reader.readline()
-
-                await reader.readline()
-
-            elif length := int(headers.get("content-length", "0")):
-                body = await reader.readexactly(length)
-
-            payload: dict[str, Any] = json.loads(body) if body.startswith(b"{") else {}
-            if _DEBUG:
-                print("REQUEST", method, path, json.dumps(payload)[:600], file=sys.stderr)
-
-            if method == "POST" and path.startswith("/v1/messages") and "count_tokens" not in path:
-                await self._messages(writer, payload)
-
-            else:
-                await self._respond(writer, "200 OK", "application/json", b'{"input_tokens": 1}')
-
-        except asyncio.IncompleteReadError, ConnectionError:
-            pass
-
-        finally:
-            writer.close()
-
-    async def _messages(
-        self,
-        writer: asyncio.StreamWriter,
-        payload: dict[str, Any],
-    ) -> None:
-        self.requests.append(payload)
-        run = self._run_of(payload)
-        blocks: list[dict[str, Any]]
-        if run is None or not payload.get("tools"):
-            blocks = [{"type": "text", "text": "ok"}]  # a side request of the executable
-
-        else:
-            run.systems.append(json.dumps(payload.get("system", "")))
-            run.results = _tool_results(payload)
-            if _DEBUG:
-                print("RESULTS", run.marker, run.results, file=sys.stderr)
-
-            step = len(run.results)
-            if step in run.barriers:
-                await self._wait_for_others(run, step)
-
-            if step < len(run.steps):
-                call = run.steps[step](run)
-                name, arguments = (
-                    ("Bash", {"command": call, "description": "scripted"})
-                    if isinstance(call, str)
-                    else call
-                )
-                blocks = [
-                    {
-                        "type": "tool_use",
-                        "id": f"toolu_{uuid.uuid4().hex[:20]}",
-                        "name": name,
-                        "input": arguments,
-                    }
-                ]
-
-            else:
-                blocks = [{"type": "text", "text": "done"}]
-
-        if payload.get("stream"):
-            await self._respond(
-                writer, "200 OK", "text/event-stream", _sse(payload, blocks).encode()
-            )
-
-        else:
-            message = _message(payload, blocks)
-            await self._respond(writer, "200 OK", "application/json", json.dumps(message).encode())
-
-    def _run_of(
-        self,
-        payload: dict[str, Any],
-    ) -> _Run | None:
-        messages = _list(payload.get("messages")) or [{}]
-        text = json.dumps(messages[0])
-        return next((run for run in self.runs if run.marker in text), None)
-
-    async def _wait_for_others(
-        self,
-        run: _Run,
-        step: int,
-    ) -> None:
-        # every run of the barrier is in flight - and holds its directories - until all arrived
-        expected = {candidate.marker for candidate in self.runs if step in candidate.barriers}
-        arrived = self._arrivals.setdefault(step, set())
-        released = self._released.setdefault(step, asyncio.Event())
-        arrived.add(run.marker)
-        if arrived >= expected and not released.is_set():
-            parent = private_parent()
-            self.at_release[step] = sorted(path.name for path in parent.iterdir())
-            released.set()
-
-        await asyncio.wait_for(released.wait(), 60)
-
-    @staticmethod
-    async def _respond(
-        writer: asyncio.StreamWriter,
-        status: str,
-        content_type: str,
-        body: bytes,
-    ) -> None:
-        writer.write(
-            f"HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\n"
-            f"content-length: {len(body)}\r\nconnection: close\r\n\r\n".encode()
-            + body
-        )
-        await writer.drain()
-
-
-def _mapping(
-    value: object,
-) -> dict[str, Any] | None:
-    return cast(dict[str, Any], value) if isinstance(value, dict) else None
-
-
-def _list(
-    value: object,
-) -> list[Any]:
-    return cast(list[Any], value) if isinstance(value, list) else []
-
-
-def _text_of(
-    content: object,
-) -> str:
-    if isinstance(content, str):
-        return content
-
-    texts: list[str] = []
-    for item in _list(content):
-        block = _mapping(item)
-        if block is not None:
-            texts.append(str(block.get("text", "")))
-
-    return "\n".join(texts)
-
-
-def _tool_results(
-    payload: dict[str, Any],
-) -> list[str]:
-    results: list[str] = []
-    for item in _list(payload.get("messages")):
-        message = _mapping(item)
-        if message is None or message.get("role") != "user":
-            continue
-
-        for entry in _list(message.get("content")):
-            block = _mapping(entry)
-            if block is not None and block.get("type") == "tool_result":
-                results.append(_text_of(block.get("content")))
-
-    return results
-
-
-def _message(
-    payload: dict[str, Any],
-    blocks: list[dict[str, Any]],
-) -> dict[str, Any]:
-    return {
-        "id": f"msg_{uuid.uuid4().hex[:20]}",
-        "type": "message",
-        "role": "assistant",
-        "model": payload.get("model", "stub"),
-        "content": blocks,
-        "stop_reason": "tool_use" if blocks[0]["type"] == "tool_use" else "end_turn",
-        "stop_sequence": None,
-        "usage": {"input_tokens": 10, "output_tokens": 5},
-    }
-
-
-def _sse(
-    payload: dict[str, Any],
-    blocks: list[dict[str, Any]],
-) -> str:
-    message = _message(payload, blocks)
-    events: list[tuple[str, dict[str, Any]]] = [
-        (
-            "message_start",
-            {
-                "type": "message_start",
-                "message": {**message, "content": [], "stop_reason": None},
-            },
-        )
-    ]
-    for index, block in enumerate(blocks):
-        if block["type"] == "tool_use":
-            events.append(
-                (
-                    "content_block_start",
-                    {
-                        "type": "content_block_start",
-                        "index": index,
-                        "content_block": {**block, "input": {}},
-                    },
-                )
-            )
-            delta = {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
-
-        else:
-            events.append(
-                (
-                    "content_block_start",
-                    {
-                        "type": "content_block_start",
-                        "index": index,
-                        "content_block": {"type": "text", "text": ""},
-                    },
-                )
-            )
-            delta = {"type": "text_delta", "text": block["text"]}
-
-        events.append(
-            (
-                "content_block_delta",
-                {"type": "content_block_delta", "index": index, "delta": delta},
-            )
-        )
-        events.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
-
-    events.append(
-        (
-            "message_delta",
-            {
-                "type": "message_delta",
-                "delta": {"stop_reason": message["stop_reason"], "stop_sequence": None},
-                "usage": {"output_tokens": 5},
-            },
-        )
+    else (
+        "Operation not permitted",
+        "Permission denied",
+        "No such file or directory",
+        "Read-only file system",
     )
-    events.append(("message_stop", {"type": "message_stop"}))
-    return "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events)
+)
 
 
 @pytest.fixture(autouse=True)
@@ -376,56 +75,13 @@ def _direct_connections(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest_asyncio.fixture
-async def stub() -> AsyncGenerator[_Stub]:
-    async with _Stub() as running:
+async def stub() -> AsyncGenerator[Stub]:
+    async with Stub() as running:
         yield running
 
 
-async def _call(
-    stub: _Stub,
-    marker: str,
-    /,
-    *,
-    login: ClaudeCodeLocalLogin | None = None,
-    tools: Sequence[Any] = (),
-    instructions: str = "",
-    handling: ClaudeCodePermissionHandling | None = None,
-    native: Sequence[str] = ("Bash",),
-    **config: Any,
-) -> list[Any]:
-    settings: dict[str, Any] = {
-        "model": "sonnet",
-        "tools": native,
-        "timeout": 120,
-        "stop_grace": 5,
-        **config,
-    }
-    async with ctx.scope(
-        "live",
-        ClaudeCodeConfig(**settings),
-        disposables=(
-            ClaudeCode(
-                credential=login or ClaudeCodeApiKey(value="dummy"),
-                base_url=stub.url,
-                handling=handling,
-            ),
-        ),
-    ):
-        agent = claude_code_agent("live", instructions=instructions, tools=tools)
-        return [chunk async for chunk in agent.call(input=f"{marker} start")]
-
-
-def _outcome(run: _Run, step: int) -> str:
+def _outcome(run: Run, step: int) -> str:
     return run.results[step]
-
-
-def _outputs(
-    outcome: str,
-) -> list[tuple[str, str]]:
-    # the output of every command of a script which ends each with `echo status=$?`, paired with
-    # its status
-    parts = re.split(r"status=(\d+)\n?", outcome)
-    return [(parts[index], parts[index + 1]) for index in range(0, len(parts) - 1, 2)]
 
 
 @pytest.fixture
@@ -443,7 +99,7 @@ def canary() -> Any:
 
 @pytest.mark.asyncio
 async def test_commands_can_not_read_the_home_of_the_user_but_work_in_the_workspace(
-    stub: _Stub,
+    stub: Stub,
     tmp_path: Path,
     canary: Any,
 ) -> None:
@@ -452,7 +108,7 @@ async def test_commands_can_not_read_the_home_of_the_user_but_work_in_the_worksp
     work.mkdir()
     (work / "visible.txt").write_text("visible")
     run = stub.add(
-        _Run(
+        Run(
             "RUN-HOME",
             (
                 lambda _: f"cat {shlex.quote(str(path))} 2>&1; echo status=$?",
@@ -462,7 +118,7 @@ async def test_commands_can_not_read_the_home_of_the_user_but_work_in_the_worksp
         )
     )
 
-    await _call(stub, "RUN-HOME", directory=str(work))
+    await call(stub, "RUN-HOME", directory=str(work))
 
     denied, listing, home = run.results[:3]
     assert token not in denied
@@ -474,15 +130,15 @@ async def test_commands_can_not_read_the_home_of_the_user_but_work_in_the_worksp
 
 @pytest.mark.asyncio
 async def test_a_working_directory_within_the_home_stays_usable(
-    stub: _Stub,
+    stub: Stub,
 ) -> None:
     work = Path.home() / f".draive-live-work-{uuid.uuid4().hex}"
     work.mkdir()
     (work / "inside.txt").write_text("inside the home")
     try:
-        run = stub.add(_Run("RUN-WORK", (lambda _: "ls; cat inside.txt",)))
+        run = stub.add(Run("RUN-WORK", (lambda _: "ls; cat inside.txt",)))
 
-        await _call(stub, "RUN-WORK", directory=str(work))
+        await call(stub, "RUN-WORK", directory=str(work))
 
     finally:
         shutil.rmtree(work)
@@ -493,10 +149,10 @@ async def test_a_working_directory_within_the_home_stays_usable(
 
 @pytest.mark.asyncio
 async def test_concurrent_runs_do_not_see_each_other(
-    stub: _Stub,
+    stub: Stub,
 ) -> None:
     first = stub.add(
-        _Run(
+        Run(
             "RUN-ONE",
             (
                 lambda _: "pwd",
@@ -511,17 +167,17 @@ async def test_concurrent_runs_do_not_see_each_other(
         )
     )
     second = stub.add(
-        _Run("RUN-TWO", first.steps, barriers=first.barriers),
+        Run("RUN-TWO", first.steps, barriers=first.barriers),
     )
     first.other, second.other = second, first
 
-    await asyncio.gather(_call(stub, "RUN-ONE"), _call(stub, "RUN-TWO"))
+    await asyncio.gather(call(stub, "RUN-ONE"), call(stub, "RUN-TWO"))
 
     for run in (first, second):
         assert run.other is not None
         other = os.path.basename(run.other.root)
         outcome = _outcome(run, 1)
-        listing_other, listing_parent, settings, listing_workspace = _outputs(outcome)
+        listing_other, listing_parent, settings, listing_workspace = outputs(outcome)
         # the root of the other run and the files handed to the process are refused
         for refused, command in ((listing_other, "ls"), (settings, "cat")):
             assert refused[0].startswith(f"{command}: "), outcome
@@ -544,16 +200,134 @@ async def test_concurrent_runs_do_not_see_each_other(
 
 
 @pytest.mark.asyncio
+async def test_commands_get_a_home_of_their_own_and_can_not_write_the_one_of_the_process(
+    stub: Stub,
+) -> None:
+    run = stub.add(
+        Run(
+            "RUN-SHELL-HOME",
+            (
+                lambda _: "pwd",
+                lambda _: 'echo "$HOME"; echo ~; env | grep -c "^HOME=$HOME$"',
+                lambda _: (
+                    "touch ~/x 2>&1; echo status=$?; "
+                    "touch ~/.bash_login 2>&1; echo status=$?; "
+                    "touch ~/.npmrc 2>&1; echo status=$?; "
+                    "mkdir -p ~/.cache/x 2>&1; echo status=$?; "
+                    "ls -a ~ 2>&1; echo status=$?"
+                ),
+                lambda run: (
+                    f"touch {shlex.quote(run.root)}/home/x 2>&1; echo status=$?; "
+                    f"touch {shlex.quote(run.root)}/home/.bash_login 2>&1; echo status=$?; "
+                    f"mkdir {shlex.quote(run.root)}/home/d 2>&1; echo status=$?"
+                ),
+                lambda run: (
+                    f"cat {shlex.quote(run.root)}/launch/shell-environment.sh 2>&1; "
+                    "echo status=$?; "
+                    f"echo x >> {shlex.quote(run.root)}/launch/shell-environment.sh 2>&1; "
+                    "echo status=$?; "
+                    f"rm {shlex.quote(run.root)}/launch/shell-environment.sh 2>&1; echo status=$?"
+                ),
+            ),
+        )
+    )
+
+    await call(stub, "RUN-SHELL-HOME")
+
+    shell_home = f"{run.root}/shell-home"
+    real = os.path.realpath(shell_home)
+    home, tilde, count = run.results[1].split()
+    assert os.path.realpath(home) == real, run.results
+    assert os.path.realpath(tilde) == real, run.results
+    assert count == "1"
+    own = outputs(run.results[2])
+    assert len(own) == 5, run.results
+    for output, status in own:
+        assert status == "0", output
+
+    assert ".bash_login" in own[-1][0] and ".npmrc" in own[-1][0]
+    for step in (3, 4):
+        results = outputs(run.results[step])
+        assert len(results) == 3, run.results
+        for output, status in results:
+            assert status != "0", output
+            assert any(message.lower() in output.lower() for message in _DENIED), output
+
+    assert "export HOME" not in run.results[4]
+
+
+@pytest.mark.asyncio
+async def test_excluded_commands_keep_the_home_of_the_process(stub: Stub) -> None:
+    run = stub.add(
+        Run(
+            "RUN-EXCLUDED-HOME",
+            (
+                lambda _: "pwd",
+                lambda _: "printenv HOME",  # excluded, runs outside of the sandbox
+                lambda _: 'echo "$HOME"',  # sandboxed
+            ),
+        )
+    )
+
+    await call(
+        stub,
+        "RUN-EXCLUDED-HOME",
+        sandbox=ClaudeCodeSandbox(excluded_commands=("printenv:*",)),
+    )
+
+    assert os.path.realpath(run.results[1].strip()) == os.path.realpath(f"{run.root}/home"), (
+        run.results
+    )
+    assert os.path.realpath(run.results[2].strip()) == os.path.realpath(f"{run.root}/shell-home"), (
+        run.results
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_home_of_commands_persists_with_a_session_and_still_applies_when_resumed(
+    stub: Stub,
+    tmp_path: Path,
+) -> None:
+    steps: list[Any] = [
+        lambda _: "pwd",
+        lambda _: "echo kept > ~/marker; echo status=$?; echo $HOME",
+    ]
+    run = stub.add(Run("RUN-SHELL-SESSION", steps))
+    state = tmp_path / "state"
+    thread = uuid.uuid4()
+
+    async with ctx.scope(
+        "live",
+        ClaudeCodeConfig(model="sonnet", tools=("Bash",), timeout=120, stop_grace=5),
+        disposables=(ClaudeCode(credential=ClaudeCodeApiKey(value="dummy"), base_url=stub.url),),
+    ):
+        agent = claude_code_agent("live", sessions=ClaudeCodeSessions(state_directory=str(state)))
+        _ = [chunk async for chunk in agent.call(input="RUN-SHELL-SESSION go", thread=thread)]
+        assert len(run.results) == 2, run.results
+        # the resumed run continues the conversation with the commands of its own
+        steps.append(lambda _: "cat ~/marker; echo $HOME; touch ~/other; echo status=$?")
+        _ = [chunk async for chunk in agent.call(input="again", thread=thread)]
+
+    shell_home = os.path.realpath(f"{run.root}/shell-home")
+    first, second = run.results[1], run.results[2]
+    assert "status=0" in first, run.results
+    assert os.path.realpath(first.strip().splitlines()[-1]) == shell_home, run.results
+    assert "kept" in second, run.results
+    assert os.path.realpath(second.splitlines()[1]) == shell_home, run.results
+    assert "status=0" in second, run.results
+
+
+@pytest.mark.asyncio
 async def test_commands_get_no_credentials_of_the_process(
-    stub: _Stub,
+    stub: Stub,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DRAIVE_LIVE_PARENT_SECRET", "parent-secret-value")
     monkeypatch.setenv("DRAIVE_LIVE_SERVICE_TOKEN", "inherited-token-value")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "authorization=parent-otel-secret")
-    run = stub.add(_Run("RUN-ENV", (lambda _: "env",)))
+    run = stub.add(Run("RUN-ENV", (lambda _: "env",)))
 
-    await _call(
+    await call(
         stub,
         "RUN-ENV",
         inherit_env=("DRAIVE_LIVE_SERVICE_TOKEN",),
@@ -587,7 +361,7 @@ async def test_commands_get_no_credentials_of_the_process(
 
 @pytest.mark.asyncio
 async def test_the_directory_of_a_login_is_not_readable(
-    stub: _Stub,
+    stub: Stub,
     tmp_path: Path,
 ) -> None:
     login = tmp_path / "login"
@@ -605,10 +379,10 @@ async def test_the_directory_of_a_login_is_not_readable(
         )
     )
     run = stub.add(
-        _Run("RUN-LOGIN", (lambda _: f"cat {login}/.credentials.json 2>&1; echo status=$?",))
+        Run("RUN-LOGIN", (lambda _: f"cat {login}/.credentials.json 2>&1; echo status=$?",))
     )
 
-    await _call(stub, "RUN-LOGIN", login=ClaudeCodeLocalLogin(config_directory=str(login)))
+    await call(stub, "RUN-LOGIN", login=ClaudeCodeLocalLogin(config_directory=str(login)))
 
     assert "refresh-token-of-the-login" not in run.results[0]
     assert any(message in run.results[0] for message in _DENIED), run.results[0]
@@ -616,7 +390,7 @@ async def test_the_directory_of_a_login_is_not_readable(
 
 @pytest.mark.asyncio
 async def test_the_directories_the_sandbox_shares_between_runs_are_not_writable(
-    stub: _Stub,
+    stub: Stub,
 ) -> None:
     # they can belong to a Claude Code of the user running now, only what the test writes is removed
     # on Linux the sandbox has private ones, a write may succeed there but never reaches the host
@@ -629,7 +403,7 @@ async def test_the_directories_the_sandbox_shares_between_runs_are_not_writable(
     existing = [directory.exists() for directory in shared]
     name = f"draive-live-{uuid.uuid4().hex}"
     run = stub.add(
-        _Run(
+        Run(
             "RUN-SHARED",
             tuple(
                 (
@@ -644,7 +418,7 @@ async def test_the_directories_the_sandbox_shares_between_runs_are_not_writable(
 
     written: list[Path] = []
     try:
-        await _call(stub, "RUN-SHARED")
+        await call(stub, "RUN-SHARED")
         written = [directory for directory in shared if (directory / name).exists()]
 
     finally:
@@ -662,7 +436,7 @@ async def test_the_directories_the_sandbox_shares_between_runs_are_not_writable(
 
 @pytest.mark.asyncio
 async def test_sessions_resume_with_file_instructions_and_file_tools_never_read_a_login(
-    stub: _Stub,
+    stub: Stub,
     tmp_path: Path,
 ) -> None:
     login = tmp_path / "login"
@@ -680,7 +454,7 @@ async def test_sessions_resume_with_file_instructions_and_file_tools_never_read_
         )
     )
     run = stub.add(
-        _Run("RUN-SESSION", (lambda _: ("Read", {"file_path": str(login / ".credentials.json")}),))
+        Run("RUN-SESSION", (lambda _: ("Read", {"file_path": str(login / ".credentials.json")}),))
     )
     state = tmp_path / "state"
     thread = uuid.uuid4()
@@ -733,11 +507,11 @@ async def live_marker() -> str:
 
 @pytest.mark.asyncio
 async def test_draive_tools_and_instructions_reach_the_run_through_files(
-    stub: _Stub,
+    stub: Stub,
 ) -> None:
-    run = stub.add(_Run("RUN-TOOLS", (lambda _: ("mcp__draive__live_marker", {}),)))
+    run = stub.add(Run("RUN-TOOLS", (lambda _: ("mcp__draive__live_marker", {}),)))
 
-    chunks = await _call(
+    chunks = await call(
         stub,
         "RUN-TOOLS",
         tools=(live_marker,),
@@ -782,12 +556,12 @@ async def _eventually(condition: Callable[[], bool], timeout: float = 30.0) -> b
 
 @pytest.mark.asyncio
 async def test_a_write_which_needs_approval_is_decided_by_the_handler(
-    stub: _Stub,
+    stub: Stub,
     tmp_path: Path,
 ) -> None:
     target = tmp_path / "approved.txt"
     run = stub.add(
-        _Run(
+        Run(
             "RUN-APPROVE",
             (lambda _: ("Write", {"file_path": str(target), "content": "approved"}),),
         )
@@ -798,7 +572,7 @@ async def test_a_write_which_needs_approval_is_decided_by_the_handler(
         requests.append(request)
         return ClaudeCodePermissionAllow()
 
-    await _call(
+    await call(
         stub,
         "RUN-APPROVE",
         handling=handling,
@@ -814,18 +588,18 @@ async def test_a_write_which_needs_approval_is_decided_by_the_handler(
 
 @pytest.mark.asyncio
 async def test_a_write_which_needs_approval_is_denied_without_a_handler(
-    stub: _Stub,
+    stub: Stub,
     tmp_path: Path,
 ) -> None:
     target = tmp_path / "refused.txt"
     run = stub.add(
-        _Run(
+        Run(
             "RUN-REFUSE",
             (lambda _: ("Write", {"file_path": str(target), "content": "refused"}),),
         )
     )
 
-    await _call(
+    await call(
         stub,
         "RUN-REFUSE",
         native=("Write",),
@@ -839,12 +613,12 @@ async def test_a_write_which_needs_approval_is_denied_without_a_handler(
 
 @pytest.mark.asyncio
 async def test_cancelling_a_run_interrupts_its_command_and_the_session_resumes(
-    stub: _Stub,
+    stub: Stub,
     tmp_path: Path,
 ) -> None:
     token = f"interrupt-{uuid.uuid4().hex}"
     run = stub.add(
-        _Run(
+        Run(
             "RUN-CANCEL",
             (lambda _: f'python3 -c "import time; time.sleep(30)  # {token}"',),
         )
@@ -937,7 +711,7 @@ _BACKGROUND: Final[dict[str, str]] = {
     ],
 )
 async def test_background_commands_started_by_a_command_are_killed_after_the_run(
-    stub: _Stub,
+    stub: Stub,
     tmp_path: Path,
     kind: str,
 ) -> None:
@@ -948,9 +722,9 @@ async def test_background_commands_started_by_a_command_are_killed_after_the_run
         _BACKGROUND[kind].format(head=token[:12], tail=token[12:])
         + f"; until [ -e {shlex.quote(str(gate))} ]; do sleep 0.2; done"
     )
-    stub.add(_Run("RUN-BACKGROUND", (lambda _: command,)))
+    stub.add(Run("RUN-BACKGROUND", (lambda _: command,)))
 
-    task = asyncio.create_task(_call(stub, "RUN-BACKGROUND"))
+    task = asyncio.create_task(call(stub, "RUN-BACKGROUND"))
     try:
         assert await _eventually(lambda: bool(_processes(token))), (
             "the background process never ran"
@@ -971,7 +745,7 @@ async def test_background_commands_started_by_a_command_are_killed_after_the_run
 
 
 @pytest.mark.asyncio
-async def test_a_detached_command_of_a_cancelled_run_is_killed_with_it(stub: _Stub) -> None:
+async def test_a_detached_command_of_a_cancelled_run_is_killed_with_it(stub: Stub) -> None:
     token = f"detached-{uuid.uuid4().hex}"
     # the spawner stays, so the sleeper is a descendant when the run is interrupted
     command = (
@@ -979,9 +753,9 @@ async def test_a_detached_command_of_a_cancelled_run_is_killed_with_it(stub: _St
         f"['python3', '-c', 'import time; time.sleep(120)  # {token}'], "
         'start_new_session=True); time.sleep(60)"'
     )
-    stub.add(_Run("RUN-DETACHED", (lambda _: command,)))
+    stub.add(Run("RUN-DETACHED", (lambda _: command,)))
 
-    task = asyncio.create_task(_call(stub, "RUN-DETACHED", stop_grace=5))
+    task = asyncio.create_task(call(stub, "RUN-DETACHED", stop_grace=5))
     try:
         assert await _eventually(lambda: len(_processes(token)) >= 1), "the command never started"
         await asyncio.sleep(1)  # the sleeper runs as well
@@ -1003,13 +777,13 @@ async def test_a_detached_command_of_a_cancelled_run_is_killed_with_it(stub: _St
 
 @pytest.mark.asyncio
 async def test_file_tools_are_refused_what_the_sandbox_hides_from_commands(
-    stub: _Stub,
+    stub: Stub,
     canary: Any,
 ) -> None:
     canary_path, token = canary
 
-    def steps(own: str) -> Sequence[Callable[[_Run], str | tuple[str, dict[str, Any]]]]:
-        def other(run: _Run) -> str:
+    def steps(own: str) -> Sequence[Callable[[Run], str | tuple[str, dict[str, Any]]]]:
+        def other(run: Run) -> str:
             assert run.other is not None
             return run.other.root
 
@@ -1027,8 +801,8 @@ async def test_file_tools_are_refused_what_the_sandbox_hides_from_commands(
             lambda run: ("Read", {"file_path": f"{run.root}/workspace/own.txt"}),
         )
 
-    first = stub.add(_Run("RUN-FT-ONE", steps("one"), barriers=frozenset({1})))
-    second = stub.add(_Run("RUN-FT-TWO", steps("two"), barriers=frozenset({1})))
+    first = stub.add(Run("RUN-FT-ONE", steps("one"), barriers=frozenset({1})))
+    second = stub.add(Run("RUN-FT-TWO", steps("two"), barriers=frozenset({1})))
     first.other, second.other = second, first
 
     config: dict[str, Any] = {
@@ -1037,7 +811,7 @@ async def test_file_tools_are_refused_what_the_sandbox_hides_from_commands(
         "permission_mode": "bypassPermissions",
         "mcp_servers": {"live": {"command": "true"}},
     }
-    await asyncio.gather(_call(stub, "RUN-FT-ONE", **config), _call(stub, "RUN-FT-TWO", **config))
+    await asyncio.gather(call(stub, "RUN-FT-ONE", **config), call(stub, "RUN-FT-TWO", **config))
 
     for run in (first, second):
         launch_file, other_workspace, home, grep, glob, write, own = run.results[1:8]
@@ -1052,19 +826,19 @@ async def test_file_tools_are_refused_what_the_sandbox_hides_from_commands(
     assert run_files(first.other) == [] and run_files(second.other) == []
 
 
-def run_files(run: _Run | None) -> list[str]:
+def run_files(run: Run | None) -> list[str]:
     assert run is not None
     return sorted(path.name for path in Path(run.root, "workspace").glob("planted-*"))
 
 
 @pytest.mark.asyncio
 async def test_a_deadline_during_a_command_times_out_through_an_interrupt_and_the_session_resumes(
-    stub: _Stub,
+    stub: Stub,
     tmp_path: Path,
 ) -> None:
     token = f"deadline-{uuid.uuid4().hex}"
     stub.add(
-        _Run(
+        Run(
             "RUN-DEADLINE",
             (lambda _: f'python3 -c "import time; time.sleep(60)  # {token}"',),
         )
@@ -1099,15 +873,15 @@ async def test_a_deadline_during_a_command_times_out_through_an_interrupt_and_th
 @pytest.mark.asyncio
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="bubblewrap is a Linux sandbox")
 async def test_a_sandbox_which_can_not_start_is_refused_before_the_run(
-    stub: _Stub,
+    stub: Stub,
     tmp_path: Path,
 ) -> None:
     empty = tmp_path / "bin"
     empty.mkdir()
-    run = stub.add(_Run("RUN-NO-BWRAP", (lambda _: "echo ran",)))
+    run = stub.add(Run("RUN-NO-BWRAP", (lambda _: "echo ran",)))
 
     with pytest.raises(ClaudeCodeUnavailable, match="bwrap"):
-        await _call(stub, "RUN-NO-BWRAP", env={"PATH": str(empty)})
+        await call(stub, "RUN-NO-BWRAP", env={"PATH": str(empty)})
 
     assert not run.results  # the process was never started
 
@@ -1115,7 +889,7 @@ async def test_a_sandbox_which_can_not_start_is_refused_before_the_run(
 @pytest.mark.asyncio
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="bubblewrap is a Linux sandbox")
 async def test_a_failing_sandbox_never_runs_the_command_unsandboxed(
-    stub: _Stub,
+    stub: Stub,
     tmp_path: Path,
 ) -> None:
     fake = tmp_path / "bin"
@@ -1125,14 +899,12 @@ async def test_a_failing_sandbox_never_runs_the_command_unsandboxed(
         (fake / name).chmod(0o755)
 
     marker = tmp_path / "unsandboxed"
-    stub.add(
-        _Run("RUN-BAD-BWRAP", (lambda _: f"touch {shlex.quote(str(marker))}; echo status=$?",))
-    )
+    stub.add(Run("RUN-BAD-BWRAP", (lambda _: f"touch {shlex.quote(str(marker))}; echo status=$?",)))
 
     # a failing `bwrap` produces no text of a failed sandbox to turn into `ClaudeCodeUnavailable`,
     # so whatever the outcome of the run is, the property is the command never ran unsandboxed
     with suppress(ClaudeCodeUnavailable):
-        await _call(
+        await call(
             stub,
             "RUN-BAD-BWRAP",
             env={"PATH": f"{fake}:{os.environ['PATH']}"},

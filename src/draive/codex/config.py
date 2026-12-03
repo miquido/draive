@@ -128,7 +128,11 @@ class CodexReadOnlySandbox(State, serializable=True):
 class CodexWorkspaceSandbox(State, serializable=True):
     """Allow writes in the workspace and specified absolute roots.
 
-    Codex's native protected subtree rules still apply within writable roots.
+    Codex's native protected subtree rules still apply within writable roots. The private
+    home commands get as ``HOME`` is writable as well when the approval policy is ``never``, Draive
+    adds it to the writable roots of such turns, unless ``turn_options`` or permissions profiles
+    replace the sandbox policy. With any other approval policy a command can be approved to run
+    outside of the sandbox with that home, so it stays read-only.
 
     Attributes
     ----------
@@ -140,8 +144,12 @@ class CodexWorkspaceSandbox(State, serializable=True):
         Exclude the system temporary directory from automatic writable roots;
         ``True`` by default.
     exclude_tmpdir
-        Exclude the private directory named by ``TMPDIR`` from automatic writable
-        roots; ``True`` by default.
+        Exclude the ``TMPDIR`` of commands from the writable roots; ``False`` by default.
+        It is a private per-run directory of their own, separate from the temporary
+        directory of the Codex app-server, which Draive clears before every run and
+        which the policy of Draive never makes writable (``turn_options`` may replace the
+        policy). Draive grants the directory of commands itself, as Codex derives its
+        automatic temporary root from the app-server environment.
 
     Raises
     ------
@@ -152,7 +160,7 @@ class CodexWorkspaceSandbox(State, serializable=True):
     writable_roots: Annotated[Sequence[str], Verifier(_absolute_roots)] = ()
     network_access: bool = False
     exclude_slash_tmp: bool = True
-    exclude_tmpdir: bool = True
+    exclude_tmpdir: bool = False
     type: Literal["workspace"] = "workspace"
 
     @property
@@ -166,8 +174,24 @@ class CodexWorkspaceSandbox(State, serializable=True):
         """
         return "workspace-write"
 
-    def policy(self) -> Mapping[str, BasicValue]:
+    def policy(
+        self,
+        *,
+        home: str | None = None,
+        temporary: str | None = None,
+    ) -> Mapping[str, BasicValue]:
         """Build the native turn sandbox policy.
+
+        The temporary directory of the app-server is never writable through it, Codex derives it
+        from the environment of the app-server - the one of commands is granted explicitly.
+
+        Parameters
+        ----------
+        home
+            Private home of commands, added to the writable roots when given.
+        temporary
+            Private temporary directory of commands, added to the writable roots unless
+            ``exclude_tmpdir``.
 
         Returns
         -------
@@ -176,12 +200,19 @@ class CodexWorkspaceSandbox(State, serializable=True):
             directory exclusions. The working directory is included among writable
             roots, subject to Codex's native protected subtree rules.
         """
+        roots: list[str] = [*self.writable_roots]
+        if home is not None:
+            roots.append(home)
+
+        if temporary is not None and not self.exclude_tmpdir:
+            roots.append(temporary)
+
         return {
             "type": "workspaceWrite",
-            "writableRoots": list(self.writable_roots),
+            "writableRoots": roots,
             "networkAccess": self.network_access,
             "excludeSlashTmp": self.exclude_slash_tmp,
-            "excludeTmpdirEnvVar": self.exclude_tmpdir,
+            "excludeTmpdirEnvVar": True,
         }
 
 
@@ -361,8 +392,8 @@ class CodexConfig(Configuration):
         Raw Codex settings applied last. Nested tables replace the corresponding
         default table; dotted keys override individual nested values. Stored in a
         private configuration file rather than process arguments. The run marker and
-        ``TMPDIR`` in ``shell_environment_policy.set`` are managed by Draive, setting
-        them raises ``ValueError`` when the run starts.
+        ``TMPDIR`` and ``HOME`` in ``shell_environment_policy.set`` are managed by Draive,
+        setting them raises ``ValueError`` when the run starts.
     environment
         Explicit app-server environment variables. HOME, CODEX_HOME, TMPDIR and
         authentication names are reserved. Native shell inheritance is controlled

@@ -64,8 +64,19 @@ def test_sandbox_policies() -> None:
         "writableRoots": ["/work"],
         "networkAccess": False,
         "excludeSlashTmp": True,
-        "excludeTmpdirEnvVar": True,
+        "excludeTmpdirEnvVar": True,  # the one of the app-server is never writable
     }
+    assert sandbox.policy(home="/home", temporary="/tmp/run")["writableRoots"] == [  # nosec: B108
+        "/work",
+        "/home",
+        "/tmp/run",  # nosec: B108
+    ]
+    excluding = CodexWorkspaceSandbox(writable_roots=("/work",), exclude_tmpdir=True)
+    assert excluding.policy(home="/home", temporary="/tmp/run")["writableRoots"] == [  # nosec: B108
+        "/work",
+        "/home",
+    ]
+    assert excluding.policy(temporary="/tmp/run")["excludeTmpdirEnvVar"] is True  # nosec: B108
     assert CodexExternalSandbox().policy() == {
         "type": "externalSandbox",
         "networkAccess": "restricted",

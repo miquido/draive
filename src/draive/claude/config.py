@@ -433,8 +433,11 @@ type ClaudeCodeClaudeMd = ClaudeCodeNoClaudeMd | ClaudeCodeProjectClaudeMd
 class ClaudeCodeSandbox(State, serializable=True):
     """Claude Code runs the commands of ``Bash`` within its sandbox.
 
-    Commands are confined to the working and the additional directories - writes anywhere else
-    are refused by the operating system. Reads of the home of the user, of the directory of a
+    Commands are confined to the working and the additional directories and a home of their own,
+    which caches and tool configuration go to - writes anywhere else are refused by the operating
+    system. That home is separate from the private home of the process, which the CLI, its hooks,
+    MCP servers and git use outside of the sandbox and commands can not write. Reads of the home of
+    the user, of the directory of a
     ``ClaudeCodeLocalLogin`` and of the directories of the other runs are refused as well, only
     the directories of the run are readable within them: the working and the additional ones, the
     private home, configuration and temporary ones, and ``allowed_reads``. Whatever a command needs
@@ -446,7 +449,8 @@ class ClaudeCodeSandbox(State, serializable=True):
     Attributes
     ----------
     allowed_writes
-        Absolute paths writable in addition to the working and the additional directories.
+        Absolute paths writable in addition to the working and the additional directories and the
+        home of the commands.
     denied_writes
         Absolute paths which are not writable.
     denied_reads
@@ -642,7 +646,8 @@ class ClaudeCodeConfig(Configuration):
     env
         Environment variables of the process, ``CLAUDE*``, ``ANTHROPIC_*``, ``OTEL_*`` and
         similar are reserved - also within ``env`` of ``settings``, which has to be a mapping
-        of names to strings. These variables also reach the commands of the sandboxed ``Bash``.
+        of names to strings. These variables also reach the commands of the sandboxed ``Bash``,
+        except the names the scrub of Claude Code drops on macOS, i.e. ``GITLAB_TOKEN``.
     inherit_env
         Names of environment variables taken from the parent process, besides ``PATH``,
         locale, proxy and certificate ones which are always inherited. On Linux these variables

@@ -361,19 +361,28 @@ ClaudeCodeConfig(
 )
 ```
 
-Commands write within the working and the additional directories only - writes to the parent of the
-working directory and to anything else are refused by the OS (`operation not permitted` on macOS,
-`Read-only file system` on Linux), `rm -rf` included. Network is blocked unless `allowed_domains`
-are given.
+Commands write within the working and the additional directories and their own home - writes to the
+parent of the working directory and to anything else are refused by the OS
+(`operation not permitted` on macOS, `Read-only file system` on Linux), `rm -rf` included. The home
+of commands, `<root>/shell-home`, is where toolchains keep their caches and configuration
+(`~/.cache`, `~/.npm`, `~/.cargo`...). Draive sets it through `CLAUDE_ENV_FILE`: a file in the
+launch directory, which commands can neither read nor write, and which Claude Code runs inside of
+the sandbox before each command. The home is writable and readable by commands, private to the run
+and persisted with the session for runs of a session. It is not the home of the process,
+`<root>/home`, which the CLI, its hooks, MCP servers and git use outside of the sandbox - commands
+can not write it, nor the private configuration directory. Whatever commands write is never read by
+an unsandboxed process, i.e. no startup file of a shell or `.gitconfig` they leave is ever run or
+applied outside of the sandbox. This applies when `Bash` is sandboxed, with `ClaudeCodeNoSandbox()`
+commands use the home of the CLI. Network is blocked unless `allowed_domains` are given.
 
 Reads are confined as well. A command can not read the home of the user (`~` and the home of the
 user entry, by every name it has), the configuration directory of a `ClaudeCodeLocalLogin` - the
 file tools are refused it too - nor the directories of other runs. It reads the working and the
-additional directories, the private home, configuration and temporary directories of the run, and
-`allowed_reads`. A working directory within the home stays readable. Whatever a command needs within
-the home, i.e. a toolchain like `~/.bun/bin`, has to be listed in `allowed_reads`. Use
-`denied_reads` or a container to keep other secrets out of reach. `ClaudeCodeSandbox` opens up or
-narrows the defaults, every field is empty by default:
+additional directories, the homes (its own and the one of the process), configuration and temporary
+directories of the run, and `allowed_reads`. A working directory within the home stays readable.
+Whatever a command needs within the home, i.e. a toolchain like `~/.bun/bin`, has to be listed in
+`allowed_reads`. Use `denied_reads` or a container to keep other secrets out of reach.
+`ClaudeCodeSandbox` opens up or narrows the defaults, every field is empty by default:
 
 ```python
 ClaudeCodeConfig(
@@ -391,7 +400,12 @@ ClaudeCodeConfig(
 
 The paths are absolute, `denied_writes` is available as well, and `denied_domains` blocks domains.
 `excluded_commands` is a convenience and not a security boundary: the commands still go through the
-permission rules and have to be allowed by `allowed_tools`.
+permission rules and have to be allowed by `allowed_tools`. A matching command runs without any
+filesystem or network restriction - it can write anywhere the user can and reach the network without
+the proxy - even though `allowUnsandboxedCommands` is `False`. Excluded commands run with the home
+of the Claude Code process (`<root>/home`) and outside of the sandbox, so they are as powerful as
+unsandboxed execution: an excluded `git` can run any command through its options. List only commands
+you would allow to run unsandboxed.
 
 The sandbox is strict: a blocked command is never rerun outside of it (`allowUnsandboxedCommands` is
 `False`) and a run fails when the sandbox can not start (`failIfUnavailable`) instead of running the
@@ -472,12 +486,199 @@ of the run; the sandbox mounts private, empty in-memory directories over the hom
 `/tmp/claude-<uid>`, which accept writes that never reach the host and are gone with the command.
 The consequence is that on Linux the variables named in `inherit_env`, `CLAUDE_CONFIG_DIR` and
 `CLAUDE_CODE_MESSAGING_TOKEN` are visible to sandboxed commands (the variables of `env` are on every
-platform), so do not put secrets in `inherit_env` unless the commands may see them. API keys and
-OAuth tokens are never visible on any platform, as they are handed over through a file descriptor.
-macOS keeps the scrub.
+platform, except the names Claude Code's scrub drops on macOS, see
+[Environment scrub](#network-and-credentials)), so do not put secrets in `inherit_env` unless the
+commands may see them. API keys and OAuth tokens are never visible on any platform, as they are
+handed over through a file descriptor. macOS keeps the scrub.
 
 When `directory` is given, Claude Code leaves a `.claude/` directory in it (`.claude/.cc-writes` on
 Linux). A working directory managed by draive is removed with the run.
+
+## Developer tools in the sandbox
+
+The recipes below show what the default sandbox needs for common developer tools. They were verified
+live on macOS with Claude Code 2.1.335 (`tests/test_claude_toolchains_live.py`, see
+[Live tests](#live-tests)), and on Linux (Debian 13 arm64, bubblewrap 0.12.0): all of them pass
+there except swift (not installed) and gh and glab (not run, no credentials). Every recipe needs
+`Bash` in `tools`; `allowed_tools` defaults to all of `tools`, so no permission rule is required.
+Linux differs in a few points:
+
+- Claude Code's scrub of `env` is not enabled there (see [Sandboxing](#sandboxing)), the variables
+    pass intact.
+- go needs no `enableWeakerNetworkIsolation` (gh and glab were not tried there).
+- Chromium works without `--single-process`.
+- Blocked writes report `Read-only file system`.
+- The sandbox mounts an empty in-memory directory per command over the real home of the user, so
+    writes there vanish after the command.
+
+What the sandbox gives a command: writes to the working and additional directories,
+`allowed_writes`, the private temporary directory and its own home (`<root>/shell-home`, see
+[Sandboxing](#sandboxing)), where tool caches (npm, uv, cargo registry, go module cache, glab
+configuration) land without configuration. The network is blocked unless the domain is in
+`allowed_domains`; commands reach it through the proxy of Claude Code, which sets `HTTP_PROXY` and
+`HTTPS_PROXY` with credentials. The login keychain of the user is not readable (observed manually,
+not covered by the live tests).
+
+### Network and credentials
+
+**Environment scrub.** On macOS Claude Code removes credential-looking variables from what commands
+see, and draive keeps that scrub (see [Isolation and permissions](#isolation-and-permissions)). The
+live test asserts that `GITLAB_TOKEN` is dropped while `GH_TOKEN` and a name ending in `_ACCESS` are
+kept. The rest is an observation of Claude Code 2.1.335, which may change: names containing `TOKEN`,
+`KEY`, `SECRET` or `AUTH` were dropped (i.e. `GITLAB_TOKEN`, and `GL_PAT` as well), so were some
+others (`CARGO_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `GH_CONFIG_DIR`), while `GH_TOKEN` and
+`GITHUB_TOKEN` survived. The scrub is macOS only - on Linux Draive does not enable it and `env`
+passes intact (verified on Linux). Pass a token under a name which survives, i.e. one ending in
+`_ACCESS`, and rename it inline in the command. Logins of the host, such as a keyring of `gh` or
+`glab`, are not visible to commands - their home is private - so pass tokens explicitly. Values of
+`env` are visible to sandboxed commands, which means the model can read them: use narrowly scoped
+tokens.
+
+**Weaker network isolation.** Go-based tools (`gh`, `glab`, `go`) fail TLS verification with
+`x509: OSStatus -26276` in the sandbox (observed manually, not covered by the live tests - the tests
+only run the recipes with the setting). `enableWeakerNetworkIsolation` lets commands reach the macOS
+trust service (`com.apple.trustd.agent`) - a weaker isolation, enable it only for the tools which
+need it:
+
+```python
+ClaudeCodeConfig(
+    tools=("Bash",),
+    env={"GH_TOKEN": github_token},  # kept by the scrub
+    sandbox=ClaudeCodeSandbox(allowed_domains=("api.github.com",)),  # add "github.com" if needed
+    settings={"sandbox": {"enableWeakerNetworkIsolation": True}},
+)
+```
+
+For `glab` allow the host of the GitLab instance and pass the token under a surviving name, naming
+it and the host for `glab` inline in the command:
+
+```python
+ClaudeCodeConfig(
+    tools=("Bash",),
+    env={"DRAIVE_GITLAB_ACCESS": gitlab_token},
+    sandbox=ClaudeCodeSandbox(allowed_domains=("gitlab.example.com",)),
+    settings={"sandbox": {"enableWeakerNetworkIsolation": True}},
+)
+# the command: GITLAB_TOKEN=$DRAIVE_GITLAB_ACCESS GITLAB_HOST=gitlab.example.com glab api user
+```
+
+`curl` needs only the domain, `ClaudeCodeSandbox(allowed_domains=("api.github.com",))`.
+
+**git.** Keep the git directory elsewhere with `--separate-git-dir` (the one the live test uses),
+and allow `github.com`. Observed manually, not covered by the live tests: Claude Code refuses writes
+to `.git/hooks` and `.git/config`, so a plain `git clone` or `git init` fails
+(`cannot copy ... templates/hooks/...: Operation not permitted`).
+
+```python
+ClaudeCodeConfig(
+    tools=("Bash",),
+    sandbox=ClaudeCodeSandbox(allowed_domains=("github.com",)),
+)
+# the command:
+# git clone --separate-git-dir=$PWD/hello.git https://github.com/octocat/Hello-World.git hello
+```
+
+Only `https` remotes are covered, ssh remotes are not.
+
+### Package managers
+
+When the tool is installed outside the home, each needs the registry domains and nothing else, the
+caches go to the home of the commands:
+
+| Tool                                      | `allowed_domains`                    |
+| ----------------------------------------- | ------------------------------------ |
+| `npm`                                     | `registry.npmjs.org`                 |
+| `uv`                                      | `pypi.org`, `files.pythonhosted.org` |
+| `pip` (`python3 -m venv` + `pip install`) | `pypi.org`, `files.pythonhosted.org` |
+
+```python
+ClaudeCodeConfig(
+    tools=("Bash",),
+    sandbox=ClaudeCodeSandbox(allowed_domains=("pypi.org", "files.pythonhosted.org")),
+)
+```
+
+A toolchain installed under the home of the user is not readable unless it is in `allowed_reads`,
+and the inherited `PATH` may then resolve another install of the tool, i.e. an older `uv` found
+elsewhere on it. List the directories of the toolchain and check which binary the command runs.
+
+### Compilers and build tools
+
+- **clang** needs nothing.
+- **go** needs `allowed_domains=("proxy.golang.org", "sum.golang.org")` and the weaker network
+    isolation above.
+- **cargo and rustup** installed in the real home need absolute `allowed_reads` of `~/.cargo` and
+    `~/.rustup`, `RUSTUP_HOME` (otherwise rustup reports no default toolchain) and the crates
+    domains. Create projects with `cargo new --vcs none`, as the sandbox refuses `.git/config`:
+
+```python
+from pathlib import Path
+
+home = Path.home()
+ClaudeCodeConfig(
+    tools=("Bash",),
+    env={"RUSTUP_HOME": str(home / ".rustup")},
+    sandbox=ClaudeCodeSandbox(
+        allowed_reads=(str(home / ".cargo"), str(home / ".rustup")),
+        allowed_domains=("index.crates.io", "static.crates.io"),
+    ),
+)
+```
+
+- **swift** (macOS, not verified on Linux) needs `swift build --disable-sandbox`, as the sandbox of
+    SwiftPM can not nest (`sandbox-exec: sandbox_apply: Operation not permitted`), and
+    `allowed_writes=(<output of getconf DARWIN_USER_TEMP_DIR>,)`, as it writes to the per-user
+    temporary directory. Mind that this opens the whole per-user temporary directory of the user to
+    every command of the run.
+
+### Local servers and browsers
+
+A command can bind `127.0.0.1` with `allowLocalBinding`. Start the server and the client within the
+same command, and make the client bypass the proxy, i.e. `curl --noproxy '*'`:
+
+```python
+ClaudeCodeConfig(
+    tools=("Bash",),
+    settings={"sandbox": {"network": {"allowLocalBinding": True}}},
+)
+```
+
+**Playwright with Chromium (headless)** runs only with `--single-process` on macOS; in the normal
+mode the browser dies with
+`bootstrap_check_in org.chromium.Chromium.MachPortRendezvousServer...: Permission denied (1100)`
+(the live test asserts this). On Linux the normal multi-process mode works. It needs:
+
+- `allowed_reads` of the browser cache (`~/Library/Caches/ms-playwright`, the live test reads only
+    that), and of the global `node_modules` only when it lives under the home (i.e. nvm), with
+    `NODE_PATH` and `PLAYWRIGHT_BROWSERS_PATH` in `env`,
+- `allowLocalBinding` for local pages,
+- for external sites, the site in `allowed_domains` and the proxy passed to `launch`, because
+    Chromium ignores the proxy variables. Split the credentials out of `HTTPS_PROXY`:
+
+```javascript
+const u = new URL(process.env.HTTPS_PROXY);
+const proxy = {
+  server: `${u.protocol}//${u.host}`,
+  username: decodeURIComponent(u.username),
+  password: decodeURIComponent(u.password),
+  bypass: "127.0.0.1,localhost",
+};
+const browser = await chromium.launch({ args: ["--single-process"], proxy });
+```
+
+Observed manually, not covered by the live tests: in `--single-process` mode the browser runs with a
+single page; open further pages in it rather than calling `newPage()` again, which closes the
+browser. Firefox and WebKit do not work: Firefox crashes its first page (`Target crashed`) and
+WebKit times out at launch.
+
+### Web search and fetch
+
+`WebSearch` and `WebFetch` are tools of Claude Code, add them to `tools`. Observed manually with a
+real login on 2026-12-03, not covered by the live tests: both returned current results. They run in
+the Claude Code process - `WebSearch` server-side at Anthropic - and not in the sandbox of `Bash`,
+so `allowed_domains` does not limit them. The documentation of Claude Code says that `WebFetch`
+sends the hostname to `api.anthropic.com` for a safety check unless the `skipWebFetchPreflight`
+setting is true; this was not verified here.
 
 ## draive tools
 
@@ -674,4 +875,23 @@ async def running(launch):
 
 async with ctx.scope("test", ClaudeCodeRunner(binary="/fake", running=running)):
     ...
+```
+
+### Live tests
+
+The opt-in live tests run the real `claude` executable and need to run outside another restrictive
+sandbox:
+
+```bash
+DRAIVE_CLAUDE_SMOKE=1 uv run --frozen pytest -q tests/test_claude_sandbox_live.py
+```
+
+`tests/test_claude_sandbox_live.py` also covers the home of commands and the private home of the
+process. `tests/test_claude_toolchains_live.py` runs the recipes of
+[Developer tools in the sandbox](#developer-tools-in-the-sandbox) against real registries and
+GitHub, so it needs `DRAIVE_TOOLCHAINS_SMOKE=1` as well. `DRAIVE_TOOLCHAINS_GITLAB_HOST=<host>` adds
+the `glab` check against that host:
+
+```bash
+DRAIVE_CLAUDE_SMOKE=1 DRAIVE_TOOLCHAINS_SMOKE=1 uv run --frozen pytest -q tests/test_claude_toolchains_live.py
 ```

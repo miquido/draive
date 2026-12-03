@@ -56,7 +56,7 @@ def sandbox_for(
     return CodexWorkspaceSandbox(
         writable_roots=(str(extra),) if case == "extra" else (),
         network_access=case == "network",
-        exclude_tmpdir=case != "tmpdir",
+        exclude_tmpdir=case == "tmpdir",
         exclude_slash_tmp=case != "slash_tmp",
     )
 
@@ -90,11 +90,12 @@ def _assert_probe_output(
     [
         ("disabled", set[str]()),
         ("readonly", set[str]()),
-        ("workspace", {"workspace"}),
-        ("extra", {"workspace", "extra"}),
-        ("network", {"workspace", "http"}),
-        ("tmpdir", {"workspace", "tmpdir"}),
-        ("slash_tmp", {"workspace", "slash_tmp"}),
+        # the private temporary directory of commands is writable by default, `tmpdir` excludes it
+        ("workspace", {"workspace", "tmpdir"}),
+        ("extra", {"workspace", "extra", "tmpdir"}),
+        ("network", {"workspace", "http", "tmpdir"}),
+        ("tmpdir", {"workspace"}),
+        ("slash_tmp", {"workspace", "slash_tmp", "tmpdir"}),
         (
             "external",
             {"workspace", "outside", "relative", "symlink", "extra", "tmpdir", "slash_tmp", "http"},
@@ -175,7 +176,7 @@ async def test_native_sandbox(sandbox_root: Path, case: str, expected: set[str])
                     / "state"
                     / "runs"
                     / sessions.identifier(agent.identity.uri, thread)
-                    / "tmp"
+                    / "shell-tmp"
                 )
                 targets = {
                     "workspace": str(work / "marker"),
@@ -282,6 +283,71 @@ async def test_shell_commands_resolve_through_the_minimal_path(sandbox_root: Pat
     )
     assert "listed_by_relative_command.txt" in output
     assert "not found" not in output
+
+
+async def test_commands_get_a_private_writable_home(sandbox_root: Path) -> None:
+    work = sandbox_root / "work"
+    outside = sandbox_root / "outside"
+    for directory in (work, outside):
+        directory.mkdir()
+    sessions = CodexSessions(state_directory=str(sandbox_root / "state"))
+    thread = uuid4()
+    identity = codex_agent("home").identity.uri
+    run = sandbox_root / "state" / "runs" / sessions.identifier(identity, thread)
+    probe = f"""import json, os, pathlib
+results = {{"home": os.environ["HOME"], "tmpdir": os.environ["TMPDIR"]}}
+for name, path in (
+    ("home_write", pathlib.Path(os.environ["HOME"]) / "x"),
+    ("tmpdir_write", pathlib.Path(os.environ["TMPDIR"]) / "x"),
+    ("outside_write", pathlib.Path({str(outside)!r}) / "x"),
+    ("app_server_home_write", pathlib.Path({str(run)!r}) / "home" / "x"),
+    ("app_server_config_write", pathlib.Path({str(run)!r}) / "codex" / "x"),
+    ("app_server_tmp_write", pathlib.Path({str(run)!r}) / "tmp" / "x"),
+):
+    try:
+        path.write_text("MARKER")
+        results[name] = "ok"
+    except OSError as error:
+        results[name] = error.errno
+print("SANDBOX_RESULT=" + json.dumps(results), flush=True)
+"""
+    async with (
+        live_provider() as provider,
+        ctx.scope(
+            "smoke",
+            disposables=(Codex(credential=CodexApiKey(value="smoke-not-real")),),
+        ),
+    ):
+        agent = codex_agent(
+            "home",
+            sessions=sessions,
+            config=codex_config(work, provider).updating(
+                sandbox=CodexWorkspaceSandbox(), shell=True, approval_policy="never"
+            ),
+        )
+        provider.responses.append(_exec_call(shlex.join([sys.executable, "-I", "-B", "-c", probe])))
+        _ = [chunk async for chunk in agent.call(thread=thread, input="run the probe")]
+    output = "\n".join(
+        str(item["output"])
+        for item in provider.requests[1]["input"]
+        if item.get("type") == "function_call_output"
+    )
+    assert "SANDBOX_RESULT=" in output, output
+    report = json.loads(output.split("SANDBOX_RESULT=", 1)[1].splitlines()[0])
+    assert Path(report["home"]).resolve() == (run / "shell-home").resolve()
+    assert Path(report["home"]).resolve() != Path.home().resolve()
+    # the temporary directory of commands is their own, not the one of the app-server
+    assert Path(report["tmpdir"]).resolve() == (run / "shell-tmp").resolve()
+    assert report["home_write"] == "ok"
+    assert report["tmpdir_write"] == "ok"
+    assert report["outside_write"] != "ok"
+    for name in ("app_server_home_write", "app_server_config_write", "app_server_tmp_write"):
+        assert report[name] != "ok", name
+    assert (run / "shell-home" / "x").read_text() == "MARKER"
+    assert (run / "shell-tmp" / "x").read_text() == "MARKER"
+    assert not (outside / "x").exists()
+    for name in ("home", "codex", "tmp"):  # what the app-server reads is not writable
+        assert not (run / name / "x").exists(), name
 
 
 def _stubborn_codex(directory: Path) -> str:

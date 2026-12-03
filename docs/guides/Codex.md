@@ -71,9 +71,25 @@ CodexConfig(
 ```
 
 A `shell_environment_policy` table in `settings` replaces the whole default table, including
-`inherit = "none"` and the path. Draive adds its run marker and `TMPDIR`, the private temporary
-directory of the run, to `set` either way. Setting either of them in
+`inherit = "none"` and the path. Draive adds its run marker, `TMPDIR`, `HOME` and `TMPPREFIX` to
+`set` either way. Setting the marker, `TMPDIR` or `HOME` in
 `settings["shell_environment_policy"]["set"]` raises `ValueError` when the run starts.
+
+Commands get `HOME=<root>/shell-home` and `TMPDIR=<root>/shell-tmp`, both separate from the `home`
+and `tmp` of the app-server in the same root, which commands can not write. The app-server runs
+outside of the sandbox and reads files of its own home (git configuration, shell startup files) and
+temporary directory, so the real home of the user, their startup files (`~/.zshenv`) and those files
+are not used by commands. `TMPPREFIX` defaults to `<root>/shell-tmp/zsh`, so zsh can write the
+temporary files of heredocs (`/tmp/zsh` is not writable); a caller can override it by setting
+`TMPPREFIX` in `set`. Under `CodexWorkspaceSandbox` with `approval_policy="never"` the shell home is
+a writable root, so tools keep their caches and configuration (`~/.npm`, `~/.cache`, `~/.cargo`)
+within it. With any other approval policy the shell home stays read-only, because an approved
+command runs outside of the sandbox with that home and would read a planted `~/.zshenv` or
+`.gitconfig`. The shell temporary directory is writable unless `exclude_tmpdir=True` - heredocs of
+zsh fail again then. The directories are added to the sandbox policy of every turn, unless
+`turn_options` replaces `sandboxPolicy` or a permissions profile is used - they are not writable
+then. The shell home is private to the run and persisted with the session for runs of a session, the
+shell temporary directory is cleared before every run.
 
 Codex enables some tools per model rather than per feature flag: current models run in code mode and
 advertise patching and experimental tools from their catalog entry. Each call therefore reads the
@@ -116,17 +132,21 @@ config = CodexConfig(
         writable_roots=("/srv/cache",),
         network_access=True,
         exclude_slash_tmp=True,
-        exclude_tmpdir=True,
+        exclude_tmpdir=False,
     ),
 )
 ```
 
 The working directory must exist. `writable_roots` add directories to the workspace; they do not
 replace it. The two exclusion settings keep `/tmp` and the process's `TMPDIR` from being added as
-writable roots automatically. Set them to `False` when those locations should also be writable.
-Commands get the private temporary directory of the run as `TMPDIR`, but whether it is writable is
-still decided by `exclude_tmpdir`. Sandbox restrictions are sent explicitly for every turn,
-including resumed conversations.
+writable roots automatically. `exclude_slash_tmp` is `True` and `exclude_tmpdir` is `False` by
+default: commands can write their private `TMPDIR`, a directory Draive clears before every run, but
+not the shared `/tmp`. Set `exclude_tmpdir=True` to make `TMPDIR` read-only (zsh heredocs then fail,
+see [Bare defaults](#bare-defaults)), or `exclude_slash_tmp=False` to also allow `/tmp`. The private
+`HOME` of commands is added to the writable roots of the workspace sandbox when `approval_policy` is
+`"never"`, unless `turn_options` replaces `sandboxPolicy` or a permissions profile is used; with
+another approval policy it stays read-only, and the other sandboxes only get the variable. Sandbox
+restrictions are sent explicitly for every turn, including resumed conversations.
 
 Codex's
 [protected paths](https://learn.chatgpt.com/docs/agent-approvals-security#protected-paths-in-writable-roots)
@@ -164,6 +184,113 @@ is set, get the built-in replies: approvals are declined, permission requests gr
 user-input requests return no answers, MCP elicitations are cancelled and unknown client requests
 receive a protocol error response. A handler exception fails the invocation. Handlers run inside the
 calling scope and share the run's deadline.
+
+## Developer tools in the sandbox
+
+The recipes below show what the workspace sandbox needs for common developer tools. They were
+verified live on macOS with codex-cli 0.173.0 (`tests/test_codex_toolchains_live.py`, see
+[Live smoke tests](#live-smoke-tests)), and on Linux (Debian 13 arm64, bubblewrap 0.12.0): all of
+them pass there except swift (not installed) and gh and glab (not run, no credentials). Every recipe
+uses `shell=True` and `CodexWorkspaceSandbox`. On Linux, Chromium works without `--single-process`
+and blocked writes report `Read-only file system`.
+
+What commands get: writes to the working directory, `writable_roots`, and the private `HOME` and
+`TMPDIR` of the run (see [Bare defaults](#bare-defaults)). The network is one switch -
+`network_access=True` opens all hosts, there is no domain list - and it is also needed to bind a
+local server (`PermissionError: Operation not permitted` otherwise - observed manually, the live
+test only runs the server with the network enabled). Reads are not confined: Codex's sandboxes let
+commands read the whole filesystem (the raw login keychain file was readable, although looking up
+its items through the Security API failed - observed manually, not covered by the live tests). Do
+not place secrets where commands can read them, or run within an external sandbox.
+
+### Environment, PATH and credentials
+
+The environment of commands is set only through `settings` with `shell_environment_policy.set.NAME`
+keys. `environment` of `CodexConfig` reaches the app-server, not the commands. Nothing is scrubbed,
+so any name works, `GITLAB_TOKEN` included. Credentials of the host are not visible: `gh` without a
+token is not logged in. Values set this way are visible to commands, which means the model can read
+them - use narrowly scoped tokens.
+
+The fixed `PATH` does not include Homebrew, `~/.local/bin`, `~/.cargo/bin` or `/usr/local/go/bin`.
+Override it as shown in [Bare defaults](#bare-defaults) to include the ones needed:
+`/opt/homebrew/bin` (`gh`, `glab`, `node`, `npm`), `~/.local/bin` (`uv`), `~/.cargo/bin` (`cargo`)
+and `/usr/local/go/bin` (`go`). Write them as absolute paths:
+
+```python
+CodexConfig(
+    shell=True,
+    sandbox=CodexWorkspaceSandbox(network_access=True),
+    settings={
+        "shell_environment_policy.set.PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "shell_environment_policy.set.GH_TOKEN": github_token,
+    },
+)
+```
+
+### Network tools
+
+- **curl** needs `network_access=True`.
+- **gh** needs the network, a `PATH` with its location and `GH_TOKEN`.
+- **glab** needs the network, a `PATH`, `GITLAB_HOST` and `GITLAB_TOKEN`:
+
+```python
+CodexConfig(
+    shell=True,
+    sandbox=CodexWorkspaceSandbox(network_access=True),
+    settings={
+        "shell_environment_policy.set.PATH": "/opt/homebrew/bin:/usr/bin:/bin",
+        "shell_environment_policy.set.GITLAB_HOST": "gitlab.example.com",
+        "shell_environment_policy.set.GITLAB_TOKEN": gitlab_token,
+    },
+)
+```
+
+- **git** clones over `https` with the network only, a plain `git clone` works.
+
+### Package managers
+
+- **npm** needs the network and a `PATH` with `node` and `npm`.
+- **uv** needs the network and `~/.local/bin` in the `PATH`.
+- **pip** needs the network.
+
+### Compilers and build tools
+
+- **clang** needs nothing.
+- **go** needs the network and `/usr/local/go/bin` in the `PATH`.
+- **cargo** needs the network, `~/.cargo/bin` in the `PATH` and `RUSTUP_HOME` pointing to
+    `~/.rustup`. The live tests create projects with `cargo new --vcs none`:
+
+```python
+from pathlib import Path
+
+home = Path.home()
+CodexConfig(
+    shell=True,
+    sandbox=CodexWorkspaceSandbox(network_access=True),
+    settings={
+        "shell_environment_policy.set.PATH": f"{home}/.cargo/bin:/usr/bin:/bin",
+        "shell_environment_policy.set.RUSTUP_HOME": f"{home}/.rustup",
+    },
+)
+```
+
+- **swift** needs both flags, `swift build --disable-sandbox --build-system native`.
+
+### Browsers
+
+Playwright with Chromium (headless) runs only with `--single-process` on macOS; in the normal mode
+the browser fails with
+`bootstrap_check_in org.chromium.Chromium.MachPortRendezvousServer...: Permission denied (1100)`
+(the live test asserts this). On Linux the normal multi-process mode works. It needs
+`network_access=True`, a `PATH` with `node`, and `NODE_PATH` and `PLAYWRIGHT_BROWSERS_PATH` set
+through `shell_environment_policy.set`. No proxy is involved. Observed manually, not covered by the
+live tests: Firefox ends with `SIGABRT` and WebKit with `Abort trap: 6`, so neither works.
+
+### Web search
+
+`web_search="live"` returned current results in a manual run with a ChatGPT login on 2026-12-03, not
+covered by the live tests. The search runs server-side, so it is independent of `network_access` of
+the sandbox.
 
 ## Configuration and advanced control
 
@@ -408,6 +535,17 @@ run outside another restrictive sandbox: macOS Seatbelt can refuse nested sandbo
 
 On macOS with codex-cli 0.173.0 the checks cover bare tool exposure, configuration overrides,
 instruction loading, native persistence, Draive tools, permission profiles, workspace and additional
-roots, temporary-directory controls, network access, symlink/relative-path attempts, and denied or
-explicitly approved escalation. The external-sandbox and unsandboxed cases are controls with host
-access, limited to disposable test paths. Ordinary unit-test runs skip these live cases.
+roots, temporary-directory controls, the private home and temporary directory of commands (writable,
+separate from the ones of the app-server, which are not), zsh heredocs, network access,
+symlink/relative-path attempts, and denied or explicitly approved escalation. The external-sandbox
+and unsandboxed cases are controls with host access, limited to disposable test paths. Ordinary
+unit-test runs skip these live cases.
+
+`tests/test_codex_toolchains_live.py` runs the recipes of
+[Developer tools in the sandbox](#developer-tools-in-the-sandbox) against real registries and
+GitHub, so it needs `DRAIVE_TOOLCHAINS_SMOKE=1` as well. `DRAIVE_TOOLCHAINS_GITLAB_HOST=<host>` adds
+the `glab` check against that host:
+
+```bash
+DRAIVE_CODEX_SMOKE=1 DRAIVE_TOOLCHAINS_SMOKE=1 uv run --frozen pytest -q tests/test_codex_toolchains_live.py
+```

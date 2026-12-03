@@ -77,10 +77,14 @@ async def test_text_sandbox_settings_and_cleanup(tmp_path: Path) -> None:
     assert startup["model"] == "custom"
     assert turn["sandboxPolicy"] == {
         "type": "workspaceWrite",
-        "writableRoots": [str(tmp_path)],
+        "writableRoots": [
+            str(tmp_path),
+            str(Path(str(events[0]["home"])).parent / "shell-home"),
+            str(Path(str(events[0]["home"])).parent / "shell-tmp"),
+        ],
         "networkAccess": False,
         "excludeSlashTmp": True,
-        "excludeTmpdirEnvVar": True,
+        "excludeTmpdirEnvVar": True,  # the temporary directory of the app-server is never writable
     }
     assert turn["effort"] == "high"
     argv = cast(list[str], events[0]["argv"])
