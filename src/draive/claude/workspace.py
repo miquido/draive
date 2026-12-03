@@ -153,6 +153,11 @@ class ClaudeCodeWorkspace(State):
         return str(Path(self.root) / "home")
 
     @property
+    def shell_home(self) -> str:
+        """Private home of the sandboxed commands, the only home they can write."""
+        return str(Path(self.root) / "shell-home")
+
+    @property
     def config_directory(self) -> str:
         """Configuration directory of Claude Code, it holds the sessions."""
         return str(Path(self.root) / "claude")
@@ -389,6 +394,7 @@ def _prepare_session_directories(
     for path in (
         workspace.root,
         workspace.home,
+        workspace.shell_home,
         workspace.config_directory,
     ):
         private_directory(Path(path))

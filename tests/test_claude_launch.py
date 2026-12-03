@@ -26,7 +26,13 @@ from draive.claude import launch as launch_module
 from draive.claude._storage import parent_path
 from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.workspace import ClaudeCodeWorkspace
-from tests._claude_cli import FILES, launch_files, mcp_servers_of, prepare_arguments
+from tests._claude_cli import (
+    FILES,
+    launch_files,
+    mcp_servers_of,
+    prepare_arguments,
+    settings_of,
+)
 
 SESSION = "0a3b6f2e-1c9d-5e4a-8b7f-2d6c4e8a9b01"
 WORKSPACE = ClaudeCodeWorkspace(runs="/runs", root="/private", directory="/private/work")
@@ -506,6 +512,7 @@ def test_the_sandbox_hides_the_home_of_the_user_and_the_other_runs() -> None:
         "/data",
         "/state/runs/own/workspace",
         "/state/runs/own/home",
+        "/state/runs/own/shell-home",
         "/state/runs/own/claude",
         "/state/runs/own/tmp",
     ]
@@ -1284,7 +1291,7 @@ def test_sandboxed_bash_gets_a_short_private_temporary_directory() -> None:
     )
     # the own one stays readable
     assert {SHORT, os.path.realpath(SHORT)} <= set(filesystem["allowRead"])
-    assert filesystem["denyWrite"] == ["/tmp/claude", "/private/tmp/claude"]
+    assert filesystem["denyWrite"][:2] == ["/tmp/claude", "/private/tmp/claude"]
     # the parent of the short directories is not denied: Claude Code orders denied writes after
     # allowed ones, so denying it would deny writing the own short directory too
     assert not any(path.endswith(f"drv-{uid}") for path in filesystem["denyWrite"])
@@ -1313,7 +1320,7 @@ def test_the_shared_temporary_directories_are_denied_next_to_the_configured_ones
 
     assert filesystem["denyRead"][0] == "/a"
     assert filesystem["denyWrite"][0] == "/b"
-    assert filesystem["denyWrite"] == ["/b", "/tmp/claude", "/private/tmp/claude"]
+    assert filesystem["denyWrite"][:3] == ["/b", "/tmp/claude", "/private/tmp/claude"]
 
 
 def test_without_the_sandbox_the_temporary_directory_stays_within_the_run() -> None:
@@ -1469,3 +1476,99 @@ def test_tools_of_the_sandbox_are_not_needed_where_there_is_none(
     monkeypatch.setattr(launch_module, "_is_linux", lambda: linux)
 
     ClaudeCodeLaunch.verify_sandbox(config, {"PATH": "/nowhere"})
+
+
+def test_commands_write_a_home_of_their_own_and_never_the_one_of_the_process() -> None:
+    config = ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeSandbox(allowed_writes=("/data",)))
+    workspace = ClaudeCodeWorkspace(runs="/runs", root="/run", directory="/run/work")
+
+    filesystem = settings_of(config, workspace=workspace)["sandbox"]["filesystem"]
+
+    assert filesystem["allowWrite"] == ["/data", "/run/shell-home"]
+    # nothing else of the run is writable, neither the home of the process nor its configuration
+    assert "/run/home" not in filesystem["allowWrite"]
+    assert "/run/claude" not in filesystem["allowWrite"]
+    assert "/run" not in filesystem["allowWrite"]
+    # no list of files to guard, the home of the process is not writable at all
+    assert not any(path.startswith("/run/home") for path in filesystem["denyWrite"])
+    # readable as well, otherwise the writes land and the commands can not list them
+    assert "/run/shell-home" in filesystem["allowRead"]
+
+
+def test_the_home_of_commands_is_writable_by_the_spellings_of_its_path(tmp_path: Path) -> None:
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "real", target_is_directory=True)
+    (tmp_path / "real").mkdir()
+    workspace = ClaudeCodeWorkspace(runs="/runs", root=str(link), directory="/work")
+
+    filesystem = settings_of(ClaudeCodeConfig(tools=("Bash",)), workspace=workspace)["sandbox"][
+        "filesystem"
+    ]
+
+    assert filesystem["allowWrite"] == [
+        str(link / "shell-home"),
+        str(tmp_path / "real" / "shell-home"),
+    ]
+
+
+def test_sandboxed_commands_get_their_home_from_a_file_of_the_launch() -> None:
+    workspace = ClaudeCodeWorkspace(runs="/runs", root="/run dir/it's", directory="/work")
+    config = ClaudeCodeConfig(tools=("Bash",))
+
+    files = launch_files(config, workspace=workspace)
+    environment = ClaudeCodeLaunch.prepare_environment(config, workspace=workspace)
+
+    # the home applies to the sandboxed commands only, the excluded ones run outside of the sandbox
+    quoted = "'/run dir/it'\"'\"'s/shell-home'"
+    assert files["shell-environment.sh"] == (
+        f'if [ "${{SANDBOX_RUNTIME-}}" = 1 ]; then export HOME={quoted}; fi\n'
+    )
+    assert environment["CLAUDE_ENV_FILE"] == "/run dir/it's/launch/shell-environment.sh"
+    # the process keeps its own home
+    assert environment["HOME"] == "/run dir/it's/home"
+
+
+@pytest.mark.parametrize(
+    "config",
+    (
+        ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox()),
+        ClaudeCodeConfig(tools=("Read",)),
+        ClaudeCodeConfig(tools=("Bash",), settings={"sandbox": {"enabled": False}}),
+    ),
+    ids=("no_sandbox", "no_bash", "sandbox_disabled"),
+)
+def test_commands_keep_the_home_without_the_sandbox_or_bash(config: ClaudeCodeConfig) -> None:
+    workspace = ClaudeCodeWorkspace(runs="/runs", root="/run", directory="/work")
+
+    assert "shell-environment.sh" not in launch_files(config, workspace=workspace)
+    assert "CLAUDE_ENV_FILE" not in ClaudeCodeLaunch.prepare_environment(
+        config, workspace=workspace
+    )
+
+
+def test_no_shell_environment_file_without_a_workspace() -> None:
+    assert "shell-environment.sh" not in launch_files(ClaudeCodeConfig(tools=("Bash",)))
+
+
+def test_the_file_of_the_shell_environment_is_not_settable() -> None:
+    with pytest.raises(ValidationError, match="reserved"):
+        ClaudeCodeConfig(env={"CLAUDE_ENV_FILE": "/tmp/mine"})  # nosec: B108
+
+
+def test_no_home_is_writable_without_a_workspace() -> None:
+    filesystem = settings_of(ClaudeCodeConfig(tools=("Bash",)))["sandbox"]["filesystem"]
+
+    assert "allowWrite" not in filesystem
+    assert not any("home" in path for path in filesystem["denyWrite"])
+
+
+def test_the_home_is_not_writable_without_the_sandbox_or_bash() -> None:
+    workspace = ClaudeCodeWorkspace(runs="/runs", root="/run", directory="/run/work")
+
+    unsandboxed = settings_of(
+        ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox()), workspace=workspace
+    )
+    without_bash = settings_of(ClaudeCodeConfig(tools=("Read",)), workspace=workspace)
+
+    assert "sandbox" not in unsandboxed
+    assert "sandbox" not in without_bash

@@ -17,11 +17,15 @@ from draive.codex import (
     CodexApiKey,
     CodexChatGPTToken,
     CodexConfig,
+    CodexExternalSandbox,
     CodexFailed,
+    CodexNoSandbox,
     CodexProtocolError,
+    CodexReadOnlySandbox,
     CodexSessions,
     CodexTimedOut,
     CodexUnavailable,
+    CodexWorkspaceSandbox,
     codex_agent,
 )
 from draive.codex.process import RUN_MARKER_VARIABLE, bundled_catalog
@@ -204,7 +208,7 @@ async def test_run_marker_reaches_server_and_commands(tmp_path: Path) -> None:
     assert RUN_MARKER_VARIABLE in entry["environment_names"]
     policy = tomllib.loads(entry["config"])["shell_environment_policy"]
     assert policy["inherit"] == "all"
-    assert set(policy["set"]) == {RUN_MARKER_VARIABLE, "TMPDIR"}
+    assert set(policy["set"]) == {RUN_MARKER_VARIABLE, "TMPDIR", "HOME", "TMPPREFIX"}
     assert len(policy["set"][RUN_MARKER_VARIABLE]) == 32
 
 
@@ -214,6 +218,8 @@ async def test_run_marker_reaches_server_and_commands(tmp_path: Path) -> None:
     [
         {"shell_environment_policy": {"set": {"TMPDIR": "/elsewhere"}}},
         {"shell_environment_policy.set.TMPDIR": "/elsewhere"},
+        {"shell_environment_policy": {"set": {"HOME": "/elsewhere"}}},
+        {"shell_environment_policy.set.HOME": "/elsewhere"},
         {"shell_environment_policy": {"set": {RUN_MARKER_VARIABLE: "forged"}}},
     ],
 )
@@ -233,7 +239,118 @@ async def test_default_policy_sets_path_and_marker(tmp_path: Path) -> None:
     assert policy["inherit"] == "none"
     assert policy["set"]["PATH"] == "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     assert RUN_MARKER_VARIABLE in policy["set"]
-    assert policy["set"]["TMPDIR"] == entry["tmpdir"]  # the commands share it with the app-server
+    assert policy["set"]["TMPDIR"] != entry["tmpdir"]  # apart from the app-server
+
+
+@pytest.mark.asyncio
+async def test_zsh_heredocs_get_a_writable_prefix_within_the_temporary_directory_of_commands(
+    tmp_path: Path,
+) -> None:
+    await _run(tmp_path, _config(tmp_path))
+    entry = _events(tmp_path)[0]
+    policy = tomllib.loads(entry["config"])["shell_environment_policy"]
+    assert policy["set"]["TMPPREFIX"] == str(Path(entry["tmpdir"]).parent / "shell-tmp" / "zsh")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"shell_environment_policy": {"set": {"TMPPREFIX": "/elsewhere/zsh"}}},
+        {"shell_environment_policy.set.TMPPREFIX": "/elsewhere/zsh"},
+    ],
+)
+async def test_zsh_heredoc_prefix_of_the_caller_wins(
+    tmp_path: Path, settings: dict[str, Any]
+) -> None:
+    await _run(tmp_path, _config(tmp_path).updating(settings=settings))
+    policy = tomllib.loads(_events(tmp_path)[0]["config"])["shell_environment_policy"]
+    assert policy["set"]["TMPPREFIX"] == "/elsewhere/zsh"
+
+
+@pytest.mark.asyncio
+async def test_commands_get_a_home_of_their_own_apart_from_the_app_server(tmp_path: Path) -> None:
+    await _run(tmp_path, _config(tmp_path))
+    entry = _events(tmp_path)[0]
+    policy = tomllib.loads(entry["config"])["shell_environment_policy"]
+    shell_home = policy["set"]["HOME"]
+    assert shell_home == str(Path(entry["home"]).parent / "shell-home")
+    assert shell_home != entry["home"]  # what the app-server reads is not what commands write
+    assert shell_home != Path.home().as_posix()
+
+
+@pytest.mark.asyncio
+async def test_commands_get_a_temporary_directory_apart_from_the_app_server(
+    tmp_path: Path,
+) -> None:
+    await _run(tmp_path, _config(tmp_path))
+    entry = _events(tmp_path)[0]
+    policy = tomllib.loads(entry["config"])["shell_environment_policy"]["set"]
+    shell_temporary = str(Path(entry["home"]).parent / "shell-tmp")
+    assert policy["TMPDIR"] == shell_temporary
+    assert policy["TMPPREFIX"] == f"{shell_temporary}/zsh"
+    assert policy["TMPDIR"] != entry["tmpdir"]  # what the app-server uses is not what commands do
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sandbox", "writable"),
+    [
+        (CodexWorkspaceSandbox(writable_roots=("/work",)), True),
+        (CodexReadOnlySandbox(), False),
+        (CodexExternalSandbox(), False),
+        (CodexNoSandbox(), False),
+    ],
+)
+async def test_the_home_of_commands_is_writable_within_the_workspace_sandbox_only(
+    tmp_path: Path, sandbox: Any, writable: bool
+) -> None:
+    await _run(tmp_path, _config(tmp_path).updating(sandbox=sandbox))
+    events = _events(tmp_path)
+    shell_home = tomllib.loads(events[0]["config"])["shell_environment_policy"]["set"]["HOME"]
+    turn = next(event for event in events if event.get("method") == "turn/start")
+    policy = turn["params"]["sandboxPolicy"]
+    if writable:
+        shell_temporary = str(Path(shell_home).parent / "shell-tmp")
+        assert policy["writableRoots"] == ["/work", shell_home, shell_temporary]
+        assert policy["excludeTmpdirEnvVar"] is True  # the one of the app-server
+    else:
+        assert policy == sandbox.policy()  # only the variable is set
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("approval_policy", "home_writable"),
+    [("never", True), ("untrusted", False), ("on-request", False)],
+)
+async def test_the_home_of_commands_is_writable_only_when_they_can_not_leave_the_sandbox(
+    tmp_path: Path, approval_policy: Any, home_writable: bool
+) -> None:
+    sandbox = CodexWorkspaceSandbox(writable_roots=("/work",))
+    await _run(
+        tmp_path,
+        _config(tmp_path).updating(sandbox=sandbox, approval_policy=approval_policy),
+    )
+    events = _events(tmp_path)
+    shell_home = tomllib.loads(events[0]["config"])["shell_environment_policy"]["set"]["HOME"]
+    shell_temporary = str(Path(shell_home).parent / "shell-tmp")
+    turn = next(event for event in events if event.get("method") == "turn/start")
+    roots = turn["params"]["sandboxPolicy"]["writableRoots"]
+    assert roots == (
+        ["/work", shell_home, shell_temporary] if home_writable else ["/work", shell_temporary]
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_temporary_directory_of_commands_stays_read_only_when_excluded(
+    tmp_path: Path,
+) -> None:
+    sandbox = CodexWorkspaceSandbox(writable_roots=("/work",), exclude_tmpdir=True)
+    await _run(tmp_path, _config(tmp_path).updating(sandbox=sandbox))
+    events = _events(tmp_path)
+    shell_home = tomllib.loads(events[0]["config"])["shell_environment_policy"]["set"]["HOME"]
+    turn = next(event for event in events if event.get("method") == "turn/start")
+    assert turn["params"]["sandboxPolicy"]["writableRoots"] == ["/work", shell_home]
 
 
 @pytest.mark.asyncio
@@ -410,12 +527,16 @@ async def test_reused_session_directories_are_cleared_and_private(tmp_path: Path
         ),
     ):
         _ = [chunk async for chunk in agent.call(thread=thread, input="first")]
-        for name in ("home", "codex", "tmp"):
+        for name in ("home", "codex", "tmp", "shell-home", "shell-tmp"):
             (run / name).chmod(0o777)
+        (run / "shell-home" / "cache").write_text("previous run")
         (run / "tmp" / "leftover").write_text("previous run")
         (run / "tmp" / "directory").mkdir()
         (run / "tmp" / "directory" / "nested").write_text("previous run")
+        (run / "shell-tmp" / "leftover").write_text("previous run")
         _ = [chunk async for chunk in agent.call(thread=thread, input="second")]
     assert list((run / "tmp").iterdir()) == []
-    for name in ("home", "codex", "tmp"):
+    assert list((run / "shell-tmp").iterdir()) == []
+    assert (run / "shell-home" / "cache").read_text() == "previous run"  # persists with the session
+    for name in ("home", "codex", "tmp", "shell-home", "shell-tmp"):
         assert stat.S_IMODE((run / name).stat().st_mode) == 0o700

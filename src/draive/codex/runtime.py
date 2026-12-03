@@ -17,7 +17,13 @@ from draive.codex._callbacks import CallbackExpired, callback_result
 from draive.codex._catalog import CATALOG_FILE, minimal_catalog
 from draive.codex._cleanup import remove_tree
 from draive.codex._completion import completed
-from draive.codex.config import CodexConfig, CodexProjectInstructions, CodexTrustedProject
+from draive.codex.config import (
+    CodexConfig,
+    CodexProjectInstructions,
+    CodexSandboxing,
+    CodexTrustedProject,
+    CodexWorkspaceSandbox,
+)
 from draive.codex.credentials import CodexApiKey, CodexChatGPTToken
 from draive.codex.instructions import project_instructions, project_root
 from draive.codex.process import RUN_MARKER_VARIABLE, CodexConnection, bundled_catalog, connect
@@ -82,12 +88,18 @@ def _private(path: Path) -> None:
     path.chmod(0o700)  # reused directories stay private as well
 
 
-def _directories(root: Path, configured: str | None) -> tuple[str, str, str, str]:
-    home, config, temporary = (root / name for name in ("home", "codex", "tmp"))
-    # nothing of a previous run may be found in the temporary directory
-    if os.path.lexists(temporary) and not remove_tree(temporary):
-        raise OSError("Unable to clear the Codex temporary directory")
-    for path in (home, config, temporary):
+def _directories(root: Path, configured: str | None) -> tuple[str, str, str, str, str, str]:
+    # the commands get a home and a temporary directory of their own - the app-server runs outside
+    # of the sandbox and reads files of its home (git configuration, shell startup files) and of
+    # its temporary directory, commands must not write them
+    home, config, temporary, shell_home, shell_temporary = (
+        root / name for name in ("home", "codex", "tmp", "shell-home", "shell-tmp")
+    )
+    # nothing of a previous run may be found in the temporary directories
+    for path in (temporary, shell_temporary):
+        if os.path.lexists(path) and not remove_tree(path):
+            raise OSError("Unable to clear the Codex temporary directory")
+    for path in (home, config, temporary, shell_home, shell_temporary):
         _private(path)
     if configured is None:
         directory = root / "workspace"
@@ -96,7 +108,14 @@ def _directories(root: Path, configured: str | None) -> tuple[str, str, str, str
         directory = Path(configured).expanduser().resolve()
         if not directory.is_dir():
             raise ValueError("The Codex working directory does not exist")
-    return str(directory), str(home), str(config), str(temporary)
+    return (
+        str(directory),
+        str(home),
+        str(config),
+        str(temporary),
+        str(shell_home),
+        str(shell_temporary),
+    )
 
 
 class _ThreadMissing(CodexUnavailable):
@@ -438,14 +457,37 @@ async def _start_thread(rpc: _RPC, directory: str, saved: str | None, mapping: P
     return identifier
 
 
+def _turn_policy(
+    sandbox: CodexSandboxing, approval_policy: str, shell_home: str, shell_temporary: str
+) -> Mapping[str, BasicValue]:
+    if not isinstance(sandbox, CodexWorkspaceSandbox):
+        return sandbox.policy()
+
+    # the private home is writable only when no approved command can leave the sandbox - one
+    # approved to run outside of it still gets this home, and would source a planted `.zshenv` or
+    # `.gitconfig` from it. The temporary directory is writable regardless, shells do not run
+    # anything found within it
+    return sandbox.policy(
+        home=shell_home if approval_policy == "never" else None,
+        temporary=shell_temporary,
+    )
+
+
 async def _start_turn(
-    rpc: _RPC, prompt: Sequence[Mapping[str, Any]], directory: str, mapping: Path | None
+    rpc: _RPC,
+    prompt: Sequence[Mapping[str, Any]],
+    directory: str,
+    shell_home: str,
+    shell_temporary: str,
+    mapping: Path | None,
 ) -> str:
     config = rpc.request.config
     options: dict[str, Any] = {
         "threadId": rpc.thread_id,
         "input": prompt,
-        "sandboxPolicy": config.sandbox.policy(),
+        "sandboxPolicy": _turn_policy(
+            config.sandbox, config.approval_policy, shell_home, shell_temporary
+        ),
         "approvalPolicy": config.approval_policy,
     }
     if config.effort is not None:
@@ -663,10 +705,17 @@ def _options(config: CodexConfig) -> Mapping[str, BasicValue]:
     return {**options, "project_root_markers": []}
 
 
-def _marked_policy(policy: BasicValue | None, marker: str, temporary: str) -> BasicValue:
-    # the marker and the temporary directory reach every command through the policy, which
-    # survives inherit "none" - on Linux the writable temporary root derives from the command
-    # environment, `excludeTmpdirEnvVar` still decides whether it is writable at all
+def _marked_policy(
+    policy: BasicValue | None, marker: str, shell_temporary: str, shell_home: str
+) -> BasicValue:
+    # the marker, the temporary directory and the home reach every command through the policy, which
+    # survives inherit "none" - the temporary directory of commands is not the one of the
+    # app-server, which they must not write. Codex derives its automatic temporary root from the
+    # environment of the app-server, so the policy of Draive always excludes it and grants the
+    # directory of commands explicitly. zsh
+    # writes heredocs to files under TMPPREFIX (/tmp/zsh by default, not writable), it points into
+    # the temporary directory of commands unless the caller chose it, which is not a managed
+    # variable
     if policy is None:
         policy = {}
     if not isinstance(policy, Mapping):
@@ -674,10 +723,19 @@ def _marked_policy(policy: BasicValue | None, marker: str, temporary: str) -> Ba
     variables = policy.get("set", {})
     if not isinstance(variables, Mapping):
         raise ValueError("Codex shell_environment_policy.set must be a table")
-    for name in (RUN_MARKER_VARIABLE, "TMPDIR"):
+    for name in (RUN_MARKER_VARIABLE, "TMPDIR", "HOME"):
         if name in variables:
             raise ValueError(f"Codex shell_environment_policy.set.{name} is managed by Draive")
-    return {**policy, "set": {**variables, RUN_MARKER_VARIABLE: marker, "TMPDIR": temporary}}
+    return {
+        **policy,
+        "set": {
+            "TMPPREFIX": str(Path(shell_temporary) / "zsh"),
+            **variables,
+            RUN_MARKER_VARIABLE: marker,
+            "TMPDIR": shell_temporary,
+            "HOME": shell_home,
+        },
+    }
 
 
 async def _storage[Result](awaitable: Awaitable[Result]) -> Result:
@@ -696,6 +754,8 @@ async def _staged(
     home: str,
     config_directory: str,
     temporary: str,
+    shell_home: str,
+    shell_temporary: str,
     marker: str,
     deadline: float,
 ) -> tuple[Mapping[str, BasicValue], Mapping[str, str]]:
@@ -718,7 +778,7 @@ async def _staged(
     }
     settings.update(options)
     settings["shell_environment_policy"] = _marked_policy(
-        options.get("shell_environment_policy"), marker, temporary
+        options.get("shell_environment_policy"), marker, shell_temporary, shell_home
     )
     files: dict[str, str] = {}
     if "model_catalog_json" not in options:
@@ -749,7 +809,14 @@ async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart 
     deadline = asyncio.get_running_loop().time() + request.config.timeout
     async with _workspace(request, deadline) as (root, mapping):
         try:
-            directory, home, config_directory, temporary = await _within(
+            (
+                directory,
+                home,
+                config_directory,
+                temporary,
+                shell_home,
+                shell_temporary,
+            ) = await _within(
                 asyncio.to_thread(_directories, root, request.config.directory),
                 deadline=deadline,
             )
@@ -775,6 +842,8 @@ async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart 
             home=home,
             config_directory=config_directory,
             temporary=temporary,
+            shell_home=shell_home,
+            shell_temporary=shell_temporary,
             marker=marker,
             deadline=deadline,
         )
@@ -796,9 +865,10 @@ async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart 
             try:
                 await _initialize(rpc)
                 thread_id = await _start_thread(rpc, directory, saved, mapping)
-                output = _Output(
-                    thread_id, await _start_turn(rpc, prompt, directory, mapping), rpc.model
+                turn_id = await _start_turn(
+                    rpc, prompt, directory, shell_home, shell_temporary, mapping
                 )
+                output = _Output(thread_id, turn_id, rpc.model)
                 if mapping is not None:
                     await _storage(
                         save_session(

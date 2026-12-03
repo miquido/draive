@@ -2,6 +2,7 @@ import json
 import os
 import pwd
 import re
+import shlex
 import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -67,6 +68,9 @@ _FILE_TOOL_RULES: Final[tuple[str, ...]] = ("Read", "Edit")
 _MCP_FILE: Final[str] = "mcp.json"
 _INSTRUCTIONS_FILE: Final[str] = "instructions.md"
 _AGENTS_FILE: Final[str] = "agents.json"
+# read by the CLI into the script of every ``Bash`` command, so it runs inside of the sandbox -
+# gives the commands a home of their own while the process keeps its one
+_SHELL_ENVIRONMENT_FILE: Final[str] = "shell-environment.sh"
 
 # Claude Code registers these plugins on its own - each is disabled, a later version might add
 # more which are reported by the started run
@@ -490,8 +494,16 @@ class ClaudeCodeLaunch(State):
             _AGENTS_FILE: lambda: json.dumps(
                 config.subagents, separators=(",", ":"), default=_json_value
             ),
+            **(
+                {_SHELL_ENVIRONMENT_FILE: lambda: _shell_environment(workspace)}
+                if workspace is not None
+                else {}
+            ),
         }
-        return {name: builders[name]() for name in _file_names(config, instructions, tools_server)}
+        return {
+            name: builders[name]()
+            for name in _file_names(config, instructions, tools_server, workspace)
+        }
 
     @staticmethod
     def prepare_arguments(
@@ -523,8 +535,8 @@ class ClaudeCodeLaunch(State):
         tools_server
             MCP server entry of the draive tools, added under the reserved ``draive`` name and
             allowed.
-        protected
-            Directories the run never reads, ``protected`` of the workspace.
+        workspace
+            Directories of the run, see ``prepare_settings``.
 
         Returns
         -------
@@ -537,7 +549,7 @@ class ClaudeCodeLaunch(State):
             When ``tools_server`` is given and the configured MCP servers use the ``draive`` name,
             or ``CLAUDE.md`` is loaded without a working directory.
         """
-        names: Sequence[str] = _file_names(config, instructions, tools_server)
+        names: Sequence[str] = _file_names(config, instructions, tools_server, workspace)
         arguments: list[str] = [
             "-p",
             "--input-format",
@@ -671,6 +683,13 @@ class ClaudeCodeLaunch(State):
         if config.telemetry is not Missing:
             environment.update(
                 _telemetry_environment(config.telemetry, trace_context, resource_attributes)
+            )
+
+        if _carries_shell_environment(config, workspace):
+            # sandboxed commands of ``Bash`` run with a home of their own - the file is read by
+            # the process, never by the commands, the launch directory is hidden from them
+            environment["CLAUDE_ENV_FILE"] = join(
+                workspace.launch_directory, _SHELL_ENVIRONMENT_FILE
             )
 
         environment.update(config.env)
@@ -1101,7 +1120,14 @@ def _read_scopes(
     if workspace is not None:
         # the launch directory of the root is not among them, what it holds is not for the
         # commands
-        own.extend((workspace.home, workspace.config_directory, workspace.temporary_directory))
+        own.extend(
+            (
+                workspace.home,
+                workspace.shell_home,
+                workspace.config_directory,
+                workspace.temporary_directory,
+            )
+        )
         runs = (*_spellings(workspace.runs), *_spellings(str(parent_path())))
         protected = tuple(spelling for path in workspace.protected for spelling in _spellings(path))
         if workspace.sandbox_temporary is not Missing:
@@ -1139,6 +1165,11 @@ def _sandbox_settings(
     match config.sandbox:
         case ClaudeCodeSandbox() as sandbox:
             denied_reads, allowed_reads = _read_scopes(config, sandbox, directory, workspace)
+            # the only home commands can write is their own, the one of the process is read by
+            # what runs outside of the sandbox - its startup files, caches and configuration
+            home_allowed: tuple[str, ...] = (
+                () if workspace is None else _spellings(workspace.shell_home)
+            )
             # strict - nothing runs outside of the sandbox, nor without it
             settings: dict[str, Any] = {
                 "enabled": True,
@@ -1148,7 +1179,7 @@ def _sandbox_settings(
             filesystem: dict[str, Any] = {
                 key: tuple(paths)
                 for key, paths in (
-                    ("allowWrite", sandbox.allowed_writes),
+                    ("allowWrite", _unique((*sandbox.allowed_writes, *home_allowed))),
                     (
                         "denyWrite",
                         (
@@ -1343,9 +1374,11 @@ def _file_names(
     config: ClaudeCodeConfig,
     instructions: str,
     tools_server: Mapping[str, BasicValue] | None,
+    workspace: ClaudeCodeWorkspace | None,
     /,
 ) -> Sequence[str]:
-    # the only place deciding which files a launch carries, its arguments reference these
+    # the only place deciding which files a launch carries, its arguments and environment
+    # reference these
     return tuple(
         name
         for name, carried in (
@@ -1353,9 +1386,30 @@ def _file_names(
             (_MCP_FILE, bool(_servers(config, tools_server))),
             (_INSTRUCTIONS_FILE, bool(instructions)),
             (_AGENTS_FILE, bool(config.subagents)),
+            (_SHELL_ENVIRONMENT_FILE, _carries_shell_environment(config, workspace)),
         )
         if carried
     )
+
+
+def _carries_shell_environment(
+    config: ClaudeCodeConfig,
+    workspace: ClaudeCodeWorkspace | None,
+    /,
+) -> bool:
+    return workspace is not None and config.sandboxes_bash
+
+
+def _shell_environment(
+    workspace: ClaudeCodeWorkspace,
+    /,
+) -> str:
+    # Claude Code inlines the file into every command, also into the excluded ones, which run
+    # outside of the sandbox and must keep the home of the process - the writable one of
+    # sandboxed commands would let them plant files (`.gitconfig`) read by excluded commands.
+    # Only the sandboxed commands have SANDBOX_RUNTIME set
+    home: str = shlex.quote(workspace.shell_home)
+    return f'if [ "${{SANDBOX_RUNTIME-}}" = 1 ]; then export HOME={home}; fi\n'
 
 
 def _file_tool_denials(
