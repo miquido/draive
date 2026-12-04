@@ -88,6 +88,7 @@ from draive.claude.types import (
     ClaudeCodeUnavailable,
     ClaudeCodeUnfinished,
 )
+from draive.claude.workspace import ClaudeCodeWorkspace
 
 __all__ = (
     "ClaudeCode",
@@ -167,5 +168,6 @@ __all__ = (
     "ClaudeCodeUnavailable",
     "ClaudeCodeUnfinished",
     "ClaudeCodeUsage",
+    "ClaudeCodeWorkspace",
     "claude_code_agent",
 )

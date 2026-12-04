@@ -4,6 +4,7 @@ import json
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime
+from math import isfinite
 from pathlib import Path
 from typing import Annotated, Any, NamedTuple, final
 from uuid import UUID, uuid4
@@ -222,11 +223,16 @@ class CodexSessions(State):
 
         Raises
         ------
+        ValueError
+            When the timeout is negative or not finite.
         CodexSessionBusy
             When the lock is not released within the timeout.
         CodexUnavailable
             When the storage fails.
         """
+        if not isfinite(timeout) or timeout < 0:
+            raise ValueError("Timeout has to be finite and not negative")
+
         await delete_session(
             session_place(
                 Path(self.state_directory).expanduser().resolve(),
@@ -275,6 +281,8 @@ class CodexSessions(State):
         ------
         CodexSessionMissing
             When the thread has no record or its native thread did not start.
+        ValueError
+            When the timeout is negative or not finite.
         CodexSessionExists
             When the new thread has a session already.
         CodexSessionBusy
@@ -282,6 +290,9 @@ class CodexSessions(State):
         CodexUnavailable
             When the storage fails.
         """
+        if not isfinite(timeout) or timeout < 0:
+            raise ValueError("Timeout has to be finite and not negative")
+
         base = Path(self.state_directory).expanduser().resolve()
         return _info(
             await fork_session(

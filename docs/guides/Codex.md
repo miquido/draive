@@ -169,7 +169,8 @@ an approval. The handler receives a typed request and returns a typed decision:
 
 - `CodexCommandApproval` - a command to run, with `item_id`, `command`, `cwd`, `reason`, `kind` (the
     kind of action as Codex gives it: `command`, `writeStdin` for input sent to a running command,
-    or `humanCommand` for a checkpoint which accepts a plain accept or decline only), `network` (a
+    or `humanCommand` for a checkpoint which accepts a plain accept or decline only - not sent
+    today, draive does not enable the experimental `requiredHumanApproval` capability), `network` (a
     `CodexNetworkApproval` with `host` and `protocol` for a managed-network prompt, set only for
     such a prompt) and `additional_permissions` (the raw permission profile the command asks for,
     set only when it asks for any, which accepting grants), and `accept_for_session` (whether
@@ -189,6 +190,8 @@ an approval. The handler receives a typed request and returns a typed decision:
 `applyPatchApproval` requests are mapped to the same types.
 
 ```python
+import shlex
+
 from draive import ctx
 from draive.codex import (
     Codex,
@@ -202,6 +205,19 @@ from draive.codex import (
 )
 
 
+ALLOWED = {("ls",), ("ls", "-la"), ("git", "status")}
+SHELLS = {"bash", "sh", "zsh"}
+
+
+def arguments(command: str) -> tuple[str, ...]:
+    # the command is the text Codex reports, it may be wrapped by a shell as `zsh -lc "<script>"`
+    words = shlex.split(command)
+    if len(words) == 3 and words[0].rsplit("/", 1)[-1] in SHELLS and words[1] in ("-c", "-lc"):
+        words = shlex.split(words[2])
+
+    return tuple(words)
+
+
 async def approve_listing(request: CodexApprovalRequest, /) -> CodexApprovalDecision:
     if not isinstance(request, CodexCommandApproval):
         return CodexApprovalDecline()  # file changes and anything else
@@ -209,10 +225,14 @@ async def approve_listing(request: CodexApprovalRequest, /) -> CodexApprovalDeci
     if request.network is not None or request.additional_permissions is not None:
         return CodexApprovalDecline()  # network access and extra permissions are not granted
 
-    # the command is the text Codex reports, it may be wrapped by a shell
-    words = (request.command or "").split()
-    if words[:1] == ["ls"] or words[:2] == ["git", "status"]:
-        return CodexApprovalAccept()
+    try:
+        # the whole command has to be one of the allowed ones - a prefix check would accept
+        # `ls ; touch /outside/marker` as well
+        if arguments(request.command or "") in ALLOWED:
+            return CodexApprovalAccept()
+
+    except ValueError:  # not a command line at all
+        pass
 
     return CodexApprovalDecline()
 

@@ -194,7 +194,7 @@ class CodexConnection:
     def _parsed(self, line: bytes) -> Mapping[str, Any] | _Malformed:
         try:
             message = strict_loads_object(line)
-        except ValueError, UnicodeError:
+        except ValueError, UnicodeError, RecursionError:  # too deeply nested
             return _Malformed("Invalid Codex message")
         if message is None:
             return _Malformed("Codex message is not an object")
@@ -459,6 +459,8 @@ async def _spawn_server(
     marker: str,
     limit: int,
 ) -> tuple[asyncio.subprocess.Process, OutputPipe, OutputPipe]:
+    if sys.platform == "win32":
+        raise CodexUnavailable("Codex requires a POSIX platform")  # before any pipe is allocated
     pipes: list[OutputPipe] = []
     writers: list[int] = []
     try:

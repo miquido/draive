@@ -616,11 +616,14 @@ def _reasoned(
             )
 
         case ClaudeCodeReasoning(text=text, parent=parent):
-            if parent is None and streamed.reasoned.startswith(text):  # its deltas were streamed
+            if parent is not None:  # the preview is of the main agent only
+                return (_reasoning(text, parent=parent, delta=False),), streamed
+
+            if streamed.reasoned.startswith(text):  # its deltas were streamed
                 return (), streamed.updating(reasoned=streamed.reasoned[len(text) :])
 
             # a preview which the block does not continue is stale, it would never match again
-            return (_reasoning(text, parent=parent, delta=False),), streamed.updating(reasoned="")
+            return (_reasoning(text, parent=None, delta=False),), streamed.updating(reasoned="")
 
 
 def _completed(

@@ -123,8 +123,14 @@ class StderrTail:
             # redacted before the tail is cut, which could leave a part of a secret behind
             self._redact(tail)
 
-            if len(tail) > self._limit:
-                del tail[: len(tail) - self._limit]
+            # a tail shorter than a secret could never match it, so the secrets are kept whole
+            retained: int = self._retained()
+            if len(tail) > retained:
+                del tail[: len(tail) - retained]
+
+    def _retained(self) -> int:
+        # enough of the beginning of a secret which is not complete yet to finish it later
+        return max(self._limit, *(len(secret) - 1 for secret in self._secrets), 0)
 
     @property
     def text(self) -> str:
@@ -144,4 +150,4 @@ class StderrTail:
         if longest:
             tail = tail[:-longest] + _REDACTED
 
-        return tail.decode(errors="replace").strip()
+        return tail[-self._limit :].decode(errors="replace").strip()

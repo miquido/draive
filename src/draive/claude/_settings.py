@@ -43,11 +43,14 @@ __all__ = (
 )
 
 
+type DerivedSetting = Sequence[str | Mapping[str, str]]
+
+
 class Derived(NamedTuple):
     # what a feature of the configuration adds to the launch
     arguments: Sequence[str]
     environment: Mapping[str, str]
-    settings: Mapping[str, Sequence[Any]]
+    settings: Mapping[str, DerivedSetting]
 
 
 # Claude Code registers these plugins on its own - each is disabled, a later version might add
@@ -110,7 +113,7 @@ def derived_connectors(
 ) -> Derived:
     arguments: Sequence[str]
     environment: Mapping[str, str]
-    settings: dict[str, Sequence[Any]] = {}
+    settings: dict[str, DerivedSetting] = {}
     match config.connectors:
         case ClaudeCodeNoConnectors():
             arguments = ("--strict-mcp-config",)  # also keeps the connectors of the account out
@@ -405,7 +408,7 @@ def _merged_sandbox(
 
 
 def _merged_list(
-    derived: Sequence[Any],
+    derived: DerivedSetting,
     configured: object,
     /,
 ) -> Sequence[Any]:
@@ -459,7 +462,7 @@ def settings_json(
 
     settings.update(config.settings)
     settings["enabledPlugins"] = enabled_plugins(config)
-    derived: dict[str, Sequence[Any]] = {
+    derived: dict[str, DerivedSetting] = {
         **derived_claude_md(config, workspace).settings,
         **derived_connectors(config, tools_server).settings,
     }

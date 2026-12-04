@@ -248,6 +248,8 @@ class CodexCommandApproval(State):
         Kind of the action under review as given by Codex: ``command`` for a command,
         ``writeStdin`` for input sent to a running command and ``humanCommand`` for a
         checkpoint which only accepts a plain accept or decline, not ``for_session``.
+        Codex sends no ``humanCommand`` requests today, draive does not enable its
+        experimental ``requiredHumanApproval`` capability.
         Decisions which Codex does not offer for the request fail the run.
     network
         Managed-network access the command asks for, when it is a network approval.

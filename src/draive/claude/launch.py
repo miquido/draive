@@ -158,7 +158,7 @@ class ClaudeCodeLaunch(State):
         the exit after its input closed, the exit after a termination - before the next one, in
         seconds.
     max_output_bytes
-        Limit of the output of the process in bytes, as a whole and for each of its lines.
+        Limit of the standard output of the process in bytes, as a whole and for each of its lines.
     handling
         Handler of the permission requests of the process, every request is denied without it.
     """

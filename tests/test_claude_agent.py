@@ -1500,6 +1500,28 @@ async def test_failures_carry_their_kind_to_the_exception_and_the_event(
 
 
 @pytest.mark.asyncio
+async def test_a_subagent_reasoning_block_keeps_the_main_agent_preview() -> None:
+    runner = _scripted(
+        ClaudeCodeStarted(session_id="s"),
+        ClaudeCodeReasoningDelta(text="think"),
+        ClaudeCodeReasoning(text="sub", parent="t1"),  # between the deltas and their block
+        ClaudeCodeReasoning(text="think"),  # complete block of the streamed deltas
+        ClaudeCodeResult(outcome=ClaudeCodeSuccess(), session_id="s"),
+    )
+
+    events = _events(await _collect(runner))
+
+    assert [
+        (event.content.to_str(), event.meta.get("delta"), event.meta.get("parent"))
+        for event in events
+        if event.event == "claude_code.reasoning"
+    ] == [
+        ("think", True, None),
+        ("sub", None, "t1"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_reasoning_notices_and_totals_are_reported_as_events() -> None:
     runner = _scripted(
         ClaudeCodeStarted(session_id="s"),

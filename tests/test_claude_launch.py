@@ -1644,3 +1644,11 @@ def test_the_home_is_not_writable_without_the_sandbox_or_bash() -> None:
 def test_output_schema_has_to_describe_an_object(schema: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         ClaudeCodeConfig(output_schema=schema)
+
+
+def test_output_schema_has_to_fit_an_argument_of_a_process() -> None:
+    # a single argument is limited to 128 KiB on Linux
+    with pytest.raises(ValidationError):
+        ClaudeCodeConfig(output_schema={"type": "object", "description": "x" * 131072})
+
+    ClaudeCodeConfig(output_schema={"type": "object", "description": "x" * 1000})

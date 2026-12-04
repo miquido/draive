@@ -879,10 +879,7 @@ class _Output:
         for key, native in (("error", status.error), ("failure_reason", status.failure_reason)):
             if native is not None:
                 # the texts come from the server and can echo what it was given
-                value = native
-                for secret in self._secrets:
-                    value = value.replace(secret, "***")
-                meta[key] = value
+                meta[key] = _redacted(native, self._secrets)
         ctx.log_warning(f"Codex MCP server {status.name} failed to start")
         return (ProcessingEvent.of("codex.mcp_server", meta=meta),)
 
@@ -971,6 +968,34 @@ async def _project_guidance(
         raise CodexUnavailable("Unable to read Codex project instructions") from None
 
 
+def _redacted(text: str, secrets: Sequence[str]) -> str:
+    # secrets can overlap or contain one another, the spans are merged before anything is replaced
+    spans: list[tuple[int, int]] = []
+    for secret in secrets:
+        start = text.find(secret)
+        while start >= 0:
+            spans.append((start, start + len(secret)))
+            start = text.find(secret, start + 1)
+    if not spans:
+        return text
+    spans.sort()
+    merged: list[tuple[int, int]] = [spans[0]]
+    for start, end in spans[1:]:
+        last_start, last_end = merged[-1]
+        if start <= last_end:  # overlapping or adjacent
+            merged[-1] = (last_start, max(last_end, end))
+        else:
+            merged.append((start, end))
+    result: list[str] = []
+    position = 0
+    for start, end in merged:
+        result.append(text[position:start])
+        result.append("***")
+        position = end
+    result.append(text[position:])
+    return "".join(result)
+
+
 def _options(config: CodexConfig) -> CodexNativeOptions:
     native = config.native_options()
     if config.directory is not None:
@@ -1023,11 +1048,16 @@ def _without_secrets(policy: Mapping[str, BasicValue]) -> Mapping[str, BasicValu
     if filters is not None:
         if not isinstance(filters, Mapping):
             raise ValueError("Codex shell_environment_policy.filters must be a table")
-        return {**policy, "filters": {**filters, pattern: "exclude"}}
+        # the pattern of the caller can differ in case only, which Codex rejects as a duplicate
+        kept = {key: value for key, value in filters.items() if key.lower() != pattern.lower()}
+        return {**policy, "filters": {**kept, pattern: "exclude"}}
     excluded = policy.get("exclude", [])
     if not isinstance(excluded, Sequence) or isinstance(excluded, str):
         raise ValueError("Codex shell_environment_policy.exclude must be an array")
-    return {**policy, "exclude": [*excluded, pattern]}
+    kept_patterns = [
+        item for item in excluded if not (isinstance(item, str) and item.lower() == pattern.lower())
+    ]
+    return {**policy, "exclude": [*kept_patterns, pattern]}
 
 
 async def _storage[Result](awaitable: Awaitable[Result]) -> Result:

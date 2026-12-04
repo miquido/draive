@@ -202,7 +202,8 @@ async def locked(
     # ``flock`` conflicts also between descriptors of one process, so tasks of the same process
     # wait for each other as well as processes sharing the file. The wait is bounded by the
     # timeout, if any, and by cancellation - the descriptor is closed then. The lock is always
-    # attempted once, also with a timeout of zero or one already spent.
+    # attempted once, also with a timeout of zero or one already spent - the wait ends with
+    # one last attempt at the deadline, a lock free by then is taken.
     # Every failure of the storage is translated by ``unavailable``, the body is not touched.
     if timeout is not None and timeout < 0:
         raise ValueError("The timeout of a lock can not be negative")

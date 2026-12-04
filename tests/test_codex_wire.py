@@ -97,6 +97,12 @@ def test_messages_which_are_not_objects_are_rejected(message: Any) -> None:
         ({"id": 1, "result": None}, RpcUnexpected),
         ({"id": 1}, RpcUnexpected),
         ({"id": 1, "method": 5}, RpcUnexpected),
+        ({"id": None, "method": "m"}, RpcUnexpected),  # a request is never a notification
+        ({"id": True, "method": "m"}, RpcUnexpected),
+        ({"id": 1.5, "method": "m"}, RpcUnexpected),
+        ({"id": True, "result": {}}, RpcUnexpected),
+        ({"id": 1, "result": {}, "error": {"code": 1, "message": "m"}}, RpcErrorResponse),
+        ({"id": 1, "result": {}, "error": None}, RpcUnexpected),
         ({"id": 1, "method": "m", "params": 5}, RpcUnexpected),
         ({}, RpcUnexpected),
     ],

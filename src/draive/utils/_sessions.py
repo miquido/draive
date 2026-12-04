@@ -571,6 +571,9 @@ def _committed(
         )
 
     except BaseException:
+        # the record too - one which was replaced before the directory was synced would
+        # make a retry fail as existing, the record was absent when the fork began
+        destination.record.unlink(missing_ok=True)
         remove_tree(destination.root)
         raise
 

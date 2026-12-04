@@ -831,12 +831,23 @@ def test_unknown_blocks_do_not_drop_the_known_ones() -> None:
         {"type": "system", "subtype": "compact_boundary", "compact_metadata": "x"},
         {"type": "system", "subtype": "api_retry", "attempt": "1"},
         {"type": "rate_limit_event", "rate_limit_info": {"status": 5}},
-        {"type": "assistant", "message": {"content": ["not an object"]}},
         {"type": 5},
     ],
 )
 def test_malformed_messages_are_skipped(payload: Any) -> None:
     assert parse_events(_line(payload)) == ()
+
+
+@pytest.mark.parametrize("entry", [None, "not an object", 5, True, [1]])
+def test_an_entry_which_is_not_an_object_does_not_drop_its_neighbors(entry: Any) -> None:
+    assert parse_events(
+        _line(
+            {
+                "type": "assistant",
+                "message": {"content": [entry, {"type": "text", "text": "a"}, entry]},
+            }
+        )
+    ) == (ClaudeCodeText(text="a"),)
 
 
 def test_a_malformed_message_does_not_affect_the_next_one() -> None:

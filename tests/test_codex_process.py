@@ -106,11 +106,13 @@ async def test_framing_settings_and_environment(
         ("crash", CodexFailed),
         ("malformed", CodexProtocolError),
         ("nonobject", CodexProtocolError),
+        ("nested", CodexProtocolError),
         ("large", CodexOutputTooLarge),
     ],
 )
 async def test_bad_output(tmp_path: Path, scenario: str, error: type[Exception]) -> None:
-    async with _connection(tmp_path, scenario=scenario, limit=1000) as connection:
+    limit = 5000000 if scenario == "nested" else 1000
+    async with _connection(tmp_path, scenario=scenario, limit=limit) as connection:
         with pytest.raises(error) as raised:
             await connection.receive()
         assert "secret" not in str(raised.value)

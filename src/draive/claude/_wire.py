@@ -12,6 +12,7 @@ __all__ = (
     "WireContentBlockDelta",
     "WireControlCancel",
     "WireControlRequest",
+    "WireEntry",
     "WireErrorResult",
     "WireInit",
     "WireInvalidCanUseTool",
@@ -46,6 +47,10 @@ __all__ = (
 @final
 class WireUnrecognized(State):
     """Entry of any shape - an element which is not of interest, or not the expected one."""
+
+
+# an element of a list which is not an object at all must not drop its valid neighbors
+type WireEntry = WireUnrecognized | str | int | float | bool | Sequence[object] | None
 
 
 @final
@@ -84,10 +89,10 @@ class WireInit(State):
     permission_mode: Annotated[str | None, Alias("permissionMode")] = None
     api_key_source: Annotated[str | None, Alias("apiKeySource")] = None
     tools: Sequence[str] = ()
-    mcp_servers: Sequence[WireMcpServer | WireUnrecognized] = ()
-    plugins: Sequence[WireNamed | WireUnrecognized] = ()
-    mcp_server_errors: Sequence[WireMcpServerError | WireUnrecognized] = ()
-    plugin_errors: Sequence[WirePluginError | WireUnrecognized] = ()
+    mcp_servers: Sequence[WireMcpServer | WireEntry] = ()
+    plugins: Sequence[WireNamed | WireEntry] = ()
+    mcp_server_errors: Sequence[WireMcpServerError | WireEntry] = ()
+    plugin_errors: Sequence[WirePluginError | WireEntry] = ()
 
 
 @final
@@ -152,7 +157,7 @@ class WireToolUse(State):
 
 @final
 class WireAssistantContent(State):
-    content: Sequence[WireText | WireThinking | WireToolUse | WireUnrecognized] = ()
+    content: Sequence[WireText | WireThinking | WireToolUse | WireEntry] = ()
 
 
 @final
@@ -173,13 +178,13 @@ class WireTextPart(State):
 class WireToolResult(State):
     type: Literal["tool_result"]
     tool_use_id: str
-    content: str | Sequence[WireTextPart | WireUnrecognized] | None = None
+    content: str | Sequence[WireTextPart | WireEntry] | None = None
     is_error: bool = False
 
 
 @final
 class WireUserContent(State):
-    content: str | Sequence[WireToolResult | WireUnrecognized] = ()
+    content: str | Sequence[WireToolResult | WireEntry] = ()
 
 
 @final

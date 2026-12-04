@@ -1,14 +1,16 @@
 import asyncio
 import json
+import os
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, final
+from typing import Annotated, Any, cast, final
 from uuid import UUID, uuid4
 
 from haiway import State, Verifier, ctx
 
 from draive.claude._storage import ClaudeCodeSessionRoot, unavailable_on_os_error
+from draive.claude._validation import not_negative_number
 from draive.claude.exceptions import (
     ClaudeCodeSessionBusy,
     ClaudeCodeSessionExists,
@@ -174,9 +176,11 @@ def _rebase(
 ) -> None:
     # the identifier of the session is a part of the names Claude Code derives from the paths
     # of the root - the project directory of its working directory, among others, which it
-    # shortens when they are long - and of the paths and identifiers it stores. The identifiers
-    # are UUIDs, which are replaced as a whole. Claude Code finds a transcript by its identifier
-    # within any project directory
+    # shortens when they are long - and of the paths and identifiers it stores. The names are
+    # renamed and the stored ones rewritten, in the transcripts the identifier of the session and
+    # the working directory only - the rest of a record is the history of the session, which can
+    # contain the identifier as a text. Claude Code finds a transcript by its identifier within
+    # any project directory
     config: Path = ClaudeCodeWorkspace.configuration_of(temporary)
     for link in (config, config / "projects"):
         if link.is_symlink():
@@ -186,13 +190,69 @@ def _rebase(
         config,
         source.identifier,
         destination.identifier,
-        rewritten=lambda path: (
-            (path.name == ".claude.json" and path.parent == config)
-            or (path.suffix == ".jsonl" and path.is_relative_to(config / "projects"))
-        ),
+        rewritten=lambda path: path.name == ".claude.json" and path.parent == config,
     )
+    projects: Path = config / "projects"
+    for parent, _, files in os.walk(projects, followlinks=False):
+        for name in files:
+            transcript: Path = Path(parent, name)
+            if transcript.suffix == ".jsonl" and not transcript.is_symlink():
+                _rebase_transcript(transcript, source.identifier, destination.identifier)
+
     if not ClaudeCodeWorkspace.has_transcript(config, destination.identifier):
         raise ClaudeCodeUnavailable("the transcript of the session could not be moved to the fork")
+
+
+def _rebase_transcript(
+    path: Path,
+    previous: str,
+    replacement: str,
+    /,
+) -> None:
+    content: bytes = path.read_bytes()
+    if previous.encode() not in content:
+        return
+
+    path.write_bytes(
+        b"\n".join(_rebase_record(line, previous, replacement) for line in content.split(b"\n"))
+    )
+
+
+def _rebase_record(
+    line: bytes,
+    previous: str,
+    replacement: str,
+    /,
+) -> bytes:
+    if previous.encode() not in line:
+        return line
+
+    record: Any
+    try:
+        record = json.loads(line)
+
+    except ValueError:
+        return line  # not a record, kept as it is
+
+    if not isinstance(record, Mapping):
+        return line
+
+    fields: dict[str, Any] = dict(cast(Mapping[str, Any], record))  # the keys of JSON are strings
+    rebased_fields: dict[str, Any] = {}
+    session: Any = fields.get("sessionId")
+    if session == previous:
+        rebased_fields["sessionId"] = replacement
+
+    directory: Any = fields.get("cwd")
+    if isinstance(directory, str) and previous in directory:
+        rebased_fields["cwd"] = directory.replace(previous, replacement)
+
+    if not rebased_fields:
+        return line  # the identifier is a part of the history only
+
+    return json.dumps(
+        {**fields, **rebased_fields}, ensure_ascii=False, separators=(",", ":")
+    ).encode()
 
 
 @final
@@ -314,11 +374,14 @@ class ClaudeCodeSessions(State):
 
         Raises
         ------
+        ValueError
+            When the timeout is negative or not finite.
         ClaudeCodeSessionBusy
             When the lock is not released within the timeout.
         ClaudeCodeUnavailable
             When the storage fails.
         """
+        not_negative_number(timeout)
         await delete_session(
             self.root(agent_uri, thread).place,
             timeout=timeout,
@@ -365,11 +428,14 @@ class ClaudeCodeSessions(State):
             When the thread has no record or no transcript.
         ClaudeCodeSessionExists
             When the new thread has a session already.
+        ValueError
+            When the timeout is negative or not finite.
         ClaudeCodeSessionBusy
             When a lock is not released within the timeout.
         ClaudeCodeUnavailable
             When the storage fails.
         """
+        not_negative_number(timeout)
         return _info(
             await fork_session(
                 lambda identifier: ClaudeCodeSessionRoot(self.state_directory, identifier).place,

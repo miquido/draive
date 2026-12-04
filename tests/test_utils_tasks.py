@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from haiway import ctx
 
-from draive.utils._tasks import abandon, completed, threaded
+from draive.utils._tasks import abandon, completed, reap, threaded
 
 
 @pytest.mark.asyncio
@@ -142,3 +142,19 @@ async def test_abandon_cancels_the_tasks_and_hands_slow_ones_to_the_background()
         assert tasks[0].cancelled()
         assert not tasks[1].done()  # still cleaning up, supervised in the background
         await asyncio.wait_for(cleaned.wait(), 2)
+
+
+@pytest.mark.asyncio
+async def test_reap_reports_the_type_of_a_failure_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def failing() -> None:
+        raise RuntimeError("sk-secret-token")
+
+    async with ctx.scope("test"):
+        task = asyncio.create_task(failing())
+        with caplog.at_level("ERROR"):
+            await reap(task)
+
+    assert "RuntimeError" in caplog.text
+    assert "sk-secret-token" not in caplog.text

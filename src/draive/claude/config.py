@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterable, Mapping, Sequence, Set
 from os.path import isabs
 from typing import Annotated, Final, Literal, Self, final
@@ -76,6 +77,8 @@ _MERGED_SETTINGS: Final[tuple[str, ...]] = (
     "deniedMcpServers",
 )
 _MAXIMAL_PERCENT: Final[int] = 100
+# Linux limits a single argument of a process, the schema is passed as one
+_MAXIMAL_SCHEMA_BYTES: Final[int] = 131072
 _MINIMAL_COMPACTION_WINDOW: Final[int] = 100_000
 
 
@@ -132,6 +135,11 @@ def _object_schema(
 ) -> Mapping[str, BasicValue]:
     if value.get("type") != "object":
         raise ValueError("Output schema has to be a JSON Schema of an object")
+
+    if len(json.dumps(value).encode()) > _MAXIMAL_SCHEMA_BYTES:
+        raise ValueError(
+            f"Output schema is too large, it can not exceed {_MAXIMAL_SCHEMA_BYTES} bytes as JSON"
+        )
 
     return value
 
@@ -573,8 +581,11 @@ class ClaudeCodeConfig(Configuration):
         JSON Schema of the structured output of a run, which has to describe an object - a mapping
         with ``"type": "object"``, otherwise the configuration is refused. The agent then yields
         the output as an ``ArtifactContent`` of the category ``claude_code.structured_output``
-        and a run which does not produce it fails with ``ClaudeCodeErrored`` of the kind
-        ``structured_output``. No structured output when not set.
+        and a run which succeeds without it fails with ``ClaudeCodeStructuredOutputMissing``,
+        while one which exhausts the retries of Claude Code fails with ``ClaudeCodeErrored`` of
+        the kind ``structured_output``. The failure event of both has the kind
+        ``structured_output``. The schema has to fit a single argument of a process, 128 KiB as
+        JSON. No structured output when not set.
     max_turns
         Limit of the agentic turns of a run.
     max_budget_usd
@@ -586,9 +597,10 @@ class ClaudeCodeConfig(Configuration):
         interrupted turn, the exit after its input closed, the exit after a termination - before
         the next one, and a cancelled permission handler has to finish its cleanup.
     max_output_bytes
-        Limit of the output of the process in bytes, 64 MiB by default - of the whole output of
-        a run and of each of its lines, tool results are reported within a single line.
-        ``ClaudeCodeOutputTooLarge`` is raised when it is exceeded.
+        Limit of the standard output of the process in bytes, 64 MiB by default - of the whole
+        output of a run and of each of its lines, tool results are reported within a single line.
+        ``ClaudeCodeOutputTooLarge`` is raised when it is exceeded. The error output is not
+        counted, only its tail is kept to report a failure.
     stream_deltas
         Stream the text while it is generated instead of complete text blocks.
     system_prompt

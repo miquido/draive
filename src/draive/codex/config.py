@@ -590,6 +590,10 @@ class CodexNativeOptions(NamedTuple):
     settings: Mapping[str, BasicValue]
     secrets: Mapping[str, str]
 
+    def __repr__(self) -> str:
+        # a tuple would print the secret values, only their names are shown
+        return f"CodexNativeOptions(settings={self.settings!r}, secrets={tuple(self.secrets)!r})"
+
 
 @final
 class CodexConfig(Configuration):

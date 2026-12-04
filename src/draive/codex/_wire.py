@@ -96,8 +96,7 @@ class RpcError(State):
 class RpcRequest(State):
     # a JSON-RPC message of the server. The params depend on the method, they are validated by
     # whoever handles it - and kept as the raw JSON object until then, which also lets a request
-    # with a malformed body be answered. The variants are tried in order: a request has a method
-    # and an id, and what it shares with a notification is dropped by the validation
+    # with a malformed body be answered. See decoded_rpc for how the variants are told apart
     id: str | int
     method: str
     params: Mapping[str, Any] = Default(factory=dict[str, Any])
@@ -129,11 +128,6 @@ class RpcUnexpected(State):
 type RpcMessage = RpcRequest | RpcNotification | RpcResponse | RpcErrorResponse | RpcUnexpected
 
 
-@final
-class _Frame(State):
-    message: RpcMessage
-
-
 def decoded_rpc(
     payload: Mapping[str, Any] | BasicValue,
     /,
@@ -142,8 +136,26 @@ def decoded_rpc(
     if not isinstance(payload, Mapping):
         return None
 
-    frame: _Frame | None = parsed(_Frame, {"message": payload})
-    return None if frame is None else frame.message
+    message: RpcRequest | RpcNotification | RpcResponse | RpcErrorResponse | None
+    # the kind is told by the keys, which the validation would drop or tolerate: an id is a string
+    # or an integer (a boolean is not, it equals 0 and 1), a message with an id is never a
+    # notification and a response with an error is an error, even when it has a result as well
+    if "id" in payload and not _is_identifier(payload["id"]):
+        message = None
+    elif "method" in payload:
+        message = (
+            parsed(RpcRequest, payload) if "id" in payload else parsed(RpcNotification, payload)
+        )
+    elif "error" in payload:
+        message = parsed(RpcErrorResponse, payload)
+    else:
+        message = parsed(RpcResponse, payload)
+
+    return RpcUnexpected() if message is None else message
+
+
+def _is_identifier(value: object) -> bool:
+    return isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
 
 
 @final

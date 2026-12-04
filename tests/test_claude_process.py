@@ -321,6 +321,24 @@ async def test_a_failed_turn_is_reported_by_its_result(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_the_descriptions_of_load_errors_are_redacted(tmp_path: Path) -> None:
+    errors = json.dumps(
+        [{"name": "docs", "type": "auth", "message": f"rejected {SECRET} for the server"}]
+    )
+    launch = launch_for(
+        write_fake_claude(tmp_path),
+        tmp_path,
+        env={"FAKE_CLAUDE_MCP_ERRORS": errors},
+    )
+
+    events = await _events(launch)
+
+    started = events[0]
+    assert isinstance(started, ClaudeCodeStarted)
+    assert [error.message for error in started.mcp_server_errors] == ["rejected *** for the server"]
+
+
+@pytest.mark.asyncio
 async def test_a_process_ending_without_a_result_fails_with_redacted_error_output(
     tmp_path: Path,
 ) -> None:
@@ -646,7 +664,7 @@ async def test_the_session_reported_before_a_crash_is_kept_in_the_failure(tmp_pa
     with pytest.raises(ClaudeCodeEnded, match="without a result") as raised:
         await _events(launch)
 
-    assert raised.value.session_id is not None
+    assert raised.value.session_id == NEW_SESSION
     assert raised.value.exit_code == 4
 
 

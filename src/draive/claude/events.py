@@ -10,6 +10,7 @@ from draive.claude._wire import (
     WireContentBlockDelta,
     WireControlCancel,
     WireControlRequest,
+    WireEntry,
     WireErrorResult,
     WireInit,
     WireMalformedPermission,
@@ -31,7 +32,6 @@ from draive.claude._wire import (
     WireThinkingDelta,
     WireToolResult,
     WireToolUse,
-    WireUnrecognized,
     WireUnsupportedControl,
     WireUser,
     decode_message,
@@ -124,7 +124,8 @@ class ClaudeCodeLoadError(State):
         Category of the error reported by Claude Code, an open set - treat the ones you do not
         know as a generic failure.
     message
-        Description of the error, display text which can echo the configuration.
+        Description of the error, display text which can echo the configuration - the credential
+        and the other secrets of the launch are redacted from it.
     """
 
     name: str
@@ -622,7 +623,7 @@ def _tool_results(
 ) -> Sequence[ClaudeCodeEvent]:
     # only results of tools are events, whoever wrote the rest of a user message - the input of the
     # caller and what Claude Code adds on its own (`isSynthetic`) - is not reported
-    content: str | Sequence[WireToolResult | WireUnrecognized] = message.message.content
+    content: str | Sequence[WireToolResult | WireEntry] = message.message.content
     if isinstance(content, str):
         return ()
 
@@ -639,7 +640,7 @@ def _tool_results(
 
 
 def _tool_content(
-    content: str | Sequence[WireTextPart | WireUnrecognized] | None,
+    content: str | Sequence[WireTextPart | WireEntry] | None,
     /,
 ) -> str:
     match content:

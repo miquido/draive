@@ -68,7 +68,9 @@ async def reap[Result](
 ) -> None:
     await asyncio.wait((task,))
     if not task.cancelled() and (error := task.exception()) is not None:
-        raise error  # surfaced by the background task group as a failed task
+        # the message can carry sensitive data, the type only - not raised, the background
+        # task group would log it
+        ctx.log_error(f"Task failed during cleanup with {type(error).__name__}")
 
 
 async def abandon[Result](

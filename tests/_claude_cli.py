@@ -241,6 +241,7 @@ emit(
             for name in json.loads(mcp_config or "{{}}").get("mcpServers", {{}})
         ],
         "plugins": {plugins},
+        "mcp_server_errors": json.loads(os.environ.get("FAKE_CLAUDE_MCP_ERRORS", "[]")),
     }}
 )
 

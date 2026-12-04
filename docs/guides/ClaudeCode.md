@@ -250,25 +250,25 @@ host or take the credentials over: `hooks`, `statusLine`, `fileSuggestion`, `api
 `forceLoginMethod` and `forceLoginOrgUUID`. `settings["env"]` reaches the process like `env` does,
 so it has to be a mapping of names to strings and is validated like `env`:
 
-| Field                                                        | Default                    |                                                                                                                                        |
-| ------------------------------------------------------------ | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`, `effort`                                            | `sonnet`, model default    | model alias or name, reasoning effort                                                                                                  |
-| `permission_mode`                                            | `dontAsk`                  | `default`, `dontAsk`, `acceptEdits`, `plan`, `bypassPermissions`, `auto` (a model classifier decides what the rules do not)            |
-| `tools`, `allowed_tools`, `disallowed_tools`                 | none                       | available tools, allowed ones (the available when not set, file tools within the directories of the run only), denied rules            |
-| `max_turns`, `max_budget_usd`                                | none                       | limits of a run                                                                                                                        |
-| `fallback_model`                                             | none                       | model Claude Code falls back to when the main one is busy or unavailable                                                               |
-| `output_schema`                                              | none                       | JSON Schema of the structured output of a run, see [Structured output](#structured-output)                                             |
-| `timeout`, `stop_grace`                                      | 30 min, 10 s               | the call is stopped after the deadline, preparation included, each step of stopping a process has the grace                            |
-| `directory`, `additional_directories`                        | temporary directory        | working directory (removed after the run when temporary) and more accessible directories                                               |
-| `mcp_servers`, `subagents`, `plugin_directories`, `settings` | none                       | what Claude Code is given, nothing else is loaded (unless account connectors are on)                                                   |
-| `connectors`                                                 | `ClaudeCodeNoConnectors()` | account connectors, see [Account connectors and local login](#account-connectors-and-local-login)                                      |
-| `setting_sources`                                            | none                       | `project` loads the `CLAUDE.md` and `.claude` settings of the working directory                                                        |
-| `claude_md`                                                  | `ClaudeCodeNoClaudeMd`     | `ClaudeCodeProjectClaudeMd` loads the `CLAUDE.md` of the working directory without its settings                                        |
-| `env`, `inherit_env`                                         | none                       | extra variables, `CLAUDE*`, `ANTHROPIC_*`, `OTEL_*` and similar are reserved, also within `settings["env"]`                            |
-| `sandbox`                                                    | `ClaudeCodeSandbox()`      | `ClaudeCodeSandbox(...)` tunes it, `ClaudeCodeNoSandbox()` runs `Bash` unsandboxed, see [Sandboxing](#sandboxing)                      |
-| `max_output_bytes`                                           | 64 MiB                     | limit of the output of a run as a whole and of each of its lines (tool results come as one line), `ClaudeCodeOutputTooLarge` beyond it |
-| `stream_deltas`                                              | `False`                    | stream the text and the reasoning while they are generated                                                                             |
-| `system_prompt`                                              | `append`                   | whether instructions append to the system prompt (it keeps the tool guidance) or replace it                                            |
+| Field                                                        | Default                    |                                                                                                                                                                                                          |
+| ------------------------------------------------------------ | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`, `effort`                                            | `sonnet`, model default    | model alias or name, reasoning effort                                                                                                                                                                    |
+| `permission_mode`                                            | `dontAsk`                  | `default`, `dontAsk`, `acceptEdits`, `plan`, `bypassPermissions`, `auto` (a model classifier decides what the rules do not)                                                                              |
+| `tools`, `allowed_tools`, `disallowed_tools`                 | none                       | available tools, allowed ones (the available when not set, file tools within the directories of the run only), denied rules                                                                              |
+| `max_turns`, `max_budget_usd`                                | none                       | limits of a run                                                                                                                                                                                          |
+| `fallback_model`                                             | none                       | model Claude Code falls back to when the main one is busy or unavailable                                                                                                                                 |
+| `output_schema`                                              | none                       | JSON Schema of the structured output of a run, see [Structured output](#structured-output)                                                                                                               |
+| `timeout`, `stop_grace`                                      | 30 min, 10 s               | the call is stopped after the deadline, preparation included, each step of stopping a process has the grace                                                                                              |
+| `directory`, `additional_directories`                        | temporary directory        | working directory (removed after the run when temporary) and more accessible directories                                                                                                                 |
+| `mcp_servers`, `subagents`, `plugin_directories`, `settings` | none                       | what Claude Code is given, nothing else is loaded (unless account connectors are on)                                                                                                                     |
+| `connectors`                                                 | `ClaudeCodeNoConnectors()` | account connectors, see [Account connectors and local login](#account-connectors-and-local-login)                                                                                                        |
+| `setting_sources`                                            | none                       | `project` loads the `CLAUDE.md` and `.claude` settings of the working directory                                                                                                                          |
+| `claude_md`                                                  | `ClaudeCodeNoClaudeMd`     | `ClaudeCodeProjectClaudeMd` loads the `CLAUDE.md` of the working directory without its settings                                                                                                          |
+| `env`, `inherit_env`                                         | none                       | extra variables, `CLAUDE*`, `ANTHROPIC_*`, `OTEL_*` and similar are reserved, also within `settings["env"]`                                                                                              |
+| `sandbox`                                                    | `ClaudeCodeSandbox()`      | `ClaudeCodeSandbox(...)` tunes it, `ClaudeCodeNoSandbox()` runs `Bash` unsandboxed, see [Sandboxing](#sandboxing)                                                                                        |
+| `max_output_bytes`                                           | 64 MiB                     | limit of the standard output of a run as a whole and of each of its lines (tool results come as one line), `ClaudeCodeOutputTooLarge` beyond it - the error output is not counted, only its tail is kept |
+| `stream_deltas`                                              | `False`                    | stream the text and the reasoning while they are generated                                                                                                                                               |
+| `system_prompt`                                              | `append`                   | whether instructions append to the system prompt (it keeps the tool guidance) or replace it                                                                                                              |
 
 With `setting_sources=("project",)` Claude Code loads the `CLAUDE.md` and the `.claude/rules` of the
 working directory and of each of its parents, like it does for a monorepo - the ones of the user
@@ -347,9 +347,10 @@ of a `tool`, a `behavior` and its `content`, i.e. the `suggested_rules` of the r
 permission rules along with the approval - for the session of the run only, nothing is written to
 the settings files and no other permission update is ever sent - or `ClaudeCodePermissionDeny` with
 the `message` the model is told. A denial with `interrupt=True` also ends the turn of the model,
-which then reports a failed result. Without a handler every request is denied. An allow can run what
-the sandbox and the permission rules would otherwise stop, and the handler runs in Python with the
-permissions of the scope.
+which then reports a failed result. Without a handler every request is denied. An allow grants the
+permission of the tool use and nothing more - it does not lift the sandbox, which keeps confining
+`Bash` (a blocked command is never rerun outside of it, see [Sandboxing](#sandboxing)) - and the
+handler runs in Python with the permissions of the scope.
 
 The handler runs inside the agent context and shares the deadline of the run. It is cancelled when
 Claude Code withdraws the request (`control_cancel_request`) or the run ends, and has up to
@@ -800,12 +801,14 @@ reported as `ProcessingEvent`s, with details in their `meta`:
 | `claude_code.retry`         | an API request failed and is retried                       | `attempt`, `max_retries`, `delay_ms`, `error_status` and `error` when reported                                                                                                                                               |
 | `claude_code.rate_limit`    | Claude Code reports the rate limit state of a subscription | `status`, and `rate_limit_type`, `resets_at`, `utilization`, `overage_status` when reported                                                                                                                                  |
 | `claude_code.result`        | at the end of a successful run                             | `session`, `turns`, `duration_ms`, `cost_usd`, `permission_denials`, the totals of all models `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, and `stop_reason`, `duration_api_ms` when reported |
-| `claude_code.failed`        | before a failed call raises                                | `error` (the type of the exception), `kind` for a `ClaudeCodeErrored`                                                                                                                                                        |
+| `claude_code.failed`        | before a failed call raises                                | `error` (the type of the exception), `kind` for a `ClaudeCodeErrored` and `structured_output` for `ClaudeCodeStructuredOutputMissing`                                                                                        |
 
 The token usage of each model is also recorded as usage metrics, with the tokens written to the
 cache. What Claude Code reports about the start of the run - the `mcp_server_errors` (configured
 servers which were skipped by its validation) and the `plugin_errors` - is available on
-`ClaudeCodeStarted` and recorded with a warning.
+`ClaudeCodeStarted` and recorded with a warning. The descriptions of the errors can echo the
+configuration which failed to load, the credential and the other secrets of the launch are redacted
+from them.
 
 A failed run raises a variant of `ClaudeCodeFailed`, while a run which can not start -
 authentication, connectors, login resolution, a missing `ClaudeCode` disposable - raises
@@ -823,12 +826,13 @@ again may help, `ClaudeCodeTimedOut`, `ClaudeCodeEnded` for a process which ende
 ended without a result while no exit of the process is known - it kept running, or a custom runner
 ended its stream (a redacted tail of the error output), `ClaudeCodeHandlerFailed` when the
 permission handler failed (`error` is the type of its exception, see
-[Permission handling](#permission-handling)) `ClaudeCodeStructuredOutputMissing` when a run with an
-`output_schema` succeeded without its output
+[Permission handling](#permission-handling)), `ClaudeCodeStructuredOutputMissing` when a run with an
+`output_schema` succeeded without its output (it is not a `ClaudeCodeErrored`, but the failure event
+reports its `kind` as `structured_output` all the same)
 
-- and `ClaudeCodeOutputTooLarge` (the output of the run exceeded `max_output_bytes`, as a whole or
-    in a single line). All have the `session_id` when the run reported one. See [Input](#input) for
-    the accepted input.
+- and `ClaudeCodeOutputTooLarge` (the standard output of the run exceeded `max_output_bytes`, as a
+    whole or in a single line). All have the `session_id` when the run reported one. See
+    [Input](#input) for the accepted input.
 
 `ClaudeCodeErrored.kind` (a `ClaudeCodeErrorKind`) tells what failed, derived once from what Claude
 Code reported:
@@ -853,10 +857,11 @@ fails raises the failure without the event.
 `output_schema` makes Claude Code return an object matching a JSON Schema. The agent then yields it
 as one `ArtifactContent` of the category `claude_code.structured_output`, before the
 `claude_code.result` event, and a run which succeeds without it fails with
-`ClaudeCodeStructuredOutputMissing`, and one which exhausts the retries of Claude Code with
-`ClaudeCodeErrored` of the kind `structured_output`. The schema has to describe an object
-(`"type": "object"`), which is checked when the configuration is created. Draive does not check that
-it is a valid JSON Schema otherwise: an invalid one surfaces when the process fails to start.
+`ClaudeCodeStructuredOutputMissing` (the failure event has the `kind` `structured_output`), and one
+which exhausts the retries of Claude Code with `ClaudeCodeErrored` of the kind `structured_output`.
+The schema has to describe an object (`"type": "object"`), which is checked when the configuration
+is created. Draive does not check that it is a valid JSON Schema otherwise: an invalid one surfaces
+when the process fails to start.
 
 ```python
 from draive import ArtifactContent, ctx
@@ -888,8 +893,10 @@ async with ctx.scope(
 
 ## Input
 
-The message of a call is built of these parts, anything else - and a message without text, an image
-or a document - is refused with a `ValueError` before the process starts:
+The message of a call is built of these parts, anything else - and a message without nonblank text,
+an image or a document - is refused with a `ValueError` before the process starts. Text which is
+empty or whitespace only does not make a message on its own, it needs a nonblank text, an image or a
+document:
 
 | Part                                                         | Sent as                                   |
 | ------------------------------------------------------------ | ----------------------------------------- |
@@ -992,15 +999,16 @@ async def manage(thread: UUID) -> None:
 - `threads(agent_uri=None)` reads the records without taking any lock, so a session being created or
     deleted may be missing or still listed.
 - `delete(agent_uri, thread)` waits for the lock of the session - `ClaudeCodeSessionBusy` after
-    `timeout` (30 seconds, never negative, a lock which is free is taken also with `0`) - removes
-    the root, then the record, then the lock file. Deleting what does not exist does nothing, and a
-    call which waited for the lock meanwhile starts a new session. A configured `directory` is never
-    removed.
+    `timeout` (30 seconds, finite and never negative - `ValueError` otherwise, a lock which is free
+    is taken also with `0`) - removes the root, then the record, then the lock file. Deleting what
+    does not exist does nothing, and a call which waited for the lock meanwhile starts a new
+    session. A configured `directory` is never removed.
 - `fork(agent_uri, thread, into=None)` takes the locks of both sessions and copies the root - the
     managed workspace, the home and the configuration with the transcript - to a temporary directory
     beside it, renames it to the new thread (the identifier of the session is a part of its project
-    directory, `session-env` and the paths of the transcript), and writes the record last, so a fork
-    is complete or absent. `into` is the identifier of the new thread, a random one by default.
+    directory, `session-env` and the transcript, where only the `sessionId` and the `cwd` of the
+    records are rewritten, the history in them is kept as it is), and writes the record last, so a
+    fork is complete or absent. `into` is the identifier of the new thread, a random one by default.
     `ClaudeCodeSessionMissing` is raised when the thread has no record or no transcript,
     `ClaudeCodeSessionExists` when the new thread has a record or a root already. Sockets and pipes
     are not copied, and what the agent made unreadable in the source is made accessible to its owner
@@ -1052,7 +1060,7 @@ made this way resolves keys and tokens only and refuses a `ClaudeCodeLocalLogin`
 ```python
 from draive.claude import ClaudeCodeResult, ClaudeCodeRunner, ClaudeCodeSuccess, ClaudeCodeText
 
-async def running(launch):
+async def running(launch):  # a ClaudeCodeLaunch, its `workspace` is a ClaudeCodeWorkspace
     yield ClaudeCodeText(text="fixed")
     yield ClaudeCodeResult(session_id="s", outcome=ClaudeCodeSuccess(text="fixed"))
 

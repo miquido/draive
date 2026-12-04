@@ -6,7 +6,8 @@ Skipped unless ``DRAIVE_CLAUDE_SMOKE=1`` and ``claude`` is on the PATH, nothing 
 import json
 import os
 import shutil
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -15,6 +16,7 @@ import pytest
 import pytest_asyncio
 from haiway import ctx
 
+from draive import Agent
 from draive.claude import (
     ClaudeCode,
     ClaudeCodeApiKey,
@@ -41,7 +43,7 @@ async def stub() -> AsyncGenerator[Stub]:
         yield running
 
 
-def _scope(stub: Stub) -> Any:
+def _scope(stub: Stub) -> AbstractAsyncContextManager[str]:
     return ctx.scope(
         "live",
         ClaudeCodeConfig(model="sonnet", tools=("Bash",), timeout=120, stop_grace=5),
@@ -49,7 +51,7 @@ def _scope(stub: Stub) -> Any:
     )
 
 
-async def _say(agent: Any, thread: UUID, word: str) -> None:
+async def _say(agent: Agent, thread: UUID, word: str) -> None:
     _ = [chunk async for chunk in agent.call(input=f"{MARKER} {word}", thread=thread)]
 
 
@@ -68,8 +70,12 @@ def _sent(stub: Stub, word: str) -> str:
     return json.dumps(requests[-1]["messages"])
 
 
-def _command(_: object) -> str:
-    return "echo hello-from-a-command"
+# the output of the command is not a part of its text, only a run of it can put it in the history
+COMMAND_OUTPUT = "42000126"
+
+
+def _command(_: Run) -> str:
+    return "echo $((6*7*1000003))"
 
 
 @pytest.mark.parametrize(
@@ -78,7 +84,7 @@ def _command(_: object) -> str:
     ids=["text", "bash"],
 )
 async def test_forks_share_the_history_until_they_diverge(
-    stub: Stub, tmp_path: Path, steps: Any
+    stub: Stub, tmp_path: Path, steps: Sequence[Callable[[Run], str | tuple[str, dict[str, Any]]]]
 ) -> None:
     stub.add(Run(MARKER, steps))
     sessions = ClaudeCodeSessions(state_directory=str(tmp_path / "state"))
@@ -88,18 +94,29 @@ async def test_forks_share_the_history_until_they_diverge(
         await _say(agent, first, "alpha")
         info = await sessions.fork(agent.identity.uri, first, into=second)
         assert info.thread == second
+        source = sessions.root(agent.identity.uri, first)
+        copy = sessions.root(agent.identity.uri, second)
         await _say(agent, second, "bravo")
         await _say(agent, first, "charlie")
         listed = await sessions.threads(agent.identity.uri)
 
     forked = _sent(stub, "bravo")
     assert "alpha" in forked  # the fork continues the history it was made from
-    assert ("hello-from-a-command" in forked) == bool(steps)  # with the tools it used
+    assert (COMMAND_OUTPUT in forked) == bool(steps)  # with the tools it used
     assert "charlie" not in forked
     original = _sent(stub, "charlie")
     assert "alpha" in original
     assert "bravo" not in original  # and the threads diverge from there
     assert {item.thread for item in listed} == {first, second}
+    # the copy is the session of its own: no name and no record of it points to its source, the
+    # history which was written about the source stays as it was
+    for path in (copy.directory / "claude").rglob("*"):
+        assert source.identifier not in path.name
+        if path.is_file() and path.suffix == ".jsonl":
+            for line in path.read_text().splitlines():
+                record = json.loads(line)
+                assert record.get("sessionId") != source.identifier
+                assert source.identifier not in record.get("cwd", "")
     assert not list((tmp_path / "state" / "runs").glob(".*"))
 
 

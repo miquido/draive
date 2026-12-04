@@ -120,3 +120,14 @@ async def test_tail_ignores_empty_secrets() -> None:
     await _drained(tail, b"plain text")
 
     assert tail.text == "plain text"
+
+
+@pytest.mark.asyncio
+async def test_tail_redacts_a_secret_longer_than_its_limit() -> None:
+    tail = StderrTail(("SECRET-VALUE-LONGER-THAN-LIMIT",), limit=8)
+
+    await _drained(tail, b"token SECRET-VALUE-", b"LONGER-THAN-LIMIT done")
+
+    assert tail.text == "*** done"
+    assert "LIMIT" not in tail.text
+    assert "SECRET" not in tail.text

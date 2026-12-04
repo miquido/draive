@@ -27,6 +27,9 @@ from tests.test_codex_agent import _config  # pyright: ignore[reportPrivateUsage
 AGENT = "agent://codex/one"
 OTHER_AGENT = "agent://codex/two"
 
+# root bypasses the mode of a file, so a mode 000 does not make anything unreadable for it
+_NEEDS_PERMISSIONS = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+
 
 async def _stored(
     state: Path,
@@ -328,7 +331,7 @@ async def test_a_cancelled_fork_removes_its_copy(
 
     monkeypatch.setattr(shutil, "copyfile", waiting)
     forking = asyncio.create_task(sessions.fork(AGENT, thread, into=into))
-    await asyncio.to_thread(copying.wait, 5)
+    assert await asyncio.to_thread(copying.wait, 5)  # cancelled once the copy has started
     forking.cancel()
     release.set()
     with pytest.raises(asyncio.CancelledError):
@@ -342,6 +345,7 @@ async def test_a_cancelled_fork_removes_its_copy(
     await sessions.fork(AGENT, thread, into=into)  # the locks were released
 
 
+@_NEEDS_PERMISSIONS
 @pytest.mark.asyncio
 async def test_unreadable_storage_is_unavailable_and_a_missing_one_is_empty(
     tmp_path: Path,
@@ -373,6 +377,7 @@ async def test_unreadable_storage_is_unavailable_and_a_missing_one_is_empty(
         blocked.chmod(0o700)
 
 
+@_NEEDS_PERMISSIONS
 @pytest.mark.asyncio
 async def test_an_unreadable_record_is_unavailable(tmp_path: Path) -> None:
     state = tmp_path / "state"

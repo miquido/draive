@@ -4,6 +4,7 @@ import os
 import shutil
 import sys
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -12,6 +13,7 @@ import pytest
 from haiway import State, ctx
 
 from draive import (
+    Agent,
     ArtifactContent,
     Template,
     TemplatesRepository,
@@ -32,9 +34,10 @@ from draive.codex import (
     CodexTrustedProject,
     codex_agent,
 )
-from draive.tools import tool
+from draive.tools import Tool, Toolbox, tool
 from draive.utils import ProcessingEvent
 from tests._codex_live_provider import (
+    LiveProvider,
     advertised_names,
     advertised_tools,
     bundled_model_slugs,
@@ -60,8 +63,13 @@ async def read_marker() -> str:
     return ctx.state(Marker).value
 
 
-async def run(config: CodexConfig, **kwargs: Any) -> None:
-    agent = codex_agent("smoke", config=config, **kwargs)
+async def run(
+    config: CodexConfig,
+    *,
+    instructions: Template | str = "",
+    tools: Toolbox | Iterable[Tool] = Toolbox.empty,
+) -> None:
+    agent = codex_agent("smoke", config=config, instructions=instructions, tools=tools)
     chunks = [chunk async for chunk in agent.call(input="SMOKE_PROMPT")]
     assert "".join(chunk.text for chunk in chunks if isinstance(chunk, TextContent)) == "SMOKE_OK"
 
@@ -392,21 +400,41 @@ async def test_reasoning_summary_and_structured_output(tmp_path: Path) -> None:
     [
         (
             401,
-            {"message": "bad", "code": "invalid_api_key"},
+            {"message": "SENTINEL_AUTH_REJECTED", "code": "invalid_api_key"},
             CodexAuthenticationFailed,
             "authentication",
         ),
-        (429, {"message": "slow", "code": "rate_limit_exceeded"}, CodexErrored, "rate_limit"),
-        (429, {"message": "quota", "type": "insufficient_quota"}, CodexErrored, "usage_limit"),
-        (503, {"message": "busy", "type": "server_error"}, CodexErrored, "overloaded"),
-        (404, {"message": "none", "code": "model_not_found"}, CodexErrored, "model_unavailable"),
+        (
+            429,
+            {"message": "SENTINEL_RATE_LIMITED", "code": "rate_limit_exceeded"},
+            CodexErrored,
+            "rate_limit",
+        ),
+        (
+            429,
+            {"message": "SENTINEL_QUOTA_EXHAUSTED", "type": "insufficient_quota"},
+            CodexErrored,
+            "usage_limit",
+        ),
+        (
+            503,
+            {"message": "SENTINEL_SERVER_BUSY", "type": "server_error"},
+            CodexErrored,
+            "overloaded",
+        ),
+        (
+            404,
+            {"message": "SENTINEL_MODEL_MISSING", "code": "model_not_found"},
+            CodexErrored,
+            "model_unavailable",
+        ),
         (
             400,
-            {"message": "long", "code": "context_length_exceeded"},
+            {"message": "SENTINEL_CONTEXT_TOO_LONG", "code": "context_length_exceeded"},
             CodexErrored,
             "context_overflow",
         ),
-        (400, {"message": "bad", "code": "other"}, CodexErrored, "other"),
+        (400, {"message": "SENTINEL_OTHER_FAILURE", "code": "other"}, CodexErrored, "other"),
     ],
 )
 async def test_provider_errors_are_typed(
@@ -652,17 +680,17 @@ async def test_http_mcp_server_receives_the_bearer_token_from_the_environment(
     assert any(b"Bearer smoke-mcp-token" in head for head in heads)
 
 
-def configuration(path: Path, provider: Any, managed: bool) -> CodexConfig:
+def configuration(path: Path, provider: LiveProvider, managed: bool) -> CodexConfig:
     # a managed workspace lives within the root of the session, a configured one is shared
     config = codex_config(path, provider)
     return config.updating(directory=None) if managed else config
 
 
-async def say(agent: Any, thread: UUID, word: str) -> None:
+async def say(agent: Agent, thread: UUID, word: str) -> None:
     _ = [chunk async for chunk in agent.call(input=f"WORD_{word}", thread=thread)]
 
 
-def sent(provider: Any, word: str) -> str:
+def sent(provider: LiveProvider, word: str) -> str:
     # the input of the latest request which carries the word
     requests = [
         json.dumps(request["input"])

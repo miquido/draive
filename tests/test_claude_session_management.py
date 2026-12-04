@@ -229,6 +229,70 @@ async def test_fork_copies_and_rebases_the_session(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_fork_rebases_the_records_of_the_transcript_and_keeps_the_history(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "state"
+    thread, source = await _stored(state)
+    src = source.identifier
+    workspace = source.directory / "workspace"
+    transcript = source.directory / "claude" / "projects" / f"-state-runs-{src}-workspace"
+    history = {"type": "user", "sessionId": src, "message": {"content": f"my id is {src}"}}
+    other = {"type": "summary", "summary": f"about {src}"}  # not of this session
+    transcript.joinpath(f"{src}.jsonl").write_text(
+        "\n".join(
+            (
+                json.dumps({"sessionId": src, "cwd": str(workspace)}),
+                json.dumps(history, ensure_ascii=False),
+                json.dumps(other),
+                f"not a record about {src}",
+                json.dumps([src]),
+                "",
+            )
+        )
+    )
+
+    sessions = _sessions(state)
+    into = uuid4()
+    await sessions.fork(AGENT, thread, into=into)
+    destination = sessions.root(AGENT, into)
+    dst = destination.identifier
+
+    lines = (
+        (
+            (destination.directory / "claude" / "projects" / f"-state-runs-{dst}-workspace")
+            / f"{dst}.jsonl"
+        )
+        .read_text()
+        .split("\n")
+    )
+    first, second = json.loads(lines[0]), json.loads(lines[1])
+    assert first["sessionId"] == dst
+    assert src not in first["cwd"]
+    assert dst in first["cwd"]
+    assert second["sessionId"] == dst
+    assert second["message"] == {"content": f"my id is {src}"}  # the history is not rewritten
+    assert lines[2] == json.dumps(other)
+    assert lines[3] == f"not a record about {src}"
+    assert lines[4] == json.dumps([src])
+    assert lines[5] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [-1.0, float("nan"), float("inf")])
+async def test_a_timeout_has_to_be_finite_and_not_negative(tmp_path: Path, timeout: float) -> None:
+    state = tmp_path / "state"
+    thread, root = await _stored(state)
+    with pytest.raises(ValueError, match="finite"):
+        await _sessions(state).delete(AGENT, thread, timeout=timeout)
+
+    with pytest.raises(ValueError, match="finite"):
+        await _sessions(state).fork(AGENT, thread, timeout=timeout)
+
+    assert root.directory.exists()  # nothing was done
+
+
+@pytest.mark.asyncio
 async def test_fork_generates_the_thread_of_the_copy(tmp_path: Path) -> None:
     thread, _ = await _stored(tmp_path / "state")
     info = await _sessions(tmp_path / "state").fork(AGENT, thread)
@@ -333,7 +397,7 @@ async def test_a_cancelled_fork_removes_its_copy(
 
     monkeypatch.setattr(sessions_module, "_rebase", waiting)
     forking = asyncio.create_task(sessions.fork(AGENT, thread, into=into))
-    await asyncio.to_thread(copying.wait, 5)
+    assert await asyncio.to_thread(copying.wait, 5)  # the copy began, it is not cancelled before
     forking.cancel()
     release.set()
     with pytest.raises(asyncio.CancelledError):
@@ -375,6 +439,7 @@ async def test_fork_does_not_need_the_key_in_the_name_of_the_project_directory(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
 async def test_unreadable_storage_is_unavailable_and_a_missing_one_is_empty(
     tmp_path: Path,
 ) -> None:
@@ -409,6 +474,7 @@ async def test_unreadable_storage_is_unavailable_and_a_missing_one_is_empty(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
 async def test_an_unreadable_record_is_unavailable_and_keeps_its_creation(tmp_path: Path) -> None:
     state = tmp_path / "state"
     thread, root = await _stored(state)

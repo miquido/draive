@@ -58,13 +58,16 @@ with open(os.path.join(directory, "invocations"), "a") as file:
 mode_file = os.path.join(directory, "mode")
 mode = open(mode_file).read() if os.path.exists(mode_file) else "refresh"
 if mode in ("hang", "hang-child"):
-    with open(os.path.join(directory, "pid"), "w") as file:
+    # written atomically, a file which exists is complete
+    with open(os.path.join(directory, "pid.tmp"), "w") as file:
         file.write(str(os.getpid()))
+    os.replace(os.path.join(directory, "pid.tmp"), os.path.join(directory, "pid"))
     if mode == "hang-child":
         import subprocess
 
-        with open(os.path.join(directory, "child"), "w") as file:
+        with open(os.path.join(directory, "child.tmp"), "w") as file:
             file.write(str(subprocess.Popen(["sleep", "30"]).pid))
+        os.replace(os.path.join(directory, "child.tmp"), os.path.join(directory, "child"))
     time.sleep(30)
 time.sleep(1.0 if mode == "slow" else 0.3)
 if mode in ("refresh", "slow"):

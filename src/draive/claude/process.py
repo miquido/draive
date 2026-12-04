@@ -925,7 +925,8 @@ async def run_process(
                 case _:
                     pass
 
-            for event in events_of(message):
+            for reported in events_of(message):
+                event: ClaudeCodeEvent = _redacted(reported, launch.redactions)
                 observed = observed.after(event)
                 _verify_sandbox(event, observed)
                 if isinstance(event, ClaudeCodeResult):
@@ -960,6 +961,32 @@ async def run_process(
                 )
             )
         )
+
+
+def _redacted(
+    event: ClaudeCodeEvent,
+    secrets: Sequence[str],
+    /,
+) -> ClaudeCodeEvent:
+    # the descriptions of the load errors are display text of Claude Code, which can echo the
+    # configuration it failed to load
+    if not isinstance(event, ClaudeCodeStarted) or not secrets:
+        return event
+
+    def hidden(text: str) -> str:
+        for secret in secrets:
+            text = text.replace(secret, "***")
+
+        return text
+
+    return event.updating(
+        mcp_server_errors=tuple(
+            error.updating(message=hidden(error.message)) for error in event.mcp_server_errors
+        ),
+        plugin_errors=tuple(
+            error.updating(message=hidden(error.message)) for error in event.plugin_errors
+        ),
+    )
 
 
 async def _end_output_after_exit(
