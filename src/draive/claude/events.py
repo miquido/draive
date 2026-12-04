@@ -1,17 +1,40 @@
-import json
-from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Final, Literal, cast, final
+from collections.abc import Mapping, Sequence
+from typing import Final, Literal, final
 
-from haiway import BasicValue, Default, Missing, State
+from haiway import BasicValue, Default, Missing, State, ctx
 
-from draive.claude._json import (
-    integer_of,
-    is_integer,
-    is_number,
-    mapping_of,
-    number_of,
-    sequence_of,
-    string_of,
+from draive.claude._wire import (
+    WireAnyResult,
+    WireAssistant,
+    WireCompactBoundary,
+    WireContentBlockDelta,
+    WireControlCancel,
+    WireControlRequest,
+    WireErrorResult,
+    WireInit,
+    WireMalformedPermission,
+    WireMalformedResult,
+    WireMcpServer,
+    WireMcpServerError,
+    WireMessage,
+    WireNamed,
+    WireOther,
+    WirePluginError,
+    WireRateLimit,
+    WireRetry,
+    WireStreamEvent,
+    WireSuccessResult,
+    WireText,
+    WireTextDelta,
+    WireTextPart,
+    WireThinking,
+    WireThinkingDelta,
+    WireToolResult,
+    WireToolUse,
+    WireUnrecognized,
+    WireUnsupportedControl,
+    WireUser,
+    decode_message,
 )
 
 __all__ = (
@@ -34,8 +57,8 @@ __all__ = (
     "ClaudeCodeToolResult",
     "ClaudeCodeToolUse",
     "ClaudeCodeUsage",
+    "events_of",
     "parse_events",
-    "parse_payload",
 )
 
 
@@ -444,421 +467,271 @@ def parse_events(
     Sequence[ClaudeCodeEvent]
         Events in the order of the line, empty when there is nothing of interest.
     """
-    try:
-        payload: Mapping[str, Any] | None = mapping_of(json.loads(line))
-
-    except ValueError:
-        return ()
-
-    return () if payload is None else parse_payload(payload)
+    message: WireMessage | None = decode_message(line)
+    return () if message is None else events_of(message)
 
 
-def parse_payload(
-    payload: Mapping[str, Any],
+def events_of(
+    message: WireMessage,
     /,
 ) -> Sequence[ClaudeCodeEvent]:
-    """Parse a decoded line of the Claude Code output stream into the events it carries.
+    """Events carried by a decoded message of the Claude Code output stream.
 
     Parameters
     ----------
-    payload
-        JSON object of a line of the ``stream-json`` output.
+    message
+        Message decoded from a line of the ``stream-json`` output.
 
     Returns
     -------
     Sequence[ClaudeCodeEvent]
-        Events in the order of the line, empty when there is nothing of interest.
+        Events in the order of the message, empty when there is nothing of interest.
     """
-    parser = _PARSERS.get(payload.get("type"))
-    return parser(payload) if parser is not None else ()
+    events: Sequence[ClaudeCodeEvent] = ()  # whatever else stays within Claude Code
+    match message:
+        case WireInit():
+            events = (_started(message),)
 
+        case WireCompactBoundary(compact_metadata=metadata):
+            events = (
+                ClaudeCodeCompacted(
+                    trigger=metadata.trigger,
+                    pre_tokens=metadata.pre_tokens,
+                    post_tokens=metadata.post_tokens,
+                ),
+            )
 
-def _ignored(
-    _: Mapping[str, Any],
-    /,
-) -> Sequence[ClaudeCodeEvent]:
-    return ()
+        case WireRetry():
+            events = (
+                ClaudeCodeRetrying(
+                    attempt=message.attempt,
+                    max_retries=message.max_retries,
+                    delay_ms=message.retry_delay_ms,
+                    error_status=message.error_status,
+                    error=message.error,
+                ),
+            )
 
+        case WireRateLimit(rate_limit_info=info):
+            events = (
+                ClaudeCodeRateLimit(
+                    status=info.status,
+                    rate_limit_type=info.rate_limit_type,
+                    resets_at=info.resets_at,
+                    utilization=info.utilization,
+                    overage_status=info.overage_status,
+                ),
+            )
 
-def _system(
-    payload: Mapping[str, Any],
-    /,
-) -> Sequence[ClaudeCodeEvent]:
-    match payload.get("subtype"):
-        case "init":
-            return _started(payload)
+        case WireAssistant():
+            events = _assistant(message)
 
-        case "compact_boundary":
-            return _compacted(payload)
+        case WireUser():
+            events = _tool_results(message)
 
-        case "api_retry":
-            return _retrying(payload)
+        case WireStreamEvent():
+            events = _delta(message)
 
-        case _:
-            return ()
+        case WireSuccessResult() | WireErrorResult() | WireMalformedResult():
+            events = (_result(message),)
+
+        case (
+            WireControlRequest()
+            | WireMalformedPermission()
+            | WireUnsupportedControl()
+            | WireControlCancel()
+            | WireOther()
+        ):
+            pass  # control messages are answered by the process, the unknown ones are not needed
+
+    return events
 
 
 def _started(
-    payload: Mapping[str, Any],
+    message: WireInit,
     /,
-) -> Sequence[ClaudeCodeEvent]:
-    session_id: str | None = string_of(payload.get("session_id"))
-    if session_id is None:
-        return ()
-
-    return (
-        ClaudeCodeStarted(
-            session_id=session_id,
-            model=string_of(payload.get("model")),
-            version=string_of(payload.get("claude_code_version")),
-            permission_mode=string_of(payload.get("permissionMode")),
-            api_key_source=string_of(payload.get("apiKeySource")),
-            tools=tuple(
-                item for item in sequence_of(payload.get("tools")) if isinstance(item, str)
-            ),
-            mcp_servers=_mcp_servers(payload.get("mcp_servers")),
-            plugins=_names(payload.get("plugins")),
-            mcp_server_errors=_load_errors(payload.get("mcp_server_errors"), name="name"),
-            plugin_errors=_load_errors(payload.get("plugin_errors"), name="plugin"),
+) -> ClaudeCodeStarted:
+    return ClaudeCodeStarted(
+        session_id=message.session_id,
+        model=message.model,
+        version=message.claude_code_version,
+        permission_mode=message.permission_mode,
+        api_key_source=message.api_key_source,
+        tools=tuple(message.tools),
+        # an entry without the name or the status can not be told apart from a failed server
+        mcp_servers=tuple(
+            ClaudeCodeMCPServer(
+                name=server.name,
+                status=_mcp_status(server.status),
+                source=server.source,
+            )
+            for server in message.mcp_servers
+            if isinstance(server, WireMcpServer)
         ),
-    )
-
-
-def _compacted(
-    payload: Mapping[str, Any],
-    /,
-) -> Sequence[ClaudeCodeEvent]:
-    metadata: Mapping[str, Any] | None = mapping_of(payload.get("compact_metadata"))
-    if metadata is None:
-        return ()
-
-    trigger: str | None = string_of(metadata.get("trigger"))
-    pre_tokens: Any = metadata.get("pre_tokens")
-    if trigger is None or not is_integer(pre_tokens):
-        return ()
-
-    post_tokens: Any = metadata.get("post_tokens")
-    return (
-        ClaudeCodeCompacted(
-            trigger=trigger,
-            pre_tokens=pre_tokens,
-            post_tokens=post_tokens if is_integer(post_tokens) else None,
+        plugins=tuple(plugin.name for plugin in message.plugins if isinstance(plugin, WireNamed)),
+        mcp_server_errors=tuple(
+            ClaudeCodeLoadError(name=error.name, category=error.type, message=error.message)
+            for error in message.mcp_server_errors
+            if isinstance(error, WireMcpServerError)
         ),
-    )
-
-
-def _retrying(
-    payload: Mapping[str, Any],
-    /,
-) -> Sequence[ClaudeCodeEvent]:
-    attempt: Any = payload.get("attempt")
-    if not is_integer(attempt):
-        return ()
-
-    status: Any = payload.get("error_status")
-    return (
-        ClaudeCodeRetrying(
-            attempt=attempt,
-            max_retries=integer_of(payload.get("max_retries")),
-            delay_ms=integer_of(payload.get("retry_delay_ms")),
-            error_status=status if is_integer(status) else None,
-            error=string_of(payload.get("error")),
-        ),
-    )
-
-
-def _rate_limit(
-    payload: Mapping[str, Any],
-    /,
-) -> Sequence[ClaudeCodeEvent]:
-    info: Mapping[str, Any] | None = mapping_of(payload.get("rate_limit_info"))
-    if info is None:
-        return ()
-
-    status: str | None = string_of(info.get("status"))
-    if status is None:
-        return ()
-
-    resets_at: Any = info.get("resetsAt")
-    return (
-        ClaudeCodeRateLimit(
-            status=status,
-            rate_limit_type=string_of(info.get("rateLimitType")),
-            resets_at=resets_at if is_number(resets_at) else None,
-            utilization=number_of(info.get("utilization")),
-            overage_status=string_of(info.get("overageStatus")),
+        plugin_errors=tuple(
+            ClaudeCodeLoadError(name=error.plugin, category=error.type, message=error.message)
+            for error in message.plugin_errors
+            if isinstance(error, WirePluginError)
         ),
     )
 
 
 def _assistant(
-    payload: Mapping[str, Any],
+    message: WireAssistant,
     /,
 ) -> Sequence[ClaudeCodeEvent]:
-    if payload.get("error") or payload.get("is_api_error_message"):
+    if message.error or message.is_api_error_message:
         return ()  # a synthetic message describing the failure, the result reports it
 
-    message: Mapping[str, Any] | None = mapping_of(payload.get("message"))
-    if message is None:
-        return ()
-
-    parent: str | None = string_of(payload.get("parent_tool_use_id"))
+    parent: str | None = message.parent_tool_use_id
     events: list[ClaudeCodeEvent] = []
-    for item in sequence_of(message.get("content")):
-        block: Mapping[str, Any] | None = mapping_of(item)
-        if block is not None and (event := _block_event(block, parent=parent)) is not None:
-            events.append(event)
+    for block in message.message.content:
+        match block:
+            case WireText(text=text) if text:
+                # also a blank block, its deltas were streamed already and have to be matched
+                events.append(ClaudeCodeText(text=text, parent=parent))
+
+            case WireThinking(thinking=thinking) if thinking:
+                events.append(ClaudeCodeReasoning(text=thinking, parent=parent))
+
+            case WireToolUse():
+                events.append(
+                    ClaudeCodeToolUse(
+                        identifier=block.id,
+                        tool=block.name,
+                        arguments=block.input,
+                        parent=parent,
+                    )
+                )
+
+            case _:
+                pass  # anything else stays within Claude Code
 
     return tuple(events)
 
 
-def _block_event(
-    block: Mapping[str, Any],
-    /,
-    *,
-    parent: str | None,
-) -> ClaudeCodeEvent | None:
-    match block.get("type"):
-        case "text":
-            text: str | None = string_of(block.get("text"))
-            # also a blank block, its deltas were streamed already and have to be matched
-            return ClaudeCodeText(text=text, parent=parent) if text else None
-
-        case "thinking":
-            # a redacted block has no text, and so does a thinking one which was not displayed
-            thinking: str | None = string_of(block.get("thinking"))
-            return ClaudeCodeReasoning(text=thinking, parent=parent) if thinking else None
-
-        case "tool_use":
-            identifier: str | None = string_of(block.get("id"))
-            tool: str | None = string_of(block.get("name"))
-            if identifier is None or tool is None:
-                return None
-
-            return ClaudeCodeToolUse(
-                identifier=identifier,
-                tool=tool,
-                arguments=mapping_of(block.get("input")) or {},
-                parent=parent,
-            )
-
-        case _:
-            return None  # anything else stays within Claude Code
-
-
 def _tool_results(
-    payload: Mapping[str, Any],
+    message: WireUser,
     /,
 ) -> Sequence[ClaudeCodeEvent]:
     # only results of tools are events, whoever wrote the rest of a user message - the input of the
     # caller and what Claude Code adds on its own (`isSynthetic`) - is not reported
-    message: Mapping[str, Any] | None = mapping_of(payload.get("message"))
-    if message is None:
+    content: str | Sequence[WireToolResult | WireUnrecognized] = message.message.content
+    if isinstance(content, str):
         return ()
 
-    parent: str | None = string_of(payload.get("parent_tool_use_id"))
-    events: list[ClaudeCodeEvent] = []
-    for item in sequence_of(message.get("content")):
-        block: Mapping[str, Any] | None = mapping_of(item)
-        if block is None or block.get("type") != "tool_result":
-            continue
-
-        identifier: str | None = string_of(block.get("tool_use_id"))
-        if identifier is not None:
-            events.append(
-                ClaudeCodeToolResult(
-                    identifier=identifier,
-                    content=_tool_content(block.get("content")),
-                    failed=block.get("is_error") is True,
-                    parent=parent,
-                )
-            )
-
-    return tuple(events)
+    return tuple(
+        ClaudeCodeToolResult(
+            identifier=block.tool_use_id,
+            content=_tool_content(block.content),
+            failed=block.is_error,
+            parent=message.parent_tool_use_id,
+        )
+        for block in content
+        if isinstance(block, WireToolResult)
+    )
 
 
 def _tool_content(
-    content: Any,
+    content: str | Sequence[WireTextPart | WireUnrecognized] | None,
     /,
 ) -> str:
-    if isinstance(content, str):
-        return content
+    match content:
+        case str():
+            return content
 
-    texts: list[str] = []
-    for item in sequence_of(content):
-        block: Mapping[str, Any] | None = mapping_of(item)
-        if block is not None and (text := string_of(block.get("text"))) is not None:
-            texts.append(text)
+        case None:
+            return ""
 
-    return "\n".join(texts)
+        case parts:
+            return "\n".join(part.text for part in parts if isinstance(part, WireTextPart))
 
 
 def _delta(
-    payload: Mapping[str, Any],
+    message: WireStreamEvent,
     /,
 ) -> Sequence[ClaudeCodeEvent]:
-    if payload.get("parent_tool_use_id") is not None:
+    if message.parent_tool_use_id is not None:
         return ()  # only the main agent is previewed
 
-    event: Mapping[str, Any] | None = mapping_of(payload.get("event"))
-    if event is None or event.get("type") != "content_block_delta":
-        return ()
+    match message.event:
+        case WireContentBlockDelta(delta=WireTextDelta(text=text)) if text:
+            return (ClaudeCodeDelta(text=text),)
 
-    delta: Mapping[str, Any] | None = mapping_of(event.get("delta"))
-    if delta is None:
-        return ()
-
-    match delta.get("type"):
-        case "text_delta":
-            text: str | None = string_of(delta.get("text"))
-            return (ClaudeCodeDelta(text=text),) if text else ()
-
-        case "thinking_delta":
-            thinking: str | None = string_of(delta.get("thinking"))
-            return (ClaudeCodeReasoningDelta(text=thinking),) if thinking else ()
+        case WireContentBlockDelta(delta=WireThinkingDelta(thinking=thinking)) if thinking:
+            return (ClaudeCodeReasoningDelta(text=thinking),)
 
         case _:
             return ()
 
 
-def _result_events(
-    payload: Mapping[str, Any],
-    /,
-) -> Sequence[ClaudeCodeEvent]:
-    return (_result(payload),)
-
-
 def _result(
-    payload: Mapping[str, Any],
+    message: WireAnyResult,
     /,
 ) -> ClaudeCodeResult:
-    subtype: str | None = string_of(payload.get("subtype"))
-    status: Any = payload.get("api_error_status")
-    text: str = string_of(payload.get("result")) or ""
+    # a success with a malformed field validates only as an error result
+    if isinstance(message, WireMalformedResult) or (
+        isinstance(message, WireErrorResult) and message.subtype == "success"
+    ):
+        # ends the run as any failed result does, otherwise the process waits for its input
+        ctx.log_debug("Claude Code reported a malformed result")
+        return ClaudeCodeResult(
+            outcome=ClaudeCodeFailure(reason="the result of the run is malformed"),
+        )
+
+    subtype: str | None = message.subtype
+    text: str = message.result or ""
     outcome: ClaudeCodeSuccess | ClaudeCodeFailure
     # Claude Code reports `success` even for a turn which failed with an API error
-    if payload.get("is_error") is True or (subtype or "success") != "success":
+    if isinstance(message, WireErrorResult) or message.is_error:
         # a run which failed before its first turn describes itself only by its errors
-        errors: str = "; ".join(
-            error for error in sequence_of(payload.get("errors")) if isinstance(error, str)
-        )
+        errors: str = "; ".join(message.errors) if isinstance(message, WireErrorResult) else ""
         outcome = ClaudeCodeFailure(
             reason=text or errors or subtype or "the run failed",
             subtype=subtype,
-            api_error_status=status if isinstance(status, int) and status else None,
-            terminal_reason=string_of(payload.get("terminal_reason")),
-            api_error_type=string_of(payload.get("api_error_type")),
-            startup_failure=string_of(payload.get("startup_failure_reason")),
+            api_error_status=message.api_error_status or None,
+            terminal_reason=message.terminal_reason,
+            api_error_type=message.api_error_type,
+            startup_failure=(
+                message.startup_failure_reason if isinstance(message, WireErrorResult) else None
+            ),
         )
 
     else:
-        structured: Mapping[str, Any] | None = mapping_of(payload.get("structured_output"))
         outcome = ClaudeCodeSuccess(
             text=text,
             structured_output=Missing
-            if structured is None
-            else cast(Mapping[str, BasicValue], structured),
+            if message.structured_output is None
+            else message.structured_output,
         )
 
-    duration_api: Any = payload.get("duration_api_ms")
     return ClaudeCodeResult(
         outcome=outcome,
-        session_id=string_of(payload.get("session_id")),
-        turns=integer_of(payload.get("num_turns")),
-        duration_ms=integer_of(payload.get("duration_ms")),
-        cost_usd=number_of(payload.get("total_cost_usd")),
-        permission_denials=len(sequence_of(payload.get("permission_denials"))),
-        usage=_usage(payload.get("modelUsage")),
-        stop_reason=string_of(payload.get("stop_reason")),
-        duration_api_ms=duration_api if is_integer(duration_api) else None,
-    )
-
-
-def _usage(
-    usage: Any,
-    /,
-) -> Sequence[ClaudeCodeUsage]:
-    models: Mapping[str, Any] | None = mapping_of(usage)
-    if models is None:
-        return ()
-
-    entries: list[ClaudeCodeUsage] = []
-    for model, item in models.items():
-        values: Mapping[str, Any] | None = mapping_of(item)
-        if values is None:
-            continue
-
-        entries.append(
+        session_id=message.session_id,
+        turns=message.num_turns,
+        duration_ms=message.duration_ms,
+        cost_usd=message.total_cost_usd,
+        permission_denials=len(message.permission_denials),
+        usage=tuple(
             ClaudeCodeUsage(
                 model=model,
-                input_tokens=integer_of(values.get("inputTokens")),
-                output_tokens=integer_of(values.get("outputTokens")),
-                cache_read_tokens=integer_of(values.get("cacheReadInputTokens")),
-                cache_creation_tokens=integer_of(values.get("cacheCreationInputTokens")),
-                cost_usd=number_of(values.get("costUSD")),
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cache_read_tokens=usage.cache_read_input_tokens,
+                cache_creation_tokens=usage.cache_creation_input_tokens,
+                cost_usd=usage.cost_usd,
             )
-        )
-
-    return tuple(entries)
-
-
-def _load_errors(
-    items: Any,
-    /,
-    *,
-    name: str,
-) -> Sequence[ClaudeCodeLoadError]:
-    errors: list[ClaudeCodeLoadError] = []
-    for item in sequence_of(items):
-        entry: Mapping[str, Any] | None = mapping_of(item)
-        if entry is None:
-            continue
-
-        source: str | None = string_of(entry.get(name))
-        category: str | None = string_of(entry.get("type"))
-        message: str | None = string_of(entry.get("message"))
-        if source is not None and category is not None and message is not None:
-            errors.append(ClaudeCodeLoadError(name=source, category=category, message=message))
-
-    return tuple(errors)
-
-
-def _names(
-    items: Any,
-    /,
-) -> Sequence[str]:
-    names: list[str] = []
-    for item in sequence_of(items):
-        entry: Mapping[str, Any] | None = mapping_of(item)
-        if entry is not None and (name := string_of(entry.get("name"))) is not None:
-            names.append(name)
-
-    return tuple(names)
-
-
-def _mcp_servers(
-    items: Any,
-    /,
-) -> Sequence[ClaudeCodeMCPServer]:
-    servers: list[ClaudeCodeMCPServer] = []
-    for item in sequence_of(items):
-        entry: Mapping[str, Any] | None = mapping_of(item)
-        if entry is None:
-            continue
-
-        name: str | None = string_of(entry.get("name"))
-        status: str | None = string_of(entry.get("status"))
-        # an entry without the name or the status can not be told apart from a failed server
-        if name is not None and status is not None:
-            servers.append(
-                ClaudeCodeMCPServer(
-                    name=name,
-                    status=_mcp_status(status),
-                    source=string_of(entry.get("source")),
-                )
-            )
-
-    return tuple(servers)
+            for model, usage in message.model_usage.items()
+        ),
+        stop_reason=message.stop_reason,
+        duration_api_ms=message.duration_api_ms,
+    )
 
 
 def _mcp_status(
@@ -871,14 +744,3 @@ def _mcp_status(
 
         case _:
             return "unknown"
-
-
-_PARSERS: Final[Mapping[Any, Callable[[Mapping[str, Any]], Sequence[ClaudeCodeEvent]]]] = {
-    "system": _system,
-    "rate_limit_event": _rate_limit,
-    "assistant": _assistant,
-    "user": _tool_results,
-    "stream_event": _delta,
-    "result": _result_events,
-    "keep_alive": _ignored,  # the stream is alive, nothing was reported
-}

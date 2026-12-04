@@ -1107,6 +1107,32 @@ async def test_unknown_control_requests_are_answered_with_an_error(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_malformed_permission_requests_are_answered_with_an_error(tmp_path: Path) -> None:
+    (reply,) = _replies(
+        await _events(_permission_launch(tmp_path, scenario="malformed_permission"))
+    )
+
+    assert reply == {
+        "subtype": "error",
+        "request_id": "req-8",
+        "error": "Malformed permission request",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_result_ends_the_run_with_a_failure(tmp_path: Path) -> None:
+    launch = _permission_launch(tmp_path, scenario="malformed_result", timeout=30.0)
+
+    started = time.monotonic()
+    events = await asyncio.wait_for(_events(launch), timeout=10)
+
+    assert time.monotonic() - started < 10  # not the deadline of the run
+    assert isinstance(events[-1], ClaudeCodeResult)
+    assert isinstance(events[-1].outcome, ClaudeCodeFailure)
+    assert (tmp_path / "eof.txt").exists()  # the input was ended after the result
+
+
+@pytest.mark.asyncio
 async def test_closing_the_stream_interrupts_the_turn_before_ending_the_input(
     tmp_path: Path,
 ) -> None:

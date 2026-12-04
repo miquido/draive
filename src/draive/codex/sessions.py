@@ -14,6 +14,7 @@ from draive.codex._commit import Commit
 from draive.codex._deadline import Deadline
 from draive.codex._directories import private_directory
 from draive.codex._validation import nonempty
+from draive.codex._wire import SessionThread, parsed
 from draive.codex.exceptions import (
     CodexSessionBusy,
     CodexSessionExists,
@@ -121,8 +122,8 @@ def _info(stamp: SessionStamp) -> CodexSessionInfo:
 
 def _forkable(content: Mapping[str, Any]) -> bool:
     # a thread which started and is not waiting for its first turn context
-    identifier = content.get("thread_id")
-    return isinstance(identifier, str) and bool(identifier) and content.get("pending") is not True
+    thread = parsed(SessionThread, content)
+    return thread is not None and bool(thread.thread_id) and not thread.pending
 
 
 def _skipped(root: Path, path: Path) -> bool:
@@ -354,16 +355,16 @@ async def read_session(
     record = await _read_record(path, deadline=deadline)
     if record is None:
         return None
-    identifier = record.get("thread_id")
-    if not isinstance(identifier, str) or not identifier:
+    thread = parsed(SessionThread, record)
+    if thread is None or not thread.thread_id:
         raise ValueError("The stored Codex thread mapping is invalid")
-    if record.get("tools_hash") != tools_hash:
+    if thread.tools_hash != tools_hash:
         raise ValueError("Codex session tools changed; start a new Draive thread")
-    if record.get("instructions_hash") != instructions_hash:
+    if thread.instructions_hash != instructions_hash:
         raise ValueError("Codex session instructions changed; start a new Draive thread")
     return SessionRecord(
-        identifier,
-        record.get("pending") is True,
+        thread.thread_id,
+        thread.pending,
         SessionStamp.of(record, path.stem),
     )
 

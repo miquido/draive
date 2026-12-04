@@ -1,10 +1,30 @@
 import json
 import shlex
 from collections.abc import Mapping, Sequence
-from typing import Any, Final, Literal, cast, final
+from typing import Any, Final, NamedTuple, final
 
 from haiway import BasicValue
 
+from draive.codex._wire import (
+    CommandApprovalParams,
+    CommandExecution,
+    DynamicToolCall,
+    ErrorBody,
+    FileChange,
+    FileChangeApprovalParams,
+    FileUpdate,
+    HttpDetail,
+    ImageView,
+    LegacyCommandApprovalParams,
+    LegacyFileChangeApprovalParams,
+    McpToolCall,
+    NotificationScope,
+    OtherPart,
+    OtherToolItem,
+    TextPart,
+    WebSearch,
+    parsed,
+)
 from draive.codex.types import (
     CodexApprovalAccept,
     CodexApprovalDecision,
@@ -77,29 +97,22 @@ _STATUS_ERRORS: Final[frozenset[str]] = frozenset(
 )
 
 
-def mapping(value: Any) -> Mapping[str, Any] | None:
-    return cast(Mapping[str, Any], value) if isinstance(value, dict) else None
+type ToolItem = (
+    CommandExecution
+    | FileChange
+    | McpToolCall
+    | WebSearch
+    | DynamicToolCall
+    | ImageView
+    | OtherToolItem
+)
 
 
-def sequence(value: Any) -> Sequence[Any]:
-    return cast(Sequence[Any], value) if isinstance(value, list) else ()
-
-
-def text(value: Any) -> str | None:
-    return value if isinstance(value, str) else None
-
-
-def integer(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def applies(params: Mapping[str, Any], thread: str, turn: str) -> bool:
+def applies(scope: NotificationScope, thread: str, turn: str) -> bool:
     # a notification which names no thread or turn, or names none explicitly, is about the run
-    identifier = params.get("threadId")
-    if isinstance(identifier, str) and identifier != thread:
-        return False
-    identifier = params.get("turnId")
-    return not isinstance(identifier, str) or identifier == turn
+    return (scope.thread_id is None or scope.thread_id == thread) and (
+        scope.turn_id is None or scope.turn_id == turn
+    )
 
 
 def _status_kind(status: int | None) -> CodexErrorKind:
@@ -112,20 +125,25 @@ def _status_kind(status: int | None) -> CodexErrorKind:
     return "other"
 
 
-def error_kind(info: Any) -> tuple[str | None, CodexErrorKind]:
-    if isinstance(info, str):
-        return info, _ERROR_KINDS.get(info, "other")
-    if (tagged := mapping(info)) is not None and len(tagged) == 1:
-        native, detail = next(iter(tagged.items()))
-        if native in _STATUS_ERRORS:
-            return native, _status_kind(integer((mapping(detail) or {}).get("httpStatusCode")))
-        return native, _ERROR_KINDS.get(native, "other")
-    return None, "other"
+def error_kind(info: BasicValue) -> tuple[str | None, CodexErrorKind]:
+    match info:
+        case str():
+            return info, _ERROR_KINDS.get(info, "other")
+
+        case Mapping() if len(info) == 1:
+            native, detail = next(iter(info.items()))
+            if native in _STATUS_ERRORS:
+                http = parsed(HttpDetail, detail)
+                return native, _status_kind(http.http_status_code if http is not None else None)
+            return native, _ERROR_KINDS.get(native, "other")
+
+        case _:
+            return None, "other"
 
 
-def errored(error: Any, thread: str | None, *, reason: str) -> CodexErrored:
+def errored(error: ErrorBody | None, thread: str | None, *, reason: str) -> CodexErrored:
     # the provider message is not used, it can carry echoed requests
-    native, kind = error_kind((mapping(error) or {}).get("codexErrorInfo"))
+    native, kind = error_kind(error.codex_error_info if error is not None else None)
     return CodexErrored.of(
         kind,
         native,
@@ -134,42 +152,8 @@ def errored(error: Any, thread: str | None, *, reason: str) -> CodexErrored:
     )
 
 
-def _command_kind(value: Any) -> Literal["command", "writeStdin", "humanCommand"]:
-    # an older server sends no kind at all
-    match value:
-        case None:
-            return "command"
-
-        case "command" | "writeStdin" | "humanCommand":
-            return value
-
-        case _:
-            raise CodexProtocolError("Invalid Codex approval request")
-
-
-def _network_approval(value: Any) -> CodexNetworkApproval | None:
-    if value is None:
-        return None
-    if (context := mapping(value)) is None:
-        raise CodexProtocolError("Invalid Codex approval request")
-    host, protocol = text(context.get("host")), context.get("protocol")
-    match protocol:
-        case "http" | "https" | "socks5Tcp" | "socks5Udp":
-            pass
-
-        case _:
-            raise CodexProtocolError("Invalid Codex approval request")
-    if host is None:
-        raise CodexProtocolError("Invalid Codex approval request")
-    return CodexNetworkApproval(host=host, protocol=protocol)
-
-
-def _additional_permissions(value: Any) -> Mapping[str, BasicValue] | None:
-    if value is None:
-        return None
-    if (permissions := mapping(value)) is None:
-        raise CodexProtocolError("Invalid Codex approval request")
-    return cast(Mapping[str, BasicValue], permissions)  # raw JSON object of the protocol
+def _invalid_approval() -> CodexProtocolError:
+    return CodexProtocolError("Invalid Codex approval request")
 
 
 @final
@@ -178,61 +162,81 @@ class OfferedDecisions:
 
     __slots__ = ("_listed",)
 
-    def __init__(self, listed: Sequence[Any] | None) -> None:
-        self._listed: Sequence[Any] | None = listed
+    def __init__(self, listed: Sequence[BasicValue] | None) -> None:
+        self._listed: Sequence[BasicValue] | None = listed
 
-    @staticmethod
-    def of(parameters: Mapping[str, Any]) -> OfferedDecisions:
-        listed = parameters.get("availableDecisions")
-        return OfferedDecisions(sequence(listed) if isinstance(listed, list) else None)
-
-    def includes(self, decision: Any) -> bool:
+    def includes(self, decision: BasicValue) -> bool:
         return self._listed is None or decision in self._listed
 
 
-def approval_request(
-    method: str,
-    parameters: Mapping[str, Any],
-    offered: OfferedDecisions,
-) -> CodexApprovalRequest:
-    identifier = text(parameters.get("callId" if method in LEGACY_APPROVALS else "itemId"))
-    if identifier is None:
-        raise CodexProtocolError("Invalid Codex approval request")
-    reason = text(parameters.get("reason"))
+@final
+class ApprovalPrompt(NamedTuple):
+    request: CodexApprovalRequest
+    offered: OfferedDecisions
+
+
+def approval_prompt(method: str, parameters: Mapping[str, Any]) -> ApprovalPrompt:
     match method:
         case "item/commandExecution/requestApproval":
-            kind = _command_kind(parameters.get("kind"))
-            return CodexCommandApproval(
-                item_id=identifier,
-                command=text(parameters.get("command")),
-                cwd=text(parameters.get("cwd")),
-                reason=reason,
-                kind=kind,
-                network=_network_approval(parameters.get("networkApprovalContext")),
-                additional_permissions=_additional_permissions(
-                    parameters.get("additionalPermissions")
+            command = parsed(CommandApprovalParams, parameters)
+            if command is None:
+                raise _invalid_approval()
+            kind = command.kind or "command"
+            network = command.network_approval_context
+            offered = OfferedDecisions(command.available_decisions)
+            return ApprovalPrompt(
+                CodexCommandApproval(
+                    item_id=command.item_id,
+                    command=command.command,
+                    cwd=command.cwd,
+                    reason=command.reason,
+                    kind=kind,
+                    network=CodexNetworkApproval(host=network.host, protocol=network.protocol)
+                    if network is not None
+                    else None,
+                    additional_permissions=command.additional_permissions,
+                    # a command of the user is never approved for the session
+                    accept_for_session=kind != "humanCommand"
+                    and offered.includes("acceptForSession"),
                 ),
-                # a command of the user is never approved for the session
-                accept_for_session=kind != "humanCommand" and offered.includes("acceptForSession"),
+                offered,
             )
 
         case "execCommandApproval":
-            parts = sequence(parameters.get("command"))
-            return CodexCommandApproval(
-                item_id=identifier,
-                command=shlex.join(parts)
-                if parts and all(isinstance(part, str) for part in parts)
-                else None,
-                cwd=text(parameters.get("cwd")),
-                reason=reason,
-                kind="command",
+            legacy = parsed(LegacyCommandApprovalParams, parameters)
+            if legacy is None:
+                raise _invalid_approval()
+            return ApprovalPrompt(
+                CodexCommandApproval(
+                    item_id=legacy.call_id,
+                    command=shlex.join(legacy.command) if legacy.command else None,
+                    cwd=legacy.cwd,
+                    reason=legacy.reason,
+                    kind="command",
+                ),
+                OfferedDecisions(None),
             )
 
-        case _:  # file changes, native and legacy ones
-            return CodexFileChangeApproval(
-                item_id=identifier,
-                reason=reason,
-                grant_root=text(parameters.get("grantRoot")),
+        case "applyPatchApproval":
+            patch = parsed(LegacyFileChangeApprovalParams, parameters)
+            if patch is None:
+                raise _invalid_approval()
+            return ApprovalPrompt(
+                CodexFileChangeApproval(
+                    item_id=patch.call_id, reason=patch.reason, grant_root=patch.grant_root
+                ),
+                OfferedDecisions(None),
+            )
+
+        case _:  # file changes
+            change = parsed(FileChangeApprovalParams, parameters)
+            if change is None:
+                raise _invalid_approval()
+            return ApprovalPrompt(
+                CodexFileChangeApproval(
+                    item_id=change.item_id, reason=change.reason, grant_root=change.grant_root
+                ),
+                OfferedDecisions(None),
             )
 
 
@@ -243,7 +247,7 @@ def approval_reply(
 ) -> Mapping[str, Any]:
     # the legacy methods use their own decision names
     legacy = method in LEGACY_APPROVALS
-    value: Any
+    value: BasicValue
     match decision:
         case CodexApprovalAccept(for_session=True):
             value = "approved_for_session" if legacy else "acceptForSession"
@@ -272,101 +276,107 @@ def approval_reply(
     return {"decision": value}
 
 
-def _json(value: Any) -> str:
+def _json(value: BasicValue) -> str:
     return json.dumps(value, default=str, ensure_ascii=False)
 
 
-def _tool_name(item: Mapping[str, Any]) -> str:
-    kind = item.get("type")
-    if kind in ("mcpToolCall", "dynamicToolCall"):
-        return str(item.get("tool"))
-    return str(kind)
-
-
-def _changes(item: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
-    changes: list[Mapping[str, Any]] = []
-    for value in sequence(item.get("changes")):
-        if (change := mapping(value)) is None:
-            continue
-        kind = change.get("kind")
-        changes.append(
-            {"path": change.get("path"), "kind": (mapping(kind) or {}).get("type", kind)}
-        )
-    return changes
-
-
-def tool_use(item: Mapping[str, Any]) -> ProcessingEvent:
-    arguments: Any = {}
-    meta: dict[str, BasicValue] = {}
-    match item.get("type"):
-        case "commandExecution":
-            arguments = {"command": item.get("command"), "cwd": item.get("cwd")}
-
-        case "fileChange":
-            arguments = {"changes": _changes(item)}
-
-        case "mcpToolCall":
-            arguments = item.get("arguments")
-            meta["server"] = str(item.get("server"))
-
-        case "webSearch":
-            arguments = {"query": item.get("query")}
-
-        case "dynamicToolCall":
-            arguments = item.get("arguments")
-
-        case "imageView":
-            arguments = {"path": item.get("path")}
+def _tool_name(item: ToolItem) -> str:
+    match item:
+        case McpToolCall() | DynamicToolCall():
+            return str(item.tool)
 
         case _:
+            return item.type
+
+
+def _changes(item: FileChange) -> Sequence[Mapping[str, BasicValue]]:
+    return [
+        {"path": change.path, "kind": change.kind.type}
+        for change in item.changes
+        if isinstance(change, FileUpdate)
+    ]
+
+
+def tool_use(item: ToolItem) -> ProcessingEvent:
+    arguments: BasicValue = {}
+    meta: dict[str, BasicValue] = {}
+    match item:
+        case CommandExecution():
+            arguments = {"command": item.command, "cwd": item.cwd}
+
+        case FileChange():
+            arguments = {"changes": _changes(item)}
+
+        case McpToolCall():
+            arguments = item.arguments
+            meta["server"] = str(item.server)
+
+        case WebSearch():
+            arguments = {"query": item.query}
+
+        case DynamicToolCall():
+            arguments = item.arguments
+
+        case ImageView():
+            arguments = {"path": item.path}
+
+        case OtherToolItem():
             pass
 
     return ProcessingEvent.of(
         "codex.tool_use",
         meta={
             "tool": _tool_name(item),
-            "identifier": str(item.get("id")),
+            "identifier": str(item.id),
             "arguments": _json(arguments),
             **meta,
         },
     )
 
 
-def _texts(parts: Any) -> str:
-    texts: list[str] = []
-    for value in sequence(parts):
-        if (part := mapping(value)) is not None and (content := text(part.get("text"))):
-            texts.append(content)
-    return "\n".join(texts)
+def _texts(parts: Sequence[TextPart | OtherPart] | None) -> str:
+    return "\n".join(part.text for part in parts or () if isinstance(part, TextPart) and part.text)
 
 
-def tool_result(item: Mapping[str, Any]) -> ProcessingEvent:
-    failed = item.get("status") in ("failed", "declined")
+def tool_result(item: ToolItem) -> ProcessingEvent:
+    failed = False
     content = ""
-    match item.get("type"):
-        case "commandExecution":
-            content = text(item.get("aggregatedOutput")) or ""
+    exit_code: int | None = None
+    duration: int | None = None
+    match item:
+        case CommandExecution():
+            failed = item.status in ("failed", "declined")
+            content = item.aggregated_output or ""
+            exit_code = item.exit_code
+            duration = item.duration_ms
 
-        case "mcpToolCall":
-            if (error := mapping(item.get("error"))) is not None:
+        case McpToolCall():
+            failed = item.status in ("failed", "declined")
+            duration = item.duration_ms
+            if item.error is not None:
                 failed = True
-                content = text(error.get("message")) or ""
-            else:
-                content = _texts((mapping(item.get("result")) or {}).get("content"))
+                content = item.error.message
+            elif item.result is not None:
+                content = _texts(item.result.content)
 
-        case "dynamicToolCall":
-            failed = failed or item.get("success") is False
-            content = _texts(item.get("contentItems"))
+        case DynamicToolCall():
+            failed = item.status in ("failed", "declined") or item.success is False
+            duration = item.duration_ms
+            content = _texts(item.content_items)
 
-        case _:
+        case FileChange() | OtherToolItem():
+            failed = item.status in ("failed", "declined")
+
+        case WebSearch() | ImageView():
             pass
 
     meta: dict[str, BasicValue] = {
         "tool": _tool_name(item),
-        "identifier": str(item.get("id")),
+        "identifier": str(item.id),
         "failed": failed,
     }
-    for name, native in (("exit_code", "exitCode"), ("duration_ms", "durationMs")):
-        if (value := integer(item.get(native))) is not None:
-            meta[name] = value
+    if exit_code is not None:
+        meta["exit_code"] = exit_code
+    if duration is not None:
+        meta["duration_ms"] = duration
     return ProcessingEvent.of("codex.tool_result", content, meta=meta)

@@ -69,6 +69,13 @@ async def _stored(
     return thread
 
 
+def _path_of(source: object) -> str:
+    # copytree hands entries of scandir, copies of single files get paths
+    path: object = getattr(source, "path", source)
+    assert isinstance(path, str)
+    return path
+
+
 def _sessions(state: Path) -> CodexSessions:
     return CodexSessions(state_directory=str(state))
 
@@ -280,7 +287,7 @@ async def test_a_failed_fork_leaves_nothing_behind(
     copy = shutil.copyfile
 
     def failing(source: Any, destination: Any, **kwargs: Any) -> Any:
-        name: str = os.fspath(getattr(source, "path", source))
+        name: str = _path_of(source)
         if name.endswith("rollout.jsonl"):
             raise OSError(5, "Input/output error")
 
@@ -312,7 +319,7 @@ async def test_a_cancelled_fork_removes_its_copy(
     copy = shutil.copyfile
 
     def waiting(source: Any, destination: Any, **kwargs: Any) -> Any:
-        name: str = os.fspath(getattr(source, "path", source))
+        name: str = _path_of(source)
         if name.endswith("rollout.jsonl"):
             copying.set()  # the copy is being made
             release.wait(5)

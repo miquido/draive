@@ -45,9 +45,9 @@ async def _stored(
     (workspace / "notes.txt").write_text("notes")
     configuration = root.directory / "claude"
     if transcript:
-        project = configuration / "projects" / (project or f"-state-runs-{key}-workspace")
-        project.mkdir(parents=True)
-        (project / f"{key}.jsonl").write_text(
+        projects = configuration / "projects" / (project or f"-state-runs-{key}-workspace")
+        projects.mkdir(parents=True)
+        (projects / f"{key}.jsonl").write_text(
             json.dumps({"sessionId": key, "cwd": str(workspace)}) + "\n"
         )
 

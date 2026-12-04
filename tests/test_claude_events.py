@@ -73,6 +73,8 @@ def test_init_is_parsed_into_started() -> None:
         {"type": "system", "subtype": "init"},  # no session
         {"type": "rate_limit_event"},
         {"type": "control_request"},
+        {"type": "something_new", "payload": {"deep": [1, 2]}},
+        {"type": "system", "subtype": "something_new"},
         {"no": "type"},
     ],
 )
@@ -311,24 +313,25 @@ def test_started_derives_its_failed_servers_from_their_status() -> None:
     assert event.failed_connectors == ("claude.ai Drive",)
 
 
-def test_malformed_result_fields_fall_back_to_defaults() -> None:
-    (event,) = parse_events(
-        _line(
-            {
-                "type": "result",
-                "num_turns": "3",
-                "duration_ms": True,
-                "total_cost_usd": "free",
-                "modelUsage": {"m": "oops", "n": {"inputTokens": "x"}},
-                "permission_denials": "none",
-            }
-        )
-    )
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"num_turns": "3"},
+        {"duration_ms": True},
+        {"total_cost_usd": "free"},
+        {"modelUsage": {"m": "oops"}},
+        {"modelUsage": {"n": {"inputTokens": "x"}}},
+        {"permission_denials": "none"},
+        {"structured_output": 1},
+        {"subtype": "success", "structured_output": 1},
+    ],
+)
+def test_result_with_a_malformed_field_is_a_failure(fields: dict[str, Any]) -> None:
+    # a skipped result would leave the run waiting for it
+    (event,) = parse_events(_line({"type": "result", **fields}))
 
     assert isinstance(event, ClaudeCodeResult)
-    assert (event.turns, event.duration_ms) == (0, 0)
-    assert (event.cost_usd, event.permission_denials) == (None, 0)
-    assert [(usage.model, usage.input_tokens) for usage in event.usage] == [("n", 0)]
+    assert event.outcome == ClaudeCodeFailure(reason="the result of the run is malformed")
 
 
 def test_started_separates_unavailable_connectors_from_failed_servers() -> None:
@@ -420,7 +423,7 @@ def test_a_run_which_did_not_start_reports_its_errors() -> None:
                 "subtype": "error_during_execution",
                 "is_error": True,
                 "num_turns": 0,
-                "errors": ["Sandbox required but unavailable: bubblewrap (bwrap) not installed", 3],
+                "errors": ["Sandbox required but unavailable: bubblewrap (bwrap) not installed"],
                 "startup_failure_reason": "sandbox_required_unavailable",
             }
         )
@@ -676,19 +679,14 @@ def test_result_reports_what_it_consumed() -> None:
     ) == (11, 22, 33, 44)
 
 
-def test_result_carries_the_structured_output_when_it_is_an_object() -> None:
+def test_result_carries_the_structured_output() -> None:
     (with_object,) = parse_events(
         _line({"type": "result", "subtype": "success", "structured_output": {"a": 1}})
-    )
-    (with_scalar,) = parse_events(
-        _line({"type": "result", "subtype": "success", "structured_output": 1})
     )
     (without,) = parse_events(_line({"type": "result", "subtype": "success"}))
 
     assert isinstance(with_object, ClaudeCodeResult)
     assert with_object.outcome == ClaudeCodeSuccess(structured_output={"a": 1})
-    assert isinstance(with_scalar, ClaudeCodeResult)
-    assert with_scalar.outcome == ClaudeCodeSuccess()
     assert isinstance(without, ClaudeCodeResult)
     assert without.outcome == ClaudeCodeSuccess()
 
@@ -799,3 +797,50 @@ def test_init_reports_what_it_did_not_load() -> None:
     assert event.plugin_errors == (
         ClaudeCodeLoadError(name="p@m", category="path-not-found", message="missing"),
     )
+
+
+def test_unknown_blocks_do_not_drop_the_known_ones() -> None:
+    events = parse_events(
+        _line(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "text", "text": "a"},
+                        {"type": "server_tool_use", "id": "x", "name": "search"},
+                        {"type": "tool_use", "id": 5, "name": "Bad"},
+                        {"no": "type"},
+                        {"type": "text", "text": "b"},
+                    ]
+                },
+            }
+        )
+    )
+
+    assert events == (ClaudeCodeText(text="a"), ClaudeCodeText(text="b"))
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"type": "assistant", "message": "not an object"},
+        {"type": "assistant", "message": {"content": "not a list"}},
+        {"type": "assistant", "parent_tool_use_id": 5, "message": {"content": []}},
+        {"type": "user", "message": None},
+        {"type": "stream_event", "event": "not an object"},
+        {"type": "system", "subtype": "compact_boundary", "compact_metadata": "x"},
+        {"type": "system", "subtype": "api_retry", "attempt": "1"},
+        {"type": "rate_limit_event", "rate_limit_info": {"status": 5}},
+        {"type": "assistant", "message": {"content": ["not an object"]}},
+        {"type": 5},
+    ],
+)
+def test_malformed_messages_are_skipped(payload: Any) -> None:
+    assert parse_events(_line(payload)) == ()
+
+
+def test_a_malformed_message_does_not_affect_the_next_one() -> None:
+    assert parse_events(_line({"type": "assistant", "message": 5})) == ()
+    assert parse_events(
+        _line({"type": "assistant", "message": {"content": [{"type": "text", "text": "a"}]}})
+    ) == (ClaudeCodeText(text="a"),)

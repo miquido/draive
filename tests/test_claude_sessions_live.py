@@ -68,9 +68,13 @@ def _sent(stub: Stub, word: str) -> str:
     return json.dumps(requests[-1]["messages"])
 
 
+def _command(_: object) -> str:
+    return "echo hello-from-a-command"
+
+
 @pytest.mark.parametrize(
     "steps",
-    [(), (lambda _: "echo hello-from-a-command",)],
+    [(), (_command,)],
     ids=["text", "bash"],
 )
 async def test_forks_share_the_history_until_they_diverge(

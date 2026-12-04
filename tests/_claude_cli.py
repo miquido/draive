@@ -353,6 +353,17 @@ elif scenario == "unknown_control":
     assistant({{"type": "text", "text": "reply: " + json.dumps(response, sort_keys=True)}})
     result(result="answered")
 
+elif scenario == "malformed_permission":
+    response = ask("req-8", {{"subtype": "can_use_tool", "tool_name": 5, "input": 3}})
+    assistant({{"type": "text", "text": "reply: " + json.dumps(response, sort_keys=True)}})
+    result(result="answered")
+
+elif scenario == "malformed_result":
+    emit({{"type": "result", "subtype": "success", "session_id": session, "num_turns": "3"}})
+    while sys.stdin.readline():  # the process reads its input until it ends
+        pass
+    finish()
+
 elif scenario == "keep_alive":
     emit({{"type": "keep_alive"}})
     assistant({{"type": "text", "text": "alive"}})

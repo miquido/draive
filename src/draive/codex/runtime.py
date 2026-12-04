@@ -8,30 +8,60 @@ from functools import partial
 from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any, Final, NamedTuple, cast, final
+from typing import Any, Final, NamedTuple, final
 from uuid import uuid4
 
-from haiway import BasicValue, ctx
+from haiway import BasicValue, State, ctx
 
 from draive.codex._callbacks import CallbackExpired, callback_result, within
 from draive.codex._catalog import CATALOG_FILE, minimal_catalog
 from draive.codex._deadline import Deadline
 from draive.codex._directories import Directories
-from draive.codex._json import strict_loads
+from draive.codex._json import strict_loads_object
 from draive.codex._native import (
     APPROVALS,
     STAGED_NOTICES,
-    OfferedDecisions,
     applies,
+    approval_prompt,
     approval_reply,
-    approval_request,
     errored,
-    integer,
-    mapping,
-    sequence,
-    text,
     tool_result,
     tool_use,
+)
+from draive.codex._wire import (
+    AgentMessage,
+    CompletedTurn,
+    ConfigWarning,
+    DeprecationNotice,
+    Empty,
+    ErrorBody,
+    ErrorNotification,
+    ItemNotification,
+    LoginCompleted,
+    McpStatus,
+    ModelRerouted,
+    NotificationScope,
+    OtherItem,
+    Reasoning,
+    RpcError,
+    RpcErrorResponse,
+    RpcMessage,
+    RpcNotification,
+    RpcRequest,
+    RpcResponse,
+    RpcUnexpected,
+    StartedThread,
+    StartedTurn,
+    TextDelta,
+    TokenRefreshParams,
+    TokenUsageBreakdown,
+    TokenUsageNotification,
+    ToolCallParams,
+    ToolScope,
+    UserMessage,
+    WarningNotice,
+    decoded_rpc,
+    parsed,
 )
 from draive.codex.config import (
     MCP_TOKEN_PREFIX,
@@ -123,31 +153,11 @@ class _ThreadMissing(CodexUnavailable):
     pass
 
 
-_TOOL_ITEMS: Final[frozenset[str]] = frozenset(
-    (
-        "dynamicToolCall",
-        "commandExecution",
-        "fileChange",
-        "mcpToolCall",
-        "collabAgentToolCall",
-        "webSearch",
-        "imageView",
-        "imageGeneration",
-    )
-)
 _CLIENT_VERSION: Final[str] = version("draive")
 
 
 _STRUCTURED_OUTPUT_CATEGORY: Final[str] = "codex.structured_output"
 _TOKEN_REFRESH: Final[str] = "account/chatgptAuthTokens/refresh"
-_NATIVE_USAGE: Final[Sequence[tuple[str, str]]] = (
-    ("inputTokens", "thread_input_tokens"),
-    ("cachedInputTokens", "thread_cached_input_tokens"),
-    ("cacheWriteInputTokens", "thread_cache_write_input_tokens"),
-    ("outputTokens", "thread_output_tokens"),
-    ("reasoningOutputTokens", "thread_reasoning_output_tokens"),
-    ("totalTokens", "thread_total_tokens"),
-)
 
 
 def _failure(message: str) -> Mapping[str, Any]:
@@ -169,67 +179,90 @@ def _default_reply(method: str) -> Mapping[str, Any] | None:
             return None
 
 
+def _envelope(message: Mapping[str, Any]) -> RpcMessage:
+    if (envelope := decoded_rpc(message)) is None:
+        raise CodexProtocolError("Invalid Codex message")
+    return envelope
+
+
+def _rejection(method: str, error: RpcError) -> Exception:
+    if (
+        method == "thread/resume"
+        and error.code == _INVALID_PARAMS
+        and error.message.startswith("no rollout found for thread id ")
+    ):
+        return _ThreadMissing("Codex has no persisted state for this thread")
+    # Provider messages can contain echoed requests or credentials.
+    rejected = f"Codex rejected {method} (code {error.code})"
+    if method in ("initialize", "account/login/start", "thread/start", "thread/resume"):
+        return CodexUnavailable(f"{rejected}; check credentials and configuration")
+    return CodexFailed(rejected)
+
+
 class _RPC:
     def __init__(self, connection: CodexConnection, request: CodexRequest) -> None:
         self.connection = connection
         self.request = request
-        self.notifications: deque[Mapping[str, Any]] = deque()
+        self.notifications: deque[RpcNotification] = deque()
         self.sequence = 0
 
-    async def call(self, method: str, parameters: Mapping[str, Any]) -> Mapping[str, Any]:
+    async def call[Result: State](
+        self,
+        method: str,
+        parameters: Mapping[str, Any],
+        expecting: type[Result],
+    ) -> Result:
         self.sequence += 1
         identifier = self.sequence
         await self.connection.send({"id": identifier, "method": method, "params": parameters})
         while True:
-            message = await self.connection.receive()
-            if "method" in message:
-                if "id" in message:
-                    await self.handle(message, None)  # no turn is known until it is started
-                else:
-                    self.notifications.append(message)
-                continue
-            if message.get("id") != identifier:
-                raise CodexProtocolError("Unexpected Codex response identifier")
-            if "error" in message:
-                error = _object(message["error"], "error")
-                if (
-                    method == "thread/resume"
-                    and error.get("code") == _INVALID_PARAMS
-                    and str(error.get("message", "")).startswith("no rollout found for thread id ")
-                ):
-                    raise _ThreadMissing("Codex has no persisted state for this thread")
-                # Provider messages can contain echoed requests or credentials.
-                code = error.get("code")
-                rejected = f"Codex rejected {method}" + (
-                    f" (code {code})"
-                    if isinstance(code, int) and not isinstance(code, bool)
-                    else ""
-                )
-                if method in ("initialize", "account/login/start", "thread/start", "thread/resume"):
-                    raise CodexUnavailable(f"{rejected}; check credentials and configuration")
-                raise CodexFailed(rejected)
-            return _object(message.get("result"), "response result")
+            message = _envelope(await self.connection.receive())
+            match message:
+                case RpcRequest(id=request_id, method=request_method, params=request_params):
+                    # no turn is known until it is started
+                    await self.handle(request_method, request_id, request_params, None)
 
-    async def next(self, turn: Turn) -> Mapping[str, Any]:
+                case RpcNotification():
+                    self.notifications.append(message)
+
+                case RpcResponse(id=response_id, result=content) if response_id == identifier:
+                    if (result := parsed(expecting, content)) is None:
+                        raise CodexProtocolError("Invalid Codex response result")
+                    return result
+
+                case RpcErrorResponse(id=response_id, error=error) if response_id == identifier:
+                    raise _rejection(method, error)
+
+                case RpcResponse() | RpcErrorResponse():
+                    raise CodexProtocolError("Unexpected Codex response identifier")
+
+                case RpcUnexpected():
+                    raise CodexProtocolError("Unexpected Codex response")
+
+    async def next(self, turn: Turn) -> RpcNotification:
         while True:
             message = (
                 self.notifications.popleft()
                 if self.notifications
-                else await self.connection.receive()
+                else _envelope(await self.connection.receive())
             )
-            if "id" in message:
-                if "method" not in message:
-                    raise CodexProtocolError("Unexpected Codex response")
-                await self.handle(message, turn)
-            else:
-                return message
+            match message:
+                case RpcNotification():
+                    return message
 
-    async def handle(self, message: Mapping[str, Any], turn: Turn | None) -> None:
-        method = message.get("method")
-        parameters = _object(message.get("params", {}), "server request parameters")
-        identifier = message["id"]
-        if not isinstance(method, str) or not isinstance(identifier, str | int):
-            raise CodexProtocolError("Invalid Codex server request")
+                case RpcRequest(id=request_id, method=request_method, params=request_params):
+                    await self.handle(request_method, request_id, request_params, turn)
+
+                case RpcResponse() | RpcErrorResponse() | RpcUnexpected():
+                    raise CodexProtocolError("Unexpected Codex response")
+
+    async def handle(
+        self,
+        method: str,
+        identifier: str | int,
+        parameters: Mapping[str, Any],
+        turn: Turn | None,
+    ) -> None:
         result = await self._result(method, parameters, turn)
         if result is None:
             await self.connection.send(
@@ -270,8 +303,7 @@ class _RPC:
         handling = self.request.handling
         if handling is None:
             return approval_reply(method, CodexApprovalDecline())
-        offered = OfferedDecisions.of(parameters)
-        request = approval_request(method, parameters, offered)
+        request, offered = approval_prompt(method, parameters)
 
         async def deciding() -> Mapping[str, Any]:
             decision = await handling(request)
@@ -294,10 +326,13 @@ class _RPC:
         if not isinstance(credential, CodexChatGPTToken) or credential.refreshing is None:
             return None
         refreshing = credential.refreshing
-        reason, previous = text(parameters.get("reason")), text(parameters.get("previousAccountId"))
+        if (details := parsed(TokenRefreshParams, parameters)) is None:
+            ctx.log_debug("Ignored a malformed Codex token refresh request")
+            return None  # a malformed request is answered as an unsupported one
+        reason, previous = details.reason, details.previous_account_id
 
         async def refreshed() -> Mapping[str, Any]:
-            token = await refreshing(reason or "unauthorized", previous)
+            token = await refreshing(reason, previous)
             self.connection.hide(token.access_token)
             return {
                 "accessToken": token.access_token,
@@ -312,9 +347,11 @@ def _verify_tool_turn(turn: Turn | None, parameters: Mapping[str, Any]) -> None:
     # both identifiers are required by the protocol, a missing one is a mismatch
     if turn is None:
         raise CodexProtocolError("Tool request for an unexpected turn")
-    if parameters.get("threadId") != turn.thread:
+    if (scope := parsed(ToolScope, parameters)) is None:
         raise CodexProtocolError("Tool request for an unexpected thread")
-    if parameters.get("turnId") != turn.turn:
+    if scope.thread_id != turn.thread:
+        raise CodexProtocolError("Tool request for an unexpected thread")
+    if scope.turn_id != turn.turn:
         raise CodexProtocolError("Tool request for an unexpected turn")
 
 
@@ -325,19 +362,14 @@ async def _tool_result(
     parameters: Mapping[str, Any],
 ) -> Mapping[str, Any]:
     _verify_tool_turn(turn, parameters)
-    name, arguments = parameters.get("tool"), parameters.get("arguments")
-    if (
-        parameters.get("namespace") != "draive"
-        or not isinstance(name, str)
-        or name not in request.tools.tools
-        or not isinstance(arguments, dict)
-    ):
+    call = parsed(ToolCallParams, parameters)
+    if call is None or call.namespace != "draive" or call.tool not in request.tools.tools:
         return _failure("Unknown tool or invalid arguments")
     tools = request.tools
 
     async def calling() -> MultimodalContent | _RejectedArguments:
         try:
-            return await tools.call(name, arguments=_object(arguments, "tool arguments"))
+            return await tools.call(call.tool, arguments=call.arguments)
         except Exception as exc:
             # argument errors describe only the invalid argument, letting the model retry
             if (rejected := _arguments_error(exc)) is not None:
@@ -373,12 +405,6 @@ def _arguments_error(error: BaseException) -> ToolArgumentsException | None:
     return None
 
 
-def _object(value: Any, label: str) -> Mapping[str, Any]:
-    if not isinstance(value, dict):
-        raise CodexProtocolError(f"Invalid Codex {label}")
-    return cast(Mapping[str, Any], value)
-
-
 async def _initialize(rpc: _RPC) -> None:
     request = rpc.request
     await rpc.call(
@@ -391,6 +417,7 @@ async def _initialize(rpc: _RPC) -> None:
                 or request.config.experimental_api
             },
         },
+        Empty,
     )
     await rpc.connection.send({"method": "initialized", "params": {}})
     credential = request.credential
@@ -404,7 +431,7 @@ async def _initialize(rpc: _RPC) -> None:
         }
         if credential.plan_type is not None:
             auth = {**auth, "chatgptPlanType": credential.plan_type}
-    await rpc.call("account/login/start", auth)
+    await rpc.call("account/login/start", auth, Empty)
 
 
 @final
@@ -486,20 +513,21 @@ async def _start_thread(
 ) -> _Thread:
     options = _thread_options(rpc.request, native, directories, session, saved)
     try:
-        started = await rpc.call("thread/resume" if saved else "thread/start", options)
+        started = await rpc.call(
+            "thread/resume" if saved else "thread/start", options, StartedThread
+        )
     except _ThreadMissing:
         if saved is None or not saved.pending:
             raise
         return await _start_thread(rpc, native, directories, session, None)
-    identifier = _object(started.get("thread"), "thread").get("id")
-    if not isinstance(identifier, str) or not identifier:
+    identifier = started.thread.id
+    if not identifier:
         raise CodexProtocolError("Codex did not return a thread identifier")
-    model = started.get("model")
     if saved is not None and identifier != saved.identifier:
         raise CodexProtocolError("Codex resumed an unexpected thread", thread_id=saved.identifier)
     return _Thread(
         identifier,
-        model if isinstance(model, str) and model else None,
+        started.model or None,
         pending=session is None or saved is None or saved.pending,
     )
 
@@ -559,9 +587,8 @@ async def _start_turn(
         profiles=(config.turn_options, config.thread_options),
         overrides=config.turn_options,
     )
-    started = _object((await rpc.call("turn/start", options)).get("turn"), "turn")
-    identifier = started.get("id")
-    if not isinstance(identifier, str) or not identifier:
+    identifier = (await rpc.call("turn/start", options, StartedTurn)).turn.id
+    if not identifier:
         raise CodexProtocolError("Codex did not return a turn identifier")
     turn = Turn(thread.identifier, identifier, thread.model)
     rpc.connection.begin_turn(turn)
@@ -580,7 +607,7 @@ class _Output:
         self.answer: str | None = None
         self.finished = False
         self.failure: CodexFailed | None = None
-        self.thread_usage: Mapping[str, Any] = {}
+        self.thread_usage: TokenUsageBreakdown | None = None
         self.context_window: int | None = None
         self._handlers: Mapping[
             str, Callable[[Mapping[str, Any]], Sequence[MultimodalContentPart | ProcessingEvent]]
@@ -609,18 +636,18 @@ class _Output:
         return (TextContent.of(chunk),)
 
     def _delta(self, params: Mapping[str, Any]) -> Sequence[TextContent]:
-        identifier, delta = params.get("itemId"), params.get("delta")
-        if not isinstance(identifier, str) or not isinstance(delta, str):
+        if (delta := parsed(TextDelta, params)) is None:
             raise CodexProtocolError("Invalid Codex text delta", thread_id=self.turn.thread)
-        if identifier in self.commentary:
+        if delta.item_id in self.commentary:
             return ()  # progress narration is reported when completed, not as an answer
-        self.streamed[identifier] = self.streamed.get(identifier, "") + delta
-        return self._text(identifier, delta)
+        self.streamed[delta.item_id] = self.streamed.get(delta.item_id, "") + delta.delta
+        return self._text(delta.item_id, delta.delta)
 
-    def _completed_text(self, item: Mapping[str, Any]) -> Sequence[TextContent]:
-        identifier, content = item.get("id"), item.get("text")
-        if not isinstance(identifier, str) or not isinstance(content, str):
-            raise CodexProtocolError("Invalid Codex text item", thread_id=self.turn.thread)
+    def _invalid_text(self) -> CodexProtocolError:
+        return CodexProtocolError("Invalid Codex text item", thread_id=self.turn.thread)
+
+    def _completed_text(self, item: AgentMessage) -> Sequence[TextContent]:
+        identifier, content = item.id, item.text
         preview = self.streamed.get(identifier, "")
         if not content.startswith(preview):
             raise CodexProtocolError(
@@ -631,55 +658,76 @@ class _Output:
         return self._text(identifier, content[len(preview) :])
 
     def _message(
-        self, item: Mapping[str, Any], *, completed: bool
+        self, item: AgentMessage, *, completed: bool
     ) -> Sequence[TextContent | ProcessingEvent]:
-        if item.get("phase") != "commentary":
+        if item.phase != "commentary":
             return self._completed_text(item) if completed else ()
-        identifier = item.get("id")
-        if not isinstance(identifier, str):
-            raise CodexProtocolError("Invalid Codex text item", thread_id=self.turn.thread)
+        identifier = item.id
         self.commentary.add(identifier)
         if not completed:
             return ()
         return (
             ProcessingEvent.of(
                 "codex.commentary",
-                meta={"identifier": identifier, "text": str(item.get("text", ""))},
+                meta={"identifier": identifier, "text": item.text},
             ),
         )
+
+    def _unlisted(
+        self, item: OtherItem, *, completed: bool
+    ) -> Sequence[MultimodalContentPart | ProcessingEvent]:
+        # an item which is not known, or a known one which does not match its shape
+        match item.type:
+            case "agentMessage":
+                if completed:
+                    raise self._invalid_text()
+                return ()
+
+            case "reasoning":
+                return ()
+
+            case _:
+                return (
+                    ProcessingEvent.of(
+                        "codex.item_completed" if completed else "codex.item_started",
+                        meta={
+                            "tool": item.type,
+                            "identifier": str(item.id),
+                            "status": item.status or "",
+                            "failed": item.status in ("failed", "declined"),
+                        },
+                    ),
+                )
 
     def _item(
         self, method: str, params: Mapping[str, Any]
     ) -> Sequence[MultimodalContentPart | ProcessingEvent]:
-        item = _object(params.get("item"), "item")
-        kind = item.get("type")
+        if (notification := parsed(ItemNotification, params)) is None:
+            raise CodexProtocolError("Invalid Codex item")
+        item = notification.item
         completed = method == "item/completed"
-        if kind == "agentMessage":
-            return self._message(item, completed=completed)
-        if kind == "reasoning":
-            summary = "\n\n".join(part for part in map(text, sequence(item.get("summary"))) if part)
-            if not completed or not summary:
+        match item:
+            case AgentMessage():
+                return self._message(item, completed=completed)
+
+            case Reasoning():
+                summary = "\n\n".join(part for part in item.summary or () if part)
+                if not completed or not summary:
+                    return ()
+                return (
+                    ProcessingEvent.of(
+                        "codex.reasoning", summary, meta={"identifier": str(item.id)}
+                    ),
+                )
+
+            case UserMessage():
                 return ()
-            return (
-                ProcessingEvent.of(
-                    "codex.reasoning", summary, meta={"identifier": str(item.get("id"))}
-                ),
-            )
-        if kind == "userMessage":
-            return ()
-        if kind in _TOOL_ITEMS:
-            return (tool_result(item) if completed else tool_use(item),)
-        return (
-            ProcessingEvent.of(
-                "codex.item_completed" if completed else "codex.item_started",
-                meta={
-                    "tool": str(kind),
-                    "identifier": str(item.get("id")),
-                    "status": str(item.get("status", "")),
-                    "failed": item.get("status") in ("failed", "declined"),
-                },
-            ),
-        )
+
+            case OtherItem():
+                return self._unlisted(item, completed=completed)
+
+            case _:
+                return (tool_result(item) if completed else tool_use(item),)
 
     def _structured(self) -> ArtifactContent:
         if self.answer is None:
@@ -688,7 +736,7 @@ class _Output:
                 thread_id=self.turn.thread,
             )
         try:
-            value = mapping(strict_loads(self.answer))
+            value = strict_loads_object(self.answer)
         except ValueError:
             raise CodexProtocolError(
                 "Codex final message is not valid JSON", thread_id=self.turn.thread
@@ -699,14 +747,14 @@ class _Output:
             )
         return ArtifactContent.of(value, category=_STRUCTURED_OUTPUT_CATEGORY)
 
-    def _failure(self, result: Mapping[str, Any], status: Any) -> CodexFailed | None:
+    def _failure(self, status: str | None, error: ErrorBody | None) -> CodexFailed | None:
         match status:
             case "completed":
                 return None
 
             case "failed":
                 return errored(
-                    result.get("error"),
+                    error,
                     self.turn.thread,
                     reason="Codex turn ended with status failed",
                 )
@@ -727,27 +775,36 @@ class _Output:
     def _completed(
         self, params: Mapping[str, Any]
     ) -> Sequence[MultimodalContentPart | ProcessingEvent]:
-        result = _object(params.get("turn"), "completed turn")
-        if result.get("id") != self.turn.turn:
+        if (completion := parsed(CompletedTurn, params)) is None:
+            raise CodexProtocolError("Invalid Codex completed turn")
+        result = completion.turn
+        if result.id != self.turn.turn:
             raise CodexProtocolError(
                 "Codex completed an unexpected turn", thread_id=self.turn.thread
             )
-        status = result.get("status")
         self.finished = True
-        self.failure = self._failure(result, status)
+        self.failure = self._failure(result.status, result.error)
         if self.failure is not None:
             return ()  # only a completed turn has a result
         meta: dict[str, BasicValue] = {
             "thread": self.turn.thread,
             "turn": self.turn.turn,
-            "status": str(status),
+            "status": str(result.status),
         }
-        if (duration := integer(result.get("durationMs"))) is not None:
-            meta["duration_ms"] = duration
+        if result.duration_ms is not None:
+            meta["duration_ms"] = result.duration_ms
         # the totals are cumulative for the thread, earlier turns of a resumed one included
-        for native, name in _NATIVE_USAGE:
-            if (value := integer(self.thread_usage.get(native))) is not None:
-                meta[name] = value
+        if (totals := self.thread_usage) is not None:
+            for name, value in (
+                ("thread_input_tokens", totals.input_tokens),
+                ("thread_cached_input_tokens", totals.cached_input_tokens),
+                ("thread_cache_write_input_tokens", totals.cache_write_input_tokens),
+                ("thread_output_tokens", totals.output_tokens),
+                ("thread_reasoning_output_tokens", totals.reasoning_output_tokens),
+                ("thread_total_tokens", totals.total_tokens),
+            ):
+                if value is not None:
+                    meta[name] = value
         if self.context_window is not None:
             meta["model_context_window"] = self.context_window
         summary = ProcessingEvent.of("codex.result", meta=meta)
@@ -756,76 +813,125 @@ class _Output:
         return (summary,)
 
     def _usage(self, params: Mapping[str, Any]) -> Sequence[ProcessingEvent]:
-        usage = _object(params.get("tokenUsage"), "token usage")
-        last = _object(usage.get("last", {}), "last token usage")
-        self.thread_usage = _object(usage.get("total", {}), "total token usage")
-        self.context_window = integer(usage.get("modelContextWindow"))
-        counts = {key: value for key, value in last.items() if integer(value) is not None}
+        if (notification := parsed(TokenUsageNotification, params)) is None:
+            raise CodexProtocolError("Invalid Codex token usage")
+        usage = notification.token_usage
+        self.thread_usage = usage.total
+        self.context_window = usage.model_context_window
+        last = usage.last
+        # by the native names, which the aliases of the fields hold
+        counts: Mapping[str, BasicValue] = {
+            name: value for name, value in last.to_mapping().items() if value is not None
+        }
         ctx.record_info(attributes={f"codex.usage.{key}": value for key, value in counts.items()})
         record_usage_metrics(
             provider="codex",
             model=self.model or "unknown",
-            input_tokens=counts.get("inputTokens"),
-            cached_input_tokens=counts.get("cachedInputTokens"),
-            cache_write_input_tokens=counts.get("cacheWriteInputTokens"),
-            output_tokens=counts.get("outputTokens"),
-            reasoning_output_tokens=counts.get("reasoningOutputTokens"),
+            input_tokens=last.input_tokens,
+            cached_input_tokens=last.cached_input_tokens,
+            cache_write_input_tokens=last.cache_write_input_tokens,
+            output_tokens=last.output_tokens,
+            reasoning_output_tokens=last.reasoning_output_tokens,
         )
         return (ProcessingEvent.of("codex.usage", meta=counts),)
 
+    def _malformed(self, method: str) -> Sequence[ProcessingEvent]:
+        ctx.log_debug(f"Ignored a malformed Codex {method} notification")
+        return ()
+
     def _warning(self, method: str, params: Mapping[str, Any]) -> Sequence[ProcessingEvent]:
-        message = text(params.get("message" if method == "warning" else "summary"))
-        if message is None:
-            return ()
+        message: str
+        extras: Sequence[tuple[str, str | None]] = ()
+        match method:
+            case "warning":
+                if (warning := parsed(WarningNotice, params)) is None:
+                    return self._malformed(method)
+                message = warning.message
+
+            case "configWarning":
+                if (config := parsed(ConfigWarning, params)) is None:
+                    return self._malformed(method)
+                message, extras = (
+                    config.summary,
+                    (("details", config.details), ("path", config.path)),
+                )
+
+            case _:
+                if (deprecation := parsed(DeprecationNotice, params)) is None:
+                    return self._malformed(method)
+                message, extras = deprecation.summary, (("details", deprecation.details),)
         if message in STAGED_NOTICES:
             ctx.log_debug(f"Codex {method}: {message}")
             return ()
         meta: dict[str, BasicValue] = {"source": method, "message": message}
-        for key in ("details", "path"):
-            if (value := text(params.get(key))) is not None:
+        for key, value in extras:
+            if value is not None:
                 meta[key] = value
         ctx.log_warning(f"Codex {method}: {message}")
         return (ProcessingEvent.of("codex.warning", meta=meta),)
 
     def _mcp_server(self, params: Mapping[str, Any]) -> Sequence[ProcessingEvent]:
-        if params.get("status") != "failed":
+        if (status := parsed(McpStatus, params)) is None:
+            return self._malformed("mcpServer/startupStatus/updated")
+        if status.status != "failed":
             return ()
-        name = str(params.get("name"))
-        meta: dict[str, BasicValue] = {"name": name, "status": "failed"}
-        for key, native in (("error", "error"), ("failure_reason", "failureReason")):
-            if (value := text(params.get(native))) is not None:
+        meta: dict[str, BasicValue] = {"name": status.name, "status": "failed"}
+        for key, native in (("error", status.error), ("failure_reason", status.failure_reason)):
+            if native is not None:
                 # the texts come from the server and can echo what it was given
+                value = native
                 for secret in self._secrets:
                     value = value.replace(secret, "***")
                 meta[key] = value
-        ctx.log_warning(f"Codex MCP server {name} failed to start")
+        ctx.log_warning(f"Codex MCP server {status.name} failed to start")
         return (ProcessingEvent.of("codex.mcp_server", meta=meta),)
 
     def _rerouted(self, params: Mapping[str, Any]) -> Sequence[ProcessingEvent]:
-        if not (target := text(params.get("toModel"))):
+        if (rerouted := parsed(ModelRerouted, params)) is None:
+            return self._malformed("model/rerouted")
+        if not rerouted.to_model:
             return ()
-        self.model = target  # the usage of the model which is used now
-        meta: dict[str, BasicValue] = {"to_model": target}
-        for key, native in (("from_model", "fromModel"), ("reason", "reason")):
-            if (value := text(params.get(native))) is not None:
-                meta[key] = value
-        return (ProcessingEvent.of("codex.model_rerouted", meta=meta),)
+        self.model = rerouted.to_model  # the usage of the model which is used now
+        return (
+            ProcessingEvent.of(
+                "codex.model_rerouted",
+                meta={
+                    "to_model": rerouted.to_model,
+                    "from_model": rerouted.from_model,
+                    "reason": rerouted.reason,
+                },
+            ),
+        )
 
     def step(
-        self, notification: Mapping[str, Any]
+        self, notification: RpcNotification
     ) -> Sequence[MultimodalContentPart | ProcessingEvent]:
-        method = notification.get("method")
-        params = _object(notification.get("params", {}), "notification parameters")
-        if not isinstance(method, str) or not applies(params, self.turn.thread, self.turn.turn):
+        method = notification.method
+        params = notification.params
+        if (scope := parsed(NotificationScope, params)) is None:
+            if method in ("error", "turn/completed"):
+                # these end the turn, ignoring one would leave it running
+                raise CodexProtocolError(
+                    f"Invalid Codex {method} notification", thread_id=self.turn.thread
+                )
+            return self._malformed(method)
+        if not applies(scope, self.turn.thread, self.turn.turn):
             return ()
-        if method == "error" and not params.get("willRetry", False):
-            raise errored(
-                params.get("error"),
-                self.turn.thread,
-                reason="Codex reported a terminal execution error",
-            )
-        if method == "account/login/completed" and params.get("success") is False:
-            raise CodexUnavailable("Codex authentication failed")
+        if method == "error":
+            # never ignored, it ends the turn: what does not match is reported without details
+            failure = parsed(ErrorNotification, params)
+            if failure is None or not failure.will_retry:
+                raise errored(
+                    failure.error if failure is not None else None,
+                    self.turn.thread,
+                    reason="Codex reported a terminal execution error",
+                )
+            return ()
+        if method == "account/login/completed":
+            login = parsed(LoginCompleted, params)
+            if login is not None and not login.success:
+                raise CodexUnavailable("Codex authentication failed")
+            return ()
         handling = self._handlers.get(method)
         return handling(params) if handling is not None else ()
 

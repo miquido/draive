@@ -8,7 +8,6 @@ from typing import Any, Final, NamedTuple, cast
 
 from haiway import BasicValue, Missing
 
-from draive.claude._json import json_value
 from draive.claude._storage import parent_path
 from draive.claude.config import (
     ClaudeCodeAccountConnectors,
@@ -36,6 +35,7 @@ __all__ = (
     "derived_connectors",
     "enabled_plugins",
     "is_linux",
+    "json_value",
     "project_settings",
     "read_scopes",
     "settings_json",
@@ -481,3 +481,16 @@ def settings_json(
         )
 
     return json.dumps(settings, separators=(",", ":"), default=json_value)
+
+
+def json_value(
+    value: object,
+    /,
+) -> object:
+    if isinstance(value, Mapping):
+        return dict(cast(Mapping[str, Any], value))
+
+    if isinstance(value, Sequence) and not isinstance(value, str | bytes):
+        return list(cast(Sequence[Any], value))
+
+    raise TypeError(f"Unsupported setting value: {type(value).__name__}")

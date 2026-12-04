@@ -7,7 +7,7 @@ import sys
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Any, Final, NamedTuple, cast, final
+from typing import Any, Final, NamedTuple, final
 
 from haiway import BasicValue
 
@@ -15,7 +15,8 @@ from draive.codex._callbacks import within
 from draive.codex._commit import Commit
 from draive.codex._deadline import Deadline
 from draive.codex._directories import Directories
-from draive.codex._json import strict_loads
+from draive.codex._json import strict_loads_object
+from draive.codex._wire import TurnWatch, parsed
 from draive.codex.types import (
     CodexEnded,
     CodexFailed,
@@ -192,24 +193,18 @@ class CodexConnection:
 
     def _parsed(self, line: bytes) -> Mapping[str, Any] | _Malformed:
         try:
-            value = strict_loads(line)
+            message = strict_loads_object(line)
         except ValueError, UnicodeError:
             return _Malformed("Invalid Codex message")
-        if not isinstance(value, dict):
+        if message is None:
             return _Malformed("Codex message is not an object")
-        message = cast(dict[str, Any], value)
         self._watch(message)
         return message
 
     def _watch(self, message: Mapping[str, Any]) -> None:
-        try:
-            if message["method"] != "turn/completed":
-                return
-            identifier = message["params"]["turn"]["id"]
-        except LookupError, TypeError:
+        if (ended := parsed(TurnWatch, message)) is None:
             return
-        if not isinstance(identifier, str):
-            return
+        identifier = ended.params.turn.id
         self._completed_turns.add(identifier)
         if self._turn is not None and identifier == self._turn.turn:
             self._turn_ended.set()
@@ -408,12 +403,12 @@ async def bundled_catalog(
     if status != 0:
         raise CodexUnavailable("Unable to read the Codex model catalog")
     try:
-        catalog = strict_loads(output)
+        catalog = strict_loads_object(output)
     except ValueError:
         raise CodexProtocolError("Invalid Codex model catalog") from None
-    if not isinstance(catalog, dict):
+    if catalog is None:
         raise CodexProtocolError("Invalid Codex model catalog")
-    return cast(Mapping[str, Any], catalog)
+    return catalog
 
 
 async def _discard(directory: str, files: Sequence[str], writing: asyncio.Task[None]) -> None:

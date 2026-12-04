@@ -11,7 +11,6 @@ from uuid import uuid4
 
 from haiway import BasicValue, Missing, Sensitive, State, Verifier
 
-from draive.claude._json import json_value
 from draive.claude._rules import file_pattern, hidden_patterns, scoped_tools
 from draive.claude._settings import (
     BUILTIN_PLUGIN_PREFIX,
@@ -21,6 +20,7 @@ from draive.claude._settings import (
     derived_connectors,
     enabled_plugins,
     is_linux,
+    json_value,
     project_settings,
     read_scopes,
     settings_json,

@@ -7,13 +7,26 @@ from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
-from typing import Any, Final, cast, final
+from typing import Final, final
 from uuid import uuid4
 
 from haiway import BasicValue, Missing, State, ctx
 
-from draive.claude._json import mapping_of, sequence_of, string_of
 from draive.claude._storage import private_directory
+from draive.claude._wire import (
+    WireCanUseTool,
+    WireControlCancel,
+    WireControlRequest,
+    WireErrorResult,
+    WireMalformedPermission,
+    WireMalformedResult,
+    WireMessage,
+    WireSuccessResult,
+    WireSuggestion,
+    WireUnrecognized,
+    WireUnsupportedControl,
+    decode_message,
+)
 from draive.claude.config import RUN_MARKER_VARIABLE
 from draive.claude.events import (
     ClaudeCodeEvent,
@@ -22,7 +35,7 @@ from draive.claude.events import (
     ClaudeCodeStarted,
     ClaudeCodeToolResult,
     ClaudeCodeToolUse,
-    parse_payload,
+    events_of,
 )
 from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.permissions import (
@@ -386,29 +399,23 @@ def _session_rules(
 
 
 def _suggested_rules(
-    suggestions: Any,
+    suggestions: Sequence[WireSuggestion | WireUnrecognized],
     /,
 ) -> Sequence[ClaudeCodePermissionRule]:
     rules: list[ClaudeCodePermissionRule] = []
-    for suggestion in sequence_of(suggestions):
-        entry: Mapping[str, Any] | None = mapping_of(suggestion)
-        if entry is None or entry.get("type") not in ("addRules", "replaceRules"):
+    for suggestion in suggestions:
+        if not isinstance(suggestion, WireSuggestion):
             continue  # other updates are not offered
 
-        behavior: Any = entry.get("behavior")
-        if behavior not in ("allow", "deny", "ask"):
-            continue
-
-        for item in sequence_of(entry.get("rules")):
-            value: Mapping[str, Any] | None = mapping_of(item)
-            if value is None or not (tool := string_of(value.get("toolName"))):
+        for rule in suggestion.rules:
+            if isinstance(rule, WireUnrecognized) or not rule.tool_name:
                 continue
 
             rules.append(
                 ClaudeCodePermissionRule(
-                    tool=tool,
-                    content=string_of(value.get("ruleContent")),
-                    behavior=behavior,
+                    tool=rule.tool_name,
+                    content=rule.rule_content,
+                    behavior=suggestion.behavior,
                 )
             )
 
@@ -439,28 +446,26 @@ def _permission_response(
 
 
 def _permission_request(
-    payload: Mapping[str, Any],
+    request: WireCanUseTool,
     /,
 ) -> ClaudeCodePermissionRequest | None:
-    name: Any = payload.get("tool_name")
-    if not isinstance(name, str) or not name:
+    if not request.tool_name:
         return None
 
-    arguments: Mapping[str, Any] = mapping_of(payload.get("input")) or {}
     return ClaudeCodePermissionRequest(
-        tool_name=name,
-        input=cast(Mapping[str, BasicValue], arguments),
-        tool_use_id=string_of(payload.get("tool_use_id")),
-        description=string_of(payload.get("description")),
-        decision_reason=string_of(payload.get("decision_reason")),
-        blocked_path=string_of(payload.get("blocked_path")),
-        title=string_of(payload.get("title")),
-        display_name=string_of(payload.get("display_name")),
-        agent_id=string_of(payload.get("agent_id")),
+        tool_name=request.tool_name,
+        input=request.input,
+        tool_use_id=request.tool_use_id,
+        description=request.description,
+        decision_reason=request.decision_reason,
+        blocked_path=request.blocked_path,
+        title=request.title,
+        display_name=request.display_name,
+        agent_id=request.agent_id,
         suggested_rules=(
             ()
-            if payload.get("suppress_always_allow_rule") is True
-            else _suggested_rules(payload.get("permission_suggestions"))
+            if request.suppress_always_allow_rule
+            else _suggested_rules(request.permission_suggestions)
         ),
     )
 
@@ -492,10 +497,12 @@ class _Handlers:
     async def request(
         self,
         request_id: str,
-        payload: Mapping[str, Any],
+        wire: WireCanUseTool | None,
         /,
     ) -> None:
-        request: ClaudeCodePermissionRequest | None = _permission_request(payload)
+        request: ClaudeCodePermissionRequest | None = (
+            None if wire is None else _permission_request(wire)
+        )
         if request is None:
             await self._input.respond(request_id, error="Malformed permission request")
             return
@@ -771,42 +778,26 @@ def _interrupted(
 
 
 async def _control(
-    payload: Mapping[str, Any],
+    message: WireControlRequest
+    | WireMalformedPermission
+    | WireUnsupportedControl
+    | WireControlCancel,
     input: _Input,  # noqa: A002
     handlers: _Handlers,
     /,
 ) -> None:
-    request_id: Any = payload.get("request_id")
-    if not isinstance(request_id, str):
-        return
+    match message:
+        case WireControlCancel():
+            handlers.withdraw(message.request_id)
 
-    match payload.get("type"):
-        case "control_cancel_request":
-            handlers.withdraw(request_id)
+        case WireControlRequest():
+            await handlers.request(message.request_id, message.request)
 
-        case "control_request":
-            request: Mapping[str, Any] | None = mapping_of(payload.get("request"))
-            if request is not None and request.get("subtype") == "can_use_tool":
-                await handlers.request(request_id, request)
+        case WireMalformedPermission():
+            await handlers.request(message.request_id, None)
 
-            else:  # a control request this integration does not know
-                await input.respond(request_id, error="Unsupported control request")
-
-        case _:
-            pass  # replies to what was not asked for
-
-
-def _decoded(
-    line: bytes,
-    /,
-) -> Mapping[str, Any] | None:
-    try:
-        payload: Any = json.loads(line)
-
-    except ValueError:
-        return None
-
-    return mapping_of(payload)
+        case WireUnsupportedControl():  # a control request this integration does not know
+            await input.respond(message.request_id, error="Unsupported control request")
 
 
 async def _concluded(
@@ -917,15 +908,24 @@ async def run_process(
     try:
         await input.line(launch.prompt)  # the user message of the turn
         while line := await lines.next(observed):
-            payload: Mapping[str, Any] | None = _decoded(line)
-            if payload is None:
-                continue
+            message: WireMessage | None = decode_message(line)
+            match message:
+                case None:
+                    continue
 
-            if str(payload.get("type", "")).startswith("control_"):
-                await _control(payload, input, handlers)
-                continue
+                case (
+                    WireControlRequest()
+                    | WireMalformedPermission()
+                    | WireUnsupportedControl()
+                    | WireControlCancel()
+                ):
+                    await _control(message, input, handlers)
+                    continue
 
-            for event in parse_payload(payload):
+                case _:
+                    pass
+
+            for event in events_of(message):
                 observed = observed.after(event)
                 _verify_sandbox(event, observed)
                 if isinstance(event, ClaudeCodeResult):
@@ -980,9 +980,12 @@ async def _result_seen(
 ) -> None:
     # nobody reads the output anymore, the result of an interrupted turn is waited for here
     while line := await spawned.stdout.reader.readline():
-        payload: Mapping[str, Any] | None = _decoded(line)
-        if payload is not None and payload.get("type") == "result":
-            return
+        match decode_message(line):
+            case WireSuccessResult() | WireErrorResult() | WireMalformedResult():
+                return
+
+            case _:
+                pass
 
 
 async def _dispose(

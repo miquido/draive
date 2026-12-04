@@ -247,10 +247,13 @@ for line in sys.stdin:
         if scenario == "items":
             for kind in ("commandExecution", "plan", "contextCompaction"):
                 item = {"type": kind, "id": kind + "-1", "status": "inProgress"}
+                if kind == "commandExecution":
+                    item = {**item, "command": "ls", "cwd": "/work", "commandActions": []}
                 notify("item/started", {**base, "item": item})
                 notify("item/completed", {**base, "item": {**item, "status": "completed"}})
             for status in ("failed", "declined"):
-                item = {"type": "fileChange", "id": status + "-1", "status": "inProgress"}
+                item = {"type": "fileChange", "id": status + "-1", "status": "inProgress",
+                        "changes": []}
                 notify("item/started", {**base, "item": item})
                 notify("item/completed", {**base, "item": {**item, "status": status}})
         if scenario == "text":
