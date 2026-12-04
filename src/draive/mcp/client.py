@@ -56,7 +56,7 @@ from mcp.types import TextContent as MCPTextContent
 from draive.models import ModelToolFunctionSpecification, ModelToolParametersSpecification
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.resources import ResourceContent, ResourceReference, ResourcesRepository
-from draive.tools import CoroutineTool, Tool, ToolException, ToolsProvider
+from draive.tools import CoroutineTool, Tool, ToolError, ToolsProvider
 
 __all__ = (
     "MCPClient",
@@ -534,9 +534,9 @@ class MCPClient:
             error_content: MultimodalContent = MultimodalContent.of(
                 *await gather(*(_convert_error_content(part) for part in result.content))
             )
-            raise ToolException(
+            # by protocol the error result is content meant for the model
+            raise ToolError(
                 f"Remote tool {name} failed: {error_content.to_str()}",
-                tool=name,
                 meta=self._meta(),
             )
 

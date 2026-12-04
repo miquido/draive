@@ -1,8 +1,6 @@
 from collections.abc import Sequence
 from typing import Final
 
-from draive.claude.config import ClaudeCodeConfig
-
 __all__ = (
     "file_pattern",
     "hidden_patterns",
@@ -136,22 +134,26 @@ def _siblings_except(
 
 
 def scoped_tools(
-    config: ClaudeCodeConfig,
+    tools: Sequence[str],
+    additional_directories: Sequence[str],
+    read_directories: Sequence[str] = (),
     /,
 ) -> Sequence[str]:
     rules: list[str] = []
-    for tool in config.tools:
+    for tool in tools:
         if tool in _READ_TOOLS:
             scope: str = tool
+            directories: Sequence[str] = (*additional_directories, *read_directories)
 
         elif tool in _EDIT_TOOLS:
             scope = "Edit"
+            directories = additional_directories
 
         else:
             rules.append(tool)
             continue
 
-        for path in ("./**", *(_directory_pattern(path) for path in config.additional_directories)):
+        for path in ("./**", *(_directory_pattern(path) for path in directories)):
             if (rule := f"{scope}({path})") not in rules:
                 rules.append(rule)
 

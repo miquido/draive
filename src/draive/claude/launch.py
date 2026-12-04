@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from haiway import BasicValue, Missing, Sensitive, State, Verifier
 
-from draive.claude._rules import file_pattern, hidden_patterns, scoped_tools
+from draive.claude._rules import file_pattern, hidden_patterns
 from draive.claude._settings import (
     BUILTIN_PLUGIN_PREFIX,
     all_spellings,
@@ -837,7 +837,7 @@ def _permission_arguments(
     /,
 ) -> Sequence[str]:
     allowed: Sequence[str] = (
-        scoped_tools(config) if config.allowed_tools is Missing else config.allowed_tools
+        config.default_allowed_tools if config.allowed_tools is Missing else config.allowed_tools
     )
     if tools_server is not None:
         allowed = (*allowed, TOOLS_SERVER_RULE)

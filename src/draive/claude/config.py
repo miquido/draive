@@ -14,6 +14,7 @@ from haiway import (
     getenv_str,
 )
 
+from draive.claude._rules import scoped_tools
 from draive.claude._validation import not_negative_number, positive_integer, positive_number
 
 __all__ = (
@@ -703,6 +704,30 @@ class ClaudeCodeConfig(Configuration):
     compaction: ClaudeCodeCompaction = ClaudeCodeAutoCompaction()
     sandbox: ClaudeCodeSandboxing = ClaudeCodeSandbox()
     telemetry: ClaudeCodeTelemetry | Missing = Missing
+
+    @property
+    def default_allowed_tools(self) -> Sequence[str]:
+        """Permission rules allowed when ``allowed_tools`` is not set.
+
+        Every available tool working with files (``Read``, ``Grep``, ``Glob``, ``Edit``,
+        ``Write``, ``MultiEdit``, ``NotebookEdit``) is scoped to the working directory and the
+        additional directories, other tools are allowed as they are. The read-only ones
+        (``Read``, ``Grep``, ``Glob``) cover also the plugin directories and the
+        ``allowed_reads`` of the sandbox, which is read-only for files as well, the editing ones
+        never do.
+        """
+        return scoped_tools(
+            self.tools,
+            self.additional_directories,
+            (
+                *self.plugin_directories,
+                *(
+                    self.sandbox.allowed_reads
+                    if isinstance(self.sandbox, ClaudeCodeSandbox)
+                    else ()
+                ),
+            ),
+        )
 
     @property
     def sandboxes_bash(self) -> bool:

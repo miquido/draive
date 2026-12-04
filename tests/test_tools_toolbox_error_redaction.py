@@ -6,7 +6,7 @@ from collections.abc import AsyncGenerator
 import pytest
 from haiway import ctx
 
-from draive import ModelToolRequest, Toolbox, ToolException, tool
+from draive import ModelToolRequest, ModelToolResponse, Toolbox, ToolException, tool
 from draive.tools import ToolArgumentsException
 
 SECRET = "secret-token-value"
@@ -97,7 +97,10 @@ async def test_toolbox_handle_does_not_log_tool_failure_details(
             )
         ]
 
-    assert chunks
+    responses = [chunk for chunk in chunks if isinstance(chunk, ModelToolResponse)]
+    assert len(responses) == 1
+    assert "Tool execution failed with RuntimeError" in responses[0].content.to_str()
+    assert SECRET not in responses[0].content.to_str()
     assert SECRET not in caplog.text
     assert "RuntimeError" in caplog.text
 

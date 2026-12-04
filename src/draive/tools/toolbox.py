@@ -35,6 +35,7 @@ from draive.multimodal import MultimodalContent, MultimodalContentPart
 from draive.tools.types import (
     Tool,
     ToolArgumentsException,
+    ToolError,
     ToolException,
     ToolOutputChunk,
     ToolsSuggesting,
@@ -239,16 +240,6 @@ class Toolbox(State):
             try:
                 tool_stream = requested_tool.call(**(arguments or {}))
 
-            except ToolArgumentsException:
-                ctx.record_info(
-                    metric="tool.invocations",
-                    value=1,
-                    unit="count",
-                    kind="counter",
-                    attributes={"tool.name": tool, "tool.status": "call_error"},
-                )
-                raise  # describes the invalid argument only
-
             except Exception as exc:
                 ctx.record_info(
                     metric="tool.invocations",
@@ -257,11 +248,10 @@ class Toolbox(State):
                     kind="counter",
                     attributes={"tool.name": tool, "tool.status": "call_error"},
                 )
-                # messages of arbitrary errors may contain secrets - only the type is kept
-                raise ToolException(
-                    f"Tool {tool} call failed with {type(exc).__name__}",
-                    tool=tool,
-                ) from None
+                if isinstance(exc, ToolArgumentsException):
+                    raise  # describes the invalid argument only
+
+                raise _call_failure(exc, tool=tool) from None
 
             try:
                 async for chunk in tool_stream:
@@ -270,16 +260,6 @@ class Toolbox(State):
 
                     accumulator.append(chunk)
 
-            except ToolArgumentsException:
-                ctx.record_info(
-                    metric="tool.invocations",
-                    value=1,
-                    unit="count",
-                    kind="counter",
-                    attributes={"tool.name": tool, "tool.status": "error"},
-                )
-                raise  # describes the invalid argument only
-
             except Exception as exc:
                 ctx.record_info(
                     metric="tool.invocations",
@@ -288,11 +268,10 @@ class Toolbox(State):
                     kind="counter",
                     attributes={"tool.name": tool, "tool.status": "error"},
                 )
-                # messages of arbitrary errors may contain secrets - only the type is kept
-                raise ToolException(
-                    f"Tool {tool} call failed with {type(exc).__name__}",
-                    tool=tool,
-                ) from None
+                if isinstance(exc, ToolArgumentsException):
+                    raise  # describes the invalid argument only
+
+                raise _call_failure(exc, tool=tool) from None
 
             finally:
                 await tool_stream.aclose()  # release the tool stream
@@ -342,7 +321,7 @@ class Toolbox(State):
             order=tuple(request.identifier for request in requests),
         )
 
-    async def response_stream(  # noqa: C901, PLR0912, PLR0915
+    async def response_stream(
         self,
         request: ModelToolRequest,
     ) -> AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart]:
@@ -372,18 +351,7 @@ class Toolbox(State):
                 tool_stream = tool.call(**request.arguments)
 
             except Exception as exc:
-                if isinstance(exc, ToolArgumentsException):
-                    ctx.log_error(
-                        f"Tool `{request.tool}` request [{request.identifier}] failed"
-                        f" due to a call error: {exc}",
-                        exception=exc,
-                    )
-
-                else:  # message and traceback of arbitrary errors may contain secrets
-                    ctx.log_error(
-                        f"Tool `{request.tool}` request [{request.identifier}] failed"
-                        f" due to a call error: {type(exc).__name__}",
-                    )
+                _log_failure(request, exc, stage="a call error")
                 ctx.record_info(
                     metric="tool.invocations",
                     value=1,
@@ -395,13 +363,7 @@ class Toolbox(State):
                     identifier=request.identifier,
                     tool=request.tool,
                     status="error",
-                    content=MultimodalContent.of(
-                        # generator tools validate arguments while being called, the same
-                        # description as for coroutine tools lets the model correct the call
-                        f"<error>{_truncated(str(exc))}</error>"
-                        if isinstance(exc, ToolArgumentsException)
-                        else "<error>Tool execution failed due to a call error</error>",
-                    ),
+                    content=MultimodalContent.of(_failure_content(exc)),
                 )
                 return  # finished handling
 
@@ -476,37 +438,8 @@ class Toolbox(State):
                     ),
                 )
 
-            except ToolArgumentsException as exc:
-                # the message describes the invalid argument only - it is safe to show
-                # it to the model so it can correct the call
-                ctx.log_error(
-                    f"Tool `{request.tool}` request [{request.identifier}] received"
-                    f" invalid arguments: {exc}",
-                    exception=exc,
-                )
-                ctx.record_info(
-                    metric="tool.invocations",
-                    value=1,
-                    unit="count",
-                    kind="counter",
-                    attributes={"tool.name": request.tool, "tool.status": "error"},
-                )
-                yield ModelToolResponse(
-                    identifier=request.identifier,
-                    tool=request.tool,
-                    status="error",
-                    content=MultimodalContent.of(
-                        *accumulator,
-                        f"<error>{_truncated(str(exc))}</error>",
-                    ),
-                )
-
             except Exception as exc:
-                # message and traceback of arbitrary errors may contain secrets
-                ctx.log_error(
-                    f"Tool `{request.tool}` request [{request.identifier}] failed"
-                    f" due to an error: {type(exc).__name__}",
-                )
+                _log_failure(request, exc, stage="an error")
                 ctx.record_info(
                     metric="tool.invocations",
                     value=1,
@@ -520,8 +453,7 @@ class Toolbox(State):
                     status="error",
                     content=MultimodalContent.of(
                         *accumulator,  # preserve output up to the error occurrence
-                        # TODO: should we allow custom error message?
-                        "<error>Tool execution failed due to an error</error>",
+                        _failure_content(exc),
                     ),
                 )
 
@@ -767,6 +699,53 @@ async def _merging_output(  # noqa: C901, PLR0912
     for output in pending.values():
         for part in output:
             yield part
+
+
+def _is_reportable(exc: Exception, /) -> bool:
+    # the messages of these exceptions are written to be shown to the model, anything
+    # else may carry secrets
+    return isinstance(exc, ToolArgumentsException | ToolError)
+
+
+def _failure_content(exc: Exception, /) -> str:
+    if _is_reportable(exc):
+        return f"<error>{_truncated(str(exc))}</error>"
+
+    return f"<error>Tool execution failed with {type(exc).__name__}</error>"
+
+
+def _log_failure(
+    request: ModelToolRequest,
+    exc: Exception,
+    /,
+    *,
+    stage: str,
+) -> None:
+    if isinstance(exc, ToolArgumentsException):
+        ctx.log_error(
+            f"Tool `{request.tool}` request [{request.identifier}] failed due to {stage}: {exc}",
+            exception=exc,
+        )
+
+    elif isinstance(exc, ToolError):
+        # the message is safe, but the traceback may chain the failure it was raised from
+        ctx.log_error(
+            f"Tool `{request.tool}` request [{request.identifier}] failed due to {stage}: {exc}",
+        )
+
+    else:  # message and traceback of arbitrary errors may contain secrets
+        ctx.log_error(
+            f"Tool `{request.tool}` request [{request.identifier}] failed"
+            f" due to {stage}: {type(exc).__name__}",
+        )
+
+
+def _call_failure(exc: Exception, /, *, tool: str) -> ToolException:
+    if isinstance(exc, ToolError):
+        return ToolException(str(exc), tool=tool)
+
+    # messages of arbitrary errors may contain secrets - only the type is kept
+    return ToolException(f"Tool {tool} call failed with {type(exc).__name__}", tool=tool)
 
 
 def _truncated(message: str, /, *, limit: int = 500) -> str:

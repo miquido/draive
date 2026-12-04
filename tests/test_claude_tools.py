@@ -11,7 +11,7 @@ import anyio
 import pytest
 from haiway import State, ctx
 
-from draive import tool
+from draive import ToolError, tool
 from draive.claude import ClaudeCodeUnavailable
 from draive.claude.tools import (
     TOOLS_SERVER_KEY,
@@ -35,6 +35,11 @@ async def read_marker() -> str:
 @tool(description="Always fails.")
 async def exploding() -> str:
     raise RuntimeError("tool exploded")
+
+
+@tool(description="Reports a failure to the model.")
+async def reporting() -> str:
+    raise ToolError("unknown project 'Nope'")
 
 
 @tool(description="Returns the result to the user.", handling="output")
@@ -93,7 +98,9 @@ async def test_tools_are_served_within_the_context_of_the_scope() -> None:
     async with ctx.scope("test", _Marker(value="from the agent")):
         async with AsyncExitStack() as stack:
             bridge = await stack.enter_async_context(
-                ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker, exploding), grace=1.0)
+                ClaudeCodeToolsBridge.serve(
+                    Toolbox.of(read_marker, exploding, reporting), grace=1.0
+                )
             )
             command = bridge.mcp_server["command"]
             args = bridge.mcp_server["args"]
@@ -117,7 +124,7 @@ async def test_tools_are_served_within_the_context_of_the_scope() -> None:
                 fetched.append(await client.tools_fetch())
 
             for tools in fetched:
-                assert {tool.name for tool in tools} == {"read_marker", "exploding"}
+                assert {tool.name for tool in tools} == {"read_marker", "exploding", "reporting"}
 
             results = await asyncio.gather(
                 *(Toolbox.of(tools).call("read_marker", arguments={}) for tools in fetched)
@@ -127,8 +134,17 @@ async def test_tools_are_served_within_the_context_of_the_scope() -> None:
             assert await _relays(directory)  # relays are running
 
             # a failing tool does not break the server
-            with pytest.raises(Exception, match="Tool exploding call failed with ToolException"):
+            with pytest.raises(Exception) as redacted:
                 await Toolbox.of(fetched[0]).call("exploding", arguments={})
+
+            assert "Tool exploding call failed with RuntimeError" in str(redacted.value)
+            assert "tool exploded" not in str(redacted.value)
+
+            # a failure reported by the tool reaches the model as it is
+            with pytest.raises(Exception) as reported:
+                await Toolbox.of(fetched[0]).call("reporting", arguments={})
+
+            assert "unknown project 'Nope'" in str(reported.value)
 
             again = await Toolbox.of(fetched[0]).call("read_marker", arguments={})
             assert again.to_str() == "from the agent"

@@ -4,6 +4,7 @@ from draive.tools.toolbox import Toolbox
 from draive.tools.types import (
     Tool,
     ToolArgumentsException,
+    ToolError,
     ToolException,
     ToolOutputChunk,
     ToolsLoading,
@@ -15,6 +16,7 @@ __all__ = (
     "GeneratorTool",
     "Tool",
     "ToolArgumentsException",
+    "ToolError",
     "ToolException",
     "ToolOutputChunk",
     "Toolbox",
