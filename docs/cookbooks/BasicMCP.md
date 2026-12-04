@@ -100,7 +100,7 @@ app = server.prepare_streamable_http_asgi(path="/mcp")
 ```
 
 A failing tool is reported as an error result with the redacted message of the toolbox - the
-description of invalid arguments (`ToolArgumentsException`),
-`Tool <name> call failed with <ExceptionType>` or `Requested unknown tool <name>` - never with the
-message of the exception of the tool, which can carry secrets. Anything else is answered with
-`Tool execution failed`, and only the type of the exception is logged.
+description of invalid arguments (`ToolArgumentsException`), the message of a failure reported with
+`ToolError`, `Tool <name> call failed with <ExceptionType>` or `Requested unknown tool <name>` -
+never with the message of any other exception of the tool, which can carry secrets. Anything else is
+answered with `Tool execution failed`, and only the type of the exception is logged.

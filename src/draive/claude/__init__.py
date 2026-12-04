@@ -1,3 +1,4 @@
+from draive.claude._storage import ClaudeCodeSessionRoot
 from draive.claude.agent import claude_code_agent
 from draive.claude.client import ClaudeCode
 from draive.claude.config import (
@@ -155,6 +156,7 @@ __all__ = (
     "ClaudeCodeSessionExists",
     "ClaudeCodeSessionInfo",
     "ClaudeCodeSessionMissing",
+    "ClaudeCodeSessionRoot",
     "ClaudeCodeSessions",
     "ClaudeCodeSkipAdditionalClaudeMd",
     "ClaudeCodeStarted",

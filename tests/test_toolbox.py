@@ -123,7 +123,7 @@ async def test_handle_response_tool_returns_error_response_with_partial_result()
     assert isinstance(response, ModelToolResponse)
     assert response.status == "error"
     assert (
-        response.content.to_str() == "partial<error>Tool execution failed due to an error</error>"
+        response.content.to_str() == "partial<error>Tool execution failed with RuntimeError</error>"
     )
 
 
@@ -179,7 +179,7 @@ async def test_handle_output_tool_returns_error_response_with_partial_result() -
     response = chunks[1]
     assert isinstance(response, ModelToolResponse)
     assert response.status == "error"
-    assert response.content.to_str() == "OUT:<error>Tool execution failed due to an error</error>"
+    assert response.content.to_str() == "OUT:<error>Tool execution failed with RuntimeError</error>"
 
 
 @pytest.mark.asyncio
@@ -486,7 +486,7 @@ async def test_handle_type_error_inside_tool_body_stays_opaque() -> None:
 
     (response,) = chunks
     assert isinstance(response, ModelToolResponse)
-    assert response.content.to_str() == "<error>Tool execution failed due to an error</error>"
+    assert response.content.to_str() == "<error>Tool execution failed with TypeError</error>"
 
 
 @pytest.mark.asyncio

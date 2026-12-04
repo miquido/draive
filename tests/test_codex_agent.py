@@ -173,7 +173,9 @@ async def test_tools_and_approval(tmp_path: Path) -> None:
     assert replies[0]["result"]["contentItems"] == [{"type": "inputText", "text": "scoped"}]
     assert replies[1]["result"] == {
         "success": False,
-        "contentItems": [{"type": "inputText", "text": "Draive tool execution failed"}],
+        "contentItems": [
+            {"type": "inputText", "text": "Tool fail_marker call failed with ValueError"}
+        ],
     }
     assert replies[2]["result"] == {"decision": "decline"}
 

@@ -24,13 +24,14 @@ from draive.claude import (
     ClaudeCodeNoSandbox,
     ClaudeCodeResult,
     ClaudeCodeRunner,
+    ClaudeCodeSessionRoot,
     ClaudeCodeSessions,
     ClaudeCodeSuccess,
     ClaudeCodeTimedOut,
     ClaudeCodeUnavailable,
     claude_code_agent,
 )
-from draive.claude._storage import ClaudeCodeSessionRoot, session_lock
+from draive.claude._storage import session_lock
 from draive.claude.workspace import ClaudeCodeWorkspace
 from draive.utils import ProcessingEvent
 from draive.utils._files import remove_tree

@@ -108,7 +108,7 @@ from draive.multimodal import (
     MultimodalContentPart,
     TextContent,
 )
-from draive.tools import ToolArgumentsException
+from draive.tools import ToolException
 from draive.utils import ProcessingEvent
 from draive.utils._files import removed
 from draive.utils._sessions import SessionStamp
@@ -367,20 +367,21 @@ async def _tool_result(
         return _failure("Unknown tool or invalid arguments")
     tools = request.tools
 
-    async def calling() -> MultimodalContent | _RejectedArguments:
+    async def calling() -> MultimodalContent | _ReportedFailure:
         try:
             return await tools.call(call.tool, arguments=call.arguments)
         except Exception as exc:
-            # argument errors describe only the invalid argument, letting the model retry
-            if (rejected := _arguments_error(exc)) is not None:
-                return _RejectedArguments(str(rejected))
+            # the toolbox raises only messages meant for the model - invalid arguments, failures
+            # reported by the tool itself and the type of any other failure
+            if (reported := _reported_error(exc)) is not None:
+                return _ReportedFailure(str(reported))
             raise
 
     try:
         content = await callback_result(
             calling, deadline=connection.deadline, grace=request.config.stop_grace
         )
-        if isinstance(content, _RejectedArguments):
+        if isinstance(content, _ReportedFailure):
             return _failure(content.message)
         return {"success": True, "contentItems": input_parts(content, tool_output=True)}
     except CallbackExpired:
@@ -390,15 +391,15 @@ async def _tool_result(
 
 
 @final
-class _RejectedArguments(NamedTuple):
+class _ReportedFailure(NamedTuple):
     message: str
 
 
-def _arguments_error(error: BaseException) -> ToolArgumentsException | None:
+def _reported_error(error: BaseException) -> ToolException | None:
     current: BaseException | None = error
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
-        if isinstance(current, ToolArgumentsException):
+        if isinstance(current, ToolException):
             return current
         seen.add(id(current))
         current = current.__cause__  # context may be an unrelated, handled failure

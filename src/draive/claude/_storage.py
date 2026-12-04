@@ -44,6 +44,26 @@ class ClaudeCodeSessionRoot:
     """Place of a session within the state directory, the only owner of its layout.
 
     The directory of the state is resolved once, as the process changes its working directory.
+    Use ``ClaudeCodeSessions.opened`` to prepare the root and hold its lock.
+
+    Parameters
+    ----------
+    state_directory
+        Directory holding the sessions.
+    identifier
+        UUID of the session.
+
+    Attributes
+    ----------
+    identifier
+        UUID of the session.
+    state_directory
+        Resolved directory holding the sessions.
+
+    Raises
+    ------
+    ValueError
+        When the identifier is not a UUID.
     """
 
     __slots__ = ("identifier", "state_directory")
@@ -63,7 +83,18 @@ class ClaudeCodeSessionRoot:
         state_directory: str,
         /,
     ) -> Path:
-        """Directory holding the roots, records and locks of all sessions of a state directory."""
+        """Directory holding the roots, records and locks of all sessions of a state directory.
+
+        Parameters
+        ----------
+        state_directory
+            Directory holding the sessions.
+
+        Returns
+        -------
+        Path
+            The ``runs`` directory within the resolved state directory.
+        """
         return Path(state_directory).resolve() / "runs"
 
     @property
@@ -92,13 +123,25 @@ class ClaudeCodeSessionRoot:
         return SessionPlace(self.identifier, self.directory, self.record, self.lock)
 
     def prepare(self) -> None:
-        """Create the directories shared by sessions, owned by the user only."""
+        """Create the directories shared by sessions, owned by the user only.
+
+        Raises
+        ------
+        OSError
+            When the directories can not be created.
+        """
         private_directory(self.state_directory)
         private_directory(self.runs)
         self.runs.chmod(0o700)  # also when it exists, it is ours
 
     def open_to_others(self) -> bool:
-        """Check if the state directory is accessible by its group or everybody, once a process."""
+        """Check if the state directory is accessible by its group or everybody, once a process.
+
+        Returns
+        -------
+        bool
+            Whether it is accessible by others and was not reported by this process yet.
+        """
         key: str = f"open:{self.state_directory}"
         if key in _reported or not stat.S_IMODE(self.state_directory.stat().st_mode) & 0o077:
             return False
@@ -164,15 +207,19 @@ def private_parent() -> Path:
 async def session_lock(
     root: ClaudeCodeSessionRoot,
     /,
+    *,
+    timeout: float | None = None,
 ) -> AsyncGenerator[None]:
     """Hold the exclusive lock of a session until the context exits.
 
     ``flock`` conflicts also between descriptors of one process, so tasks of the same
     process wait for each other as well as processes sharing the state directory. The wait is
-    not bounded here - cancel it, the descriptor is closed then.
+    bounded by the timeout, if any - ``TimeoutError`` is raised then, by entering the context
+    only - and by cancellation, the descriptor is closed then.
     """
     async with locked(
         root.lock,
+        timeout=timeout,
         unavailable=lambda exc: ClaudeCodeUnavailable(
             f"Claude Code could not lock its session: {exc.strerror or type(exc).__name__}"
         ),

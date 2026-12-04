@@ -15,11 +15,12 @@ from draive.claude import (
     ClaudeCodeSessionBusy,
     ClaudeCodeSessionExists,
     ClaudeCodeSessionMissing,
+    ClaudeCodeSessionRoot,
     ClaudeCodeSessions,
     ClaudeCodeUnavailable,
 )
 from draive.claude._settings import read_scopes
-from draive.claude._storage import ClaudeCodeSessionRoot, session_lock
+from draive.claude._storage import session_lock
 from draive.claude.sessions import record_session
 from draive.claude.workspace import ClaudeCodeWorkspace
 from tests.test_claude_agent import _call, _Setup  # pyright: ignore[reportPrivateUsage]
@@ -115,6 +116,22 @@ async def test_threads_skips_records_which_are_not_their_own(tmp_path: Path) -> 
     root.record.write_text(json.dumps({**json.loads(forged.read_text()), "thread": str(thread)}))
     async with ctx.scope("test"):
         assert [info.thread for info in await _sessions(state).threads()] == [thread]
+
+
+@pytest.mark.asyncio
+async def test_threads_ignores_opened_sessions_without_a_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    warnings: list[str] = []
+    monkeypatch.setattr(ctx, "log_warning", lambda message, *_, **__: warnings.append(message))
+    sessions = _sessions(tmp_path)
+    async with sessions.opened(str(uuid4())):
+        (thread, _) = await _stored(tmp_path)
+        async with ctx.scope("test"):
+            listed = await sessions.threads()
+
+    assert [info.thread for info in listed] == [thread]
+    assert warnings == []
 
 
 @pytest.mark.asyncio

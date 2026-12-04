@@ -1,7 +1,8 @@
 import asyncio
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, cast, final
@@ -9,7 +10,12 @@ from uuid import UUID, uuid4
 
 from haiway import State, Verifier, ctx
 
-from draive.claude._storage import ClaudeCodeSessionRoot, unavailable_on_os_error
+from draive.claude._storage import (
+    ClaudeCodeSessionRoot,
+    prepare_session_root,
+    session_lock,
+    unavailable_on_os_error,
+)
 from draive.claude._validation import not_negative_number
 from draive.claude.exceptions import (
     ClaudeCodeSessionBusy,
@@ -318,6 +324,95 @@ class ClaudeCodeSessions(State):
         return ClaudeCodeSessionRoot(
             self.state_directory,
             ClaudeCodeSessions.identifier(agent_uri, thread),
+        )
+
+    @asynccontextmanager
+    async def opened(
+        self,
+        identifier: str,
+        /,
+        *,
+        timeout: float | None = None,
+    ) -> AsyncGenerator[ClaudeCodeSessionRoot]:
+        """Open the root of a session of the given identifier and hold its lock.
+
+        The shared directories of the state directory are prepared and the exclusive lock of
+        the session is held until the context exits - calls of the same session, of any process
+        sharing the state directory, wait for each other. Pass the root to
+        ``ClaudeCodeWorkspace.prepare`` to run Claude Code with sessions of your own identifiers.
+        No record of the session is written, records belong to the sessions of agent threads
+        and are not listed by ``threads``.
+
+        Parameters
+        ----------
+        identifier
+            UUID of the session.
+        timeout
+            Seconds to wait for the lock of the session, which a running call holds. The wait is
+            not bounded when not given.
+
+        Yields
+        ------
+        ClaudeCodeSessionRoot
+            Place of the session within the state directory.
+
+        Raises
+        ------
+        ValueError
+            When the identifier is not a UUID, or the timeout is negative or not finite.
+        ClaudeCodeSessionBusy
+            When the lock is not released within the timeout.
+        ClaudeCodeUnavailable
+            When the storage fails.
+        """
+        root: ClaudeCodeSessionRoot = ClaudeCodeSessionRoot(self.state_directory, identifier)
+        if timeout is not None:
+            not_negative_number(timeout)
+
+        await prepare_session_root(root)
+        async with AsyncExitStack() as stack:
+            try:
+                await stack.enter_async_context(session_lock(root, timeout=timeout))
+
+            except TimeoutError:  # only the wait for the lock, the body is not within this call
+                if timeout is None:
+                    raise
+
+                raise ClaudeCodeSessionBusy() from None
+
+            yield root
+
+    async def has_session(
+        self,
+        identifier: str,
+        /,
+    ) -> bool:
+        """Check if Claude Code stored a session, whether it finished or not.
+
+        The transcript of a session is written while it runs, so also a run which was interrupted
+        or failed leaves a session which has to be resumed - it can not be started again. The
+        lock of the session is not taken.
+
+        Parameters
+        ----------
+        identifier
+            UUID of the session.
+
+        Returns
+        -------
+        bool
+            Whether the session has a stored transcript, false when its root does not exist.
+
+        Raises
+        ------
+        ValueError
+            When the identifier is not a UUID.
+        """
+        root: ClaudeCodeSessionRoot = ClaudeCodeSessionRoot(self.state_directory, identifier)
+        return await asyncio.to_thread(
+            ClaudeCodeWorkspace.has_transcript,
+            ClaudeCodeWorkspace.configuration_of(root.directory),
+            root.identifier,
         )
 
     async def threads(

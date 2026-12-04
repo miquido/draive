@@ -400,10 +400,14 @@ Reads are confined as well. A command can not read the home of the user (`~` and
 user entry, by every name it has), the configuration directory of a `ClaudeCodeLocalLogin` - the
 file tools are refused it too - nor the directories of other runs. It reads the working and the
 additional directories, the homes (its own and the one of the process), configuration and temporary
-directories of the run, and `allowed_reads`. A working directory within the home stays readable.
-Whatever a command needs within the home, i.e. a toolchain like `~/.bun/bin`, has to be listed in
-`allowed_reads`. Use `denied_reads` or a container to keep other secrets out of reach.
-`ClaudeCodeSandbox` opens up or narrows the defaults, every field is empty by default:
+directories of the run, the `plugin_directories` and `allowed_reads`. A working directory within the
+home stays readable. Plugin directories are readable only, by commands and by the file tools, never
+writable. Whatever a command needs within the home, i.e. a toolchain like `~/.bun/bin`, has to be
+listed in `allowed_reads`. The default rules of `Read`, `Grep` and `Glob` cover the plugin
+directories and `allowed_reads` as well (they are read-only for the file tools too), while the
+editing tools stay scoped to the working and additional directories. Use `denied_reads` or a
+container to keep other secrets out of reach. `ClaudeCodeSandbox` opens up or narrows the defaults,
+every field is empty by default:
 
 ```python
 ClaudeCodeConfig(
@@ -622,6 +626,12 @@ ClaudeCodeConfig(
 A toolchain installed under the home of the user is not readable unless it is in `allowed_reads`,
 and the inherited `PATH` may then resolve another install of the tool, i.e. an older `uv` found
 elsewhere on it. List the directories of the toolchain and check which binary the command runs.
+Observed: the `PATH` lookup silently skips the binaries of the hidden home and may run another copy
+found later on it.
+
+Commands get `HOME=<run>/shell-home`, so `git config --global` does not see the `~/.gitconfig` of
+the user. Setting `GIT_CONFIG_GLOBAL` through `env` to that file, with its directory in
+`allowed_reads`, should make it visible (a suggestion, not verified).
 
 ### Compilers and build tools
 
@@ -730,9 +740,10 @@ directly, so `disallowed_tools` rules for draive tools are not enforced against 
 the tools the run may use.
 
 A tool which fails is reported to the model by the toolbox without the message of its exception,
-which can carry secrets: `ToolArgumentsException` is described as it is - its message never contains
-the arguments - any other failure as `Tool <name> call failed with <ExceptionType>` and an unknown
-tool as `Requested unknown tool <name>`. Anything else which reaches the server is answered with
+which can carry secrets: `ToolArgumentsException` and `ToolError` are described as they are - the
+first never contains the arguments, the second is written for the model by the author of the tool -
+any other failure as `Tool <name> call failed with <ExceptionType>` and an unknown tool as
+`Requested unknown tool <name>`. Anything else which reaches the server is answered with
 `Tool execution failed`. Only the type of the exception is logged. This is the behavior of
 `MCPServer` in general. The calls in flight are cancelled when the run ends, and waited for at most
 `stop_grace`: a tool which still cleans up then is left to a background task, which reports its
@@ -1027,6 +1038,80 @@ disk (`projects/<project>/<session id>.jsonl` with the identifier inside), which
 Claude Code 2.1.335 (`tests/test_claude_sessions_live.py`); a session that its next run does not
 find fails that run, and the fork fails with `ClaudeCodeUnavailable` when the transcript could not
 be moved. Storage failures are `ClaudeCodeUnavailable`.
+
+### Sessions with your own identifiers
+
+An application which keeps its own session identifiers runs Claude Code through the low-level API
+instead of `claude_code_agent`. `ClaudeCodeSessions.opened(identifier)` prepares the root of the
+session within the state directory (`<state_directory>/runs/<identifier>`, owned by the user only)
+and holds its lock until the context exits, so calls of the same session wait for each other, also
+across processes. The identifier has to be a UUID, `ValueError` otherwise. `timeout` bounds the wait
+for the lock and raises `ClaudeCodeSessionBusy` when it expires, without it the wait is not bounded.
+No record is written, records belong to the sessions of agent threads - `threads()` does not list
+these ones. `has_session(identifier)` tells whether Claude Code stored a transcript of the session,
+also of a run which was interrupted or failed: such a session is resumed, it can not be started
+again.
+
+```python
+from uuid import uuid4
+
+from haiway import Missing
+
+from draive import ctx
+from draive.claude import (
+    ClaudeCode,
+    ClaudeCodeConfig,
+    ClaudeCodeNewSession,
+    ClaudeCodeResumedSession,
+    ClaudeCodeRunner,
+    ClaudeCodeSessions,
+)
+from draive.claude.launch import ClaudeCodeLaunch
+from draive.claude.workspace import ClaudeCodeWorkspace
+
+sessions = ClaudeCodeSessions(state_directory="/var/lib/agent")
+config = ClaudeCodeConfig(tools=("Read", "Bash"))
+# the rules allowed when `allowed_tools` is not set, extended with an own one
+config = config.updating(allowed_tools=(*config.default_allowed_tools, "Bash(git status:*)"))
+
+
+async def run(identifier: str, text: str) -> None:
+    async with ctx.scope("session", disposables=(ClaudeCode(),)):
+        runner = ctx.state(ClaudeCodeRunner)
+        # every run gets a token which is valid now
+        credential = (
+            Missing
+            if runner.credential is Missing
+            else await runner.resolving(runner.credential, binary=runner.binary)
+        )
+        async with (
+            sessions.opened(identifier, timeout=30) as root,
+            ClaudeCodeWorkspace.prepare(config, root) as workspace,
+        ):
+            launch = ClaudeCodeLaunch.of(
+                config,
+                binary=runner.binary,
+                prompt=({"type": "text", "text": text},),
+                workspace=workspace,
+                session=(
+                    ClaudeCodeResumedSession(identifier=identifier)
+                    if await sessions.has_session(identifier)
+                    else ClaudeCodeNewSession(identifier=identifier)
+                ),
+                credential=credential,
+                base_url=None if runner.base_url is Missing else runner.base_url,
+            ).updating(handling=runner.handling)
+            async for event in runner.running(launch):
+                print(event)
+
+
+await run(str(uuid4()), "Hello")
+```
+
+`ClaudeCodeConfig.default_allowed_tools` returns the permission rules a run allows when
+`allowed_tools` is not set - every file tool of `tools` scoped to the working and the additional
+directories, other tools as they are - without a workspace, so an application can extend them rather
+than replace them.
 
 ## Telemetry
 

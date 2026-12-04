@@ -18,6 +18,7 @@ from draive.utils import ProcessingEvent
 __all__ = (
     "Tool",
     "ToolArgumentsException",
+    "ToolError",
     "ToolException",
     "ToolOutputChunk",
     "ToolsLoading",
@@ -49,6 +50,35 @@ class ToolArgumentsException(ToolException):
     """
 
     __slots__ = ()
+
+
+class ToolError(Exception):
+    """Failure of a tool reported to the model.
+
+    The message is presented to the model as is (truncated like argument errors) and logged,
+    so it has to describe the failure in terms the model may see - never secrets or raw
+    payloads. Any other exception raised by a tool is reported to the model by its type only.
+
+    Parameters
+    ----------
+    message : str
+        Description of the failure presented to the model.
+    meta : Meta | MetaValues | None
+        Optional metadata attached to the error.
+    """
+
+    __slots__ = ("message", "meta")
+
+    def __init__(
+        self,
+        message: str,
+        /,
+        *,
+        meta: Meta | MetaValues | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message: str = message
+        self.meta: Meta = Meta.of(meta)
 
 
 ToolOutputChunk = MultimodalContentPart | ProcessingEvent

@@ -111,3 +111,39 @@ async generators - not arbitrary async iterables - so that a `try/finally` can s
 and release scoped state deterministically when a consumer stops early. `Toolbox.handle(...)` closes
 the tool stream it consumed; when consuming `tool.call(...)` directly and stopping before the end,
 close it explicitly instead of leaving it to garbage collection.
+
+## 6. Reporting Failures To The Model
+
+A tool failure is shown to the model so it can correct itself, but the message of an arbitrary
+exception can hold secrets - URLs with keys, payloads - so it is hidden: the model sees only the
+type of the exception, i.e. `Tool execution failed with KeyError`. To report a failure the model may
+see, raise `ToolError`. Its message is presented to the model as it is (truncated to 500 characters)
+and logged, so describe the failure in terms the model may see - never secrets or raw payloads.
+`ToolArgumentsException`, raised for invalid arguments, is presented the same way.
+
+```python
+from draive import ToolError, Toolbox, ctx, tool
+
+PROJECTS = {"Atlas": "2026-01-01"}
+
+
+@tool
+async def project_statistics(project: str) -> str:
+    """Return statistics of a project."""
+    if project not in PROJECTS:
+        raise ToolError(f"Unknown project '{project}', known projects: {', '.join(PROJECTS)}")
+
+    return f"Statistics of {project} begin on {PROJECTS[project]}"
+
+
+async with ctx.scope("tools"):
+    content = await Toolbox.of(project_statistics).call(
+        "project_statistics", {"project": "Nope"}
+    )
+```
+
+Within a generation the model receives the error as the result of the call and may retry with
+corrected arguments; the output the tool produced before raising is kept. `Toolbox.call(...)`, used
+by the MCP server and by the Claude Code and Codex bridges, raises `ToolException` carrying exactly
+the message of the `ToolError`. A remote MCP tool which answers with an error result is reported the
+same way - its content is meant for the model.

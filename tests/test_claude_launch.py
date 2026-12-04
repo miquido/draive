@@ -1652,3 +1652,58 @@ def test_output_schema_has_to_fit_an_argument_of_a_process() -> None:
         ClaudeCodeConfig(output_schema={"type": "object", "description": "x" * 131072})
 
     ClaudeCodeConfig(output_schema={"type": "object", "description": "x" * 1000})
+
+
+PLUGIN = f"{HOME}/plugins/review"
+
+
+def test_plugin_directories_within_the_home_are_readable_and_never_writable() -> None:
+    config = ClaudeCodeConfig(tools=("Read", "Edit", "Bash"), plugin_directories=(PLUGIN,))
+
+    filesystem = json.loads(ClaudeCodeLaunch.prepare_settings(config, workspace=WORKSPACE))[
+        "sandbox"
+    ]["filesystem"]
+    arguments = prepare_arguments(config, workspace=WORKSPACE)
+
+    assert HOME in filesystem["denyRead"]
+    assert PLUGIN in filesystem["allowRead"]
+    assert PLUGIN not in filesystem["allowWrite"]
+    denied = set(_value(arguments, "--disallowedTools").split(","))
+    assert f"Read(/{PLUGIN}/**)" not in denied
+    assert f"Read(/{PLUGIN})" not in denied
+    assert any(rule.startswith(f"Read(/{HOME}/[") for rule in denied), denied
+    allowed = _value(arguments, "--allowedTools").split(",")
+    assert f"Read(/{PLUGIN}/**)" in allowed
+    assert f"Edit(/{PLUGIN}/**)" not in allowed
+
+
+def test_default_allowed_tools_widen_the_read_only_tools_only() -> None:
+    config = ClaudeCodeConfig(
+        tools=("Read", "Grep", "Glob", "Edit", "Write", "Bash"),
+        additional_directories=("/data",),
+        plugin_directories=(PLUGIN,),
+        sandbox=ClaudeCodeSandbox(allowed_reads=("/toolchain",)),
+    )
+
+    allowed = set(config.default_allowed_tools)
+
+    for tool in ("Read", "Grep", "Glob"):
+        for directory in ("/data", PLUGIN, "/toolchain"):
+            assert f"{tool}(/{directory}/**)" in allowed
+    assert "Edit(//data/**)" in allowed
+    assert f"Edit(/{PLUGIN}/**)" not in allowed
+    assert "Edit(//toolchain/**)" not in allowed
+    assert "Bash" in allowed
+
+
+def test_default_allowed_tools_without_the_sandbox_ignore_its_reads() -> None:
+    config = ClaudeCodeConfig(
+        tools=("Read",),
+        plugin_directories=(PLUGIN,),
+        sandbox=ClaudeCodeNoSandbox(),
+    )
+
+    allowed = set(config.default_allowed_tools)
+
+    assert f"Read(/{PLUGIN}/**)" in allowed
+    assert not any("toolchain" in rule for rule in allowed)

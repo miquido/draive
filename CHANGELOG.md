@@ -24,23 +24,57 @@
   `ClaudeCodeUnavailable` when `bwrap` or `socat` is not on its `PATH`, and a sandbox which fails to
   start fails the run with it too.
 
+- `draive.claude` runs sessions with your own identifiers through the low-level API:
+  `ClaudeCodeSessionRoot` is exported, `ClaudeCodeSessions.opened(identifier, timeout=None)` prepares
+  the root of a session and holds its lock (`ClaudeCodeSessionBusy` when `timeout` expires,
+  `ValueError` for a non-UUID identifier), `ClaudeCodeSessions.has_session(identifier)` tells whether
+  Claude Code stored its transcript, and `ClaudeCodeConfig.default_allowed_tools` gives the permission
+  rules allowed when `allowed_tools` is not set, so a caller can append its own. `claude_code_agent`
+  opens its sessions the same way.
+- `ToolError`, exported from `draive` and `draive.tools`, reports a failure of a tool to the model: its
+  message is presented to the model as it is (truncated like argument errors) and logged. Remote MCP
+  tools answering with an error result raise it with the remote content.
+
 ### Changed
 
+- **Breaking:** the model sees a failure of a tool only through `ToolError` and
+  `ToolArgumentsException` messages; any other exception is reported by its type only
+  (`Tool execution failed with <ExceptionType>`), since earlier releases showed messages which can
+  carry secrets. `Toolbox.call` raises `ToolException` with the message of a `ToolError`, and the
+  Codex tools bridge answers the model with the message of the `ToolException` of the toolbox.
 - Only the latest CLIs are supported: Claude Code 2.1.334 and codex-cli 0.173.0. Legacy code paths
   (the shared Claude Code session layout and its warning, unversioned MCP server statuses, session
   records without hashes) are removed.
-- `draive.claude` drives the CLI over the stream-json control protocol: the prompt is a stream-json
-  message, permission prompts reach the host (`--permission-prompt-tool stdio`), and stopping a run
+- **Breaking:** `draive.claude` drives the CLI over the stream-json control protocol: the prompt is
+  a stream-json message, permission prompts reach the host (`--permission-prompt-tool stdio`
+  instead of `--permission-prompts none`) and are denied when there is no handler, and stopping a run
   (cancellation, deadline, closing the stream) interrupts the turn first, then closes input,
   terminates and kills, so an interrupted run's session stays resumable.
 - `draive.claude` sandboxing: Bash and the file tools can not read the real home, the login's
   config directory or other runs; run roots, launch files and tool sockets live in a private
-  `/tmp/drv-<uid>` parent. Settings, MCP config, instructions and subagents are passed as 0600 files
-  instead of arguments. Subprocess environments are scrubbed (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`,
-  `CLAUDE_CODE_MCP_ALLOWLIST_ENV`). `settings["env"]` is validated like `env`, and settings keys
-  running host commands or taking over the credential (`hooks`, `apiKeyHelper` and similar) are
-  rejected. With project or local setting sources the workspace's `.claude/settings*.json` are not
+  `/tmp/drv-<uid>` parent. Subprocess environments are scrubbed
+  (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`, `CLAUDE_CODE_MCP_ALLOWLIST_ENV`). `settings["env"]` is
+  validated like `env`. With project or local setting sources the workspace's `.claude/settings*.json` are not
   writable. Subagent text is forwarded.
+- **Breaking:** `ClaudeCodeConfig.settings` rejects (`ValueError`) the keys running host commands
+  or taking over the credential: `hooks`, `statusLine`, `apiKeyHelper`, `awsAuthRefresh`,
+  `awsCredentialExport`, `gcpAuthRefresh`, `otelHeadersHelper`, `proxyAuthHelper`,
+  `forceLoginMethod`, `forceLoginOrgUUID` and `fileSuggestion`.
+- **Breaking:** a bare `ClaudeCodeRunner` refuses a `ClaudeCodeLocalLogin` credential with
+  `ClaudeCodeUnavailable` - only the `ClaudeCode` scope resolves it, as it waits for the refreshes
+  of the login.
+- **Breaking:** `ClaudeCodeLaunch` lost `directory` (use `workspace.directory`) and gained `files`,
+  `workspace`, `budget`, `max_output_bytes` and `handling`; `ClaudeCodeLaunch.prepare_arguments`
+  takes `workspace=` instead of `directory=`. Settings and system prompts are passed to the CLI as
+  0600 files (`--settings`, `--system-prompt-file`, `--append-system-prompt-file`) instead of
+  arguments.
+- **Breaking:** `ClaudeCodeWorkspace.prepare` takes a `ClaudeCodeSessionRoot` (from
+  `ClaudeCodeSessions.root` or `ClaudeCodeSessions.opened`) instead of `ClaudeCodeSessions`, and the
+  state of a session lives in `<state>/runs/<id>/`: sessions stored in the previous shared
+  `<state>/claude/` layout are not found.
+- **Breaking:** `ClaudeCodeEvent` gained members (`ClaudeCodeReasoning`, `ClaudeCodeReasoningDelta`,
+  `ClaudeCodeCompacted`, `ClaudeCodeRetrying`, `ClaudeCodeRateLimit`); a `match` over it needs
+  cases for them.
 - `draive.codex` stops runs in order - `turn/interrupt`, input EOF, SIGTERM, SIGKILL - and then kills
   the commands the app-server left behind. Shell commands get a minimal `PATH`, commentary-phase
   messages become `codex.commentary` events instead of answer text, a managed workspace is its own
@@ -56,6 +90,9 @@
 - Both integrations reap the process tree of a run (snapshots before every stop step, plus an
   environment marker on Linux); on macOS a process detaching before any snapshot can survive.
 - Development uses uv 0.13.12.
+- `draive.claude` makes `plugin_directories` readable (never writable) by sandboxed commands and the
+  file tools, and the default `Read`, `Grep` and `Glob` rules also cover them and the sandbox
+  `allowed_reads`; the editing tools stay scoped to the working and additional directories.
 
 ## 0.123.0
 

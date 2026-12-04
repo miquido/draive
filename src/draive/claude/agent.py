@@ -9,11 +9,7 @@ from urllib.parse import quote
 from haiway import BasicValue, Meta, MetaValues, Missing, State, ctx
 
 from draive.agents import Agent, AgentIdentity, AgentMessage, AgentThread
-from draive.claude._storage import (
-    ClaudeCodeSessionRoot,
-    prepare_session_root,
-    session_lock,
-)
+from draive.claude._storage import ClaudeCodeSessionRoot
 from draive.claude.config import (
     ClaudeCodeAccountConnectors,
     ClaudeCodeConfig,
@@ -387,13 +383,16 @@ async def _prepare(
     message: AgentMessage,
 ) -> _Prepared:
     text: str = await budget.within(_resolved(instructions))
+    # held until the run is over, the next call of the thread continues it
     root: ClaudeCodeSessionRoot | None = (
-        None if sessions is None else sessions.root(identity.uri, thread.identifier)
+        None
+        if sessions is None
+        else await budget.within(
+            stack.enter_async_context(
+                sessions.opened(ClaudeCodeSessions.identifier(identity.uri, thread.identifier))
+            )
+        )
     )
-    if root is not None:
-        await budget.within(prepare_session_root(root))
-        # held until the run is over, the next call of the thread continues it
-        await budget.within(stack.enter_async_context(session_lock(root)))
 
     workspace: ClaudeCodeWorkspace = await budget.within(
         stack.enter_async_context(

@@ -284,6 +284,7 @@ def read_scopes(
     # the launch directory of the root is not among them, what it holds is not for the commands
     own: list[str] = [
         *config.additional_directories,
+        *config.plugin_directories,  # read only, nothing makes them writable
         workspace.directory,
         workspace.home,
         workspace.shell_home,

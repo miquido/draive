@@ -14,7 +14,7 @@ from draive.mcp.client import (  # pyright: ignore[reportPrivateUsage]
     _tool_parameters,
     _UnsupportedSchema,
 )
-from draive.tools import ToolException
+from draive.tools import ToolError
 
 
 class _SessionManager:
@@ -132,11 +132,10 @@ async def test_mcp_tool_call_error_carries_the_reported_content() -> None:
     )
     client = _mcp_client_with_session(session)
 
-    with pytest.raises(ToolException) as error:
+    with pytest.raises(ToolError) as error:
         await client._tool_call("failing", {})  # pyright: ignore[reportPrivateUsage]
 
     assert "missing required argument" in str(error.value)
-    assert error.value.tool == "failing"
 
 
 @pytest.mark.asyncio

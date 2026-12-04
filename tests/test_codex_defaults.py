@@ -402,7 +402,7 @@ async def test_draive_tool_events_carry_status_and_failure(tmp_path: Path) -> No
         for chunk in chunks
         if isinstance(chunk, ProcessingEvent) and chunk.event == "codex.tool_result"
     ]
-    assert results == ["ok", "Draive tool execution failed"]
+    assert results == ["ok", "Tool broken_tool call failed with RuntimeError"]
     summary = [(name, meta.get("tool"), meta.get("failed")) for name, meta in events]
     assert summary == [
         ("codex.tool_use", "ok_tool", None),
@@ -450,10 +450,12 @@ async def test_tool_argument_errors_are_reported_to_the_model(
     assert invalid["success"] is False
     text = invalid["contentItems"][0]["text"]
     assert "count" in text
-    assert text != "Draive tool execution failed"
+    assert text != "Tool broken_tool call failed with RuntimeError"
     assert broken == {
         "success": False,
-        "contentItems": [{"type": "inputText", "text": "Draive tool execution failed"}],
+        "contentItems": [
+            {"type": "inputText", "text": "Tool broken_tool call failed with RuntimeError"}
+        ],
     }
     assert "secret-xyz" not in json.dumps(replies)
 
