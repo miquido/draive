@@ -1,5 +1,4 @@
 import json
-import shutil
 import stat
 import tomllib
 from collections.abc import Mapping
@@ -11,7 +10,6 @@ import pytest
 from haiway import BasicValue, ctx
 
 from draive.codex._catalog import CATALOG_FILE, minimal_catalog
-from draive.codex._cleanup import remove_tree
 from draive.codex.agent import codex_agent
 from draive.codex.client import Codex
 from draive.codex.config import (
@@ -23,7 +21,12 @@ from draive.codex.config import (
 )
 from draive.codex.credentials import CodexApiKey
 from draive.codex.sessions import CodexSessions
-from draive.codex.types import CodexProtocolError, CodexUnavailable
+from draive.codex.types import (
+    CodexApprovalDecision,
+    CodexApprovalRequest,
+    CodexProtocolError,
+    CodexUnavailable,
+)
 from draive.tools import tool
 from draive.utils import ProcessingEvent
 from tests._codex_agent_cli import write_fake_agent_codex
@@ -123,7 +126,7 @@ def test_default_native_settings() -> None:
 
 @pytest.mark.parametrize(("patching", "patch_tool"), [(False, None), (True, "freeform")])
 def test_minimal_catalog_removes_model_tools(patching: bool, patch_tool: str | None) -> None:
-    catalog = {
+    catalog: Mapping[str, Any] = {
         "version": 1,
         "models": [
             {
@@ -215,6 +218,10 @@ async def test_workspace_trust_level_in_written_config(
     assert Path(next(iter(projects))).name == "workspace"
 
 
+async def _decline_all(request: CodexApprovalRequest, /) -> CodexApprovalDecision:
+    raise AssertionError("only approvals reach the handler")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("method", "expected"),
@@ -222,56 +229,33 @@ async def test_workspace_trust_level_in_written_config(
         ("item/permissions/requestApproval", {"permissions": {}, "scope": "turn"}),
         ("item/tool/requestUserInput", {"answers": {}}),
         ("mcpServer/elicitation/request", {"action": "cancel"}),
-        ("item/fileChange/requestApproval", {"decision": "decline"}),
-        ("item/commandExecution/requestApproval", {"decision": "decline"}),
     ],
 )
-@pytest.mark.parametrize("handler", ["absent", "none"])
+@pytest.mark.parametrize("handler", ["absent", "present"])
 async def test_default_server_request_replies(
     tmp_path: Path, method: str, expected: Mapping[str, Any], handler: str
 ) -> None:
-    async def ignore(method: str, parameters: Mapping[str, BasicValue], /) -> None:
-        return None
-
     await _run(
         tmp_path,
         _config(tmp_path, "requests", REQUEST_METHODS=method),
-        handling=ignore if handler == "none" else None,
+        handling=_decline_all if handler == "present" else None,
     )
     replies = [event["reply"] for event in _events(tmp_path) if "reply" in event]
     assert [reply["result"] for reply in replies] == [expected]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("handler", ["absent", "none"])
+@pytest.mark.parametrize("handler", ["absent", "present"])
 async def test_unknown_server_request_is_unsupported(tmp_path: Path, handler: str) -> None:
-    async def ignore(method: str, parameters: Mapping[str, BasicValue], /) -> None:
-        return None
-
     await _run(
         tmp_path,
         _config(tmp_path, "requests", REQUEST_METHODS="unknown/method"),
-        handling=ignore if handler == "none" else None,
+        handling=_decline_all if handler == "present" else None,
     )
     replies = [event["reply"] for event in _events(tmp_path) if "reply" in event]
     assert len(replies) == 1
     assert replies[0]["error"]["code"] == -32601
     assert "result" not in replies[0]
-
-
-@pytest.mark.asyncio
-async def test_handler_result_is_used_only_for_handled_method(tmp_path: Path) -> None:
-    async def partial(
-        method: str, parameters: Mapping[str, BasicValue], /
-    ) -> Mapping[str, BasicValue] | None:
-        if method == "item/tool/requestUserInput":
-            return {"answers": {"q": {"answers": ["custom"]}}}
-        return None
-
-    methods = "item/tool/requestUserInput,mcpServer/elicitation/request"
-    await _run(tmp_path, _config(tmp_path, "requests", REQUEST_METHODS=methods), handling=partial)
-    replies = [event["reply"]["result"] for event in _events(tmp_path) if "reply" in event]
-    assert replies == [{"answers": {"q": {"answers": ["custom"]}}}, {"action": "cancel"}]
 
 
 @pytest.mark.asyncio
@@ -289,40 +273,6 @@ async def test_environment_is_allowlisted(tmp_path: Path, monkeypatch: pytest.Mo
     home, codex_home, tmpdir = Path(start["home"]), Path(start["codex_home"]), Path(start["tmpdir"])
     assert (home.name, codex_home.name, tmpdir.name) == ("home", "codex", "tmp")
     assert home.parent == codex_home.parent == tmpdir.parent
-
-
-@pytest.mark.parametrize("readonly_directory", [True, False])
-def test_remove_tree_handles_read_only_entries(tmp_path: Path, readonly_directory: bool) -> None:
-    root = tmp_path / "root"
-    nested = root / "nested"
-    nested.mkdir(parents=True)
-    (nested / "file").write_text("x")
-    (root / "locked.txt").write_text("x")
-    (root / "locked.txt").chmod(0o400)
-    if readonly_directory:
-        nested.chmod(0o500)
-    assert remove_tree(root) is True
-    assert not root.exists()
-
-
-@pytest.mark.parametrize("mode", [0o000, 0o100, 0o500])
-def test_remove_tree_handles_unreadable_directories(tmp_path: Path, mode: int) -> None:
-    root = tmp_path / "root"
-    hidden = root / "hidden" / "deep"
-    hidden.mkdir(parents=True)
-    (hidden / "file").write_text("x")
-    (root / "hidden").chmod(mode)
-    assert remove_tree(root) is True
-    assert not root.exists()
-
-
-def test_remove_tree_failure_returns_false(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail(*args: Any, **kwargs: Any) -> None:
-        raise OSError("failure")
-
-    monkeypatch.setattr(shutil, "rmtree", fail)
-    assert remove_tree(tmp_path) is False
-    assert tmp_path.exists()
 
 
 @pytest.mark.asyncio
@@ -407,14 +357,10 @@ async def test_native_item_event_status_and_failure(tmp_path: Path) -> None:
         for chunk in chunks
         if isinstance(chunk, ProcessingEvent)
     }
-    assert metas["codex.tool_use", "commandExecution-1"].get("failed") is False
-    assert metas["codex.tool_use", "commandExecution-1"].get("status") == "inProgress"
     assert metas["codex.tool_result", "commandExecution-1"].get("failed") is False
-    assert metas["codex.tool_result", "commandExecution-1"].get("status") == "completed"
     for status in ("failed", "declined"):
         result = metas["codex.tool_result", f"{status}-1"]
         assert result.get("tool") == "fileChange"
-        assert result.get("status") == status
         assert result.get("failed") is True
 
 
@@ -451,14 +397,22 @@ async def test_draive_tool_events_carry_status_and_failure(tmp_path: Path) -> No
         for chunk in chunks
         if isinstance(chunk, ProcessingEvent) and chunk.event.startswith("codex.tool_")
     ]
-    summary = [
-        (name, meta.get("tool"), meta.get("status"), meta.get("failed")) for name, meta in events
+    results = [
+        chunk.content.to_str()
+        for chunk in chunks
+        if isinstance(chunk, ProcessingEvent) and chunk.event == "codex.tool_result"
     ]
+    assert results == ["ok", "Draive tool execution failed"]
+    summary = [(name, meta.get("tool"), meta.get("failed")) for name, meta in events]
     assert summary == [
-        ("codex.tool_use", "ok_tool", "inProgress", False),
-        ("codex.tool_result", "ok_tool", "completed", False),
-        ("codex.tool_use", "broken_tool", "inProgress", False),
-        ("codex.tool_result", "broken_tool", "failed", True),
+        ("codex.tool_use", "ok_tool", None),
+        ("codex.tool_result", "ok_tool", False),
+        ("codex.tool_use", "broken_tool", None),
+        ("codex.tool_result", "broken_tool", True),
+    ]
+    assert [meta.get("arguments") for name, meta in events if name == "codex.tool_use"] == [
+        "{}",
+        "{}",
     ]
     assert [meta.get("identifier") for _, meta in events] == ["0", "0", "1", "1"]
 
@@ -521,6 +475,7 @@ async def test_token_usage_is_recorded_as_metrics(
             "model": "fake",
             "input_tokens": 10,
             "cached_input_tokens": 4,
+            "cache_write_input_tokens": 3,
             "output_tokens": 5,
             "reasoning_output_tokens": 2,
         }

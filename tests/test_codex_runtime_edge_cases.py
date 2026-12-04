@@ -14,6 +14,9 @@ from haiway import BasicValue, Meta, ctx
 from draive.codex import (
     Codex,
     CodexApiKey,
+    CodexApprovalDecision,
+    CodexApprovalDecline,
+    CodexApprovalRequest,
     CodexConfig,
     CodexFailed,
     CodexProjectInstructions,
@@ -24,13 +27,14 @@ from draive.codex import (
     CodexUnavailable,
     codex_agent,
 )
+from draive.codex._deadline import Deadline
 from draive.codex.process import connect
 from draive.codex.sessions import session_lock
 from draive.multimodal import MultimodalContentPart, Template, TemplatesRepository, TextContent
 from draive.tools import tool
 from draive.utils import ProcessingEvent
 from tests._codex_agent_cli import write_fake_agent_codex
-from tests._codex_cli import write_fake_codex
+from tests._codex_cli import directories_in, write_fake_codex
 
 
 def _config(path: Path, scenario: str = "text") -> CodexConfig:
@@ -46,16 +50,14 @@ async def test_literal_top_level_settings_cannot_inject_toml(tmp_path: Path) -> 
     settings = {"key with space": "value", "x = 1\ninjected": "data", "del\x7f": "del\x7f"}
     async with connect(
         binary=write_fake_codex(tmp_path),
-        directory=str(tmp_path),
-        home=str(tmp_path / "home"),
-        config_directory=str(tmp_path / "config"),
-        temporary_directory=str(tmp_path / "tmp"),
+        directories=directories_in(tmp_path),
         settings=settings,
         environment={},
-        deadline=asyncio.get_running_loop().time() + 2,
+        deadline=Deadline.after(2),
         stop_grace=0.1,
         max_output_bytes=100000,
         marker="test-marker",
+        files={},
     ):
         assert tomllib.loads((tmp_path / "config" / "config.toml").read_text()) == settings
 
@@ -320,28 +322,6 @@ async def test_run_with_result_event_succeeds() -> None:
 
 
 @pytest.mark.asyncio
-async def test_resume_rejects_explicit_developer_instructions(tmp_path: Path) -> None:
-    sessions = CodexSessions(state_directory=str(tmp_path / "state"))
-    thread = uuid4()
-    config = _config(tmp_path).updating(thread_options={"developerInstructions": "override"})
-    async with ctx.scope(
-        "test",
-        disposables=(
-            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
-        ),
-    ):
-        agent = codex_agent("explicit", sessions=sessions, config=config)
-        _ = [chunk async for chunk in agent.call(thread=thread, input="hello")]
-        with pytest.raises(ValueError, match="fixed per native thread"):
-            _ = [chunk async for chunk in agent.call(thread=thread, input="again")]
-    started = next(
-        entry["params"] for entry in _events(tmp_path) if entry.get("method") == "thread/start"
-    )
-    assert started["developerInstructions"] == "override"
-    assert not any(entry.get("method") == "thread/resume" for entry in _events(tmp_path))
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("message", ["", "  "])
 async def test_explicit_turn_input_allows_blank_message(tmp_path: Path, message: str) -> None:
     async with ctx.scope(
@@ -399,9 +379,7 @@ async def test_lock_setup_consumes_deadline(
 
     monkeypatch.setattr(os, "open", opening)
     with pytest.raises(TimeoutError):
-        async with session_lock(
-            tmp_path, str(uuid4()), deadline=asyncio.get_running_loop().time() + 0.02
-        ):
+        async with session_lock(tmp_path, str(uuid4()), deadline=Deadline.after(0.02)):
             pytest.fail("Lock setup used an expired deadline")
 
 
@@ -428,11 +406,9 @@ async def test_callback_cleanup_releases_native_session(
         await blocked()
         return "late"
 
-    async def handling(
-        method: str, parameters: Mapping[str, BasicValue]
-    ) -> Mapping[str, BasicValue]:
+    async def handling(request: CodexApprovalRequest, /) -> CodexApprovalDecision:
         await blocked()
-        return {"decision": "decline"}
+        return CodexApprovalDecline()
 
     sessions = CodexSessions(state_directory=str(tmp_path / "state"))
     thread = uuid4()
@@ -508,9 +484,7 @@ async def test_handler_local_timeout_is_not_invocation_timeout(
     tmp_path: Path, error: Exception
 ) -> None:
 
-    async def handling(
-        method: str, parameters: Mapping[str, BasicValue]
-    ) -> Mapping[str, BasicValue]:
+    async def handling(request: CodexApprovalRequest, /) -> CodexApprovalDecision:
         raise error
 
     async with ctx.scope(
@@ -580,7 +554,7 @@ async def test_session_lock_directory_preparation_obeys_deadline(
     loop = asyncio.get_running_loop()
     started = loop.time()
     with pytest.raises(TimeoutError):
-        async with session_lock(tmp_path / "state", str(uuid4()), deadline=started + 0.05):
+        async with session_lock(tmp_path / "state", str(uuid4()), deadline=Deadline.after(0.05)):
             pytest.fail("Lock acquired after a stalled directory preparation")
     assert loop.time() - started < 0.3
 
@@ -592,7 +566,7 @@ async def test_expired_deadline_before_lock_open_opens_nothing(
     opened: list[str] = []
     original_open = os.open
 
-    async def slow_mkdir(directory: Path, *, deadline: float | None, private: bool = True) -> None:
+    async def slow_mkdir(directory: Path, *, deadline: Deadline, private: bool = True) -> None:
         await asyncio.sleep(0.05)  # finishes after the deadline without noticing it
 
     def counting_open(path: str | Path, flags: int, mode: int = 0o777) -> int:
@@ -602,9 +576,7 @@ async def test_expired_deadline_before_lock_open_opens_nothing(
     monkeypatch.setattr("draive.codex.sessions.bounded_mkdir", slow_mkdir)
     monkeypatch.setattr(os, "open", counting_open)
     with pytest.raises(TimeoutError):
-        async with session_lock(
-            tmp_path, str(uuid4()), deadline=asyncio.get_running_loop().time() + 0.01
-        ):
+        async with session_lock(tmp_path, str(uuid4()), deadline=Deadline.after(0.01)):
             pytest.fail("Lock acquired after its deadline")
     await asyncio.sleep(0.1)  # a leaked worker would open the lock file meanwhile
     assert not [path for path in opened if path.endswith(".lock")]

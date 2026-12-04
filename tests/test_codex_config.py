@@ -1,5 +1,6 @@
 import math
 from collections.abc import Mapping
+from typing import Any
 
 import pytest
 from haiway import BasicValue, ValidationError
@@ -27,6 +28,28 @@ def test_thread_options_cannot_replace_managed_session_fields(field: str) -> Non
 def test_thread_options_cannot_carry_configuration() -> None:
     with pytest.raises(ValidationError):
         CodexConfig(thread_options={"config": {"project_doc_max_bytes": 0}})
+
+
+def test_thread_options_cannot_replace_developer_instructions() -> None:
+    # the session hash covers the instructions of the agent, which this key would override
+    with pytest.raises(ValidationError, match="developer instructions"):
+        CodexConfig(thread_options={"developerInstructions": "override"})
+
+
+@pytest.mark.parametrize("summary", ["auto", "concise", "detailed", "none", None])
+def test_reasoning_summary_accepts_native_values(summary: Any) -> None:
+    assert CodexConfig(reasoning_summary=summary).reasoning_summary == summary
+
+
+@pytest.mark.parametrize("summary", ["verbose", ""])
+def test_reasoning_summary_rejects_other_values(summary: Any) -> None:
+    with pytest.raises(ValidationError):
+        CodexConfig(reasoning_summary=summary)
+
+
+def test_output_schema_defaults_to_none() -> None:
+    assert CodexConfig().output_schema is None
+    assert CodexConfig(output_schema={"type": "object"}).output_schema == {"type": "object"}
 
 
 @pytest.mark.parametrize("field", ["threadId", "cwd"])
@@ -59,9 +82,9 @@ def test_sandbox_policies() -> None:
     }
     sandbox = CodexWorkspaceSandbox(writable_roots=("/work",))
     assert sandbox.mode == "workspace-write"
-    assert sandbox.policy() == {
+    assert sandbox.policy(temporary="/tmp/run") == {  # nosec: B108
         "type": "workspaceWrite",
-        "writableRoots": ["/work"],
+        "writableRoots": ["/work", "/tmp/run"],  # nosec: B108
         "networkAccess": False,
         "excludeSlashTmp": True,
         "excludeTmpdirEnvVar": True,  # the one of the app-server is never writable
@@ -252,3 +275,15 @@ def test_background_networked_and_self_approving_features_are_disabled(name: str
     features = CodexConfig().options()["features"]
     assert isinstance(features, dict)
     assert features[name] is False
+
+
+@pytest.mark.parametrize("options", [{"outputSchema": {"type": "object"}}, {"summary": "auto"}])
+def test_turn_options_cannot_replace_structured_settings(options: Mapping[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        CodexConfig(turn_options=options)
+
+
+@pytest.mark.parametrize("schema", [{}, {"type": "string"}, {"type": ["object", "null"]}])
+def test_output_schema_must_be_an_object_schema(schema: Mapping[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        CodexConfig(output_schema=schema)

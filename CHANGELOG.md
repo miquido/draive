@@ -55,6 +55,7 @@
   `shell_environment_policy.set`; setting `TMPDIR` or the run marker there raises `ValueError`.
 - Both integrations reap the process tree of a run (snapshots before every stop step, plus an
   environment marker on Linux); on macOS a process detaching before any snapshot can survive.
+- Development uses uv 0.13.12.
 
 ## 0.123.0
 

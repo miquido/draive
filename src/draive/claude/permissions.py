@@ -1,7 +1,7 @@
 from collections.abc import Mapping, Sequence
-from typing import Final, Literal, Protocol, final, runtime_checkable
+from typing import Annotated, Final, Literal, Protocol, final, runtime_checkable
 
-from haiway import BasicValue, Default, Missing, State
+from haiway import BasicValue, Default, Missing, State, Verifier
 
 __all__ = (
     "DENIED_WITHOUT_HANDLER",
@@ -10,10 +10,40 @@ __all__ = (
     "ClaudeCodePermissionDeny",
     "ClaudeCodePermissionHandling",
     "ClaudeCodePermissionRequest",
+    "ClaudeCodePermissionRule",
 )
 
 # what the model is told when nothing is there to approve a tool
 DENIED_WITHOUT_HANDLER: Final[str] = "The tool use is not permitted, nothing approves it"
+
+
+def _not_empty_tool(
+    value: str,
+) -> str:
+    if not value:
+        raise ValueError("A permission rule needs the name of a tool")
+
+    return value
+
+
+@final
+class ClaudeCodePermissionRule(State):
+    """Permission rule of a tool, i.e. ``Bash`` for the commands matching ``npm test:*``.
+
+    Attributes
+    ----------
+    tool
+        Name of the tool the rule applies to, not empty.
+    behavior
+        What the rule does with a matching tool use.
+    content
+        What the rule matches within the tool, i.e. a command prefix, any use of the tool when
+        not set.
+    """
+
+    tool: Annotated[str, Verifier(_not_empty_tool)]
+    behavior: Literal["allow", "deny", "ask"]
+    content: str | None = None
 
 
 @final
@@ -33,8 +63,20 @@ class ClaudeCodePermissionRequest(State):
         Short description of what the tool is going to do, when reported.
     decision_reason
         Why the use needs an approval, when reported.
-    suggestions
-        Permission updates Claude Code suggests, as it reported them.
+    suggested_rules
+        Permission rules Claude Code suggests, a handler can return them with
+        ``ClaudeCodePermissionAllow.session_rules`` to apply them to the rest of the run. Other
+        suggestions, i.e. changing the mode or the directories, are not offered. Empty when
+        Claude Code asks not to offer a persistent rule for the request
+        (``suppress_always_allow_rule``).
+    blocked_path
+        Path outside of the allowed directories which blocked the tool use, when reported.
+    title
+        Title of the request to display, when reported.
+    display_name
+        Short label of the tool to display, when reported.
+    agent_id
+        Identifier of the subagent which uses the tool, not set for the main agent.
     """
 
     tool_name: str
@@ -42,7 +84,11 @@ class ClaudeCodePermissionRequest(State):
     tool_use_id: str | None = None
     description: str | None = None
     decision_reason: str | None = None
-    suggestions: Sequence[BasicValue] = ()
+    suggested_rules: Sequence[ClaudeCodePermissionRule] = ()
+    blocked_path: str | None = None
+    title: str | None = None
+    display_name: str | None = None
+    agent_id: str | None = None
 
 
 @final
@@ -54,9 +100,14 @@ class ClaudeCodePermissionAllow(State):
     updated_input
         Arguments the tool runs with instead of the requested ones, the requested ones when not
         set.
+    session_rules
+        Permission rules applied along with the approval, i.e. entries of ``suggested_rules`` of
+        the request. They last for the session of the run only, nothing is written to the
+        settings files.
     """
 
     updated_input: Mapping[str, BasicValue] | Missing = Missing
+    session_rules: Sequence[ClaudeCodePermissionRule] = ()
     type: Literal["allow"] = "allow"
 
 

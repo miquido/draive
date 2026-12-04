@@ -46,13 +46,30 @@ def request(method, params, ident):
             interrupted(reply)
             continue
         record({"reply": reply})
-        return
+        return reply
+def tool_call(base, call_id, name, arguments, ident):
+    item = {"type": "dynamicToolCall", "id": call_id, "namespace": "draive", "tool": name,
+            "arguments": arguments, "status": "inProgress", "contentItems": None,
+            "success": None, "durationMs": None}
+    notify("item/started", {**base, "item": item})
+    args = {**base, "callId": call_id, "namespace": "draive", "tool": name,
+            "arguments": arguments}
+    result = request("item/tool/call", args, ident).get("result") or {}
+    status = "completed" if result.get("success") else "failed"
+    notify("item/completed", {**base, "item": {**item, "status": status, "durationMs": 1,
+                                               "contentItems": result.get("contentItems"),
+                                               "success": result.get("success")}})
 record({"argv": sys.argv[1:], "pid": os.getpid(), "home": os.environ["HOME"],
         "config": Path(os.environ["CODEX_HOME"], "config.toml").read_text(),
         "environment_names": sorted(os.environ), "codex_home": os.environ["CODEX_HOME"],
         "tmpdir": os.environ["TMPDIR"], "directory": os.getcwd(),
         "catalog": (Path(os.environ["CODEX_HOME"]) / "draive-models.json").read_text()
-        if (Path(os.environ["CODEX_HOME"]) / "draive-models.json").exists() else None})
+        if (Path(os.environ["CODEX_HOME"]) / "draive-models.json").exists() else None,
+        "mcp_environment": {k: v for k, v in os.environ.items() if k.startswith("DRAIVE_MCP_")}})
+if scenario == "mcp_leak":
+    print(" ".join(v for k, v in os.environ.items() if k.startswith("DRAIVE_MCP_")),
+          file=sys.stderr, flush=True)
+    sys.exit(3)
 thread = "native-" + str(os.getpid())
 for line in sys.stdin:
     message = json.loads(line)
@@ -126,7 +143,9 @@ for line in sys.stdin:
             notify("item/completed", {**base, "item": item})
         if scenario in ("terminal_error", "retry_error"):
             notify("error", {**base, "willRetry": scenario == "retry_error",
-                             "error": {"message": "secret failure", "codexErrorInfo": None,
+                             "error": {"message": "secret failure",
+                                       "codexErrorInfo": json.loads(os.environ.get("ERROR_INFO",
+                                                                                   "null")),
                                        "additionalDetails": None}})
         if scenario == "login_failed":
             notify("account/login/completed",
@@ -135,19 +154,90 @@ for line in sys.stdin:
             continue
         if scenario == "tool":
             for i, name in enumerate(("read_marker", "fail_marker")):
-                args = {**base, "callId": str(i), "namespace": "draive",
-                        "tool": name, "arguments": {}}
-                request("item/tool/call", args, 100+i)
+                tool_call(base, str(i), name, {}, 100+i)
         if scenario == "call":
             for i, (name, arguments) in enumerate(json.loads(os.environ["CALLS"])):
-                args = {**base, "callId": str(i), "namespace": "draive",
-                        "tool": name, "arguments": arguments}
-                request("item/tool/call", args, 100+i)
+                tool_call(base, str(i), name, arguments, 100+i)
         if scenario == "usage":
-            last = {"inputTokens": 10, "cachedInputTokens": 4, "outputTokens": 5,
-                    "reasoningOutputTokens": 2, "totalTokens": 15}
+            last = {"inputTokens": 10, "cachedInputTokens": 4, "cacheWriteInputTokens": 3,
+                    "outputTokens": 5, "reasoningOutputTokens": 2, "totalTokens": 15}
+            total = {"inputTokens": 30, "cachedInputTokens": 8, "cacheWriteInputTokens": 6,
+                     "outputTokens": 15, "reasoningOutputTokens": 4, "totalTokens": 45}
+            notify("thread/tokenUsage/updated", {**base, "tokenUsage": {
+                "last": last, "total": total, "modelContextWindow": 1000}})
+        if scenario == "approvals":
+            for i, (name, params) in enumerate(json.loads(os.environ["APPROVALS"])):
+                request(name, {**base, **params}, 300+i)
+        if scenario == "refresh":
+            request("account/chatgptAuthTokens/refresh",
+                    {"reason": "unauthorized", "previousAccountId": "account-1"}, 400)
+        if scenario == "notices":
+            notify("warning", {"threadId": None, "message": "Be careful"})
+            notify("configWarning", {"summary": "Bad config", "details": "see docs",
+                                     "path": "/x/config.toml"})
+            notify("deprecationNotice", {"summary": "Old option", "details": None})
+            notify("mcpServer/startupStatus/updated", {"name": "files", "status": "ready",
+                                                       "threadId": None, "error": None})
+            notify("mcpServer/startupStatus/updated",
+                   {"name": "search", "status": "failed", "threadId": None,
+                    "error": "refused", "failureReason": "reauthenticationRequired"})
+            notify("warning", {"threadId": "other-thread", "message": "Not ours"})
+            staged = ("`[features].multi_agent` is deprecated. It still controls the V1 fallback. "
+                      "`[agents].enabled = false` disables subagent tools even when the model "
+                      "selects a subagent version, unless `[features].multi_agent_v2` is enabled.")
+            notify("configWarning", {"summary": staged, "details": None})
+            notify("warning", {"threadId": base["threadId"], "message": staged})
+            notify("model/rerouted", {**base, "fromModel": "fake", "toModel": "safer",
+                                      "reason": "highRiskCyberActivity"})
+            last = {"inputTokens": 1, "cachedInputTokens": 0, "outputTokens": 1,
+                    "reasoningOutputTokens": 0, "totalTokens": 2}
             notify("thread/tokenUsage/updated", {**base, "tokenUsage": {"last": last,
                                                                        "total": last}})
+        if scenario == "mcp_failed_leak":
+            leaked = " ".join(v for k, v in os.environ.items() if k.startswith("DRAIVE_MCP_"))
+            notify("mcpServer/startupStatus/updated",
+                   {"name": "r", "status": "failed", "threadId": None,
+                    "error": "refused " + leaked, "failureReason": "bad " + leaked})
+        if scenario == "native":
+            specs = [
+                {"type": "commandExecution", "id": "cmd", "command": "ls -la", "cwd": "/work",
+                 "status": "inProgress", "aggregatedOutput": None, "exitCode": None,
+                 "durationMs": None},
+                {"type": "fileChange", "id": "patch", "status": "inProgress",
+                 "changes": [{"path": "/work/a.py", "diff": "", "kind": {"type": "add"}},
+                             {"path": "/work/b.py", "diff": "",
+                              "kind": {"type": "update", "move_path": None}}]},
+                {"type": "mcpToolCall", "id": "mcp", "server": "files", "tool": "read",
+                 "arguments": {"path": "x"}, "status": "inProgress", "result": None,
+                 "error": None, "durationMs": None},
+                {"type": "mcpToolCall", "id": "mcp-bad", "server": "files", "tool": "write",
+                 "arguments": {}, "status": "inProgress", "result": None, "error": None,
+                 "durationMs": None},
+                {"type": "webSearch", "id": "web", "query": "draive", "action": None},
+            ]
+            done = [
+                {"status": "completed", "aggregatedOutput": "total 0\\n", "exitCode": 0,
+                 "durationMs": 12},
+                {"status": "declined"},
+                {"status": "completed", "durationMs": 5,
+                 "result": {"content": [{"type": "text", "text": "file body"},
+                                        {"type": "image", "data": "x"}]}},
+                {"status": "failed", "error": {"message": "denied"}},
+                {},
+            ]
+            for item, update in zip(specs, done):
+                notify("item/started", {**base, "item": item})
+                notify("item/completed", {**base, "item": {**item, **update}})
+            reasoning = {"type": "reasoning", "id": "think", "summary": [], "content": []}
+            notify("item/started", {**base, "item": reasoning})
+            notify("item/completed", {**base, "item": {**reasoning,
+                                                      "summary": ["First", "", "Second"]}})
+            empty = {"type": "reasoning", "id": "silent", "summary": [], "content": []}
+            notify("item/completed", {**base, "item": empty})
+        if scenario == "structured":
+            item = {"type": "agentMessage", "id": "s", "text": os.environ["ANSWER"],
+                    "phase": "final_answer", "memoryCitation": None}
+            notify("item/completed", {**base, "item": item})
         if scenario == "approval":
             args = {**base, "itemId": "cmd", "reason": None}
             request("item/commandExecution/requestApproval", args, 105)
@@ -157,10 +247,13 @@ for line in sys.stdin:
         if scenario == "items":
             for kind in ("commandExecution", "plan", "contextCompaction"):
                 item = {"type": kind, "id": kind + "-1", "status": "inProgress"}
+                if kind == "commandExecution":
+                    item = {**item, "command": "ls", "cwd": "/work", "commandActions": []}
                 notify("item/started", {**base, "item": item})
                 notify("item/completed", {**base, "item": {**item, "status": "completed"}})
             for status in ("failed", "declined"):
-                item = {"type": "fileChange", "id": status + "-1", "status": "inProgress"}
+                item = {"type": "fileChange", "id": status + "-1", "status": "inProgress",
+                        "changes": []}
                 notify("item/started", {**base, "item": item})
                 notify("item/completed", {**base, "item": {**item, "status": status}})
         if scenario == "text":
@@ -171,7 +264,11 @@ for line in sys.stdin:
                         "phase": None, "memoryCitation": None}
                 notify("item/completed", {**base, "item": item})
         status = {"failed": "failed", "interrupted": "interrupted"}.get(scenario, "completed")
-        turn = {"id": "turn-1", "status": status, "items": [], "error": None}
+        failure = ({"message": "secret failure", "additionalDetails": None,
+                    "codexErrorInfo": json.loads(os.environ.get("ERROR_INFO", "null"))}
+                   if status == "failed" else None)
+        turn = {"id": "turn-1", "status": status, "items": [], "error": failure,
+                "durationMs": 7}
         notify("turn/completed", {**base, "turn": turn})
         continue
     else:

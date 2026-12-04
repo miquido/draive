@@ -22,10 +22,15 @@ from draive.claude.config import (
 )
 from draive.claude.credentials import ClaudeCodeLocalLogin, ClaudeCodeResolvedCredential
 from draive.claude.events import (
+    ClaudeCodeCompacted,
     ClaudeCodeDelta,
     ClaudeCodeEvent,
     ClaudeCodeFailure,
+    ClaudeCodeRateLimit,
+    ClaudeCodeReasoning,
+    ClaudeCodeReasoningDelta,
     ClaudeCodeResult,
+    ClaudeCodeRetrying,
     ClaudeCodeStarted,
     ClaudeCodeSuccess,
     ClaudeCodeText,
@@ -40,12 +45,14 @@ from draive.claude.sessions import (
     ClaudeCodeResumedSession,
     ClaudeCodeSession,
     ClaudeCodeSessions,
+    record_session,
 )
 from draive.claude.tools import TOOLS_SERVER_KEY, ClaudeCodeToolsBridge
 from draive.claude.types import (
     ClaudeCodeErrored,
     ClaudeCodeException,
     ClaudeCodeRunner,
+    ClaudeCodeStructuredOutputMissing,
     ClaudeCodeTimedOut,
     ClaudeCodeUnavailable,
     ClaudeCodeUnfinished,
@@ -53,6 +60,7 @@ from draive.claude.types import (
 from draive.claude.workspace import ClaudeCodeWorkspace
 from draive.models import record_usage_metrics
 from draive.multimodal import (
+    ArtifactContent,
     MultimodalContentPart,
     Template,
     TemplatesRepository,
@@ -71,6 +79,7 @@ type _Chunk = MultimodalContentPart | ProcessingEvent
 
 _PARAGRAPH: Final[str] = "\n\n"  # separates the text blocks of the main agent
 _LINE_BREAKS: Final[str] = "\r\n"
+_STRUCTURED_OUTPUT_CATEGORY: Final[str] = "claude_code.structured_output"
 
 
 @final
@@ -80,6 +89,7 @@ class _Streamed(State):
     previewed: str = ""  # streamed deltas which their complete block is not to repeat
     text: str = ""  # text of the main agent exactly as it was streamed
     separated: bool = False  # a block of the text ended, the next one starts a paragraph
+    reasoned: str = ""  # streamed thinking deltas which their complete block is not to repeat
     started: str | None = None
     result: ClaudeCodeResult | None = None
 
@@ -123,7 +133,11 @@ def claude_code_agent(
     Every call runs the ``claude`` executable as a process isolated from the user setup of
     Claude Code, streams its work and stops it whatever way the call ends. The text of the
     agent is streamed as text parts, its tool use and results as ``ProcessingEvent``s named
-    ``claude_code.tool_use``, ``claude_code.tool_result`` and ``claude_code.result``.
+    ``claude_code.tool_use``, ``claude_code.tool_result`` and ``claude_code.result``, with
+    ``claude_code.reasoning``, ``claude_code.compaction``, ``claude_code.retry`` and
+    ``claude_code.rate_limit`` when Claude Code reports them. With ``output_schema`` of the
+    configuration the structured output is yielded as an ``ArtifactContent`` of the category
+    ``claude_code.structured_output`` before the result.
 
     With ``sessions`` Claude Code keeps the session of each thread in the state directory and
     resumes it with the whole context it had - tool use, compaction and prompt caching. Every
@@ -225,8 +239,13 @@ async def _executing(
         stream: AsyncGenerator[ClaudeCodeEvent] | None = None
         raised: ClaudeCodeException | None = None
         try:
-            runner: ClaudeCodeRunner = _installed_runner()
-            resolved: ClaudeCodeConfig = _resolved_config(config)
+            if not ctx.contains_state(ClaudeCodeRunner):
+                raise ClaudeCodeUnavailable(
+                    "Enter a ClaudeCode disposable before calling the agent"
+                )
+
+            runner: ClaudeCodeRunner = ctx.state(ClaudeCodeRunner)
+            resolved: ClaudeCodeConfig = config or ctx.state(ClaudeCodeConfig)
             # everything before the process counts, it gets what is left
             budget: _Budget = _Budget.of(resolved.timeout)
             thread: AgentThread = _current_thread()
@@ -249,27 +268,23 @@ async def _executing(
             async for event in stream:
                 if isinstance(event, ClaudeCodeStarted):
                     _verify_authentication(event, credential)
-                    _report_started(
-                        resolved,
-                        event,
-                        resolved.connectors,
-                        tools_server=tools_server,
-                    )
+                    _report_started(resolved, event, tools_server=tools_server)
+                    await _record(budget, prepared.root, identity, thread)
 
                 chunks, streamed = _step(event, streamed)
                 for chunk in chunks:
                     yield chunk
 
-            result: ClaudeCodeResult = _concluded(streamed)
+            result: ClaudeCodeResult = _concluded(
+                streamed, structured=resolved.output_schema is not Missing
+            )
             match result.outcome:
                 case ClaudeCodeFailure() as failure:
                     raise _failed(failure, session_id=result.session_id)
 
-                case ClaudeCodeSuccess(text=answer):
-                    if not streamed.text.strip() and answer:
-                        yield TextContent.of(answer)  # nothing else carried the text
-
-                    yield _summary(result)
+                case ClaudeCodeSuccess() as success:
+                    for chunk in _succeeded(success, streamed, result=result):
+                        yield chunk
 
         except ClaudeCodeException as exc:
             raised = exc  # reported once the run is released, see below
@@ -281,8 +296,49 @@ async def _executing(
             # after the process, the tools and the lock are released - a consumer holding on to
             # the event does not keep them, and nothing is yielded while the call is closed
             ctx.record_info(attributes={"claude_code.failed": True})
-            yield ProcessingEvent.of("claude_code.failed", meta={"error": type(raised).__name__})
+            yield ProcessingEvent.of(
+                "claude_code.failed",
+                meta={
+                    "error": type(raised).__name__,
+                    **_kind_of(raised),
+                },
+            )
             raise raised
+
+
+def _kind_of(
+    raised: ClaudeCodeException,
+    /,
+) -> Mapping[str, str]:
+    match raised:
+        case ClaudeCodeErrored():
+            return {"kind": raised.kind}
+
+        case ClaudeCodeStructuredOutputMissing():
+            return {"kind": "structured_output"}
+
+        case _:
+            return {}
+
+
+def _succeeded(
+    success: ClaudeCodeSuccess,
+    streamed: _Streamed,
+    /,
+    *,
+    result: ClaudeCodeResult,
+) -> Sequence[_Chunk]:
+    chunks: list[_Chunk] = []
+    if not streamed.text.strip() and success.text:
+        chunks.append(TextContent.of(success.text))  # nothing else carried the text
+
+    if success.structured_output is not Missing:
+        chunks.append(
+            ArtifactContent.of(success.structured_output, category=_STRUCTURED_OUTPUT_CATEGORY)
+        )
+
+    chunks.append(_summary(result))
+    return chunks
 
 
 async def _released(
@@ -313,6 +369,7 @@ class _Prepared(State):
 
     launch: ClaudeCodeLaunch
     tools_server: bool
+    root: ClaudeCodeSessionRoot | None
 
 
 async def _prepare(
@@ -339,9 +396,10 @@ async def _prepare(
         await budget.within(stack.enter_async_context(session_lock(root)))
 
     workspace: ClaudeCodeWorkspace = await budget.within(
-        stack.enter_async_context(ClaudeCodeWorkspace.prepare(config, root))
+        stack.enter_async_context(
+            ClaudeCodeWorkspace.prepare(config, root, protected=_protected_directories(runner))
+        )
     )
-    workspace = workspace.updating(protected=_protected_directories(runner))
     tools_server: Mapping[str, BasicValue] | None = await budget.within(
         stack.enter_async_context(_serving(toolbox, config.stop_grace))
     )
@@ -380,7 +438,20 @@ async def _prepare(
             },
         ).updating(handling=runner.handling),
         tools_server=tools_server is not None,
+        root=root,
     )
+
+
+async def _record(
+    budget: _Budget,
+    root: ClaudeCodeSessionRoot | None,
+    identity: AgentIdentity,
+    thread: AgentThread,
+    /,
+) -> None:
+    # only a session which Claude Code established is recorded
+    if root is not None:
+        await budget.within(record_session(root, identity.uri, thread.identifier))
 
 
 @final
@@ -456,20 +527,6 @@ def _protected_directories(
     return ()
 
 
-def _installed_runner() -> ClaudeCodeRunner:
-    if not ctx.contains_state(ClaudeCodeRunner):
-        raise ClaudeCodeUnavailable("Enter a ClaudeCode disposable before calling the agent")
-
-    return ctx.state(ClaudeCodeRunner)
-
-
-def _resolved_config(
-    config: ClaudeCodeConfig | None,
-    /,
-) -> ClaudeCodeConfig:
-    return config or ctx.state(ClaudeCodeConfig)
-
-
 def _current_thread() -> AgentThread:
     if not ctx.contains_state(AgentThread):
         raise ClaudeCodeException("AgentThread not specified")
@@ -517,16 +574,56 @@ def _step(
             return chunks, streamed.updating(previewed=streamed.previewed + text)
 
         case ClaudeCodeText(text=text, parent=parent):
-            if parent is None:  # the main agent
-                return _completed(text, streamed)
+            return _block(text, parent, streamed)
 
-            return _subagent_text(text, parent), streamed
+        case ClaudeCodeReasoningDelta() | ClaudeCodeReasoning():
+            return _reasoned(event, streamed)
 
-        case ClaudeCodeToolUse() | ClaudeCodeToolResult():
-            return (_tool_event(event),), streamed
+        case (
+            ClaudeCodeToolUse()
+            | ClaudeCodeToolResult()
+            | ClaudeCodeCompacted()
+            | ClaudeCodeRetrying()
+            | ClaudeCodeRateLimit()
+        ):
+            return (_reported(event),), streamed
 
         case ClaudeCodeResult():
             return (), streamed.updating(result=event)
+
+
+def _block(
+    text: str,
+    parent: str | None,
+    streamed: _Streamed,
+    /,
+) -> tuple[Sequence[_Chunk], _Streamed]:
+    if parent is None:  # the main agent
+        return _completed(text, streamed)
+
+    return _subagent_text(text, parent), streamed
+
+
+def _reasoned(
+    event: ClaudeCodeReasoningDelta | ClaudeCodeReasoning,
+    streamed: _Streamed,
+    /,
+) -> tuple[Sequence[_Chunk], _Streamed]:
+    match event:
+        case ClaudeCodeReasoningDelta(text=text):
+            return (_reasoning(text, parent=None, delta=True),), streamed.updating(
+                reasoned=streamed.reasoned + text
+            )
+
+        case ClaudeCodeReasoning(text=text, parent=parent):
+            if parent is not None:  # the preview is of the main agent only
+                return (_reasoning(text, parent=parent, delta=False),), streamed
+
+            if streamed.reasoned.startswith(text):  # its deltas were streamed
+                return (), streamed.updating(reasoned=streamed.reasoned[len(text) :])
+
+            # a preview which the block does not continue is stale, it would never match again
+            return (_reasoning(text, parent=None, delta=False),), streamed.updating(reasoned="")
 
 
 def _completed(
@@ -570,8 +667,29 @@ def _subagent_text(
     return (ProcessingEvent.of("claude_code.subagent_text", text, meta={"parent": parent}),)
 
 
-def _tool_event(
-    event: ClaudeCodeToolUse | ClaudeCodeToolResult,
+def _reasoning(
+    text: str,
+    /,
+    *,
+    parent: str | None,
+    delta: bool,
+) -> ProcessingEvent:
+    return ProcessingEvent.of(
+        "claude_code.reasoning",
+        text,
+        meta={
+            **({"delta": True} if delta else {}),
+            **({"parent": parent} if parent else {}),
+        },
+    )
+
+
+def _reported(
+    event: ClaudeCodeToolUse
+    | ClaudeCodeToolResult
+    | ClaudeCodeCompacted
+    | ClaudeCodeRetrying
+    | ClaudeCodeRateLimit,
     /,
 ) -> ProcessingEvent:
     match event:
@@ -580,6 +698,52 @@ def _tool_event(
 
         case ClaudeCodeToolResult():
             return _tool_result(event)
+
+        case ClaudeCodeCompacted():
+            return ProcessingEvent.of(
+                "claude_code.compaction",
+                meta={
+                    "trigger": event.trigger,
+                    "pre_tokens": event.pre_tokens,
+                    **({"post_tokens": event.post_tokens} if event.post_tokens is not None else {}),
+                },
+            )
+
+        case ClaudeCodeRetrying():
+            return ProcessingEvent.of(
+                "claude_code.retry",
+                meta={
+                    "attempt": event.attempt,
+                    "max_retries": event.max_retries,
+                    "delay_ms": event.delay_ms,
+                    **(
+                        {"error_status": event.error_status}
+                        if event.error_status is not None
+                        else {}
+                    ),
+                    **({"error": event.error} if event.error is not None else {}),
+                },
+            )
+
+        case ClaudeCodeRateLimit():
+            return ProcessingEvent.of(
+                "claude_code.rate_limit",
+                meta={
+                    "status": event.status,
+                    **(
+                        {"rate_limit_type": event.rate_limit_type}
+                        if event.rate_limit_type is not None
+                        else {}
+                    ),
+                    **({"resets_at": event.resets_at} if event.resets_at is not None else {}),
+                    **({"utilization": event.utilization} if event.utilization is not None else {}),
+                    **(
+                        {"overage_status": event.overage_status}
+                        if event.overage_status is not None
+                        else {}
+                    ),
+                },
+            )
 
 
 def _tool_use(
@@ -631,12 +795,24 @@ def _failed(
 def _concluded(
     streamed: _Streamed,
     /,
+    *,
+    structured: bool,
 ) -> ClaudeCodeResult:
-    if streamed.result is None:  # a custom runner which ended its stream without a result
+    result: ClaudeCodeResult | None = streamed.result
+    if result is None:  # a custom runner which ended its stream without a result
         raise ClaudeCodeUnfinished(session_id=streamed.started)
 
-    _record_result(streamed.result)
-    return streamed.result
+    missing: bool = (
+        structured
+        and isinstance(result.outcome, ClaudeCodeSuccess)
+        and result.outcome.structured_output is Missing
+    )
+    # a run without its required structured output is recorded as the failure it is
+    _record_result(result, failed=result.failed or missing)
+    if missing:
+        raise ClaudeCodeStructuredOutputMissing(session_id=result.session_id)
+
+    return result
 
 
 def _verify_authentication(
@@ -680,14 +856,13 @@ def _named(
 def _report_started(
     config: ClaudeCodeConfig,
     started: ClaudeCodeStarted,
-    connectors: ClaudeCodeConnectors,
     /,
     *,
     tools_server: bool,
 ) -> None:
     unavailable: Sequence[str]
     failed: Sequence[str]
-    unavailable, failed = _connectors_of(started, connectors)
+    unavailable, failed = _connectors_of(started, config.connectors)
     ctx.record_info(
         attributes={
             "claude_code.session": started.session_id,
@@ -698,6 +873,12 @@ def _report_started(
             "claude_code.mcp_servers": [server.name for server in started.mcp_servers],
             "claude_code.mcp_failed": list(started.failed_mcp_servers),
             "claude_code.connectors_unavailable": list(unavailable[:_REPORTED_CONNECTORS]),
+            "claude_code.mcp_server_errors": [
+                f"{error.name}: {error.category}" for error in started.mcp_server_errors
+            ],
+            "claude_code.plugin_errors": [
+                f"{error.name}: {error.category}" for error in started.plugin_errors
+            ],
         },
     )
     # a server which settings filtered out is not reported at all, so it has to be connected
@@ -719,6 +900,18 @@ def _report_started(
     if failed:
         ctx.log_warning(f"Claude Code could not connect connectors: {_named(failed)}")
 
+    if started.mcp_server_errors:
+        ctx.log_warning(
+            "Claude Code skipped MCP servers of an invalid configuration: "
+            + ", ".join(f"{error.name} ({error.category})" for error in started.mcp_server_errors)
+        )
+
+    if started.plugin_errors:
+        ctx.log_warning(
+            "Claude Code did not load plugins: "
+            + ", ".join(f"{error.name} ({error.category})" for error in started.plugin_errors)
+        )
+
     if leaked := ClaudeCodeLaunch.leaked_plugins(config, started.plugins):
         ctx.log_warning(
             "Claude Code loaded built-in plugins unknown to the isolating settings, which are"
@@ -735,6 +928,8 @@ def _report_started(
 def _record_result(
     result: ClaudeCodeResult,
     /,
+    *,
+    failed: bool,
 ) -> None:
     for usage in result.usage:
         record_usage_metrics(
@@ -742,6 +937,7 @@ def _record_result(
             model=usage.model,
             input_tokens=usage.input_tokens,
             cached_input_tokens=usage.cache_read_tokens,
+            cache_write_input_tokens=usage.cache_creation_tokens,
             output_tokens=usage.output_tokens,
         )
 
@@ -750,7 +946,7 @@ def _record_result(
             reason: str = terminal_reason or "failed"
 
         case ClaudeCodeSuccess():
-            reason = "completed"
+            reason = "failed" if failed else "completed"
 
     if result.cost_usd is not None:
         ctx.record_info(
@@ -765,7 +961,7 @@ def _record_result(
         attributes={
             "claude_code.session": result.session_id,
             "claude_code.turns": result.turns,
-            "claude_code.failed": result.failed,
+            "claude_code.failed": failed,
         }
     )
 
@@ -782,5 +978,15 @@ def _summary(
             "duration_ms": result.duration_ms,
             "cost_usd": result.cost_usd,
             "permission_denials": result.permission_denials,
+            "input_tokens": result.input_tokens,
+            "output_tokens": result.output_tokens,
+            "cache_read_tokens": result.cache_read_tokens,
+            "cache_write_tokens": result.cache_write_tokens,
+            **({"stop_reason": result.stop_reason} if result.stop_reason is not None else {}),
+            **(
+                {"duration_api_ms": result.duration_api_ms}
+                if result.duration_api_ms is not None
+                else {}
+            ),
         },
     )

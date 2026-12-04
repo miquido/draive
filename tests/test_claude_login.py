@@ -57,9 +57,17 @@ with open(os.path.join(directory, "invocations"), "a") as file:
     )
 mode_file = os.path.join(directory, "mode")
 mode = open(mode_file).read() if os.path.exists(mode_file) else "refresh"
-if mode == "hang":
-    with open(os.path.join(directory, "pid"), "w") as file:
+if mode in ("hang", "hang-child"):
+    # written atomically, a file which exists is complete
+    with open(os.path.join(directory, "pid.tmp"), "w") as file:
         file.write(str(os.getpid()))
+    os.replace(os.path.join(directory, "pid.tmp"), os.path.join(directory, "pid"))
+    if mode == "hang-child":
+        import subprocess
+
+        with open(os.path.join(directory, "child.tmp"), "w") as file:
+            file.write(str(subprocess.Popen(["sleep", "30"]).pid))
+        os.replace(os.path.join(directory, "child.tmp"), os.path.join(directory, "child"))
     time.sleep(30)
 time.sleep(1.0 if mode == "slow" else 0.3)
 if mode in ("refresh", "slow"):
@@ -329,6 +337,29 @@ async def test_a_refresh_which_hangs_is_not_waited_for_and_killed_at_its_limit(
     assert token.value == TOKEN  # still valid
     assert not alive(pid)
     assert _lock_is_free(directory)
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_which_hangs_is_killed_with_its_children(
+    tmp_path: Path,
+) -> None:
+    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
+    (directory / "mode").write_text("hang-child")
+    logins = ClaudeCodeLogins(refresh_timeout=0.2, refresh_limit=1.5)
+
+    async with ctx.scope("test"):
+        await logins.resolve(
+            ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200),
+            binary=_fake_binary(tmp_path),
+        )
+        await _until((directory / "child").exists)
+        child = int((directory / "child").read_text())
+        assert alive(child)
+
+        await logins.drain()
+
+    assert not alive(int((directory / "pid").read_text()))
+    await _until(lambda: not alive(child))
 
 
 @pytest.mark.asyncio
@@ -1409,3 +1440,9 @@ async def test_a_missing_binary_is_not_an_unusable_login(tmp_path: Path) -> None
             pass
 
     assert not isinstance(failure.value, ClaudeCodeLoginUnusable)
+
+
+@pytest.mark.parametrize("timeout", [0, -1.0, float("inf"), float("nan")])
+def test_lock_timeout_has_to_be_a_finite_positive_number(timeout: float) -> None:
+    with pytest.raises(ValueError, match="finite positive"):
+        ClaudeCodeLogins(lock_timeout=timeout)

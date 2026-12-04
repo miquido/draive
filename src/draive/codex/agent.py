@@ -1,17 +1,17 @@
-import asyncio
 from collections.abc import AsyncGenerator, Iterable
 from typing import overload
 from urllib.parse import quote
-from uuid import UUID
 
 from haiway import Meta, MetaValues, ctx
 
 from draive.agents import Agent, AgentIdentity, AgentMessage, AgentThread
 from draive.codex._callbacks import CallbackExpired, CallbackFailed, callback_result
+from draive.codex._deadline import Deadline
 from draive.codex.config import CodexConfig
 from draive.codex.sessions import CodexSession, CodexSessions
 from draive.codex.tools import verify_tools
 from draive.codex.types import (
+    CodexErrored,
     CodexException,
     CodexFailed,
     CodexRequest,
@@ -91,7 +91,10 @@ def codex_agent(
     Agent
         Ordinary Draive agent requiring the ``Codex`` disposable in its scope. It
         accepts text and inline images and yields text with ``codex.*`` progress
-        events. Close the call stream explicitly when leaving iteration early.
+        events. With ``CodexConfig.output_schema`` the decoded final message is also
+        yielded as an ``ArtifactContent`` of the category ``codex.structured_output``,
+        before ``codex.result``. Close the call stream explicitly when leaving
+        iteration early.
 
     Raises
     ------
@@ -101,7 +104,9 @@ def codex_agent(
     CodexUnavailable
         When no runner is installed or the app-server cannot start.
     CodexFailed
-        When execution fails, times out or violates the protocol.
+        When execution fails, times out or violates the protocol. ``CodexErrored``
+        carries the kind of an error of the model provider, ``CodexAuthenticationFailed``
+        is the rejection of the credential, ``CodexEnded`` an app-server which ended.
     """
     toolbox = Toolbox.of(tools)
     verify_tools(toolbox)
@@ -136,9 +141,8 @@ def codex_agent(
                         tools=toolbox,
                         session=CodexSession(
                             state_directory=sessions.state_directory,
-                            identifier=UUID(
-                                CodexSessions.identifier(identity.uri, thread.identifier)
-                            ),
+                            agent_uri=identity.uri,
+                            thread=thread.identifier,
                         )
                         if sessions is not None
                         else None,
@@ -155,7 +159,13 @@ def codex_agent(
                 # failures raised while closing the stream bypass this handler on purpose:
                 # yielding during generator close is not allowed
                 ctx.record_info(attributes={"codex.failed": True})
-                yield ProcessingEvent.of("codex.failed", meta={"error": type(exc).__name__})
+                yield ProcessingEvent.of(
+                    "codex.failed",
+                    meta={
+                        "error": type(exc).__name__,
+                        **({"kind": exc.kind} if isinstance(exc, CodexErrored) else {}),
+                    },
+                )
                 raise
             finally:
                 if stream is not None:
@@ -169,8 +179,7 @@ async def _resolved(
 ) -> tuple[str, CodexConfig]:
     if not isinstance(instructions, Template):
         return instructions, configuration
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + configuration.timeout
+    deadline = Deadline.after(configuration.timeout)
     try:
         resolved = await callback_result(
             lambda: TemplatesRepository.resolve_str(instructions),
@@ -181,7 +190,7 @@ async def _resolved(
         raise CodexTimedOut("Codex timed out resolving instructions") from None
     except CallbackFailed as exc:
         raise CodexFailed(f"Codex instructions resolution failed with {exc.error}") from None
-    remaining = deadline - loop.time()
+    remaining = deadline.remaining()
     if remaining <= 0:
         raise CodexTimedOut("Codex timed out resolving instructions")
     # the runner starts its deadline from the budget left after resolution

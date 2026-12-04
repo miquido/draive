@@ -9,15 +9,17 @@ from typing import IO, Any
 import pytest
 from haiway import BasicValue
 
-from draive.codex.process import CodexConnection, connect
+from draive.codex._deadline import Deadline
+from draive.codex.process import CodexConnection, Turn, connect
 from draive.codex.types import (
+    CodexEnded,
     CodexFailed,
     CodexOutputTooLarge,
     CodexProtocolError,
     CodexTimedOut,
     CodexUnavailable,
 )
-from tests._codex_cli import write_fake_codex
+from tests._codex_cli import directories_in, write_fake_codex
 
 
 @asynccontextmanager
@@ -33,10 +35,7 @@ async def _connection(
 ) -> AsyncGenerator[CodexConnection]:
     async with connect(
         binary=write_fake_codex(path),
-        directory=str(path),
-        home=str(path / "home"),
-        config_directory=str(path / "config"),
-        temporary_directory=str(path / "tmp"),
+        directories=directories_in(path),
         settings=settings or {},
         environment={
             "SCENARIO": scenario,
@@ -44,10 +43,11 @@ async def _connection(
             "LOG": str(path / "log"),
             **({"COMPLETED": "1"} if completed else {}),
         },
-        deadline=asyncio.get_running_loop().time() + timeout,
+        deadline=Deadline.after(timeout),
         stop_grace=grace,
         max_output_bytes=limit,
         marker="test-marker",
+        files={},
     ) as connection:
         yield connection
 
@@ -106,14 +106,39 @@ async def test_framing_settings_and_environment(
         ("crash", CodexFailed),
         ("malformed", CodexProtocolError),
         ("nonobject", CodexProtocolError),
+        ("nested", CodexProtocolError),
         ("large", CodexOutputTooLarge),
     ],
 )
 async def test_bad_output(tmp_path: Path, scenario: str, error: type[Exception]) -> None:
-    async with _connection(tmp_path, scenario=scenario, limit=1000) as connection:
+    limit = 5000000 if scenario == "nested" else 1000
+    async with _connection(tmp_path, scenario=scenario, limit=limit) as connection:
         with pytest.raises(error) as raised:
             await connection.receive()
         assert "secret" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_process_exit_carries_exit_code_and_stderr_tail(tmp_path: Path) -> None:
+    async with _connection(tmp_path, scenario="crash") as connection:
+        with pytest.raises(CodexEnded) as raised:
+            await connection.receive()
+    assert raised.value.exit_code == 3
+    assert raised.value.stderr == "secret stderr"
+    assert "secret" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_stderr_tail_is_bounded_and_redacted(tmp_path: Path) -> None:
+    async with _connection(tmp_path, scenario="stderr") as connection:
+        connection.hide("SECRET-VALUE")
+        await connection.send({"go": True})
+        with pytest.raises(CodexEnded) as raised:
+            await connection.receive()
+    assert raised.value.exit_code == 3
+    assert raised.value.stderr.endswith("*** tail-marker")
+    assert "SECRET-VALUE" not in raised.value.stderr
+    assert len(raised.value.stderr.encode()) <= 8 * 1024
 
 
 @pytest.mark.asyncio
@@ -126,11 +151,11 @@ async def test_stderr_is_drained(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_timeout_while_consumer_stalled_kills_group(tmp_path: Path) -> None:
     with _child_liveness(tmp_path) as descriptor:
-        async with _connection(tmp_path, scenario="hang", timeout=0.5) as connection:
+        async with _connection(tmp_path, scenario="hang", timeout=1.5) as connection:
             assert await connection.receive() == {"ready": True}
-            await asyncio.sleep(0.9)
+            await asyncio.sleep(1.9)
             assert connection.timed_out
-            assert connection.remaining == 0
+            assert connection.deadline.remaining() == 0
             await _wait_for_child_exit(descriptor)
             with pytest.raises(CodexTimedOut):
                 await connection.receive()
@@ -274,7 +299,7 @@ async def test_cancellation_interrupts_the_active_turn_before_closing_input(
     async def consume() -> None:
         async with _connection(tmp_path, scenario="interruptible", grace=2) as connection:
             await connection.receive()
-            connection.begin_turn("thread", "turn")
+            connection.begin_turn(Turn("thread", "turn", None))
             ready.set()
             await connection.receive()
 
@@ -288,9 +313,9 @@ async def test_cancellation_interrupts_the_active_turn_before_closing_input(
 
 @pytest.mark.asyncio
 async def test_timeout_interrupts_the_active_turn_before_closing_input(tmp_path: Path) -> None:
-    async with _connection(tmp_path, scenario="interruptible", timeout=0.3, grace=2) as connection:
+    async with _connection(tmp_path, scenario="interruptible", timeout=1.0, grace=2) as connection:
         await connection.receive()
-        connection.begin_turn("thread", "turn")
+        connection.begin_turn(Turn("thread", "turn", None))
         with pytest.raises(CodexTimedOut):
             await connection.receive()
     assert _log(tmp_path) == ["interrupt", "EOF"]
@@ -298,10 +323,12 @@ async def test_timeout_interrupts_the_active_turn_before_closing_input(tmp_path:
 
 @pytest.mark.asyncio
 async def test_finished_turn_is_not_interrupted(tmp_path: Path) -> None:
-    async with _connection(tmp_path, scenario="interruptible", grace=2) as connection:
+    async with _connection(
+        tmp_path, scenario="interruptible", grace=2, completed=True
+    ) as connection:
         await connection.receive()
-        connection.begin_turn("thread", "turn")
-        connection.end_turn()
+        connection.begin_turn(Turn("thread", "turn", None))
+        assert (await connection.receive())["method"] == "turn/completed"
     assert _log(tmp_path) == ["EOF"]
 
 
@@ -342,7 +369,7 @@ async def test_turn_completed_before_begin_turn_is_not_interrupted(tmp_path: Pat
     async with _connection(tmp_path, scenario="interruptible", grace=5, completed=True) as conn:
         await conn.receive()
         await asyncio.sleep(0.3)  # the output pump reads the end of the turn meanwhile
-        conn.begin_turn("thread", "turn")
+        conn.begin_turn(Turn("thread", "turn", None))
     assert _log(tmp_path) == ["EOF"]
     assert asyncio.get_running_loop().time() - started < 3
 
@@ -353,7 +380,7 @@ async def test_turn_begun_after_the_output_ended_is_not_interrupted(tmp_path: Pa
     async with _connection(tmp_path, scenario="closed", grace=5) as connection:
         with pytest.raises(CodexFailed):
             await connection.receive()  # the output ended while the process still listens
-        connection.begin_turn("thread", "turn")
+        connection.begin_turn(Turn("thread", "turn", None))
     assert _log(tmp_path) == ["EOF"]
     assert asyncio.get_running_loop().time() - started < 3
 

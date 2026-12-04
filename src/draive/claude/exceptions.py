@@ -2,7 +2,7 @@ from abc import ABC, abstractmethod
 from typing import final
 
 from draive.agents.types import AgentException
-from draive.claude.events import ClaudeCodeFailure
+from draive.claude.events import ClaudeCodeErrorKind, ClaudeCodeFailure
 
 __all__ = (
     "ClaudeCodeAuthenticationFailed",
@@ -13,6 +13,10 @@ __all__ = (
     "ClaudeCodeHandlerFailed",
     "ClaudeCodeLoginUnusable",
     "ClaudeCodeOutputTooLarge",
+    "ClaudeCodeSessionBusy",
+    "ClaudeCodeSessionExists",
+    "ClaudeCodeSessionMissing",
+    "ClaudeCodeStructuredOutputMissing",
     "ClaudeCodeTimedOut",
     "ClaudeCodeUnavailable",
     "ClaudeCodeUnfinished",
@@ -48,6 +52,30 @@ class ClaudeCodeUnavailable(ClaudeCodeException):
 
 
 @final
+class ClaudeCodeSessionMissing(ClaudeCodeException):
+    """Raised when a session to fork has no record or no transcript to continue."""
+
+    def __init__(self) -> None:
+        super().__init__("The session to fork is missing - it has no record or no transcript")
+
+
+@final
+class ClaudeCodeSessionExists(ClaudeCodeException):
+    """Raised when a fork would replace a session of the destination thread."""
+
+    def __init__(self) -> None:
+        super().__init__("The session of the destination thread exists already")
+
+
+@final
+class ClaudeCodeSessionBusy(ClaudeCodeException):
+    """Raised when the lock of a session is held for longer than the call waits for it."""
+
+    def __init__(self) -> None:
+        super().__init__("The session is in use, its lock was not released in time")
+
+
+@final
 class ClaudeCodeLoginUnusable(ClaudeCodeUnavailable):
     """A ``ClaudeCodeLocalLogin`` gives no valid access token - log in again.
 
@@ -67,8 +95,9 @@ class ClaudeCodeLoginUnusable(ClaudeCodeUnavailable):
 class ClaudeCodeFailed(ClaudeCodeException, ABC):
     """Base of the failures of Claude Code runs, raised as one of its subclasses.
 
-    ``ClaudeCodeErrored``, ``ClaudeCodeTimedOut``, ``ClaudeCodeEnded``, ``ClaudeCodeUnfinished``
-    and ``ClaudeCodeOutputTooLarge`` carry what is known of their kind.
+    ``ClaudeCodeErrored``, ``ClaudeCodeTimedOut``, ``ClaudeCodeEnded``, ``ClaudeCodeUnfinished``,
+    ``ClaudeCodeStructuredOutputMissing`` and ``ClaudeCodeOutputTooLarge`` carry what is known of
+    their kind.
 
     Parameters
     ----------
@@ -208,6 +237,9 @@ class ClaudeCodeErrored(ClaudeCodeFailed):
         failure: ClaudeCodeFailure,
         session_id: str | None = None,
     ) -> None:
+        if failure.authentication_failed and not isinstance(self, ClaudeCodeAuthenticationFailed):
+            raise ValueError("An authentication failure is ClaudeCodeAuthenticationFailed")
+
         super().__init__(session_id=session_id)
         self.failure: ClaudeCodeFailure = failure
 
@@ -241,6 +273,11 @@ class ClaudeCodeErrored(ClaudeCodeFailed):
         return self.failure.reason
 
     @property
+    def kind(self) -> ClaudeCodeErrorKind:
+        """What kind of failure ended the run."""
+        return self.failure.kind
+
+    @property
     def api_error_status(self) -> int | None:
         """HTTP status of the API failure which ended the run, when it was one."""
         return self.failure.api_error_status
@@ -268,14 +305,36 @@ class ClaudeCodeAuthenticationFailed(ClaudeCodeErrored):
 
     __slots__ = ()
 
+    def __init__(
+        self,
+        *,
+        failure: ClaudeCodeFailure,
+        session_id: str | None = None,
+    ) -> None:
+        if not failure.authentication_failed:
+            raise ValueError("The failure is not an authentication failure")
+
+        super().__init__(failure=failure, session_id=session_id)
+
 
 @final
-class ClaudeCodeOutputTooLarge(ClaudeCodeFailed):
-    """A line of the output was larger than the run can read."""
+class ClaudeCodeStructuredOutputMissing(ClaudeCodeFailed):
+    """The run succeeded without the structured output it was required to produce."""
+
+    __slots__ = ()
 
     @property
     def reason(self) -> str:
-        return "the output line is too large"
+        return "the run ended without its structured output"
+
+
+@final
+class ClaudeCodeOutputTooLarge(ClaudeCodeFailed):
+    """The output was larger than the run can read, as a whole or in a single line."""
+
+    @property
+    def reason(self) -> str:
+        return "the output is too large"
 
 
 @final

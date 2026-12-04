@@ -9,15 +9,16 @@ from typing import Final, final
 
 from haiway import Missing, State, ctx
 
-from draive.claude._completion import completed, threaded
 from draive.claude._storage import (
     ClaudeCodeSessionRoot,
     private_directory,
     private_parent,
-    remove_tree,
+    unavailable_on_os_error,
 )
 from draive.claude.config import ClaudeCodeConfig
 from draive.claude.exceptions import ClaudeCodeUnavailable
+from draive.utils._files import remove_tree, removed
+from draive.utils._tasks import threaded
 
 __all__ = ("ClaudeCodeWorkspace",)
 
@@ -73,6 +74,8 @@ class ClaudeCodeWorkspace(State):
         config: ClaudeCodeConfig,
         session: ClaudeCodeSessionRoot | None,
         /,
+        *,
+        protected: Sequence[str] = (),
     ) -> AsyncGenerator[ClaudeCodeWorkspace]:
         """Prepare the directories of a run.
 
@@ -88,6 +91,8 @@ class ClaudeCodeWorkspace(State):
         session
             Place of the session of the run within the state directory, when it is a part of
             sessions.
+        protected
+            Directories of the user the run never reads, see ``ClaudeCodeWorkspace``.
 
         Yields
         ------
@@ -111,31 +116,25 @@ class ClaudeCodeWorkspace(State):
                 _sandbox_temporary(config) as short,
             ):
                 yield prepared_session.updating(
+                    protected=protected,
                     sandbox_temporary=short,
                     run_directories=ClaudeCodeRunDirectories(launch=launch, temporary=temporary),
                 )
 
             return
 
-        try:
+        with unavailable_on_os_error("Claude Code could not prepare its directories"):
             prepared: ClaudeCodeWorkspace = await threaded(
                 partial(_create_run, config.directory),
                 cleanup=_remove_run,
             )
 
-        except OSError as exc:
-            raise ClaudeCodeUnavailable(
-                f"Claude Code could not prepare its directories: {exc.strerror}"
-            ) from None
-
         try:
             async with _sandbox_temporary(config) as short:
-                yield prepared.updating(sandbox_temporary=short)
+                yield prepared.updating(protected=protected, sandbox_temporary=short)
 
         finally:
-            if not await completed(
-                asyncio.create_task(asyncio.to_thread(remove_tree, Path(prepared.root)))
-            ):
+            if not await removed(Path(prepared.root)):
                 ctx.log_warning(
                     f"Claude Code could not remove its temporary directory {prepared.root}"
                 )
@@ -160,7 +159,49 @@ class ClaudeCodeWorkspace(State):
     @property
     def config_directory(self) -> str:
         """Configuration directory of Claude Code, it holds the sessions."""
-        return str(Path(self.root) / "claude")
+        return str(ClaudeCodeWorkspace.configuration_of(Path(self.root)))
+
+    @staticmethod
+    def configuration_of(
+        root: Path,
+        /,
+    ) -> Path:
+        """Configuration directory of Claude Code within the root of a run.
+
+        Parameters
+        ----------
+        root
+            Directory holding the private ones.
+
+        Returns
+        -------
+        Path
+            Directory holding the sessions of Claude Code.
+        """
+        return root / "claude"
+
+    @staticmethod
+    def has_transcript(
+        config_directory: Path,
+        session_id: str,
+        /,
+    ) -> bool:
+        """Check synchronously if a configuration directory holds the transcript of a session.
+
+        Parameters
+        ----------
+        config_directory
+            Configuration directory of Claude Code.
+        session_id
+            Identifier of the session.
+
+        Returns
+        -------
+        bool
+            Whether the session has a stored transcript.
+        """
+        # sessions are stored by Claude Code as `projects/<project>/<session id>.jsonl`
+        return any((config_directory / "projects").glob(f"*/{session_id}.jsonl"))
 
     @property
     def temporary_directory(self) -> str:
@@ -198,7 +239,9 @@ class ClaudeCodeWorkspace(State):
         bool
             Whether the session has a stored transcript.
         """
-        return await asyncio.to_thread(_transcript_exists, self.config_directory, session_id)
+        return await asyncio.to_thread(
+            ClaudeCodeWorkspace.has_transcript, Path(self.config_directory), session_id
+        )
 
     async def reaches_user_agents(self) -> bool:
         """Check if project settings of the run would load the subagents of the user.
@@ -220,19 +263,14 @@ async def _private_directory(
     prefix: str,
     /,
 ) -> AsyncGenerator[str]:
-    try:
+    with unavailable_on_os_error("Claude Code could not prepare its directories"):
         path: str = await threaded(partial(_make_private_directory, prefix), cleanup=_remove_path)
-
-    except OSError as exc:
-        raise ClaudeCodeUnavailable(
-            f"Claude Code could not prepare its directories: {exc.strerror}"
-        ) from None
 
     try:
         yield path
 
     finally:
-        if not await completed(asyncio.create_task(asyncio.to_thread(remove_tree, Path(path)))):
+        if not await removed(Path(path)):
             ctx.log_warning(f"Claude Code could not remove its temporary directory {path}")
 
 
@@ -257,14 +295,9 @@ async def _sandbox_temporary(
         yield Missing
         return
 
-    try:
+    with unavailable_on_os_error("Claude Code could not prepare temporary files of its sandbox"):
         # literally under /tmp, the limit counts its spelling and not the real path
         path: str = await threaded(_short_temporary, cleanup=_remove_path)
-
-    except OSError as exc:
-        raise ClaudeCodeUnavailable(
-            f"Claude Code could not prepare temporary files of its sandbox: {exc.strerror}"
-        ) from None
 
     try:
         if len(path) + len(_CLAUDE_TEMPORARY) + len(str(os.getuid())) > _TEMPORARY_LIMIT:
@@ -276,7 +309,7 @@ async def _sandbox_temporary(
         yield path
 
     finally:
-        if not await completed(asyncio.create_task(asyncio.to_thread(remove_tree, Path(path)))):
+        if not await removed(Path(path)):
             ctx.log_warning(f"Claude Code could not remove its temporary directory {path}")
 
 
@@ -335,15 +368,6 @@ def _reaches_user_agents(
     return not any((parent / ".git").exists() for parent in below_home)
 
 
-def _transcript_exists(
-    config_directory: str,
-    session_id: str,
-    /,
-) -> bool:
-    # sessions are stored by Claude Code as `projects/<project>/<session id>.jsonl`
-    return any(Path(config_directory, "projects").glob(f"*/{session_id}.jsonl"))
-
-
 async def _prepared(
     root: Path,
     directory: str | Missing,
@@ -351,13 +375,8 @@ async def _prepared(
     *,
     runs: Path,
 ) -> ClaudeCodeWorkspace:
-    try:
+    with unavailable_on_os_error("Claude Code could not prepare its directories"):
         return await asyncio.to_thread(partial(_prepare_session_directories, root, directory, runs))
-
-    except OSError as exc:
-        raise ClaudeCodeUnavailable(
-            f"Claude Code could not prepare its directories: {exc.strerror}"
-        ) from None
 
 
 def _prepare_run_directories(

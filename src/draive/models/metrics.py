@@ -418,6 +418,7 @@ def record_usage_metrics(
     model: str,
     input_tokens: int | None = None,
     cached_input_tokens: int | None = None,
+    cache_write_input_tokens: int | None = None,
     output_tokens: int | None = None,
     reasoning_output_tokens: int | None = None,
 ) -> None:
@@ -433,6 +434,8 @@ def record_usage_metrics(
         Number of input tokens.
     cached_input_tokens : int | None, default=None
         Number of input tokens served from the provider cache.
+    cache_write_input_tokens : int | None, default=None
+        Number of input tokens written to the provider cache.
     output_tokens : int | None, default=None
         Number of output tokens.
     reasoning_output_tokens : int | None, default=None
@@ -456,6 +459,15 @@ def record_usage_metrics(
         ctx.record_info(
             metric="model.input_tokens.cached",
             value=cached_input_tokens,
+            unit="tokens",
+            kind="counter",
+            attributes=attributes,
+        )
+
+    if cache_write_input_tokens is not None:
+        ctx.record_info(
+            metric="model.input_tokens.cache_write",
+            value=cache_write_input_tokens,
             unit="tokens",
             kind="counter",
             attributes=attributes,

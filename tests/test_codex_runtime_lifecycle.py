@@ -17,6 +17,7 @@ from draive.codex import (
     CodexApiKey,
     CodexChatGPTToken,
     CodexConfig,
+    CodexErrored,
     CodexExternalSandbox,
     CodexFailed,
     CodexNoSandbox,
@@ -28,6 +29,8 @@ from draive.codex import (
     CodexWorkspaceSandbox,
     codex_agent,
 )
+from draive.codex._deadline import Deadline
+from draive.codex._directories import Directories
 from draive.codex.process import RUN_MARKER_VARIABLE, bundled_catalog
 from draive.codex.types import CodexOutputTooLarge
 from draive.multimodal import MultimodalContentPart, TextContent
@@ -107,7 +110,7 @@ async def test_null_phase_stays_answer(tmp_path: Path) -> None:
         ("terminal_error", CodexFailed),
         ("login_failed", CodexUnavailable),
         ("diverge", CodexProtocolError),
-        ("interrupted", CodexFailed),
+        ("interrupted", CodexErrored),
     ],
 )
 async def test_protocol_failures_are_typed_and_redacted(
@@ -413,11 +416,9 @@ async def test_early_stream_close_kills_process(tmp_path: Path) -> None:
 async def _catalog(path: Path, scenario: str, *, timeout: float, limit: int) -> None:
     await bundled_catalog(
         binary=write_fake_agent_codex(path),
-        home=str(path),
-        config_directory=str(path),
-        temporary_directory=str(path),
+        directories=Directories(*[str(path)] * 6),
         environment={"CATALOG": scenario, "CATALOG_PID": str(path / "pid")},
-        deadline=asyncio.get_running_loop().time() + timeout,
+        deadline=Deadline.after(timeout),
         max_output_bytes=limit,
     )
 

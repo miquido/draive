@@ -30,9 +30,10 @@ from draive.claude import (
     ClaudeCodeUnavailable,
     claude_code_agent,
 )
-from draive.claude._storage import ClaudeCodeSessionRoot, remove_tree, session_lock
+from draive.claude._storage import ClaudeCodeSessionRoot, session_lock
 from draive.claude.workspace import ClaudeCodeWorkspace
 from draive.utils import ProcessingEvent
+from draive.utils._files import remove_tree
 from tests.test_claude_agent import _call, _Setup  # pyright: ignore[reportPrivateUsage]
 
 _ISOLATED = ("directory", "HOME", "TMPDIR", "CLAUDE_CONFIG_DIR")
@@ -385,7 +386,7 @@ async def test_a_failed_removal_of_a_temporary_root_is_logged(
     def failing(root: Path) -> bool:
         return False
 
-    monkeypatch.setattr("draive.claude.workspace.remove_tree", failing)
+    monkeypatch.setattr("draive.utils._files.remove_tree", failing)
 
     with caplog.at_level("WARNING"):
         async with ctx.scope("test"):
@@ -486,7 +487,7 @@ async def test_a_failure_of_the_cleanup_does_not_hide_the_failure_of_the_call(
     def removing(root: Path) -> bool:
         raise RuntimeError("removal broke")
 
-    monkeypatch.setattr("draive.claude.workspace.remove_tree", removing)
+    monkeypatch.setattr("draive.utils._files.remove_tree", removing)
 
     async def running(launch: Any) -> AsyncGenerator[Any]:
         yield ClaudeCodeResult(session_id="s", outcome=ClaudeCodeFailure(reason="no"), turns=1)

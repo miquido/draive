@@ -24,6 +24,7 @@ from draive.claude import (
     ClaudeCode,
     ClaudeCodeApiKey,
     ClaudeCodeAuthenticationFailed,
+    ClaudeCodeCompacted,
     ClaudeCodeConfig,
     ClaudeCodeErrored,
     ClaudeCodeFailed,
@@ -34,14 +35,20 @@ from draive.claude import (
     ClaudeCodePermissionDecision,
     ClaudeCodePermissionDeny,
     ClaudeCodePermissionRequest,
+    ClaudeCodeRateLimit,
+    ClaudeCodeReasoning,
+    ClaudeCodeReasoningDelta,
     ClaudeCodeResult,
+    ClaudeCodeRetrying,
     ClaudeCodeRunner,
     ClaudeCodeSessions,
     ClaudeCodeStarted,
+    ClaudeCodeStructuredOutputMissing,
     ClaudeCodeSuccess,
     ClaudeCodeTelemetry,
     ClaudeCodeUnavailable,
     ClaudeCodeUnfinished,
+    ClaudeCodeUsage,
     claude_code_agent,
 )
 from draive.claude.credentials import ClaudeCodeCredential, ClaudeCodeResolvedCredential
@@ -389,6 +396,16 @@ async def test_a_rejected_credential_raises_the_authentication_failure(tmp_path:
     assert raised.value.api_error_status == 401
     assert raised.value.session_id
     assert SECRET not in str(raised.value)
+
+
+def test_the_variants_accept_only_their_failures() -> None:
+    with pytest.raises(ValueError):
+        ClaudeCodeErrored(failure=ClaudeCodeFailure(reason="no", api_error_status=401))
+
+    with pytest.raises(ValueError):
+        ClaudeCodeAuthenticationFailed(
+            failure=ClaudeCodeFailure(reason="slow", api_error_status=429)
+        )
 
 
 def test_the_factory_picks_the_variant_of_the_failure() -> None:
@@ -849,7 +866,7 @@ async def test_images_are_sent_and_hidden_artifacts_are_left_out(tmp_path: Path)
     "content",
     [
         MultimodalContent.of(
-            ResourceReference.of("https://example.com/a.pdf", mime_type="application/pdf")
+            ResourceReference.of("file:///etc/passwd", mime_type="application/pdf")
         ),
         MultimodalContent.of("text", ResourceContent.of(b"x", mime_type="audio/wav")),
         MultimodalContent.of(ArtifactContent.of({"visible": True}, category="shown")),
@@ -1367,3 +1384,254 @@ async def test_a_falsy_handler_is_still_installed_in_the_runner() -> None:
 
     assert isinstance(runner, ClaudeCodeRunner)
     assert runner.handling is handling
+
+
+def _scripted(*events: ClaudeCodeEvent) -> ClaudeCodeRunner:
+    async def running(launch: Any) -> AsyncGenerator[ClaudeCodeEvent]:
+        for event in events:
+            yield event
+
+    return ClaudeCodeRunner(binary="/fake", running=running)
+
+
+async def _collect(runner: ClaudeCodeRunner, config: ClaudeCodeConfig | None = None) -> list[Any]:
+    async with ctx.scope("test", config or ClaudeCodeConfig(), runner):
+        return await _call(claude_code_agent("coder"))
+
+
+@pytest.mark.asyncio
+async def test_structured_output_is_an_artifact_before_the_result() -> None:
+    runner = _scripted(
+        ClaudeCodeStarted(session_id="s"),
+        ClaudeCodeResult(
+            outcome=ClaudeCodeSuccess(structured_output={"name": "x", "tags": ["a"]}),
+            session_id="s",
+        ),
+    )
+
+    chunks = await _collect(runner, ClaudeCodeConfig(output_schema={"type": "object"}))
+
+    artifact, summary = chunks
+    assert isinstance(artifact, ArtifactContent)
+    assert artifact.category == "claude_code.structured_output"
+    assert artifact.artifact == {"name": "x", "tags": ("a",)}  # immutable, as any state
+    assert isinstance(summary, ProcessingEvent)
+    assert summary.event == "claude_code.result"
+
+
+@pytest.mark.asyncio
+async def test_structured_output_is_not_expected_without_a_schema() -> None:
+    runner = _scripted(
+        ClaudeCodeStarted(session_id="s"),
+        ClaudeCodeResult(outcome=ClaudeCodeSuccess(), session_id="s"),
+    )
+
+    chunks = await _collect(runner)
+
+    assert not any(isinstance(chunk, ArtifactContent) for chunk in chunks)
+
+
+@pytest.mark.asyncio
+async def test_a_missing_structured_output_fails_the_run_with_its_kind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _scripted(
+        ClaudeCodeStarted(session_id="s"),
+        ClaudeCodeResult(outcome=ClaudeCodeSuccess(text="no object"), session_id="s"),
+    )
+    chunks: list[Any] = []
+    recorded: list[dict[str, Any]] = []
+
+    def recording(*_: Any, attributes: Any = None, **__: Any) -> None:
+        if attributes is not None and "claude_code.failed" in attributes:
+            recorded.append(dict(attributes))
+
+    monkeypatch.setattr(ctx, "record_info", recording)
+
+    async with ctx.scope("test", ClaudeCodeConfig(output_schema={"type": "object"}), runner):
+        with pytest.raises(ClaudeCodeStructuredOutputMissing) as raised:
+            async for chunk in claude_code_agent("coder").call(input="hello"):
+                chunks.append(chunk)
+
+    assert raised.value.session_id == "s"
+    assert raised.value.reason == "the run ended without its structured output"
+    # recorded as the failure it is, with the result - not as a completed run
+    assert recorded[0] == {
+        "claude_code.session": "s",
+        "claude_code.turns": 0,
+        "claude_code.failed": True,
+    }
+    failed = _events(chunks)[-1]
+    assert failed.event == "claude_code.failed"
+    assert failed.meta.get("kind") == "structured_output"
+    assert not any(isinstance(chunk, ArtifactContent) for chunk in chunks)
+
+
+@pytest.mark.parametrize(
+    ("failure", "kind"),
+    [
+        (ClaudeCodeFailure(reason="limit", subtype="error_max_turns"), "max_turns"),
+        (ClaudeCodeFailure(reason="busy", api_error_status=529), "overloaded"),
+        (ClaudeCodeFailure(reason="slow", api_error_status=429), "rate_limit"),
+        (ClaudeCodeFailure(reason="long", terminal_reason="prompt_too_long"), "context_overflow"),
+        (ClaudeCodeFailure(reason="no", api_error_status=401), "authentication"),
+        (ClaudeCodeFailure(reason="?"), "other"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_failures_carry_their_kind_to_the_exception_and_the_event(
+    failure: ClaudeCodeFailure,
+    kind: str,
+) -> None:
+    runner = _scripted(
+        ClaudeCodeStarted(session_id="s"),
+        ClaudeCodeResult(outcome=failure, session_id="s"),
+    )
+    chunks: list[Any] = []
+
+    async with ctx.scope("test", ClaudeCodeConfig(), runner):
+        with pytest.raises(ClaudeCodeErrored) as raised:
+            async for chunk in claude_code_agent("coder").call(input="hello"):
+                chunks.append(chunk)
+
+    assert raised.value.kind == kind
+    assert isinstance(raised.value, ClaudeCodeAuthenticationFailed) is (kind == "authentication")
+    assert _events(chunks)[-1].meta.get("kind") == kind
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_reasoning_block_keeps_the_main_agent_preview() -> None:
+    runner = _scripted(
+        ClaudeCodeStarted(session_id="s"),
+        ClaudeCodeReasoningDelta(text="think"),
+        ClaudeCodeReasoning(text="sub", parent="t1"),  # between the deltas and their block
+        ClaudeCodeReasoning(text="think"),  # complete block of the streamed deltas
+        ClaudeCodeResult(outcome=ClaudeCodeSuccess(), session_id="s"),
+    )
+
+    events = _events(await _collect(runner))
+
+    assert [
+        (event.content.to_str(), event.meta.get("delta"), event.meta.get("parent"))
+        for event in events
+        if event.event == "claude_code.reasoning"
+    ] == [
+        ("think", True, None),
+        ("sub", None, "t1"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reasoning_notices_and_totals_are_reported_as_events() -> None:
+    runner = _scripted(
+        ClaudeCodeStarted(session_id="s"),
+        ClaudeCodeReasoningDelta(text="think"),
+        ClaudeCodeReasoningDelta(text="ing"),
+        ClaudeCodeReasoning(text="thinking"),  # complete block of the streamed deltas
+        ClaudeCodeReasoning(text="sub", parent="t1"),
+        ClaudeCodeReasoning(text="second"),  # never streamed
+        ClaudeCodeCompacted(trigger="auto", pre_tokens=900, post_tokens=100),
+        ClaudeCodeRetrying(
+            attempt=2, max_retries=5, delay_ms=1500, error_status=529, error="overloaded"
+        ),
+        ClaudeCodeRetrying(attempt=1),
+        ClaudeCodeRateLimit(status="allowed_warning", rate_limit_type="five_hour", utilization=0.9),
+        ClaudeCodeResult(
+            outcome=ClaudeCodeSuccess(),
+            session_id="s",
+            stop_reason="end_turn",
+            duration_api_ms=42,
+            usage=(
+                ClaudeCodeUsage(
+                    model="m",
+                    input_tokens=1,
+                    output_tokens=2,
+                    cache_read_tokens=3,
+                    cache_creation_tokens=4,
+                ),
+            ),
+        ),
+    )
+
+    events = _events(await _collect(runner))
+
+    assert [event.event for event in events] == [
+        "claude_code.reasoning",
+        "claude_code.reasoning",
+        "claude_code.reasoning",
+        "claude_code.reasoning",
+        "claude_code.compaction",
+        "claude_code.retry",
+        "claude_code.retry",
+        "claude_code.rate_limit",
+        "claude_code.result",
+    ]
+    assert [
+        (event.content.to_str(), event.meta.get("delta"), event.meta.get("parent"))
+        for event in events[:4]
+    ] == [
+        ("think", True, None),
+        ("ing", True, None),
+        ("sub", None, "t1"),
+        ("second", None, None),
+    ]
+    assert dict(events[4].meta) == {"trigger": "auto", "pre_tokens": 900, "post_tokens": 100}
+    assert dict(events[5].meta) == {
+        "attempt": 2,
+        "max_retries": 5,
+        "delay_ms": 1500,
+        "error_status": 529,
+        "error": "overloaded",
+    }
+    assert dict(events[6].meta) == {"attempt": 1, "max_retries": 0, "delay_ms": 0}
+    assert dict(events[7].meta) == {
+        "status": "allowed_warning",
+        "rate_limit_type": "five_hour",
+        "utilization": 0.9,
+    }
+    assert events[8].meta.get("input_tokens") == 1
+    assert events[8].meta.get("output_tokens") == 2
+    assert events[8].meta.get("cache_read_tokens") == 3
+    assert events[8].meta.get("cache_write_tokens") == 4
+    assert events[8].meta.get("stop_reason") == "end_turn"
+    assert events[8].meta.get("duration_api_ms") == 42
+
+
+@pytest.mark.asyncio
+async def test_cache_creation_tokens_are_recorded_as_cache_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded: list[dict[str, Any]] = []
+
+    def recording(**values: Any) -> None:
+        recorded.append(values)
+
+    monkeypatch.setattr("draive.claude.agent.record_usage_metrics", recording)
+    runner = _scripted(
+        ClaudeCodeStarted(session_id="s"),
+        ClaudeCodeResult(
+            outcome=ClaudeCodeSuccess(),
+            usage=(
+                ClaudeCodeUsage(
+                    model="m",
+                    input_tokens=1,
+                    output_tokens=2,
+                    cache_read_tokens=3,
+                    cache_creation_tokens=4,
+                ),
+            ),
+        ),
+    )
+
+    await _collect(runner)
+
+    assert recorded == [
+        {
+            "provider": "claude_code",
+            "model": "m",
+            "input_tokens": 1,
+            "cached_input_tokens": 3,
+            "cache_write_input_tokens": 4,
+            "output_tokens": 2,
+        }
+    ]

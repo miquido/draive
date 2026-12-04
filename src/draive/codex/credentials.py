@@ -1,14 +1,10 @@
-from typing import Annotated, final
+from typing import Annotated, Protocol, final
 
 from haiway import Sensitive, State, Verifier
 
-__all__ = ("CodexApiKey", "CodexChatGPTToken", "CodexCredential")
+from draive.codex._validation import nonempty
 
-
-def _nonempty(value: str) -> str:
-    if not value.strip():
-        raise ValueError("A credential value cannot be empty")
-    return value
+__all__ = ("CodexApiKey", "CodexChatGPTToken", "CodexCredential", "CodexTokenRefreshing")
 
 
 @final
@@ -27,7 +23,34 @@ class CodexApiKey(State):
         When the key is empty or contains only whitespace.
     """
 
-    value: Annotated[str, Sensitive(), Verifier(_nonempty)]
+    value: Annotated[str, Sensitive(), Verifier(nonempty)]
+
+
+class CodexTokenRefreshing(Protocol):
+    """Application refresh of an expired ChatGPT access token.
+
+    Called when Codex receives ``401 Unauthorized``. Calls run inside the agent context and
+    share the invocation deadline, a failing or slower call fails the invocation as
+    ``CodexFailed`` or ``CodexTimedOut`` without exposing the exception text. Cancelled calls
+    get up to ``stop_grace`` seconds to finish cleanup, as other application callbacks do.
+    """
+
+    async def __call__(self, reason: str, previous_account_id: str | None, /) -> CodexChatGPTToken:
+        """Provide a fresh token.
+
+        Parameters
+        ----------
+        reason : str
+            Native reason of the refresh, currently ``unauthorized``.
+        previous_account_id : str | None
+            Account Codex was using, a hint for applications managing multiple accounts.
+
+        Returns
+        -------
+        CodexChatGPTToken
+            Replacement credential. Its own ``refreshing`` is not used.
+        """
+        ...
 
 
 @final
@@ -44,6 +67,9 @@ class CodexChatGPTToken(State):
     plan_type : str | None, default=None
         Optional subscription plan reported by the application. Using this credential
         automatically enables the experimental app-server API capability.
+    refreshing : CodexTokenRefreshing | None, default=None
+        Optional application refresh answering the app-server when the token is rejected.
+        Without it the refresh request is rejected as unsupported.
 
     Raises
     ------
@@ -51,9 +77,10 @@ class CodexChatGPTToken(State):
         When the access token or account identifier is empty or only whitespace.
     """
 
-    access_token: Annotated[str, Sensitive(), Verifier(_nonempty)]
-    account_id: Annotated[str, Verifier(_nonempty)]
+    access_token: Annotated[str, Sensitive(), Verifier(nonempty)]
+    account_id: Annotated[str, Verifier(nonempty)]
     plan_type: str | None = None
+    refreshing: CodexTokenRefreshing | None = None
 
 
 type CodexCredential = CodexApiKey | CodexChatGPTToken

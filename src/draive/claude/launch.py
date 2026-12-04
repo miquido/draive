@@ -1,19 +1,30 @@
 import json
 import os
-import pwd
 import re
 import shlex
 import shutil
-import sys
 from collections.abc import Callable, Mapping, Sequence
-from os.path import join, normpath, realpath
-from typing import Annotated, Any, Final, Self, cast, final
+from os.path import join, normpath
+from typing import Annotated, Any, Final, Self, final
 from urllib.parse import quote
 from uuid import uuid4
 
 from haiway import BasicValue, Missing, Sensitive, State, Verifier
 
-from draive.claude._storage import parent_path
+from draive.claude._rules import file_pattern, hidden_patterns, scoped_tools
+from draive.claude._settings import (
+    BUILTIN_PLUGIN_PREFIX,
+    all_spellings,
+    builtin_key,
+    derived_claude_md,
+    derived_connectors,
+    enabled_plugins,
+    is_linux,
+    json_value,
+    project_settings,
+    read_scopes,
+    settings_json,
+)
 from draive.claude.config import (
     ClaudeCodeAccountConnectors,
     ClaudeCodeAllConnectors,
@@ -57,6 +68,7 @@ _GLOB_CHARACTERS: Final[str] = "*?[]{}"
 
 _NO_SESSION: Final[ClaudeCodeNoSession] = ClaudeCodeNoSession()
 
+
 # what the sandbox of Claude Code runs on within Linux - the executable and its package
 _SANDBOX_TOOLS: Final[Sequence[tuple[str, str]]] = (("bwrap", "bubblewrap"), ("socat", "socat"))
 
@@ -71,27 +83,6 @@ _AGENTS_FILE: Final[str] = "agents.json"
 # read by the CLI into the script of every ``Bash`` command, so it runs inside of the sandbox -
 # gives the commands a home of their own while the process keeps its one
 _SHELL_ENVIRONMENT_FILE: Final[str] = "shell-environment.sh"
-
-# Claude Code registers these plugins on its own - each is disabled, a later version might add
-# more which are reported by the started run
-_BUILTIN_PLUGIN_PREFIX: Final[str] = "cc-plugin-"
-_BUILTIN_PLUGINS: Final[Sequence[str]] = (
-    "cc-plugin-agents-md",
-    "cc-plugin-claude-platform",
-    "cc-plugin-claude-test",
-    "cc-plugin-diff",
-    "cc-plugin-easel",
-    "cc-plugin-mermaid",
-    "cc-plugin-mods-guide",
-    "cc-plugin-plugin-authoring",
-    "cc-plugin-privacy",
-    "cc-plugin-responsive-mode",
-    "cc-plugin-sec-default",
-    "cc-plugin-telemetry",
-    "cc-plugin-tips",
-    "cc-plugin-verbs",
-    "cc-plugin-you-should-know",
-)
 
 # the process gets nothing of the parent environment but these, anything else of it, i.e. the
 # markers of Claude Code running the parent, would change the behavior of the run
@@ -117,12 +108,6 @@ _INHERITED_ENV: Final[Sequence[str]] = (
 # variables of the environment which carry credentials, redacted from whatever is reported
 _SENSITIVE_ENV: Final[Sequence[str]] = ("OTEL_EXPORTER_OTLP_HEADERS",)
 
-# tools working with paths, allowed within the directories of the run only - their bare names would
-# allow them to work with any path the process can reach, i.e. to read the keys of the user
-_READ_TOOLS: Final[Sequence[str]] = ("Read", "Grep", "Glob")
-# permission rules of every tool changing files are the ones of `Edit`, `Write(path)` never matches
-_EDIT_TOOLS: Final[Sequence[str]] = ("Edit", "Write", "MultiEdit", "NotebookEdit")
-
 
 def _marker(
     value: str,
@@ -145,17 +130,17 @@ class ClaudeCodeLaunch(State):
         Arguments of the executable, no credentials among them - the settings, the MCP servers
         and the instructions can carry some, they are handed over within ``files``.
     files
-        Contents of the files within ``files_directory`` which the arguments point to, by their
+        Contents of the files within the launch directory of ``workspace`` which the arguments
+        point to, by their
         names. The run writes them readable by the user only before starting the process and
         removes them after it, they are never a part of the representation.
-    files_directory
-        Directory of the files, private to the run and never readable by its sandbox.
+    workspace
+        Directories of the run - the working directory of the process and the launch directory
+        of its files, which is private to the run and never readable by its sandbox.
     environment
         Environment of the process without the credential descriptor and the marker, which the
         run adds. Values such as telemetry headers can be sensitive, it is never a part of the
         representation.
-    directory
-        Working directory of the process.
     prompt
         The ``user`` message sent to the process within a single ``stream-json`` line.
     credential
@@ -172,6 +157,8 @@ class ClaudeCodeLaunch(State):
         Time a stopping process has to take each step of its stop - the end of an interrupted turn,
         the exit after its input closed, the exit after a termination - before the next one, in
         seconds.
+    max_output_bytes
+        Limit of the standard output of the process in bytes, as a whole and for each of its lines.
     handling
         Handler of the permission requests of the process, every request is denied without it.
     """
@@ -179,15 +166,15 @@ class ClaudeCodeLaunch(State):
     binary: str
     arguments: Sequence[str]
     files: Annotated[Mapping[str, str], Sensitive()]
-    files_directory: str
     environment: Annotated[Mapping[str, str], Sensitive()]
-    directory: str
+    workspace: ClaudeCodeWorkspace
     prompt: str
     credential: ClaudeCodeResolvedCredential | Missing
     marker: Annotated[str, Verifier(_marker)]
     timeout: float
     budget: float
     grace: float
+    max_output_bytes: int
     handling: ClaudeCodePermissionHandling | Missing = Missing
 
     @property
@@ -280,23 +267,19 @@ class ClaudeCodeLaunch(State):
             binary=binary,
             arguments=cls.prepare_arguments(
                 config,
-                files_directory=workspace.launch_directory,
                 instructions=instructions,
                 session=session,
-                directory=workspace.directory,
                 tools_server=tools_server,
                 workspace=workspace,
             ),
             files=cls.prepare_files(
                 config,
                 instructions=instructions,
-                directory=workspace.directory,
                 tools_server=tools_server,
                 workspace=workspace,
             ),
-            files_directory=workspace.launch_directory,
             environment=environment,
-            directory=workspace.directory,
+            workspace=workspace,
             prompt=json.dumps(
                 {"type": "user", "message": {"role": "user", "content": list(prompt)}},
                 separators=(",", ":"),
@@ -306,6 +289,7 @@ class ClaudeCodeLaunch(State):
             timeout=config.timeout,
             budget=config.timeout if budget is None else budget,
             grace=config.stop_grace,
+            max_output_bytes=config.max_output_bytes,
         )
 
     @staticmethod
@@ -332,11 +316,11 @@ class ClaudeCodeLaunch(State):
         Sequence[str]
             Names of the unknown built-in plugins.
         """
-        enabled: Mapping[str, bool] = _enabled_plugins(config)
+        enabled: Mapping[str, bool] = enabled_plugins(config)
         return tuple(
             name
             for name in plugins
-            if name.startswith(_BUILTIN_PLUGIN_PREFIX) and _builtin_key(name) not in enabled
+            if name.startswith(BUILTIN_PLUGIN_PREFIX) and builtin_key(name) not in enabled
         )
 
     @staticmethod
@@ -362,17 +346,16 @@ class ClaudeCodeLaunch(State):
         Sequence[str]
             Names of the disabled plugins which were loaded.
         """
-        enabled: Mapping[str, bool] = _enabled_plugins(config)
-        return tuple(name for name in plugins if enabled.get(_builtin_key(name)) is False)
+        enabled: Mapping[str, bool] = enabled_plugins(config)
+        return tuple(name for name in plugins if enabled.get(builtin_key(name)) is False)
 
     @staticmethod
     def prepare_settings(
         config: ClaudeCodeConfig,
         /,
         *,
-        directory: str | None = None,
+        workspace: ClaudeCodeWorkspace,
         tools_server: Mapping[str, BasicValue] | None = None,
-        workspace: ClaudeCodeWorkspace | None = None,
     ) -> str:
         """Prepare the isolating ``--settings`` JSON, configured settings are merged over it.
 
@@ -391,62 +374,29 @@ class ClaudeCodeLaunch(State):
         ----------
         config
             Configuration of the run.
-        directory
-            Working directory of the run, ``directory`` of the configuration when not given.
+        workspace
+            Directories of the run, the working one among them. The sandbox of ``Bash`` denies
+            reading the ones holding the roots of all runs except for the root of this one, and
+            the protected ones.
         tools_server
             MCP server entry of the draive tools, allowed next to the configured servers when
             connectors are allowed by an allowlist.
-        workspace
-            Directories of the run, the sandbox of ``Bash`` denies reading the ones holding the
-            roots of all runs except for the root of this one, and the protected ones.
 
         Returns
         -------
         str
             The JSON of the settings.
-
-        Raises
-        ------
-        ValueError
-            When ``CLAUDE.md`` is loaded without a working directory.
         """
-        settings: dict[str, Any] = {
-            "autoMemoryEnabled": False,
-        }
-        if isinstance(config.compaction, ClaudeCodeNoCompaction):
-            settings["autoCompactEnabled"] = False
-
-        settings.update(config.settings)
-        settings["enabledPlugins"] = _enabled_plugins(config)
-        derived: dict[str, Sequence[Any]] = dict(_derived_settings(config, directory, tools_server))
-        # project sources load the `CLAUDE.md` of every parent of the working directory, which
-        # reaches the private one of the user within its home whenever the directory is under it,
-        # configured exclusions extend the isolating ones instead of lifting them
-        derived["claudeMdExcludes"] = (
-            *_user_memory_patterns(),
-            *derived.get("claudeMdExcludes", ()),
-        )
-        for key, value in derived.items():
-            settings[key] = _merged_list(value, config.settings.get(key, Missing))
-
-        sandbox: Mapping[str, Any] = _sandbox_settings(config, directory, workspace)
-        if sandbox:
-            settings["sandbox"] = _merged_sandbox(
-                sandbox,
-                config.settings.get("sandbox", Missing),
-            )
-
-        return json.dumps(settings, separators=(",", ":"), default=_json_value)
+        return settings_json(config, workspace, tools_server)
 
     @staticmethod
     def prepare_files(
         config: ClaudeCodeConfig,
         /,
         *,
+        workspace: ClaudeCodeWorkspace,
         instructions: str = "",
-        directory: str | None = None,
         tools_server: Mapping[str, BasicValue] | None = None,
-        workspace: ClaudeCodeWorkspace | None = None,
     ) -> Mapping[str, str]:
         """Prepare the contents of the files the arguments point to.
 
@@ -457,15 +407,13 @@ class ClaudeCodeLaunch(State):
         ----------
         config
             Configuration of the run.
+        workspace
+            Directories of the run, see ``prepare_settings``.
         instructions
             Instructions of the agent, no file is prepared without them.
-        directory
-            Working directory of the run, see ``prepare_settings``.
         tools_server
             MCP server entry of the draive tools, added under the reserved ``draive`` name and
             allowed.
-        workspace
-            Directories of the run, see ``prepare_settings``.
 
         Returns
         -------
@@ -475,47 +423,36 @@ class ClaudeCodeLaunch(State):
         Raises
         ------
         ValueError
-            When ``tools_server`` is given and the configured MCP servers use the ``draive`` name,
-            or ``CLAUDE.md`` is loaded without a working directory.
+            When ``tools_server`` is given and the configured MCP servers use the ``draive`` name.
         """
         builders: Mapping[str, Callable[[], str]] = {
             _SETTINGS_FILE: lambda: ClaudeCodeLaunch.prepare_settings(
                 config,
-                directory=directory,
-                tools_server=tools_server,
                 workspace=workspace,
+                tools_server=tools_server,
             ),
             _MCP_FILE: lambda: json.dumps(
                 {"mcpServers": _servers(config, tools_server)},
                 separators=(",", ":"),
-                default=_json_value,
+                default=json_value,
             ),
             _INSTRUCTIONS_FILE: lambda: instructions,
             _AGENTS_FILE: lambda: json.dumps(
-                config.subagents, separators=(",", ":"), default=_json_value
+                config.subagents, separators=(",", ":"), default=json_value
             ),
-            **(
-                {_SHELL_ENVIRONMENT_FILE: lambda: _shell_environment(workspace)}
-                if workspace is not None
-                else {}
-            ),
+            _SHELL_ENVIRONMENT_FILE: lambda: _shell_environment(workspace),
         }
-        return {
-            name: builders[name]()
-            for name in _file_names(config, instructions, tools_server, workspace)
-        }
+        return {name: builders[name]() for name in _file_names(config, instructions, tools_server)}
 
     @staticmethod
     def prepare_arguments(
         config: ClaudeCodeConfig,
         /,
         *,
-        files_directory: str,
+        workspace: ClaudeCodeWorkspace,
         instructions: str = "",
         session: ClaudeCodeSession = _NO_SESSION,
-        directory: str | None = None,
         tools_server: Mapping[str, BasicValue] | None = None,
-        workspace: ClaudeCodeWorkspace | None = None,
     ) -> Sequence[str]:
         """Prepare the arguments running Claude Code headless within the given configuration.
 
@@ -523,20 +460,16 @@ class ClaudeCodeLaunch(State):
         ----------
         config
             Configuration of the run.
-        files_directory
-            Directory of the files the arguments point to, see ``prepare_files``.
+        workspace
+            Directories of the run, see ``prepare_settings``. The files the arguments point to
+            are within its launch directory, see ``prepare_files``.
         instructions
             Instructions of the agent, added to or replacing the system prompt.
         session
             Persistence of the run within Claude Code sessions.
-        directory
-            Working directory of the run, ``directory`` of the configuration when not given. Needed
-            only when the ``CLAUDE.md`` of the working directory is loaded.
         tools_server
             MCP server entry of the draive tools, added under the reserved ``draive`` name and
             allowed.
-        workspace
-            Directories of the run, see ``prepare_settings``.
 
         Returns
         -------
@@ -546,10 +479,10 @@ class ClaudeCodeLaunch(State):
         Raises
         ------
         ValueError
-            When ``tools_server`` is given and the configured MCP servers use the ``draive`` name,
-            or ``CLAUDE.md`` is loaded without a working directory.
+            When ``tools_server`` is given and the configured MCP servers use the ``draive`` name.
         """
-        names: Sequence[str] = _file_names(config, instructions, tools_server, workspace)
+        names: Sequence[str] = _file_names(config, instructions, tools_server)
+        files_directory: str = workspace.launch_directory
         arguments: list[str] = [
             "-p",
             "--input-format",
@@ -561,7 +494,7 @@ class ClaudeCodeLaunch(State):
             ",".join(config.setting_sources),
             "--settings",
             join(files_directory, _SETTINGS_FILE),
-            *_connector_arguments(config),
+            *derived_connectors(config, tools_server).arguments,
             "--forward-subagent-text",
             "--no-chrome",
             # the host answers what the rules do not decide, see ``ClaudeCodePermissionHandling``
@@ -574,8 +507,9 @@ class ClaudeCodeLaunch(State):
             "--tools",
             ",".join(config.tools),
             *_plugin_arguments(config),
-            *_permission_arguments(config, tools_server, directory, workspace),
-            *_extension_arguments(config, directory, names, files_directory),
+            *_permission_arguments(config, tools_server, workspace),
+            *_extension_arguments(config, names, files_directory),
+            *derived_claude_md(config, workspace).arguments,
             *_session_arguments(session),
         ]
         if _INSTRUCTIONS_FILE in names:
@@ -591,6 +525,12 @@ class ClaudeCodeLaunch(State):
 
         if config.max_budget_usd is not Missing:
             arguments.extend(("--max-budget-usd", str(config.max_budget_usd)))
+
+        if config.fallback_model is not Missing:
+            arguments.extend(("--fallback-model", config.fallback_model))
+
+        if config.output_schema is not Missing:
+            arguments.extend(("--json-schema", json.dumps(config.output_schema)))
 
         if config.effort is not Missing:
             arguments.extend(("--effort", config.effort))
@@ -657,7 +597,7 @@ class ClaudeCodeLaunch(State):
                 "CLAUDE_CODE_MCP_ALLOWLIST_ENV": "1",
             }
         )
-        if not _is_linux():
+        if not is_linux():
             # the commands get no credentials of the process - not set on Linux, where the
             # scrubbing profile of the sandbox opens host-wide writable roots (/tmp, /var, /home...)
             environment["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
@@ -666,8 +606,8 @@ class ClaudeCodeLaunch(State):
             environment["ANTHROPIC_BASE_URL"] = base_url
 
         environment.update(_credential_environment(credential))
-        environment.update(_connector_environment(config))
-        environment.update(_claude_md_environment(config))
+        environment.update(derived_connectors(config, None).environment)
+        environment.update(derived_claude_md(config, workspace).environment)
 
         match config.compaction:
             case ClaudeCodeAutoCompaction(percent=percent, window=window):
@@ -685,7 +625,7 @@ class ClaudeCodeLaunch(State):
                 _telemetry_environment(config.telemetry, trace_context, resource_attributes)
             )
 
-        if _carries_shell_environment(config, workspace):
+        if config.sandboxes_bash:
             # sandboxed commands of ``Bash`` run with a home of their own - the file is read by
             # the process, never by the commands, the launch directory is hidden from them
             environment["CLAUDE_ENV_FILE"] = join(
@@ -789,7 +729,7 @@ class ClaudeCodeLaunch(State):
             When the commands of ``Bash`` are sandboxed, on Linux, and ``bwrap`` or ``socat`` is
             not found within the ``PATH`` of the process.
         """
-        if not _is_linux() or not config.sandboxes_bash:
+        if not is_linux() or not config.sandboxes_bash:
             return
 
         path: str = environment.get("PATH", os.defpath)
@@ -878,430 +818,6 @@ class ClaudeCodeLaunch(State):
                                 )
 
 
-def _builtin_key(
-    name: str,
-    /,
-) -> str:
-    # plugins are reported without the marketplace their settings keys carry
-    return f"{name}@builtin"
-
-
-def _enabled_plugins(
-    config: ClaudeCodeConfig,
-    /,
-) -> Mapping[str, bool]:
-    # built-in plugins are disabled, configured ones are added - a plugin can be enabled explicitly
-    return {
-        **{_builtin_key(name): False for name in _BUILTIN_PLUGINS},
-        **cast(Mapping[str, bool], config.settings.get("enabledPlugins", {})),
-    }
-
-
-def _user_memory_patterns() -> list[str]:
-    home: str = os.path.realpath(os.path.expanduser("~"))
-    # exclusions are matched as written - escaping a character keeps it from matching at all, and
-    # a glob of a path with `(` or `{` matches nothing, an exact path matches still
-    return [
-        f"{home}/CLAUDE.md",
-        f"{home}/CLAUDE.local.md",
-        f"{home}/.claude/CLAUDE.md",
-        f"{home}/.claude/**",  # its rules as well
-    ]
-
-
-def _escaped_pattern(
-    path: str,
-    /,
-) -> str:
-    # characters special within glob patterns would match other paths
-    return "".join(f"\\{char}" if char in "\\*?[]" else char for char in path)
-
-
-def _working_directory(
-    config: ClaudeCodeConfig,
-    directory: str | None,
-    /,
-) -> str:
-    if directory is not None:
-        return directory
-
-    if config.directory is not Missing:
-        return config.directory
-
-    raise ValueError("Loading CLAUDE.md of the working directory needs the working directory")
-
-
-def _working_or_none(
-    config: ClaudeCodeConfig,
-    directory: str | None,
-    /,
-) -> str | None:
-    if directory is not None:
-        return directory
-
-    return None if config.directory is Missing else config.directory
-
-
-def _derived_settings(
-    config: ClaudeCodeConfig,
-    directory: str | None,
-    tools_server: Mapping[str, BasicValue] | None,
-    /,
-) -> Mapping[str, Sequence[Any]]:
-    return {
-        **_claude_md_settings(config, directory),
-        **_connector_settings(config, tools_server),
-    }
-
-
-def _claude_md_settings(
-    config: ClaudeCodeConfig,
-    directory: str | None,
-    /,
-) -> Mapping[str, Sequence[Any]]:
-    match config.claude_md:
-        case ClaudeCodeNoClaudeMd():
-            return {}
-
-        case ClaudeCodeProjectClaudeMd(additional_directories=additional):
-            match additional:
-                case ClaudeCodeLoadAdditionalClaudeMd():
-                    return {}
-
-                case ClaudeCodeSkipAdditionalClaudeMd():
-                    excluded: Sequence[str] = tuple(
-                        path
-                        for other in _other_directories(
-                            config, _working_directory(config, directory)
-                        )
-                        for path in (join(other, "CLAUDE.md"), join(other, ".claude", "CLAUDE.md"))
-                    )
-                    return {"claudeMdExcludes": excluded} if excluded else {}
-
-
-def _connector_settings(
-    config: ClaudeCodeConfig,
-    tools_server: Mapping[str, BasicValue] | None,
-    /,
-) -> Mapping[str, Sequence[Any]]:
-    derived: dict[str, Sequence[Any]] = {}
-    match config.connectors:
-        case ClaudeCodeNoConnectors():
-            pass
-
-        case ClaudeCodeAccountConnectors(
-            excluded=excluded_names,
-            excluded_urls=excluded_urls,
-            allowed=allowed,
-        ):
-            denied: Sequence[Mapping[str, str]] = (
-                *({"serverName": f"claude.ai {name}"} for name in excluded_names),
-                *({"serverUrl": url} for url in excluded_urls),
-            )
-            if denied:
-                derived["deniedMcpServers"] = denied
-
-            match allowed:
-                case ClaudeCodeAllConnectors():
-                    pass
-
-                case ClaudeCodeConnectorsAt(urls=urls):
-                    # an allowlist drops every server it does not match, the configured ones and
-                    # the draive tools too
-                    names: Sequence[str] = (
-                        (*config.mcp_servers, TOOLS_SERVER_KEY)
-                        if tools_server is not None
-                        else tuple(config.mcp_servers)
-                    )
-                    derived["allowedMcpServers"] = (
-                        *({"serverUrl": url} for url in urls),
-                        *({"serverName": name} for name in names),
-                    )
-
-    # a configured allowlist would drop the draive tools as well, they are added to it
-    if (
-        tools_server is not None
-        and "allowedMcpServers" in config.settings
-        and "allowedMcpServers" not in derived
-    ):
-        derived["allowedMcpServers"] = ({"serverName": TOOLS_SERVER_KEY},)
-
-    return derived
-
-
-def _spellings(
-    path: str,
-    /,
-) -> tuple[str, ...]:
-    # a path can be a link, /tmp is one on macOS - the sandbox sees either of the spellings
-    return tuple(dict.fromkeys((path, realpath(path))))
-
-
-def _unique(
-    paths: Sequence[str],
-    /,
-) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(paths))
-
-
-def _home_directories() -> tuple[str, ...]:
-    homes: list[str] = [os.path.expanduser("~")]
-    try:
-        homes.append(pwd.getpwuid(os.getuid()).pw_dir)
-
-    except KeyError:
-        pass  # the user has no entry, the environment is what there is
-
-    # the root is not a home to hide, nothing could be read within the run then
-    return tuple(
-        spelling
-        for home in dict.fromkeys(homes)
-        if os.path.isabs(home) and realpath(home) != os.sep
-        for spelling in _spellings(home)
-    )
-
-
-def _shared_reads(
-    short_temporary: str,
-    /,
-) -> tuple[str, ...]:
-    # the directory of sandboxed `Bash` which Claude Code shares with all of its runs, it is
-    # used when the path of a private one is too long - denied while a short one is used, and so
-    # are the short ones of the other runs, within the same parent
-    uid = os.getuid()
-    return (
-        f"/tmp/claude-{uid}",  # nosec: B108
-        f"/private/tmp/claude-{uid}",
-        *_spellings(os.path.dirname(short_temporary)),
-    )
-
-
-def _shared_writes() -> tuple[str, ...]:
-    # the sandbox of Claude Code makes this directory writable by default, it is shared by all
-    # of its runs of the user - a command could leave files for the others. Denied writes win
-    # over the allowed ones. The per-uid directory is not writable unless it is the configured
-    # temporary one, which is a short private one here, and so is not listed
-    if _is_linux():
-        # a denied path which does not exist is created within the host by every process as a stub,
-        # and removed again - runs would race for it
-        return ()
-
-    return (
-        "/tmp/claude",  # nosec: B108
-        "/private/tmp/claude",
-    )
-
-
-def _is_linux() -> bool:
-    return sys.platform.startswith("linux")
-
-
-def _read_scopes(
-    config: ClaudeCodeConfig,
-    sandbox: ClaudeCodeSandbox,
-    directory: str | None,
-    workspace: ClaudeCodeWorkspace | None,
-    /,
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    # nothing of the user is readable but what the run is given - the home with its keys, a login
-    # and the directories of the other runs. The own directories take precedence as allowed reads
-    # do within the denied ones. The only owner of what is hidden, the sandbox of ``Bash`` and the
-    # rules of the file tools are derived from it
-    working: str | None = _working_or_none(
-        config, workspace.directory if directory is None and workspace else directory
-    )
-    own: list[str] = [
-        *config.additional_directories,
-        *(() if working is None else (working,)),
-    ]
-    runs: Sequence[str] = ()
-    protected: Sequence[str] = ()
-    short_temporary: str | None = None
-    if workspace is not None:
-        # the launch directory of the root is not among them, what it holds is not for the
-        # commands
-        own.extend(
-            (
-                workspace.home,
-                workspace.shell_home,
-                workspace.config_directory,
-                workspace.temporary_directory,
-            )
-        )
-        runs = (*_spellings(workspace.runs), *_spellings(str(parent_path())))
-        protected = tuple(spelling for path in workspace.protected for spelling in _spellings(path))
-        if workspace.sandbox_temporary is not Missing:
-            short_temporary = workspace.sandbox_temporary
-            own.append(short_temporary)
-
-    return (
-        _unique(
-            (
-                *sandbox.denied_reads,
-                *runs,
-                *_home_directories(),
-                *protected,
-                *(_shared_reads(short_temporary) if short_temporary else ()),
-            )
-        ),
-        _unique(
-            (
-                *sandbox.allowed_reads,
-                *(spelling for path in own for spelling in _spellings(path)),
-            )
-        ),
-    )
-
-
-def _sandbox_settings(
-    config: ClaudeCodeConfig,
-    directory: str | None,
-    workspace: ClaudeCodeWorkspace | None,
-    /,
-) -> Mapping[str, Any]:
-    if not config.sandboxes_bash:
-        return {}
-
-    match config.sandbox:
-        case ClaudeCodeSandbox() as sandbox:
-            denied_reads, allowed_reads = _read_scopes(config, sandbox, directory, workspace)
-            # the only home commands can write is their own, the one of the process is read by
-            # what runs outside of the sandbox - its startup files, caches and configuration
-            home_allowed: tuple[str, ...] = (
-                () if workspace is None else _spellings(workspace.shell_home)
-            )
-            # strict - nothing runs outside of the sandbox, nor without it
-            settings: dict[str, Any] = {
-                "enabled": True,
-                "allowUnsandboxedCommands": False,
-                "failIfUnavailable": True,
-            }
-            filesystem: dict[str, Any] = {
-                key: tuple(paths)
-                for key, paths in (
-                    ("allowWrite", _unique((*sandbox.allowed_writes, *home_allowed))),
-                    (
-                        "denyWrite",
-                        (
-                            *sandbox.denied_writes,
-                            *_shared_writes(),
-                            *(
-                                spelling
-                                for path in _project_settings(config, directory, workspace)
-                                for spelling in _spellings(path)
-                            ),
-                        ),
-                    ),
-                    ("denyRead", denied_reads),
-                    ("allowRead", allowed_reads),
-                )
-                if paths
-            }
-            if filesystem:
-                settings["filesystem"] = filesystem
-
-            if sandbox.excluded_commands:
-                settings["excludedCommands"] = tuple(sandbox.excluded_commands)
-
-            network: dict[str, Any] = {
-                key: tuple(domains)
-                for key, domains in (
-                    ("allowedDomains", sandbox.allowed_domains),
-                    ("deniedDomains", sandbox.denied_domains),
-                )
-                if domains
-            }
-            if network:
-                settings["network"] = network
-
-            return settings
-
-        case ClaudeCodeNoSandbox():
-            return {}
-
-
-def _merged_sandbox(
-    derived: Mapping[str, Any],
-    configured: object,
-    /,
-) -> Mapping[str, Any]:
-    if configured is Missing:
-        return derived
-
-    # the configuration verifies it is a mapping
-    configured_settings: Mapping[str, Any] = cast(Mapping[str, Any], configured)
-    merged: dict[str, Any] = {**derived, **configured_settings}
-    for key in ("filesystem", "network"):
-        derived_section: object = derived.get(key, Missing)
-        configured_section: object = configured_settings.get(key, Missing)
-        if not isinstance(derived_section, Mapping) or not isinstance(configured_section, Mapping):
-            continue  # nothing to merge, the configured one wins when present
-
-        derived_keys: Mapping[str, Any] = cast(Mapping[str, Any], derived_section)
-        configured_keys: Mapping[str, Any] = cast(Mapping[str, Any], configured_section)
-        section: dict[str, Any] = {**derived_keys, **configured_keys}
-        for name, value in derived_keys.items():
-            added: object = configured_keys.get(name)
-            # a configured list is added to the derived one, anything else replaces it
-            if isinstance(added, Sequence) and not isinstance(added, str | bytes):
-                section[name] = _merged_list(cast(Sequence[Any], value), configured_keys[name])
-
-        merged[key] = section
-
-    return merged
-
-
-def _merged_list(
-    derived: Sequence[Any],
-    configured: object,
-    /,
-) -> Sequence[Any]:
-    if configured is Missing:
-        return derived
-
-    # the configuration verifies it is a list
-    return (*derived, *(item for item in cast(Sequence[Any], configured) if item not in derived))
-
-
-def _other_directories(
-    config: ClaudeCodeConfig,
-    working: str,
-    /,
-) -> Sequence[str]:
-    return tuple(
-        dict.fromkeys(
-            normpath(other)
-            for other in config.additional_directories
-            if normpath(other) != normpath(working)
-        )
-    )
-
-
-def _json_value(
-    value: object,
-    /,
-) -> object:
-    if isinstance(value, Mapping):
-        return dict(cast(Mapping[str, Any], value))
-
-    if isinstance(value, Sequence) and not isinstance(value, str | bytes):
-        return list(cast(Sequence[Any], value))
-
-    raise TypeError(f"Unsupported setting value: {type(value).__name__}")
-
-
-def _connector_arguments(
-    config: ClaudeCodeConfig,
-    /,
-) -> Sequence[str]:
-    match config.connectors:
-        case ClaudeCodeNoConnectors():
-            return ("--strict-mcp-config",)  # also keeps the connectors of the account out
-
-        case ClaudeCodeAccountConnectors():
-            return ()
-
-
 def _plugin_arguments(
     config: ClaudeCodeConfig,
     /,
@@ -1317,12 +833,11 @@ def _plugin_arguments(
 def _permission_arguments(
     config: ClaudeCodeConfig,
     tools_server: Mapping[str, BasicValue] | None,
-    directory: str | None,
-    workspace: ClaudeCodeWorkspace | None,
+    workspace: ClaudeCodeWorkspace,
     /,
 ) -> Sequence[str]:
     allowed: Sequence[str] = (
-        _scoped_tools(config) if config.allowed_tools is Missing else config.allowed_tools
+        scoped_tools(config) if config.allowed_tools is Missing else config.allowed_tools
     )
     if tools_server is not None:
         allowed = (*allowed, TOOLS_SERVER_RULE)
@@ -1334,11 +849,10 @@ def _permission_arguments(
     # the file tools do not run within the sandbox, they are refused what it hides as well
     denied: Sequence[str] = (
         *config.disallowed_tools,
-        *_file_tool_denials(config, directory, workspace),
+        *_file_tool_denials(config, workspace),
         *(
-            f"Edit({_file_pattern(spelling)})"
-            for path in _project_settings(config, directory, workspace)
-            for spelling in _spellings(path)
+            f"Edit({file_pattern(spelling)})"
+            for spelling in all_spellings(project_settings(config, workspace))
         ),
     )
     if denied:
@@ -1347,34 +861,10 @@ def _permission_arguments(
     return tuple(arguments)
 
 
-def _project_settings(
-    config: ClaudeCodeConfig,
-    directory: str | None,
-    workspace: ClaudeCodeWorkspace | None,
-    /,
-) -> Sequence[str]:
-    # settings files of the working directory are loaded by project and local sources, a run
-    # writing them would configure the later runs of its session with keys - hooks, helpers -
-    # which the verified settings refuse
-    if not {"project", "local"} & set(config.setting_sources):
-        return ()
-
-    working: str | None = _working_or_none(config, directory)
-    if working is None and workspace is not None:
-        working = workspace.directory
-
-    if working is None:
-        return ()
-
-    root: str = join(working, ".claude")
-    return (join(root, "settings.json"), join(root, "settings.local.json"))
-
-
 def _file_names(
     config: ClaudeCodeConfig,
     instructions: str,
     tools_server: Mapping[str, BasicValue] | None,
-    workspace: ClaudeCodeWorkspace | None,
     /,
 ) -> Sequence[str]:
     # the only place deciding which files a launch carries, its arguments and environment
@@ -1386,18 +876,10 @@ def _file_names(
             (_MCP_FILE, bool(_servers(config, tools_server))),
             (_INSTRUCTIONS_FILE, bool(instructions)),
             (_AGENTS_FILE, bool(config.subagents)),
-            (_SHELL_ENVIRONMENT_FILE, _carries_shell_environment(config, workspace)),
+            (_SHELL_ENVIRONMENT_FILE, config.sandboxes_bash),
         )
         if carried
     )
-
-
-def _carries_shell_environment(
-    config: ClaudeCodeConfig,
-    workspace: ClaudeCodeWorkspace | None,
-    /,
-) -> bool:
-    return workspace is not None and config.sandboxes_bash
 
 
 def _shell_environment(
@@ -1414,142 +896,25 @@ def _shell_environment(
 
 def _file_tool_denials(
     config: ClaudeCodeConfig,
-    directory: str | None,
-    workspace: ClaudeCodeWorkspace | None,
+    workspace: ClaudeCodeWorkspace,
     /,
 ) -> Sequence[str]:
-    if workspace is None:
-        return ()
-
     denied: Sequence[str]
     allowed: Sequence[str]
     match config.sandbox:
         case ClaudeCodeSandbox() as sandbox:
-            denied, allowed = _read_scopes(config, sandbox, directory, workspace)
+            denied, allowed = read_scopes(config, sandbox, workspace)
 
         case ClaudeCodeNoSandbox():  # only what is never for the run
-            denied = tuple(
-                spelling for path in workspace.protected for spelling in _spellings(path)
-            )
+            denied = all_spellings(workspace.protected)
             allowed = ()
 
     return tuple(
         f"{tool}({pattern})"
         for root in denied
-        for pattern in _hidden_patterns(normpath(root), tuple(normpath(path) for path in allowed))
+        for pattern in hidden_patterns(normpath(root), tuple(normpath(path) for path in allowed))
         for tool in _FILE_TOOL_RULES
     )
-
-
-def _hidden_patterns(
-    root: str,
-    allowed: Sequence[str],
-    /,
-) -> Sequence[str]:
-    # a denied rule wins over an allowed one, so a directory which holds an allowed one can not
-    # be denied as a whole: everything within it but the path to the allowed ones is
-    if root in allowed:
-        return ()
-
-    inside: list[str] = [
-        path[len(root) :].lstrip("/") for path in allowed if path.startswith(root.rstrip("/") + "/")
-    ]
-    if not inside:
-        return (_directory_pattern(root), _file_pattern(root))
-
-    patterns: list[str] = []
-    names: dict[str, list[str]] = {}
-    for relative in inside:
-        head, _, rest = relative.partition("/")
-        names.setdefault(head, []).append(rest)
-
-    base: str = _escaped_pattern(root.rstrip("/"))
-    for pattern in _siblings_except(tuple(names)):
-        patterns.extend(
-            (
-                _file_pattern(f"{base}/{pattern}", True),
-                _directory_pattern(f"{base}/{pattern}", True),
-            )
-        )
-
-    for name, rests in names.items():
-        if "" in rests:  # the directory itself is allowed
-            continue
-
-        child: str = f"{root.rstrip('/')}/{name}"
-        patterns.extend(_hidden_patterns(child, [f"{child}/{rest}" for rest in rests]))
-
-    return tuple(patterns)
-
-
-def _other_characters(
-    excluded: Sequence[str],
-    /,
-) -> str:
-    # the matcher of the rules has no negated classes - `[^.]` and `[!.]` both match a dot - and
-    # ignores the case, so the class lists every other character in either case, printable ASCII
-    # and the rest of the basic plane, all by ranges of what is not hidden
-    hidden: frozenset[int] = frozenset(
-        ord(variant)
-        for char in excluded
-        for variant in (char, char.lower(), char.upper())
-        if len(variant) == 1
-    ) | {ord("/")}
-    # the spans are split around the few hidden characters, never walked character by character
-    ranges: list[tuple[int, int]] = []
-    for first, last in ((0x20, 0x7E), (0x80, 0xFFFF)):
-        start: int = first
-        for code in sorted(code for code in hidden if first <= code <= last):
-            if start < code:
-                ranges.append((start, code - 1))
-
-            start = code + 1
-
-        if start <= last:
-            ranges.append((start, last))
-
-    def written(code: int) -> str:
-        char: str = chr(code)
-        return f"\\{char}" if char in "\\[]^-" else char
-
-    return "".join(
-        written(first) if first == last else f"{written(first)}-{written(last)}"
-        for first, last in ranges
-    )
-
-
-def _siblings_except(
-    names: Sequence[str],
-    /,
-) -> Sequence[str]:
-    # patterns matching every name but the given ones, glob patterns can not negate - they differ
-    # in a character or in the length
-    kept: frozenset[str] = frozenset(names)
-    patterns: list[str] = []
-
-    def walk(prefix: str) -> None:
-        followers: list[str] = sorted(
-            {
-                name[len(prefix)]
-                for name in kept
-                if name.startswith(prefix) and len(name) > len(prefix)
-            }
-        )
-        literal: str = _escaped_pattern(prefix)
-        if prefix and prefix not in kept:
-            patterns.append(literal)  # a name which is a part of a kept one
-
-        if followers:
-            patterns.append(f"{literal}[{_other_characters(followers)}]*")
-
-        elif prefix in kept:
-            patterns.append(f"{literal}?*")  # longer names
-
-        for char in followers:
-            walk(prefix + char)
-
-    walk("")
-    return patterns
 
 
 def _servers(
@@ -1570,7 +935,6 @@ def _servers(
 
 def _extension_arguments(
     config: ClaudeCodeConfig,
-    directory: str | None,
     names: Sequence[str],
     files_directory: str,
     /,
@@ -1584,16 +948,6 @@ def _extension_arguments(
 
     for additional in config.additional_directories:
         arguments.extend(("--add-dir", additional))
-
-    match config.claude_md:
-        case ClaudeCodeNoClaudeMd():
-            pass
-
-        case ClaudeCodeProjectClaudeMd():
-            working: str = _working_directory(config, directory)
-            # passed on its own, the permissions derived from the additional ones stay as they are
-            if normpath(working) not in map(normpath, config.additional_directories):
-                arguments.extend(("--add-dir", working))
 
     return tuple(arguments)
 
@@ -1615,47 +969,6 @@ def _session_arguments(
             return ("--resume", identifier, "--system-prompt-snapshot", "off")
 
 
-def _scoped_tools(
-    config: ClaudeCodeConfig,
-    /,
-) -> Sequence[str]:
-    rules: list[str] = []
-    for tool in config.tools:
-        if tool in _READ_TOOLS:
-            scope: str = tool
-
-        elif tool in _EDIT_TOOLS:
-            scope = "Edit"
-
-        else:
-            rules.append(tool)
-            continue
-
-        for path in ("./**", *(_directory_pattern(path) for path in config.additional_directories)):
-            if (rule := f"{scope}({path})") not in rules:
-                rules.append(rule)
-
-    return tuple(rules)
-
-
-def _directory_pattern(
-    directory: str,
-    /,
-    escaped: bool = False,
-) -> str:
-    # rules are gitignore patterns, absolute paths are written with a double slash within them
-    return f"{_file_pattern(directory, escaped)}/**"
-
-
-def _file_pattern(
-    path: str,
-    /,
-    escaped: bool = False,
-) -> str:
-    # a path made of patterns already is not escaped again
-    return f"//{(path if escaped else _escaped_pattern(path)).lstrip('/')}"
-
-
 def _credential_environment(
     credential: ClaudeCodeResolvedCredential | Missing,
     /,
@@ -1670,31 +983,6 @@ def _credential_environment(
             return {"CLAUDE_CODE_OAUTH_SCOPES": " ".join(scopes)}
 
         case ClaudeCodeApiKey() | ClaudeCodeOAuthToken():
-            return {}
-
-
-def _connector_environment(
-    config: ClaudeCodeConfig,
-    /,
-) -> Mapping[str, str]:
-    match config.connectors:
-        case ClaudeCodeAccountConnectors(wait=wait):
-            # connectors are not connected yet when the model starts otherwise
-            return {"MCP_CONNECTION_NONBLOCKING": "0"} if wait else {}
-
-        case ClaudeCodeNoConnectors():
-            return {}
-
-
-def _claude_md_environment(
-    config: ClaudeCodeConfig,
-    /,
-) -> Mapping[str, str]:
-    match config.claude_md:
-        case ClaudeCodeProjectClaudeMd():
-            return {"CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "1"}
-
-        case ClaudeCodeNoClaudeMd():
             return {}
 
 
