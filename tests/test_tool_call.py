@@ -100,10 +100,14 @@ async def test_returns_cached_with_cache():
         def fake_random() -> Generator[int]:
             yield from range(0, 65536)
 
-        @tool
+        # haiway functions wrap plain functions only, the cached call lives inside the tool
         @cache
-        async def compute(value: int) -> int:
+        async def cached(value: int) -> int:
             return next(fake_random())
+
+        @tool
+        async def compute(value: int) -> int:
+            return await cached(value)
 
         expected: int = await compute(value=42)
         assert await compute(value=42) == expected

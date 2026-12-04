@@ -210,8 +210,9 @@ a, b = await gather(fetch_a(), fetch_b())        # all or nothing, the rest canc
 results = await execute_concurrently(handler, items, concurrent_tasks=8)  # ordered, limited
 ```
 
-A task a scope waits on must be able to finish by itself. Background work (`ctx.spawn_background`)
-keeps logging but has no scope state. See `recipes.md` for choosing among the helpers.
+A task a scope waits on must be able to finish by itself. Work outliving the scope is a job
+(`Jobs.spawn` within `Jobs.scope`), each try running in a scope of its own linked to the spawner.
+See `recipes.md` for choosing among the helpers.
 
 ## Errors
 

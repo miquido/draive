@@ -3,7 +3,7 @@ import json
 from uuid import UUID, uuid4
 
 import pytest
-from haiway import ObservabilityLevel, ctx
+from haiway import ObservabilityLevel, ObservabilityLink, ctx
 
 from draive.aws import observability as aws_observability
 from draive.aws.observability import ScopeStore
@@ -41,7 +41,7 @@ def test_cloudwatch_observability_trace_id_uses_generated_uuid(
 
     monkeypatch.setattr(aws_observability, "uuid4", lambda: trace_id)
     monkeypatch.setattr(aws_observability, "Session", _FakeSession)
-    monkeypatch.setattr(ctx, "spawn_background", lambda *args, **kwargs: None)
+    monkeypatch.setattr(aws_observability, "_put", lambda function, kwargs: None)
 
     observability = aws_observability.CloudwatchObservability(
         log_level=ObservabilityLevel.INFO,
@@ -59,7 +59,7 @@ def test_cloudwatch_observability_trace_id_uses_generated_uuid(
         parent_id=root_id,
         is_root=True,
     )
-    observability.scope_entering(root_scope)
+    observability.scope_entering(root_scope, links=())
 
     assert observability.trace_identifying(root_scope) == trace_id
 
@@ -69,8 +69,8 @@ async def test_scope_emits_span_start_end_events(monkeypatch: pytest.MonkeyPatch
     tasks: list[asyncio.Task[None]] = []
     events: list[dict[str, object]] = []
 
-    def spawn_background(coro, *args, **kwargs) -> None:
-        tasks.append(asyncio.create_task(coro(*args, **kwargs)))
+    def put(function, kwargs) -> None:
+        tasks.append(asyncio.create_task(function(**kwargs)))
 
     async def event_putting(
         *,
@@ -101,7 +101,7 @@ async def test_scope_emits_span_start_end_events(monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _ = (namespace, metric, value, unit, attributes)
 
-    monkeypatch.setattr(ctx, "spawn_background", spawn_background)
+    monkeypatch.setattr(aws_observability, "_put", put)
     trace_id = uuid4()
     identifier = _FakeIdentifier("work", scope_id=uuid4(), parent_id=trace_id)
     scope = ScopeStore(
@@ -148,8 +148,8 @@ async def test_record_attributes_emit_event_and_metrics_are_scoped(
     recorded_metrics: list[dict[str, object]] = []
     recorded_events: list[dict[str, object]] = []
 
-    def spawn_background(coro, *args, **kwargs) -> None:
-        tasks.append(asyncio.create_task(coro(*args, **kwargs)))
+    def put(function, kwargs) -> None:
+        tasks.append(asyncio.create_task(function(**kwargs)))
 
     async def event_putting(
         *,
@@ -188,7 +188,7 @@ async def test_record_attributes_emit_event_and_metrics_are_scoped(
             }
         )
 
-    monkeypatch.setattr(ctx, "spawn_background", spawn_background)
+    monkeypatch.setattr(aws_observability, "_put", put)
     trace_id = uuid4()
     identifier = _FakeIdentifier("work", scope_id=uuid4(), parent_id=trace_id)
     scope = ScopeStore(
@@ -246,8 +246,8 @@ async def test_scope_exception_emitted_once_on_exit(
     tasks: list[asyncio.Task[None]] = []
     recorded_events: list[dict[str, object]] = []
 
-    def spawn_background(coro, *args, **kwargs) -> None:
-        tasks.append(asyncio.create_task(coro(*args, **kwargs)))
+    def put(function, kwargs) -> None:
+        tasks.append(asyncio.create_task(function(**kwargs)))
 
     async def event_putting(
         *,
@@ -278,7 +278,7 @@ async def test_scope_exception_emitted_once_on_exit(
     ) -> None:
         _ = (namespace, metric, value, unit, attributes)
 
-    monkeypatch.setattr(ctx, "spawn_background", spawn_background)
+    monkeypatch.setattr(aws_observability, "_put", put)
     trace_id = uuid4()
     identifier = _FakeIdentifier("work", scope_id=uuid4(), parent_id=trace_id)
     scope = ScopeStore(
@@ -324,7 +324,7 @@ async def test_cloudwatch_observability_supports_concurrent_root_scopes(
             return object()
 
     monkeypatch.setattr(aws_observability, "Session", _FakeSession)
-    monkeypatch.setattr(ctx, "spawn_background", lambda *args, **kwargs: None)
+    monkeypatch.setattr(aws_observability, "_put", lambda function, kwargs: None)
 
     observability = aws_observability.CloudwatchObservability(
         log_level=ObservabilityLevel.INFO,
@@ -343,8 +343,8 @@ async def test_cloudwatch_observability_supports_concurrent_root_scopes(
 
     first = root("first")
     second = root("second")
-    observability.scope_entering(first)
-    observability.scope_entering(second)  # used to fail while the first root was running
+    observability.scope_entering(first, links=())
+    observability.scope_entering(second, links=())  # used to fail while the first root was running
 
     assert observability.trace_identifying(first) != observability.trace_identifying(second)
 
@@ -352,3 +352,64 @@ async def test_cloudwatch_observability_supports_concurrent_root_scopes(
     # the second root keeps working after the first one completed
     assert observability.trace_identifying(second)
     observability.scope_exiting(second, exception=None)
+
+
+@pytest.mark.asyncio
+async def test_cloudwatch_observability_starts_new_trace_for_linked_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeSession:
+        def __init__(self, **kwargs: object) -> None:
+            _ = kwargs
+
+        def client(self, service_name: str) -> object:
+            _ = service_name
+            return object()
+
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def put(function, kwargs) -> None:
+        _ = function
+        if kwargs.get("detail_type") == "event":
+            events.append(("event", json.loads(kwargs["detail"])))
+
+    monkeypatch.setattr(aws_observability, "Session", _FakeSession)
+    monkeypatch.setattr(aws_observability, "_put", put)
+
+    observability = aws_observability.CloudwatchObservability(
+        log_level=ObservabilityLevel.INFO,
+        log_group="group",
+        log_stream="stream",
+        event_bus="default",
+        event_source="draive",
+        metrics_namespace="metrics",
+    )
+
+    root_id = uuid4()
+    root = _FakeIdentifier("root", scope_id=root_id, parent_id=root_id, is_root=True)
+    root.path = (root_id,)  # type: ignore[attr-defined]
+    nested_id = uuid4()
+    nested = _FakeIdentifier("job", scope_id=nested_id, parent_id=root_id)
+    nested.path = (root_id, nested_id)  # type: ignore[attr-defined]
+    link = ObservabilityLink(trace_id=uuid4(), scope_id=uuid4(), trace_context={})
+
+    root_trace = observability.scope_entering(root, links=())
+    nested_trace = observability.scope_entering(nested, links=(link,))
+
+    assert root_trace == observability.trace_identifying(root).hex
+    assert nested_trace == observability.trace_identifying(nested).hex
+    assert nested_trace != root_trace
+
+    start = next(
+        detail
+        for _, detail in events
+        if detail["name"] == "span.start" and detail["attributes"]["span.name"] == "job"
+    )
+    assert start["attributes"]["span.links.trace_id"] == [str(link.trace_id)]
+    assert start["attributes"]["span.links.span_id"] == [link.scope_id.hex[-16:]]
+
+    # the linked scope belongs to the tree of its parent, completing it releases both
+    observability.scope_exiting(nested, exception=None)
+    observability.scope_exiting(root, exception=None)
+    with pytest.raises(AssertionError):
+        observability.trace_identifying(nested)

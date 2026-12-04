@@ -5,9 +5,9 @@ import threading
 from typing import Any
 
 import pytest
-from haiway import ctx
+from haiway import State, ctx
 
-from draive.utils._tasks import abandon, completed, reap, threaded
+from draive.utils._tasks import abandon, completed, detached, supervised, threaded
 
 
 @pytest.mark.asyncio
@@ -145,7 +145,7 @@ async def test_abandon_cancels_the_tasks_and_hands_slow_ones_to_the_background()
 
 
 @pytest.mark.asyncio
-async def test_reap_reports_the_type_of_a_failure_only(
+async def test_supervised_reports_the_type_of_a_failure_only(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def failing() -> None:
@@ -154,7 +154,83 @@ async def test_reap_reports_the_type_of_a_failure_only(
     async with ctx.scope("test"):
         task = asyncio.create_task(failing())
         with caplog.at_level("ERROR"):
-            await reap(task)
+            supervised(task, failure="Cleanup failed")
+            await asyncio.wait((task,))
+            await asyncio.sleep(0)  # the done callback reports it
 
-    assert "RuntimeError" in caplog.text
+    assert "Cleanup failed with RuntimeError" in caplog.text
     assert "sk-secret-token" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_supervised_reports_a_task_failed_already_at_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def failing() -> None:
+        raise ValueError("secret message")
+
+    task = asyncio.create_task(failing())
+    await asyncio.wait((task,))
+    with caplog.at_level("ERROR"):
+        supervised(task, failure="Cleanup failed")
+        assert "Cleanup failed with ValueError" in caplog.text
+
+    assert "secret message" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_supervised_does_not_report_a_cancelled_task(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    task = asyncio.create_task(asyncio.Event().wait())
+    await asyncio.sleep(0)
+    with caplog.at_level("ERROR"):
+        supervised(task, failure="Cleanup failed")
+        task.cancel()
+        await asyncio.wait((task,))
+        await asyncio.sleep(0)
+
+    assert "Cleanup failed" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_detached_runs_without_the_scope_and_retrieves_its_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    loop = asyncio.get_running_loop()
+    unretrieved: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _, context: unretrieved.append(context))
+    seen: list[bool] = []
+    finished = asyncio.Event()
+
+    async def work() -> None:
+        try:
+            seen.append(ctx.contains_state(_Marker))
+
+        finally:
+            finished.set()
+
+        raise RuntimeError("sk-secret-token")
+
+    try:
+        with caplog.at_level("ERROR"):
+            async with ctx.scope("test", _Marker()):
+                detached(work(), failure="Detached work failed")
+
+            await asyncio.wait_for(finished.wait(), 2)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        gc.collect()
+
+    finally:
+        loop.set_exception_handler(None)
+
+    assert seen == [False]  # the scope state is not visible to the detached work
+    assert unretrieved == []
+    assert "Detached work failed with RuntimeError" in caplog.text
+    assert "sk-secret-token" not in caplog.text
+
+
+class _Marker(State):
+    pass

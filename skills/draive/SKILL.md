@@ -64,9 +64,10 @@ underlying primitives) rather than guessing - names change between versions.
 
 - All I/O is async. Never block the event loop; bridge unavoidable sync calls with
   `@asynchronous`, never with custom threads.
-- Start tasks with `ctx.spawn(...)` (scoped, joined by the scope on exit). Use
-  `ctx.spawn_background(...)` only when work must outlive the scope - it has no scope state, so
-  `ctx.state(...)` raises `ContextMissing` there: pass what it needs or open a scope inside.
+- Start tasks with `ctx.spawn(...)` (scoped, joined by the scope on exit). Work which must
+  outlive the scope is a job: `@Jobs.register` a coroutine function taking and returning one
+  `State`, open `async with Jobs.scope(store=InMemoryJobsStore())` around the application (or pass
+  `jobs_store=` to `ServerContext`) and start it with `await Jobs.spawn(job, argument)`.
 - Use `gather(...)`, `concurrently(...)`, `execute_concurrently(...)` instead of raw
   `asyncio.gather`/`create_task`. Wrap async generators left early in `ctx.closing(...)`.
 

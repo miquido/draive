@@ -5,9 +5,11 @@ from haiway.postgres import (
     PostgresConnectionPool,
     PostgresErrorCode,
     PostgresException,
+    PostgresJobStore,
     PostgresRow,
     PostgresTransactionIsolation,
     PostgresValue,
+    migrate_postgres_jobs,
 )
 
 from draive.postgres.agent_memory import PostgresAgentMemory
@@ -24,9 +26,11 @@ __all__ = (
     "PostgresConversationMemory",
     "PostgresErrorCode",
     "PostgresException",
+    "PostgresJobStore",
     "PostgresRow",
     "PostgresTemplatesRepository",
     "PostgresTransactionIsolation",
     "PostgresValue",
     "PostgresVectorIndex",
+    "migrate_postgres_jobs",
 )
