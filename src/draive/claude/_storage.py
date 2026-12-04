@@ -1,10 +1,8 @@
 import asyncio
-import fcntl
 import os
-import shutil
 import stat
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Generator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Final, final
 from uuid import UUID
@@ -12,6 +10,8 @@ from uuid import UUID
 from haiway import ctx
 
 from draive.claude.exceptions import ClaudeCodeUnavailable
+from draive.utils._files import locked
+from draive.utils._sessions import SessionPlace
 
 __all__ = (
     "ClaudeCodeSessionRoot",
@@ -19,12 +19,24 @@ __all__ = (
     "prepare_session_root",
     "private_directory",
     "private_parent",
-    "remove_tree",
     "session_lock",
+    "unavailable_on_os_error",
 )
 
-_LOCK_POLL: Final[float] = 0.05
 _reported: Final[set[str]] = set()  # state directories reported by this process
+
+
+@contextmanager
+def unavailable_on_os_error(
+    message: str,
+    /,
+) -> Generator[None]:
+    # only the reason of the failure is kept, its details can carry paths and content
+    try:
+        yield
+
+    except OSError as exc:
+        raise ClaudeCodeUnavailable(f"{message}: {exc.strerror or type(exc).__name__}") from None
 
 
 @final
@@ -46,10 +58,18 @@ class ClaudeCodeSessionRoot:
         self.identifier: Final[str] = identifier
         self.state_directory: Final[Path] = Path(state_directory).resolve()
 
+    @staticmethod
+    def runs_of(
+        state_directory: str,
+        /,
+    ) -> Path:
+        """Directory holding the roots, records and locks of all sessions of a state directory."""
+        return Path(state_directory).resolve() / "runs"
+
     @property
     def runs(self) -> Path:
         """Directory holding the roots of all sessions."""
-        return self.state_directory / "runs"
+        return ClaudeCodeSessionRoot.runs_of(str(self.state_directory))
 
     @property
     def directory(self) -> Path:
@@ -60,6 +80,16 @@ class ClaudeCodeSessionRoot:
     def lock(self) -> Path:
         """File of the lock held by the calls of the session."""
         return self.runs / f"{self.identifier}.lock"
+
+    @property
+    def record(self) -> Path:
+        """File of the record of the session, beside its root - never within it."""
+        return self.runs / f"{self.identifier}.json"
+
+    @property
+    def place(self) -> SessionPlace:
+        """Root, record and lock of the session."""
+        return SessionPlace(self.identifier, self.directory, self.record, self.lock)
 
     def prepare(self) -> None:
         """Create the directories shared by sessions, owned by the user only."""
@@ -130,63 +160,6 @@ def private_parent() -> Path:
     return parent
 
 
-def remove_tree(
-    root: Path,
-    /,
-) -> bool:
-    """Remove a tree which tools could leave without permissions, never raises."""
-    try:
-        try:
-            shutil.rmtree(root)
-
-        except FileNotFoundError:
-            pass  # nothing is left
-
-        except OSError:
-            _grant_access(root)  # read-only or unreadable directories, i.e. module caches
-            shutil.rmtree(root)
-
-    except Exception:
-        return False
-
-    return True
-
-
-def _grant_access(
-    root: Path,
-    /,
-) -> None:
-    pending: list[str] = [str(root)]
-    while pending:
-        path: str = pending.pop()
-        try:
-            if not stat.S_ISDIR(os.lstat(path).st_mode):
-                continue  # files are removed with their directory, links are never followed
-
-            os.chmod(path, 0o700)
-            with os.scandir(path) as entries:
-                pending.extend(entry.path for entry in entries)
-
-        except OSError:
-            continue  # the removal reports what is left
-
-
-def _open_lock(
-    path: Path,
-    /,
-) -> int:
-    return os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-
-
-def _close_opened(
-    opening: asyncio.Task[int],
-    /,
-) -> None:
-    # the descriptor of an opening nobody waits for anymore is not to leak
-    if not opening.cancelled() and opening.exception() is None:
-        os.close(opening.result())
-
-
 @asynccontextmanager
 async def session_lock(
     root: ClaudeCodeSessionRoot,
@@ -198,32 +171,13 @@ async def session_lock(
     process wait for each other as well as processes sharing the state directory. The wait is
     not bounded here - cancel it, the descriptor is closed then.
     """
-    opening: asyncio.Task[int] = asyncio.create_task(asyncio.to_thread(_open_lock, root.lock))
-    try:
-        descriptor: int = await asyncio.shield(opening)
-
-    except OSError as exc:
-        raise ClaudeCodeUnavailable(
-            f"Claude Code could not open the lock of its session: {exc.strerror}"
-        ) from None
-
-    except BaseException:
-        opening.add_done_callback(_close_opened)
-        raise
-
-    try:
-        while True:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-
-            except BlockingIOError:
-                await asyncio.sleep(_LOCK_POLL)
-
+    async with locked(
+        root.lock,
+        unavailable=lambda exc: ClaudeCodeUnavailable(
+            f"Claude Code could not lock its session: {exc.strerror or type(exc).__name__}"
+        ),
+    ):
         yield
-
-    finally:
-        os.close(descriptor)
 
 
 async def prepare_session_root(
@@ -231,7 +185,7 @@ async def prepare_session_root(
     /,
 ) -> None:
     """Create the shared directories of a session root, warns about what needs attention."""
-    try:
+    with unavailable_on_os_error("Claude Code could not prepare its session state"):
         await asyncio.to_thread(root.prepare)
         if await asyncio.to_thread(root.open_to_others):
             ctx.log_warning(
@@ -239,8 +193,3 @@ async def prepare_session_root(
                 " group or others, sessions of its runs are only isolated by their own"
                 " directories"
             )
-
-    except OSError as exc:
-        raise ClaudeCodeUnavailable(
-            f"Claude Code could not prepare its session state: {exc.strerror}"
-        ) from None

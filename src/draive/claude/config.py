@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Iterable, Mapping, Sequence, Set
 from os.path import isabs
 from typing import Annotated, Final, Literal, Self, final
 
@@ -12,6 +12,8 @@ from haiway import (
     Verifier,
     getenv_str,
 )
+
+from draive.claude._validation import not_negative_number, positive_integer, positive_number
 
 __all__ = (
     "RUN_MARKER_VARIABLE",
@@ -80,7 +82,10 @@ _MINIMAL_COMPACTION_WINDOW: Final[int] = 100_000
 def _settings(
     value: Mapping[str, BasicValue],
 ) -> Mapping[str, BasicValue]:
-    _unreserved_settings(value)
+    for key in _RESERVED_SETTINGS:
+        if key in value:
+            raise ValueError(f"Setting '{key}' is reserved")
+
     for key in _MERGED_SETTINGS:
         configured: BasicValue | Missing = value.get(key, Missing)
         if configured is not Missing and (
@@ -108,14 +113,6 @@ def _settings(
     return value
 
 
-def _unreserved_settings(
-    value: Mapping[str, BasicValue],
-) -> None:
-    for key in _RESERVED_SETTINGS:
-        if key in value:
-            raise ValueError(f"Setting '{key}' is reserved")
-
-
 def _unreserved_settings_environment(
     value: Mapping[str, BasicValue],
 ) -> None:
@@ -127,32 +124,14 @@ def _unreserved_settings_environment(
         ):
             raise ValueError("Setting 'env' has to be a mapping of names to strings")
 
-        _unreserved_names(tuple(environment))
+        _unreserved_names(environment)
 
 
-def _positive_integer(
-    value: int,
-) -> int:
-    if value < 1:
-        raise ValueError("Value has to be at least 1")
-
-    return value
-
-
-def _positive_number(
-    value: float,
-) -> float:
-    if value <= 0:
-        raise ValueError("Value has to be positive")
-
-    return value
-
-
-def _not_negative_number(
-    value: float,
-) -> float:
-    if value < 0:
-        raise ValueError("Value can not be negative")
+def _object_schema(
+    value: Mapping[str, BasicValue],
+) -> Mapping[str, BasicValue]:
+    if value.get("type") != "object":
+        raise ValueError("Output schema has to be a JSON Schema of an object")
 
     return value
 
@@ -193,20 +172,13 @@ def _absolute_directories(
     return value
 
 
-def _unreserved_names(
-    value: Sequence[str],
-) -> Sequence[str]:
+def _unreserved_names[Names: Iterable[str]](
+    value: Names,
+) -> Names:
     for name in value:
         if name in _RESERVED_ENV_NAMES or name.startswith(_RESERVED_ENV_PREFIXES):
             raise ValueError(f"Environment variable '{name}' is reserved")
 
-    return value
-
-
-def _unreserved_environment(
-    value: Mapping[str, str],
-) -> Mapping[str, str]:
-    _unreserved_names(tuple(value))
     return value
 
 
@@ -555,7 +527,7 @@ class ClaudeCodeTelemetry(State, serializable=True):
     signals: Annotated[Set[Literal["metrics", "logs", "traces"]], Verifier(_signals)] = frozenset(
         ("metrics", "logs")
     )
-    export_interval_ms: Annotated[int, Verifier(_positive_integer)] = 2000
+    export_interval_ms: Annotated[int, Verifier(positive_integer)] = 2000
     resource_attributes: Mapping[str, str] = Default(factory=dict[str, str])
     log_prompts: bool = False
     log_tool_details: bool = False
@@ -581,17 +553,28 @@ class ClaudeCodeConfig(Configuration):
         ``default`` asks the permission handler of ``ClaudeCode`` for everything which is not
         allowed, ``dontAsk`` denies everything which is not allowed without asking,
         ``acceptEdits`` also accepts file edits, ``plan`` only plans, ``bypassPermissions``
-        allows every tool - use it only within an environment which is safe to be modified.
+        allows every tool - use it only within an environment which is safe to be modified,
+        ``auto`` lets a model classifier approve or deny what the rules do not decide.
     tools
         Built-in tools available to Claude Code, none when empty.
     allowed_tools
         Tools allowed without a permission, rules such as ``Bash(git status:*)`` narrow a tool
         down. When not set the available ``tools`` are allowed, the ones working with files
-        (``Read``, ``Grep``, ``Glob``, ``Edit``, ``Write``) within the working and the additional
-        directories only, which includes symlinks and ``..`` leading out of them. Other tools,
-        i.e. ``Bash``, are not confined to the directories.
+        (``Read``, ``Grep``, ``Glob``, ``Edit``, ``Write``, ``MultiEdit``, ``NotebookEdit``)
+        within the working and the additional directories only, which includes symlinks and
+        ``..`` leading out of them. Other tools, i.e. ``Bash``, are not confined to the
+        directories.
     disallowed_tools
         Tools and rules which are always denied.
+    fallback_model
+        Model Claude Code falls back to when the main one is busy or unavailable, no fallback
+        when not set.
+    output_schema
+        JSON Schema of the structured output of a run, which has to describe an object - a mapping
+        with ``"type": "object"``, otherwise the configuration is refused. The agent then yields
+        the output as an ``ArtifactContent`` of the category ``claude_code.structured_output``
+        and a run which does not produce it fails with ``ClaudeCodeErrored`` of the kind
+        ``structured_output``. No structured output when not set.
     max_turns
         Limit of the agentic turns of a run.
     max_budget_usd
@@ -602,6 +585,10 @@ class ClaudeCodeConfig(Configuration):
         Time in seconds a stopping process has for each step of its stop - the end of an
         interrupted turn, the exit after its input closed, the exit after a termination - before
         the next one, and a cancelled permission handler has to finish its cleanup.
+    max_output_bytes
+        Limit of the output of the process in bytes, 64 MiB by default - of the whole output of
+        a run and of each of its lines, tool results are reported within a single line.
+        ``ClaudeCodeOutputTooLarge`` is raised when it is exceeded.
     stream_deltas
         Stream the text while it is generated instead of complete text blocks.
     system_prompt
@@ -669,16 +656,19 @@ class ClaudeCodeConfig(Configuration):
 
     model: str = "sonnet"
     effort: Literal["low", "medium", "high", "xhigh", "max"] | Missing = Missing
-    permission_mode: Literal["default", "dontAsk", "acceptEdits", "plan", "bypassPermissions"] = (
-        "dontAsk"
-    )
+    permission_mode: Literal[
+        "default", "dontAsk", "acceptEdits", "plan", "bypassPermissions", "auto"
+    ] = "dontAsk"
     tools: Sequence[str] = ()
     allowed_tools: Sequence[str] | Missing = Missing
     disallowed_tools: Sequence[str] = ()
-    max_turns: Annotated[int, Verifier(_positive_integer)] | Missing = Missing
-    max_budget_usd: Annotated[float, Verifier(_positive_number)] | Missing = Missing
-    timeout: Annotated[float, Verifier(_positive_number)] = 1800.0
-    stop_grace: Annotated[float, Verifier(_not_negative_number)] = 10.0
+    fallback_model: str | Missing = Missing
+    output_schema: Annotated[Mapping[str, BasicValue], Verifier(_object_schema)] | Missing = Missing
+    max_turns: Annotated[int, Verifier(positive_integer)] | Missing = Missing
+    max_budget_usd: Annotated[float, Verifier(positive_number)] | Missing = Missing
+    timeout: Annotated[float, Verifier(positive_number)] = 1800.0
+    stop_grace: Annotated[float, Verifier(not_negative_number)] = 10.0
+    max_output_bytes: Annotated[int, Verifier(positive_integer)] = 67108864
     stream_deltas: bool = False
     system_prompt: Literal["append", "replace"] = "append"
     mcp_servers: Mapping[str, Mapping[str, BasicValue]] = Default(
@@ -696,12 +686,10 @@ class ClaudeCodeConfig(Configuration):
     setting_sources: Sequence[Literal["user", "project", "local"]] = ()
     directory: Annotated[str, Verifier(_absolute)] | Missing = Missing
     additional_directories: Annotated[Sequence[str], Verifier(_absolute_directories)] = ()
-    env: Annotated[Mapping[str, str], Verifier(_unreserved_environment)] = Default(
-        factory=dict[str, str]
-    )
+    env: Annotated[Mapping[str, str], Verifier(_unreserved_names)] = Default(factory=dict[str, str])
     inherit_env: Annotated[Sequence[str], Verifier(_unreserved_names)] = ()
-    compaction: ClaudeCodeAutoCompaction | ClaudeCodeNoCompaction = ClaudeCodeAutoCompaction()
-    sandbox: ClaudeCodeSandbox | ClaudeCodeNoSandbox = ClaudeCodeSandbox()
+    compaction: ClaudeCodeCompaction = ClaudeCodeAutoCompaction()
+    sandbox: ClaudeCodeSandboxing = ClaudeCodeSandbox()
     telemetry: ClaudeCodeTelemetry | Missing = Missing
 
     @property

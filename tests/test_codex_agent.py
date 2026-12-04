@@ -2,20 +2,27 @@ import asyncio
 import json
 import os
 import tomllib
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
 import pytest
-from haiway import BasicValue, State, ctx
+from haiway import State, ctx
 
 from draive.codex.agent import codex_agent
 from draive.codex.client import Codex
 from draive.codex.config import CodexConfig, CodexWorkspaceSandbox
 from draive.codex.credentials import CodexApiKey
 from draive.codex.sessions import CodexSessions
-from draive.codex.types import CodexFailed, CodexProtocolError, CodexUnavailable
+from draive.codex.types import (
+    CodexApprovalAccept,
+    CodexApprovalDecision,
+    CodexApprovalRequest,
+    CodexCommandApproval,
+    CodexFailed,
+    CodexProtocolError,
+    CodexUnavailable,
+)
 from draive.multimodal import TextContent
 from draive.tools import tool
 from tests._codex_agent_cli import write_fake_agent_codex
@@ -170,12 +177,10 @@ async def test_tools_and_approval(tmp_path: Path) -> None:
     }
     assert replies[2]["result"] == {"decision": "decline"}
 
-    async def approve(
-        method: str, parameters: Mapping[str, BasicValue], /
-    ) -> Mapping[str, BasicValue]:
-        assert method == "item/commandExecution/requestApproval"
-        assert parameters["itemId"] == "cmd"
-        return {"decision": "accept"}
+    async def approve(request: CodexApprovalRequest, /) -> CodexApprovalDecision:
+        assert isinstance(request, CodexCommandApproval)
+        assert request.item_id == "cmd"
+        return CodexApprovalAccept()
 
     async with ctx.scope(
         "test",
@@ -268,6 +273,7 @@ async def test_permissions_profile_survives_turn(tmp_path: Path, override: bool)
 
 @pytest.mark.asyncio
 async def test_session_lock_wait_obeys_deadline(tmp_path: Path) -> None:
+    from draive.codex._deadline import Deadline
     from draive.codex.sessions import session_lock
     from draive.codex.types import CodexTimedOut
 
@@ -277,7 +283,7 @@ async def test_session_lock_wait_obeys_deadline(tmp_path: Path) -> None:
     thread = uuid4()
     agent = codex_agent("lock", sessions=sessions, config=_config(tmp_path).updating(timeout=0.1))
     key = sessions.identifier(agent.identity.uri, thread)
-    async with session_lock(root, key):
+    async with session_lock(root, key, deadline=Deadline.after(30)):
         async with ctx.scope(
             "test", disposables=(Codex(binary=binary, credential=CodexApiKey(value="key")),)
         ):

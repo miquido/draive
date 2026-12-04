@@ -8,7 +8,7 @@ from haiway import State, getenv_str
 
 from draive.codex.credentials import CodexApiKey, CodexCredential
 from draive.codex.runtime import run
-from draive.codex.types import CodexRequestHandling, CodexRunner, CodexUnavailable
+from draive.codex.types import CodexApprovalHandling, CodexRunner, CodexUnavailable
 
 __all__ = ("Codex",)
 
@@ -28,10 +28,11 @@ class Codex:
         ``CODEX_API_KEY``, then ``OPENAI_API_KEY``. User logins are never inherited.
     binary : str | None, default=None
         Executable path, resolved from ``CODEX_BINARY`` and PATH when omitted.
-    handling : CodexRequestHandling | None, default=None
-        Optional handler for server approvals, elicitation and token refresh. It runs
-        in Python with the scope's permissions and can approve sandbox escalation.
-        Without it, approval requests are denied and unknown methods are rejected.
+    handling : CodexApprovalHandling | None, default=None
+        Optional handler for command and file change approvals. It runs in Python with
+        the scope's permissions and can approve sandbox escalation. Without it, approval
+        requests are declined. Other server requests get built-in replies, and unknown
+        methods are rejected.
 
     Raises
     ------
@@ -46,7 +47,7 @@ class Codex:
         *,
         credential: CodexCredential | None = None,
         binary: str | None = None,
-        handling: CodexRequestHandling | None = None,
+        handling: CodexApprovalHandling | None = None,
     ) -> None:
         self._credential = credential
         self._binary = binary

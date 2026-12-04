@@ -1,26 +1,41 @@
 import asyncio
-import fcntl
+import fnmatch
 import json
-import os
-import tempfile
-import threading
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
+from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, cast, final
-from uuid import NAMESPACE_URL, UUID, uuid5
+from typing import Annotated, Any, NamedTuple, final
+from uuid import UUID, uuid4
 
-from haiway import State, Verifier
+from haiway import State, Verifier, ctx
 
-from draive.codex._completion import completed
+from draive.codex._commit import Commit
+from draive.codex._deadline import Deadline
+from draive.codex._directories import private_directory
+from draive.codex._validation import nonempty
+from draive.codex.exceptions import (
+    CodexSessionBusy,
+    CodexSessionExists,
+    CodexSessionMissing,
+    CodexUnavailable,
+)
+from draive.utils._files import locked, write_atomic
+from draive.utils._sessions import (
+    SessionFailures,
+    SessionPlace,
+    SessionStamp,
+    delete_session,
+    fork_session,
+    listed_sessions,
+    read_record_strict,
+    rebased,
+    session_identifier,
+    temporary_prefix,
+)
+from draive.utils._tasks import completed
 
-__all__ = ("CodexSession", "CodexSessions")
-
-
-def _directory(value: str) -> str:
-    if not value.strip():
-        raise ValueError("A session directory cannot be empty")
-    return value
+__all__ = ("CodexSession", "CodexSessionInfo", "CodexSessions")
 
 
 @final
@@ -31,18 +46,92 @@ class CodexSession(State):
     ----------
     state_directory : str
         Dedicated directory holding the adapter's persistent state.
-    identifier : UUID
-        Stable UUID identifying one agent and Draive thread pair. This is the mapping
-        key, not Codex's assigned thread ID. Normally prepared by ``codex_agent``.
+    agent_uri : str
+        Identity URI of the agent.
+    thread : UUID
+        Draive conversation identifier. Normally prepared by ``codex_agent``.
 
     Raises
     ------
     ValidationError
-        When the state directory is empty or the identifier is not a UUID.
+        When the state directory or the agent URI is empty.
     """
 
-    state_directory: Annotated[str, Verifier(_directory)]
-    identifier: UUID
+    state_directory: Annotated[str, Verifier(nonempty)]
+    agent_uri: Annotated[str, Verifier(nonempty)]
+    thread: UUID
+
+    @property
+    def identifier(self) -> UUID:
+        """Stable UUID of the agent and thread pair, the mapping key and not Codex's thread ID."""
+        return UUID(CodexSessions.identifier(self.agent_uri, self.thread))
+
+
+@final
+class CodexSessionInfo(State):
+    """Record of a stored session.
+
+    Attributes
+    ----------
+    agent_uri : str
+        Identity URI of the agent the session belongs to.
+    thread : UUID
+        Draive conversation identifier.
+    created : datetime
+        When the first run of the session started, UTC.
+    updated : datetime
+        When the latest run of the session started, UTC.
+    """
+
+    agent_uri: str
+    thread: UUID
+    created: datetime
+    updated: datetime
+
+
+_FAILURES = SessionFailures(
+    missing=CodexSessionMissing,
+    exists=CodexSessionExists,
+    busy=CodexSessionBusy,
+    unavailable=CodexUnavailable,
+)
+
+_SKIPPED_ROOT_DIRECTORIES = frozenset(("tmp", "shell-tmp"))
+
+
+def _rebase(source: SessionPlace, destination: SessionPlace, temporary: Path) -> None:
+    # the native home holds the paths of the root - rollouts record the working directory, among
+    # others - and the root of a session contains its identifier: the text of the copy is
+    # rewritten to belong to the destination
+    home = temporary / "codex"
+    if home.is_symlink():
+        raise CodexUnavailable("the native home of the session is a link, not copied")
+    if home.is_dir():
+        rebased(home, source.identifier, destination.identifier, rewritten=lambda path: True)
+
+
+def _info(stamp: SessionStamp) -> CodexSessionInfo:
+    return CodexSessionInfo(
+        agent_uri=stamp.agent_uri,
+        thread=stamp.thread,
+        created=stamp.created,
+        updated=stamp.updated,
+    )
+
+
+def _forkable(content: Mapping[str, Any]) -> bool:
+    # a thread which started and is not waiting for its first turn context
+    identifier = content.get("thread_id")
+    return isinstance(identifier, str) and bool(identifier) and content.get("pending") is not True
+
+
+def _skipped(root: Path, path: Path) -> bool:
+    # temporary directories of the root only, the workspace may have its own; the local
+    # database of the native home holds the absolute path of its rollout - it is rebuilt from
+    # the rollout files by the thread which finds none
+    if path.parent == root:
+        return path.name in _SKIPPED_ROOT_DIRECTORIES
+    return path.parent == root / "codex" and fnmatch.fnmatch(path.name, "*.sqlite*")
 
 
 @final
@@ -63,7 +152,7 @@ class CodexSessions(State):
         When the directory is empty or contains only whitespace.
     """
 
-    state_directory: Annotated[str, Verifier(_directory)]
+    state_directory: Annotated[str, Verifier(nonempty)]
 
     @staticmethod
     def identifier(agent_uri: str, thread: UUID, /) -> str:
@@ -81,74 +170,178 @@ class CodexSessions(State):
         str
             Filesystem-safe mapping key, distinct from Codex's assigned thread ID.
         """
-        return str(uuid5(NAMESPACE_URL, f"{agent_uri}#{thread}"))
+        return session_identifier(agent_uri, thread)
+
+    async def threads(self, agent_uri: str | None = None, /) -> Sequence[CodexSessionInfo]:
+        """List the stored sessions, the most recently updated first.
+
+        Records are read without taking the locks of the sessions, a record is only listed when
+        it belongs to its own file - a copied or edited one is skipped with a warning.
+
+        Parameters
+        ----------
+        agent_uri : str | None, default=None
+            Identity URI of the agent to list the sessions of, all agents when not given.
+
+        Returns
+        -------
+        Sequence[CodexSessionInfo]
+            Records of the sessions.
+        """
+        stamps, rejected = await listed_sessions(
+            threads_directory(Path(self.state_directory).expanduser().resolve()),
+            agent_uri,
+            _FAILURES,
+        )
+        for name in rejected:
+            ctx.log_warning(f"Skipped the invalid Codex session record {name}")
+        return tuple(_info(stamp) for stamp in stamps)
+
+    async def delete(
+        self,
+        agent_uri: str,
+        thread: UUID,
+        /,
+        *,
+        timeout: float = 30.0,
+    ) -> None:
+        """Delete the session of an agent thread, nothing happens when there is none.
+
+        The root of the session is removed with its native home and managed workspace, then its
+        record. A configured working directory is never touched.
+
+        Parameters
+        ----------
+        agent_uri : str
+            Identity URI of the agent.
+        thread : UUID
+            Draive conversation identifier.
+        timeout : float, default=30.0
+            Seconds to wait for the lock of the session, which a running call holds.
+
+        Raises
+        ------
+        CodexSessionBusy
+            When the lock is not released within the timeout.
+        CodexUnavailable
+            When the storage fails.
+        """
+        await delete_session(
+            session_place(
+                Path(self.state_directory).expanduser().resolve(),
+                CodexSessions.identifier(agent_uri, thread),
+            ),
+            timeout=timeout,
+            failures=_FAILURES,
+        )
+
+    async def fork(
+        self,
+        agent_uri: str,
+        thread: UUID,
+        /,
+        *,
+        into: UUID | None = None,
+        timeout: float = 30.0,
+    ) -> CodexSessionInfo:
+        """Continue the session of a thread as the session of another one of the same agent.
+
+        The root of the session is copied - its native home with the rollout files and its
+        managed workspace - and the new thread continues the same native Codex thread. The local
+        database and the temporary directories are not copied, Codex rebuilds the database from
+        the rollout, and the text of the copied home is rewritten to point at the root of the
+        new thread. A configured working directory is shared, it is never copied. A call
+        cancelled after the fork was committed still raises ``CancelledError``, pass ``into``
+        to know the thread of the copy then.
+
+        Parameters
+        ----------
+        agent_uri : str
+            Identity URI of the agent.
+        thread : UUID
+            Draive conversation identifier to fork.
+        into : UUID | None, default=None
+            Identifier of the new thread, a random one when not given.
+        timeout : float, default=30.0
+            Seconds to wait for the locks of both sessions.
+
+        Returns
+        -------
+        CodexSessionInfo
+            Record of the new session.
+
+        Raises
+        ------
+        CodexSessionMissing
+            When the thread has no record or its native thread did not start.
+        CodexSessionExists
+            When the new thread has a session already.
+        CodexSessionBusy
+            When a lock is not released within the timeout.
+        CodexUnavailable
+            When the storage fails.
+        """
+        base = Path(self.state_directory).expanduser().resolve()
+        return _info(
+            await fork_session(
+                lambda identifier: session_place(base, identifier),
+                agent_uri,
+                thread,
+                uuid4() if into is None else into,
+                timeout=timeout,
+                failures=_FAILURES,
+                usable=lambda place, content: _forkable(content),
+                skipped=lambda place, path: _skipped(place.root, path),
+                adapt=_rebase,
+            )
+        )
 
 
 @asynccontextmanager
-async def session_lock(
-    root: Path, key: str, *, deadline: float | None = None
-) -> AsyncGenerator[Path]:
-    UUID(key)  # mapping keys cannot contain path components
-    mapping = root / "threads" / f"{key}.json"
-    await bounded_mkdir(mapping.parent, deadline=deadline)
+async def session_lock(root: Path, key: str, *, deadline: Deadline) -> AsyncGenerator[Path]:
+    place = session_place(root, key)
+    await bounded_mkdir(place.record.parent, deadline=deadline)
     timeout = _remaining(deadline)  # before opening, so an expired deadline owns no descriptor
-    opening = asyncio.create_task(
-        asyncio.to_thread(
-            os.open,
-            mapping.with_suffix(".lock"),
-            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o600,
-        )
-    )
-    try:
-        done, _ = await asyncio.wait((opening,), timeout=timeout)
-    except asyncio.CancelledError:
-        opening.add_done_callback(_close_opened)
-        raise
-    if not done:
-        opening.add_done_callback(_close_opened)
-        raise TimeoutError("Codex session deadline expired during lock setup")
-    descriptor = opening.result()
-    try:
-        await asyncio.wait_for(_acquire(descriptor), timeout=_remaining(deadline))
-        yield mapping
-    finally:
-        os.close(descriptor)
+    async with locked(
+        place.lock,
+        unavailable=lambda exc: exc,  # unchanged, the callers translate it
+        timeout=timeout,
+    ):
+        yield place.record
 
 
-def _remaining(deadline: float | None) -> float | None:
-    if deadline is None:
-        return None
-    remaining = deadline - asyncio.get_running_loop().time()
-    if remaining <= 0:
+def threads_directory(base: Path) -> Path:
+    return base / "threads"
+
+
+def session_place(base: Path, key: str) -> SessionPlace:
+    UUID(key)  # mapping keys cannot contain path components
+    record = threads_directory(base) / f"{key}.json"
+    return SessionPlace(key, base / "runs" / key, record, record.with_suffix(".lock"))
+
+
+def _remaining(deadline: Deadline) -> float:
+    if deadline.expired():
         raise TimeoutError("Codex session deadline expired")
-    return remaining
+    return deadline.remaining()
 
 
-async def bounded_mkdir(directory: Path, *, deadline: float | None, private: bool = True) -> None:
+async def bounded_mkdir(directory: Path, *, deadline: Deadline, private: bool = True) -> None:
     # worker threads cannot be interrupted; an abandoned mkdir finishes on its own
     timeout = _remaining(deadline)
     await asyncio.wait_for(asyncio.to_thread(_mkdir, directory, private), timeout=timeout)
 
 
 def _mkdir(directory: Path, private: bool) -> None:
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if private:  # directories owned by Draive stay private even when they already existed
-        directory.chmod(0o700)
+    # directories owned by Draive stay private even when they already existed
+    private_directory(directory, parents=True, enforce=private)
 
 
-def _close_opened(opening: asyncio.Task[int]) -> None:
-    if not opening.cancelled() and opening.exception() is None:
-        os.close(opening.result())
-
-
-async def _acquire(descriptor: int) -> None:
-    while True:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return
-        except BlockingIOError:
-            await asyncio.sleep(0.05)
+@final
+class SessionRecord(NamedTuple):
+    identifier: str
+    pending: bool
+    stamp: SessionStamp | None
 
 
 async def read_session(
@@ -156,8 +349,8 @@ async def read_session(
     *,
     tools_hash: str,
     instructions_hash: str,
-    deadline: float | None = None,
-) -> str | None:
+    deadline: Deadline,
+) -> SessionRecord | None:
     record = await _read_record(path, deadline=deadline)
     if record is None:
         return None
@@ -168,31 +361,19 @@ async def read_session(
         raise ValueError("Codex session tools changed; start a new Draive thread")
     if record.get("instructions_hash") != instructions_hash:
         raise ValueError("Codex session instructions changed; start a new Draive thread")
-    return identifier
+    return SessionRecord(
+        identifier,
+        record.get("pending") is True,
+        SessionStamp.of(record, path.stem),
+    )
 
 
-async def pending_session(path: Path, *, deadline: float | None = None) -> bool:
-    record = await _read_record(path, deadline=deadline)
-    return record is not None and record.get("pending") is True
-
-
-async def _read_record(path: Path, *, deadline: float | None) -> Mapping[str, Any] | None:
+async def _read_record(path: Path, *, deadline: Deadline) -> Mapping[str, Any] | None:
     timeout = _remaining(deadline)  # before the worker exists, an expired deadline starts nothing
     try:
-        text = await asyncio.wait_for(
-            asyncio.to_thread(path.read_text, encoding="utf-8"), timeout=timeout
-        )
-    except FileNotFoundError:
-        return None
-    except UnicodeDecodeError:
-        raise ValueError("The stored Codex thread mapping is invalid") from None
-    try:
-        value: Any = json.loads(text)
+        return await asyncio.wait_for(asyncio.to_thread(read_record_strict, path), timeout=timeout)
     except ValueError:
         raise ValueError("The stored Codex thread mapping is invalid") from None
-    if isinstance(value, dict):
-        return cast(dict[str, Any], value)
-    raise ValueError("The stored Codex thread mapping is invalid")
 
 
 async def save_session(
@@ -201,14 +382,15 @@ async def save_session(
     *,
     tools_hash: str,
     instructions_hash: str,
+    stamp: SessionStamp,
     pending: bool = False,
-    deadline: float | None = None,
+    deadline: Deadline,
 ) -> None:
     timeout = _remaining(deadline)  # before the worker exists, an expired deadline starts nothing
     commit = Commit()
     writing = asyncio.create_task(
         asyncio.to_thread(
-            _save_session, path, identifier, tools_hash, instructions_hash, pending, commit
+            _save_session, path, identifier, tools_hash, instructions_hash, pending, stamp, commit
         )
     )
     try:
@@ -230,32 +412,6 @@ async def save_session(
     writing.result()
 
 
-@final
-class Commit:
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._abandoned = False
-
-    def abandon(self) -> bool:
-        if not self._lock.acquire(blocking=False):
-            return False  # the record is being replaced
-
-        try:
-            self._abandoned = True
-            return True
-
-        finally:
-            self._lock.release()
-
-    def replace(self, source: str, destination: Path) -> bool:
-        with self._lock:
-            if self._abandoned:
-                return False
-
-            os.replace(source, destination)
-            return True
-
-
 def _discard_result(task: asyncio.Task[None]) -> None:
     if not task.cancelled():
         task.exception()
@@ -267,23 +423,22 @@ def _save_session(
     tools_hash: str,
     instructions_hash: str,
     pending: bool,
+    stamp: SessionStamp,
     commit: Commit,
 ) -> None:
-    descriptor, temporary = tempfile.mkstemp(prefix=".thread-", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-            json.dump(
-                {
-                    "thread_id": identifier,
-                    "tools_hash": tools_hash,
-                    "instructions_hash": instructions_hash,
-                    "pending": pending,
-                },
-                file,
-            )
-            file.flush()
-            os.fsync(file.fileno())
-        commit.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    # an abandoned write replaces nothing, its caller has given up on it already
+    write_atomic(
+        path,
+        json.dumps(
+            {
+                "thread_id": identifier,
+                "tools_hash": tools_hash,
+                "instructions_hash": instructions_hash,
+                "pending": pending,
+                **stamp.fields(),
+            }
+        ),
+        prefix=temporary_prefix("thread"),
+        durable=True,
+        replace=commit.replace,
+    )

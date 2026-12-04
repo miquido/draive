@@ -3,6 +3,8 @@ import stat
 import sys
 from pathlib import Path
 
+from draive.codex._directories import Directories
+
 _SCRIPT = """\
 import json, os, signal, subprocess, sys, time
 scenario = os.environ.get("SCENARIO", "echo")
@@ -42,6 +44,11 @@ if scenario in ("hang", "detached"):
     print(json.dumps({"ready": True}), flush=True)
     while True:
         time.sleep(1)
+if scenario == "stderr":
+    sys.stdin.readline()
+    sys.stderr.write("x" * 9000 + " SECRET-VALUE tail-marker\\n")
+    sys.stderr.flush()
+    sys.exit(3)
 if scenario == "crash":
     sys.stderr.write("secret stderr")
     sys.exit(3)
@@ -76,3 +83,14 @@ def write_fake_codex(directory: Path) -> str:
     )
     executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
     return str(executable)
+
+
+def directories_in(path: Path) -> Directories:
+    return Directories(
+        workspace=str(path),
+        home=str(path / "home"),
+        config=str(path / "config"),
+        temporary=str(path / "tmp"),
+        shell_home=str(path / "shell-home"),
+        shell_temporary=str(path / "shell-tmp"),
+    )

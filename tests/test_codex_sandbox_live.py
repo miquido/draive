@@ -17,10 +17,17 @@ from haiway import BasicValue, ctx
 from draive.codex import (
     Codex,
     CodexApiKey,
+    CodexApprovalAccept,
+    CodexApprovalDecision,
+    CodexApprovalDecline,
+    CodexApprovalRequest,
+    CodexCommandApproval,
     CodexExternalSandbox,
+    CodexHTTPMCPServer,
     CodexNoSandbox,
     CodexReadOnlySandbox,
     CodexSessions,
+    CodexStdioMCPServer,
     CodexTrustedProject,
     CodexWorkspaceSandbox,
     codex_agent,
@@ -66,7 +73,7 @@ def _assert_probe_output(
 ) -> None:
     assert output
     if case == "approval_denied":
-        assert approvals == ["item/commandExecution/requestApproval"]
+        assert approvals == ["command"]
     if case in ("disabled", "escalation", "approval_denied"):
         expected = {
             "disabled": "unsupported call: exec_command",
@@ -122,12 +129,10 @@ async def test_native_sandbox(sandbox_root: Path, case: str, expected: set[str])
     hits: list[str] = []
     approvals: list[str] = []
 
-    async def approve(
-        method: str, parameters: Mapping[str, BasicValue], /
-    ) -> Mapping[str, BasicValue]:
-        assert method == "item/commandExecution/requestApproval"
-        approvals.append(method)
-        return {"decision": "decline" if case == "approval_denied" else "accept"}
+    async def approve(request: CodexApprovalRequest, /) -> CodexApprovalDecision:
+        assert isinstance(request, CodexCommandApproval)
+        approvals.append(request.kind)
+        return CodexApprovalDecline() if case == "approval_denied" else CodexApprovalAccept()
 
     async def http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -283,6 +288,52 @@ async def test_shell_commands_resolve_through_the_minimal_path(sandbox_root: Pat
     )
     assert "listed_by_relative_command.txt" in output
     assert "not found" not in output
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {},
+        {"inherit": "all"},
+        {"inherit": "all", "exclude": ["UNRELATED_*"]},
+        {"inherit": "all", "include_only": ["PATH", "DRAIVE_*"]},
+        {"inherit": "all", "filters": {"UNRELATED_*": "exclude"}},
+    ],
+)
+async def test_commands_do_not_see_the_secrets_of_the_app_server(
+    sandbox_root: Path, policy: dict[str, BasicValue]
+) -> None:
+    work = sandbox_root / "work"
+    work.mkdir()
+    async with (
+        live_provider() as provider,
+        ctx.scope(
+            "smoke",
+            disposables=(Codex(credential=CodexApiKey(value="smoke-not-real")),),
+        ),
+    ):
+        provider.responses.append(_exec_call("env"))
+        config = codex_config(work, provider)
+        config = config.updating(
+            shell=True,
+            settings={**config.settings, "shell_environment_policy": policy},
+            mcp_servers={
+                "remote": CodexHTTPMCPServer(
+                    url="http://127.0.0.1:9/mcp", bearer_token="tok-secret"
+                ),
+                "local": CodexStdioMCPServer(command="true", secrets={"KEY": "key-secret"}),
+            },
+        )
+        _ = [chunk async for chunk in codex_agent("env", config=config).call(input="show it")]
+    output = "\n".join(
+        str(item["output"])
+        for item in provider.requests[1]["input"]
+        if item.get("type") == "function_call_output"
+    )
+    assert "PATH=" in output  # the command did run
+    assert "DRAIVE_MCP_" not in output
+    assert "tok-secret" not in output
+    assert "key-secret" not in output
 
 
 async def test_commands_get_a_private_writable_home(sandbox_root: Path) -> None:

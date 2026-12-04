@@ -196,8 +196,12 @@ def permission(name="Write"):
         "display_name": name,
         "input": json.loads(os.environ.get("FAKE_CLAUDE_INPUT", "{{}}")),
         "description": "fake request",
-        "permission_suggestions": [],
+        "permission_suggestions": json.loads(os.environ.get("FAKE_CLAUDE_SUGGESTIONS", "[]")),
+        "suppress_always_allow_rule": os.environ.get("FAKE_CLAUDE_SUPPRESS") == "1",
         "decision_reason": "fake reason",
+        "blocked_path": "/outside/a.txt",
+        "title": "fake title",
+        "agent_id": "agent-7",
         "tool_use_id": "t1",
     }}
     if os.environ.get("FAKE_CLAUDE_NO_TOOL_USE_ID"):
@@ -210,7 +214,7 @@ if received:
         file.write(line)
 
 # children of the process, to be stopped with it
-if scenario in ("hang", "orphans", "interruptible"):
+if scenario in ("hang", "orphans", "interruptible", "manylines_alive"):
     detached = bool(os.environ.get("FAKE_CLAUDE_DETACH"))
     children = [subprocess.Popen(["sleep", "300"], start_new_session=detached)]
     if scenario == "orphans":  # one in the group and one which left it, both outlive the process
@@ -412,6 +416,19 @@ elif scenario == "bigline":
     )
     result(result="big")
 
+elif scenario == "manylines":
+    for _ in range(20):
+        assistant({{"type": "text", "text": "y" * 1000}})
+    result(result="many")
+
+elif scenario == "manylines_alive":  # the output is over its limit, the process stays alive
+    if os.environ.get("FAKE_CLAUDE_STUBBORN"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    for _ in range(20):
+        assistant({{"type": "text", "text": "y" * 1000}})
+    while True:
+        time.sleep(0.1)
+
 elif scenario == "stderr_flood":
     sys.stderr.write("e" * 3000000)
     sys.stderr.flush()
@@ -589,40 +606,59 @@ def alive(
     return bool(state) and not state.startswith("Z")
 
 
-FILES = "/private/files"
+WORKSPACE = ClaudeCodeWorkspace(runs="/runs", root="/private", directory="/private/work")
+FILES = WORKSPACE.launch_directory
+
+
+def workspace_at(
+    directory: str,
+    /,
+) -> ClaudeCodeWorkspace:
+    """The workspace of the tests running within the given working directory."""
+    return WORKSPACE.updating(directory=directory)
 
 
 def prepare_arguments(
     config: ClaudeCodeConfig,
     /,
+    *,
+    workspace: ClaudeCodeWorkspace = WORKSPACE,
     **arguments: Any,
 ) -> Sequence[str]:
     """Arguments of a launch within the fixed directory of files."""
-    return ClaudeCodeLaunch.prepare_arguments(config, files_directory=FILES, **arguments)
+    return ClaudeCodeLaunch.prepare_arguments(config, workspace=workspace, **arguments)
 
 
 def launch_files(
     config: ClaudeCodeConfig,
     /,
+    *,
+    workspace: ClaudeCodeWorkspace = WORKSPACE,
     **arguments: Any,
 ) -> Mapping[str, str]:
     """Contents of the files of a launch by their names."""
-    return ClaudeCodeLaunch.prepare_files(config, **arguments)
+    return ClaudeCodeLaunch.prepare_files(config, workspace=workspace, **arguments)
 
 
 def settings_of(
     config: ClaudeCodeConfig,
     /,
+    *,
+    workspace: ClaudeCodeWorkspace = WORKSPACE,
     **arguments: Any,
 ) -> Any:
     """Parsed settings of a launch."""
-    return json.loads(ClaudeCodeLaunch.prepare_settings(config, **arguments))
+    return json.loads(ClaudeCodeLaunch.prepare_settings(config, workspace=workspace, **arguments))
 
 
 def mcp_servers_of(
     config: ClaudeCodeConfig,
     /,
+    *,
+    workspace: ClaudeCodeWorkspace = WORKSPACE,
     **arguments: Any,
 ) -> Any:
     """Parsed MCP servers handed over within the files of a launch."""
-    return json.loads(ClaudeCodeLaunch.prepare_files(config, **arguments)["mcp.json"])["mcpServers"]
+    return json.loads(
+        ClaudeCodeLaunch.prepare_files(config, workspace=workspace, **arguments)["mcp.json"]
+    )["mcpServers"]

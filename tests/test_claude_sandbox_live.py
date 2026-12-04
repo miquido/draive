@@ -288,7 +288,7 @@ async def test_the_home_of_commands_persists_with_a_session_and_still_applies_wh
     stub: Stub,
     tmp_path: Path,
 ) -> None:
-    steps: list[Any] = [
+    steps: list[Callable[[Run], str]] = [
         lambda _: "pwd",
         lambda _: "echo kept > ~/marker; echo status=$?; echo $HOME",
     ]

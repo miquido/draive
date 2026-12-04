@@ -6,10 +6,19 @@ from uuid import UUID
 import pytest
 from haiway import ValidationError
 
-from draive.codex.sessions import CodexSessions, read_session, save_session, session_lock
+from draive.codex._deadline import Deadline
+from draive.codex.sessions import (
+    CodexSessions,
+    SessionRecord,
+    read_session,
+    save_session,
+    session_lock,
+)
+from draive.utils._sessions import SessionStamp
 
 THREAD = UUID("11111111-1111-4111-8111-111111111111")
 OTHER_THREAD = UUID("22222222-2222-4222-8222-222222222222")
+STAMP = SessionStamp.started("agent://first", THREAD, None)
 
 
 def test_mapping_keys_are_stable_and_distinct_per_agent_and_thread() -> None:
@@ -33,17 +42,17 @@ async def test_same_key_waits_while_different_key_proceeds(tmp_path: Path) -> No
 
     async def use_same_key() -> None:
         same_started.set()
-        async with session_lock(tmp_path, str(THREAD)):
+        async with session_lock(tmp_path, str(THREAD), deadline=Deadline.after(30)):
             same_entered.set()
 
     async def use_other_key() -> None:
-        async with session_lock(tmp_path, str(OTHER_THREAD)):
+        async with session_lock(tmp_path, str(OTHER_THREAD), deadline=Deadline.after(30)):
             other_entered.set()
 
     same: asyncio.Task[None] | None = None
     other: asyncio.Task[None] | None = None
     try:
-        async with session_lock(tmp_path, str(THREAD)):
+        async with session_lock(tmp_path, str(THREAD), deadline=Deadline.after(30)):
             same = asyncio.create_task(use_same_key())
             other = asyncio.create_task(use_other_key())
             await asyncio.wait_for(same_started.wait(), 2)
@@ -66,10 +75,10 @@ async def test_cancelled_waiter_does_not_block_future_calls(tmp_path: Path) -> N
 
     async def wait_for_lock() -> None:
         started.set()
-        async with session_lock(tmp_path, str(THREAD)):
+        async with session_lock(tmp_path, str(THREAD), deadline=Deadline.after(30)):
             pytest.fail("waiting task acquired the held lock")
 
-    async with session_lock(tmp_path, str(THREAD)):
+    async with session_lock(tmp_path, str(THREAD), deadline=Deadline.after(30)):
         task = asyncio.create_task(wait_for_lock())
         await asyncio.wait_for(started.wait(), 2)
         await asyncio.sleep(0.1)
@@ -78,7 +87,7 @@ async def test_cancelled_waiter_does_not_block_future_calls(tmp_path: Path) -> N
             await task
 
     async def acquire_again() -> None:
-        async with session_lock(tmp_path, str(THREAD)):
+        async with session_lock(tmp_path, str(THREAD), deadline=Deadline.after(30)):
             pass
 
     await asyncio.wait_for(acquire_again(), 2)
@@ -88,21 +97,44 @@ async def test_cancelled_waiter_does_not_block_future_calls(tmp_path: Path) -> N
 async def test_mapping_persists_across_session_objects(tmp_path: Path) -> None:
     first = CodexSessions(state_directory=str(tmp_path))
     key = first.identifier("agent://first", THREAD)
-    async with session_lock(Path(first.state_directory), key) as path:
-        assert await read_session(path, tools_hash="t", instructions_hash="i") is None
-        await save_session(path, "native-thread", tools_hash="t", instructions_hash="i")
+    async with session_lock(Path(first.state_directory), key, deadline=Deadline.after(30)) as path:
+        assert (
+            await read_session(
+                path, tools_hash="t", instructions_hash="i", deadline=Deadline.after(30)
+            )
+            is None
+        )
+        await save_session(
+            path,
+            "native-thread",
+            tools_hash="t",
+            instructions_hash="i",
+            stamp=STAMP,
+            deadline=Deadline.after(30),
+        )
 
     second = CodexSessions(state_directory=str(tmp_path))
     async with session_lock(
-        Path(second.state_directory), second.identifier("agent://first", THREAD)
+        Path(second.state_directory),
+        second.identifier("agent://first", THREAD),
+        deadline=Deadline.after(30),
     ) as path:
-        assert await read_session(path, tools_hash="t", instructions_hash="i") == "native-thread"
-        await save_session(path, "new-native-thread", tools_hash="t", instructions_hash="i")
-
-    async with session_lock(tmp_path, key) as path:
-        assert (
-            await read_session(path, tools_hash="t", instructions_hash="i") == "new-native-thread"
+        assert await read_session(
+            path, tools_hash="t", instructions_hash="i", deadline=Deadline.after(30)
+        ) == SessionRecord("native-thread", False, STAMP)
+        await save_session(
+            path,
+            "new-native-thread",
+            tools_hash="t",
+            instructions_hash="i",
+            stamp=STAMP,
+            deadline=Deadline.after(30),
         )
+
+    async with session_lock(tmp_path, key, deadline=Deadline.after(30)) as path:
+        assert await read_session(
+            path, tools_hash="t", instructions_hash="i", deadline=Deadline.after(30)
+        ) == SessionRecord("new-native-thread", False, STAMP)
 
 
 @pytest.mark.asyncio
@@ -114,7 +146,7 @@ async def test_invalid_mapping_is_rejected(tmp_path: Path, contents: str) -> Non
     path = tmp_path / "mapping.json"
     path.write_text(contents)
     with pytest.raises(ValueError, match="stored Codex thread mapping is invalid"):
-        await read_session(path, tools_hash="t", instructions_hash="i")
+        await read_session(path, tools_hash="t", instructions_hash="i", deadline=Deadline.after(30))
 
 
 @pytest.mark.asyncio
@@ -147,7 +179,7 @@ async def test_cancellation_during_open_closes_descriptor(
     monkeypatch.setattr(os, "open", delayed_open)
 
     async def acquire() -> None:
-        async with session_lock(tmp_path, str(THREAD)):
+        async with session_lock(tmp_path, str(THREAD), deadline=Deadline.after(30)):
             pass
 
     task = asyncio.create_task(acquire())
@@ -178,20 +210,30 @@ async def test_cancellation_during_open_closes_descriptor(
 
 @pytest.mark.asyncio
 async def test_tool_fingerprint_persists_and_rejects_changes(tmp_path: Path) -> None:
-    async with session_lock(tmp_path, str(THREAD)) as path:
-        await save_session(path, "native-thread", tools_hash="first-hash", instructions_hash="i")
-        assert (
-            await read_session(path, tools_hash="first-hash", instructions_hash="i")
-            == "native-thread"
+    async with session_lock(tmp_path, str(THREAD), deadline=Deadline.after(30)) as path:
+        await save_session(
+            path,
+            "native-thread",
+            tools_hash="first-hash",
+            instructions_hash="i",
+            stamp=STAMP,
+            deadline=Deadline.after(30),
         )
+        assert await read_session(
+            path, tools_hash="first-hash", instructions_hash="i", deadline=Deadline.after(30)
+        ) == SessionRecord("native-thread", False, None)
         with pytest.raises(ValueError, match="start a new Draive thread"):
-            await read_session(path, tools_hash="different-hash", instructions_hash="i")
+            await read_session(
+                path,
+                tools_hash="different-hash",
+                instructions_hash="i",
+                deadline=Deadline.after(30),
+            )
 
-    async with session_lock(tmp_path, str(THREAD)) as path:
-        assert (
-            await read_session(path, tools_hash="first-hash", instructions_hash="i")
-            == "native-thread"
-        )
+    async with session_lock(tmp_path, str(THREAD), deadline=Deadline.after(30)) as path:
+        assert await read_session(
+            path, tools_hash="first-hash", instructions_hash="i", deadline=Deadline.after(30)
+        ) == SessionRecord("native-thread", False, None)
 
 
 @pytest.mark.asyncio
@@ -200,7 +242,7 @@ async def test_expired_deadline_starts_no_session_worker(
 ) -> None:
     path = tmp_path / "mapping.json"
     path.write_text("{}")
-    expired = asyncio.get_running_loop().time() - 1
+    expired = Deadline.after(-1)
 
     def unexpected(*args: object, **kwargs: object) -> None:
         pytest.fail("worker started after the deadline")
@@ -210,7 +252,9 @@ async def test_expired_deadline_starts_no_session_worker(
     with pytest.raises(TimeoutError):
         await read_session(path, tools_hash="t", instructions_hash="i", deadline=expired)
     with pytest.raises(TimeoutError):
-        await save_session(path, "id", tools_hash="t", instructions_hash="i", deadline=expired)
+        await save_session(
+            path, "id", tools_hash="t", instructions_hash="i", stamp=STAMP, deadline=expired
+        )
 
 
 @pytest.mark.asyncio
@@ -234,7 +278,8 @@ async def test_timed_out_save_cannot_replace_the_record_later(
             "id",
             tools_hash="t",
             instructions_hash="i",
-            deadline=asyncio.get_running_loop().time() + 0.1,
+            stamp=STAMP,
+            deadline=Deadline.after(0.1),
         )
     await asyncio.sleep(0.6)
     assert not path.exists()
@@ -259,7 +304,16 @@ async def test_repeated_cancellation_keeps_waiting_for_the_worker(
 
     monkeypatch.setattr(os, "replace", delayed_replace)
     path = tmp_path / "thread.json"
-    task = asyncio.create_task(save_session(path, "native", tools_hash="t", instructions_hash="i"))
+    task = asyncio.create_task(
+        save_session(
+            path,
+            "native",
+            tools_hash="t",
+            instructions_hash="i",
+            stamp=STAMP,
+            deadline=Deadline.after(30),
+        )
+    )
     try:
         assert await asyncio.to_thread(started.wait, 2)
         task.cancel()
@@ -270,9 +324,28 @@ async def test_repeated_cancellation_keeps_waiting_for_the_worker(
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 2)
-        assert await read_session(path, tools_hash="t", instructions_hash="i") == "native"
+        assert await read_session(
+            path, tools_hash="t", instructions_hash="i", deadline=Deadline.after(30)
+        ) == SessionRecord("native", False, None)
     finally:
         release.set()
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_pending_flag_is_read_with_the_record(tmp_path: Path) -> None:
+    async with session_lock(tmp_path, str(THREAD), deadline=Deadline.after(30)) as path:
+        await save_session(
+            path,
+            "native-thread",
+            tools_hash="t",
+            instructions_hash="i",
+            pending=True,
+            stamp=STAMP,
+            deadline=Deadline.after(30),
+        )
+        assert await read_session(
+            path, tools_hash="t", instructions_hash="i", deadline=Deadline.after(30)
+        ) == SessionRecord("native-thread", True, None)

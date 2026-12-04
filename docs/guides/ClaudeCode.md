@@ -227,9 +227,11 @@ auto memory, plugins or skills of the installation, no MCP servers beyond the co
 (unless account connectors are on), and no built-in tools - `tools` makes them available. The
 environment is built from scratch - only `PATH`, locale, proxy and certificate variables are
 inherited, anything else of the parent process (especially the markers of a Claude Code running the
-parent) is left out. Claude Code never asks the user for a permission: what the rules do not allow
-is denied, unless `permission_mode="default"` hands it to the permission handler of `ClaudeCode`
-(see [Permission handling](#permission-handling)).
+parent) is left out. Claude Code never asks the user for a permission. By default
+(`permission_mode="dontAsk"`) what the rules do not allow is denied. Other modes decide it
+differently: `"default"` hands it to the permission handler of `ClaudeCode`, `"auto"` to a model
+classifier, which may approve beyond the rules, and `acceptEdits` and `bypassPermissions` allow more
+than the rules do (see [Permission handling](#permission-handling)).
 
 The settings, the MCP servers and the instructions reach the process as files (`--settings`,
 `--mcp-config` and `--system-prompt-file` or `--append-system-prompt-file`), not as arguments, which
@@ -240,29 +242,33 @@ after the process. `CLAUDE_CODE_MCP_ALLOWLIST_ENV` is set, and on macOS
 credentials of the parent process (see [Sandboxing](#sandboxing) for Linux).
 
 `ClaudeCodeConfig` is a regular configuration state. It refuses what can not work when it is created
-(`ValidationError`) - non-positive limits, relative directories, reserved environment variables and
-reserved settings - so a run never starts with an invalid one. `settings` refuses the keys which run
-commands of the host or take the credentials over: `hooks`, `statusLine`, `fileSuggestion`,
-`apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`, `otelHeadersHelper`,
-`proxyAuthHelper`, `forceLoginMethod` and `forceLoginOrgUUID`. `settings["env"]` reaches the process
-like `env` does, so it has to be a mapping of names to strings and is validated like `env`:
+(`ValidationError`) - non-positive limits, relative directories, reserved environment variables,
+reserved settings, `NaN` or infinite limits and an `output_schema` which does not describe an object
+\- so a run never starts with an invalid one. `settings` refuses the keys which run commands of the
+host or take the credentials over: `hooks`, `statusLine`, `fileSuggestion`, `apiKeyHelper`,
+`awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`, `otelHeadersHelper`, `proxyAuthHelper`,
+`forceLoginMethod` and `forceLoginOrgUUID`. `settings["env"]` reaches the process like `env` does,
+so it has to be a mapping of names to strings and is validated like `env`:
 
-| Field                                                        | Default                    |                                                                                                                             |
-| ------------------------------------------------------------ | -------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `model`, `effort`                                            | `sonnet`, model default    | model alias or name, reasoning effort                                                                                       |
-| `permission_mode`                                            | `dontAsk`                  | `default`, `dontAsk`, `acceptEdits`, `plan`, `bypassPermissions`                                                            |
-| `tools`, `allowed_tools`, `disallowed_tools`                 | none                       | available tools, allowed ones (the available when not set, file tools within the directories of the run only), denied rules |
-| `max_turns`, `max_budget_usd`                                | none                       | limits of a run                                                                                                             |
-| `timeout`, `stop_grace`                                      | 30 min, 10 s               | the call is stopped after the deadline, preparation included, each step of stopping a process has the grace                 |
-| `directory`, `additional_directories`                        | temporary directory        | working directory (removed after the run when temporary) and more accessible directories                                    |
-| `mcp_servers`, `subagents`, `plugin_directories`, `settings` | none                       | what Claude Code is given, nothing else is loaded (unless account connectors are on)                                        |
-| `connectors`                                                 | `ClaudeCodeNoConnectors()` | account connectors, see [Account connectors and local login](#account-connectors-and-local-login)                           |
-| `setting_sources`                                            | none                       | `project` loads the `CLAUDE.md` and `.claude` settings of the working directory                                             |
-| `claude_md`                                                  | `ClaudeCodeNoClaudeMd`     | `ClaudeCodeProjectClaudeMd` loads the `CLAUDE.md` of the working directory without its settings                             |
-| `env`, `inherit_env`                                         | none                       | extra variables, `CLAUDE*`, `ANTHROPIC_*`, `OTEL_*` and similar are reserved, also within `settings["env"]`                 |
-| `sandbox`                                                    | `ClaudeCodeSandbox()`      | `ClaudeCodeSandbox(...)` tunes it, `ClaudeCodeNoSandbox()` runs `Bash` unsandboxed, see [Sandboxing](#sandboxing)           |
-| `stream_deltas`                                              | `False`                    | stream the text while it is generated                                                                                       |
-| `system_prompt`                                              | `append`                   | whether instructions append to the system prompt (it keeps the tool guidance) or replace it                                 |
+| Field                                                        | Default                    |                                                                                                                                        |
+| ------------------------------------------------------------ | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`, `effort`                                            | `sonnet`, model default    | model alias or name, reasoning effort                                                                                                  |
+| `permission_mode`                                            | `dontAsk`                  | `default`, `dontAsk`, `acceptEdits`, `plan`, `bypassPermissions`, `auto` (a model classifier decides what the rules do not)            |
+| `tools`, `allowed_tools`, `disallowed_tools`                 | none                       | available tools, allowed ones (the available when not set, file tools within the directories of the run only), denied rules            |
+| `max_turns`, `max_budget_usd`                                | none                       | limits of a run                                                                                                                        |
+| `fallback_model`                                             | none                       | model Claude Code falls back to when the main one is busy or unavailable                                                               |
+| `output_schema`                                              | none                       | JSON Schema of the structured output of a run, see [Structured output](#structured-output)                                             |
+| `timeout`, `stop_grace`                                      | 30 min, 10 s               | the call is stopped after the deadline, preparation included, each step of stopping a process has the grace                            |
+| `directory`, `additional_directories`                        | temporary directory        | working directory (removed after the run when temporary) and more accessible directories                                               |
+| `mcp_servers`, `subagents`, `plugin_directories`, `settings` | none                       | what Claude Code is given, nothing else is loaded (unless account connectors are on)                                                   |
+| `connectors`                                                 | `ClaudeCodeNoConnectors()` | account connectors, see [Account connectors and local login](#account-connectors-and-local-login)                                      |
+| `setting_sources`                                            | none                       | `project` loads the `CLAUDE.md` and `.claude` settings of the working directory                                                        |
+| `claude_md`                                                  | `ClaudeCodeNoClaudeMd`     | `ClaudeCodeProjectClaudeMd` loads the `CLAUDE.md` of the working directory without its settings                                        |
+| `env`, `inherit_env`                                         | none                       | extra variables, `CLAUDE*`, `ANTHROPIC_*`, `OTEL_*` and similar are reserved, also within `settings["env"]`                            |
+| `sandbox`                                                    | `ClaudeCodeSandbox()`      | `ClaudeCodeSandbox(...)` tunes it, `ClaudeCodeNoSandbox()` runs `Bash` unsandboxed, see [Sandboxing](#sandboxing)                      |
+| `max_output_bytes`                                           | 64 MiB                     | limit of the output of a run as a whole and of each of its lines (tool results come as one line), `ClaudeCodeOutputTooLarge` beyond it |
+| `stream_deltas`                                              | `False`                    | stream the text and the reasoning while they are generated                                                                             |
+| `system_prompt`                                              | `append`                   | whether instructions append to the system prompt (it keeps the tool guidance) or replace it                                            |
 
 With `setting_sources=("project",)` Claude Code loads the `CLAUDE.md` and the `.claude/rules` of the
 working directory and of each of its parents, like it does for a monorepo - the ones of the user
@@ -283,7 +289,16 @@ environment which is safe to be modified.
 With `permission_mode="default"` Claude Code asks to approve every tool use the permission rules do
 not decide, and draive passes the question to the handler of `ClaudeCode(handling=...)`. The tools
 of `allowed_tools` are never asked about - it defaults to all of `tools`, so narrow it to leave
-something to decide:
+something to decide.
+
+Other modes change what the rules leave undecided. `acceptEdits` also accepts file edits and
+`bypassPermissions` allows every tool, so both allow beyond the rules, and neither asks the handler
+for what it allows. With `auto` a model classifier decides what the rules do not, so it may approve
+beyond the rules. According to the
+[Claude Code documentation](https://code.claude.com/docs/en/permission-modes.md) it can fall back to
+asking, and as draive starts the process with `--permission-prompt-tool stdio` such a question
+reaches the handler. `auto` depends on the model and the plan of the account, see that
+documentation.
 
 ```python
 from draive import ctx
@@ -323,13 +338,18 @@ async with ctx.scope(
 
 The process asks and is answered over the control protocol of its `stream-json` input and output,
 which stays open for the turn. The handler gets a `ClaudeCodePermissionRequest` - the `tool_name`,
-its `input`, and the `tool_use_id`, `description`, `decision_reason` and `suggestions` when Claude
-Code reports them - and returns a `ClaudeCodePermissionDecision`: `ClaudeCodePermissionAllow`,
-optionally with `updated_input` to run the tool with other arguments, or `ClaudeCodePermissionDeny`
-with the `message` the model is told. A denial with `interrupt=True` also ends the turn of the
-model, which then reports a failed result. Without a handler every request is denied. An allow can
-run what the sandbox and the permission rules would otherwise stop, and the handler runs in Python
-with the permissions of the scope.
+its `input`, and the `tool_use_id`, `description`, `decision_reason`, `suggested_rules`,
+`blocked_path`, `title`, `display_name` and `agent_id` (the subagent using the tool) when Claude
+Code reports them (`suggested_rules` is empty when Claude Code asks not to offer a persistent rule)
+\- and returns a `ClaudeCodePermissionDecision`: `ClaudeCodePermissionAllow`, optionally with
+`updated_input` to run the tool with other arguments and `session_rules` (`ClaudeCodePermissionRule`
+of a `tool`, a `behavior` and its `content`, i.e. the `suggested_rules` of the request) to apply
+permission rules along with the approval - for the session of the run only, nothing is written to
+the settings files and no other permission update is ever sent - or `ClaudeCodePermissionDeny` with
+the `message` the model is told. A denial with `interrupt=True` also ends the turn of the model,
+which then reports a failed result. Without a handler every request is denied. An allow can run what
+the sandbox and the permission rules would otherwise stop, and the handler runs in Python with the
+permissions of the scope.
 
 The handler runs inside the agent context and shares the deadline of the run. It is cancelled when
 Claude Code withdraws the request (`control_cancel_request`) or the run ends, and has up to
@@ -768,31 +788,123 @@ environment.
 ## Output
 
 The text of the agent is streamed as text parts, its blocks apart as paragraphs. Everything else is
-reported as `ProcessingEvent`s: `claude_code.tool_use` and `claude_code.tool_result` for each tool
-use, `claude_code.subagent_text` for the subagents (draive starts Claude Code with
-`--forward-subagent-text`, which makes it report their text) and `claude_code.result` at the end,
-with the cost, turns and duration. A failed run raises a variant of `ClaudeCodeFailed`, while a run
-which can not start - authentication, connectors, login resolution, a missing `ClaudeCode`
-disposable - raises `ClaudeCodeUnavailable` instead, and its variant `ClaudeCodeLoginUnusable` when
-a `ClaudeCodeLocalLogin` gives no valid token - its credentials file is missing, unreadable or
+reported as `ProcessingEvent`s, with details in their `meta`:
+
+| Event                       | When                                                       | Meta                                                                                                                                                                                                                         |
+| --------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `claude_code.tool_use`      | each tool use                                              | `tool`, `identifier`, `arguments` (JSON), `parent` for a subagent                                                                                                                                                            |
+| `claude_code.tool_result`   | each tool result, the content is the text of the result    | `identifier`, `failed`, `parent` for a subagent                                                                                                                                                                              |
+| `claude_code.subagent_text` | text of a subagent (`--forward-subagent-text`)             | `parent`                                                                                                                                                                                                                     |
+| `claude_code.reasoning`     | a thinking block, its text is the content                  | `parent` for a subagent. With `stream_deltas` also its fragments as they are generated, with `delta` set - the complete block of streamed fragments is not repeated. Blocks with redacted or empty text are skipped          |
+| `claude_code.compaction`    | the context of the session was compacted                   | `trigger` (`auto` or `manual`), `pre_tokens`, `post_tokens` when reported                                                                                                                                                    |
+| `claude_code.retry`         | an API request failed and is retried                       | `attempt`, `max_retries`, `delay_ms`, `error_status` and `error` when reported                                                                                                                                               |
+| `claude_code.rate_limit`    | Claude Code reports the rate limit state of a subscription | `status`, and `rate_limit_type`, `resets_at`, `utilization`, `overage_status` when reported                                                                                                                                  |
+| `claude_code.result`        | at the end of a successful run                             | `session`, `turns`, `duration_ms`, `cost_usd`, `permission_denials`, the totals of all models `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, and `stop_reason`, `duration_api_ms` when reported |
+| `claude_code.failed`        | before a failed call raises                                | `error` (the type of the exception), `kind` for a `ClaudeCodeErrored`                                                                                                                                                        |
+
+The token usage of each model is also recorded as usage metrics, with the tokens written to the
+cache. What Claude Code reports about the start of the run - the `mcp_server_errors` (configured
+servers which were skipped by its validation) and the `plugin_errors` - is available on
+`ClaudeCodeStarted` and recorded with a warning.
+
+A failed run raises a variant of `ClaudeCodeFailed`, while a run which can not start -
+authentication, connectors, login resolution, a missing `ClaudeCode` disposable - raises
+`ClaudeCodeUnavailable` instead, and its variant `ClaudeCodeLoginUnusable` when a
+`ClaudeCodeLocalLogin` gives no valid token - its credentials file is missing, unreadable or
 malformed, or its token has expired and could not be refreshed - so logging in again
 (`claude /login` as the user of the login) is what helps. Each variant of `ClaudeCodeFailed` carries
 only what is known of its kind: `ClaudeCodeErrored` for an error the run reported - an API failure,
-an exhausted limit - with its `failure` (`reason`, `api_error_status`, `api_error_type`,
-`terminal_reason`) and its variant `ClaudeCodeAuthenticationFailed` when the API rejected the
-credential (HTTP 401 or `authentication_error`) - a `ClaudeCodeLocalLogin` token which was revoked
-or rotated by another process fails like that, and refreshing the login and running again may help,
-`ClaudeCodeTimedOut`, `ClaudeCodeEnded` for a process which ended without a result (`exit_code` and
-a redacted tail of the error output), `ClaudeCodeUnfinished` for an output which ended without a
-result while no exit of the process is known - it kept running, or a custom runner ended its stream
-(a redacted tail of the error output), `ClaudeCodeHandlerFailed` when the permission handler failed
-(`error` is the type of its exception, see [Permission handling](#permission-handling)) - and
-`ClaudeCodeOutputTooLarge`. All have the `session_id` when the run reported one. Text and images are
-accepted as input.
+an exhausted limit - with its `failure` (`reason`, `kind`, `subtype`, `api_error_status`,
+`api_error_type`, `terminal_reason`) and its variant `ClaudeCodeAuthenticationFailed` when the API
+rejected the credential (HTTP 401 or `authentication_error`) - a `ClaudeCodeLocalLogin` token which
+was revoked or rotated by another process fails like that, and refreshing the login and running
+again may help, `ClaudeCodeTimedOut`, `ClaudeCodeEnded` for a process which ended without a result
+(`exit_code` and a redacted tail of the error output), `ClaudeCodeUnfinished` for an output which
+ended without a result while no exit of the process is known - it kept running, or a custom runner
+ended its stream (a redacted tail of the error output), `ClaudeCodeHandlerFailed` when the
+permission handler failed (`error` is the type of its exception, see
+[Permission handling](#permission-handling)) `ClaudeCodeStructuredOutputMissing` when a run with an
+`output_schema` succeeded without its output
+
+- and `ClaudeCodeOutputTooLarge` (the output of the run exceeded `max_output_bytes`, as a whole or
+    in a single line). All have the `session_id` when the run reported one. See [Input](#input) for
+    the accepted input.
+
+`ClaudeCodeErrored.kind` (a `ClaudeCodeErrorKind`) tells what failed, derived once from what Claude
+Code reported:
+
+| Kind                | Reported as                                              |
+| ------------------- | -------------------------------------------------------- |
+| `authentication`    | HTTP 401 or the API error `authentication_error`         |
+| `rate_limit`        | HTTP 429 or the API error `rate_limit_error`             |
+| `overloaded`        | HTTP 529 or the API error `overloaded_error`             |
+| `context_overflow`  | the terminal reason `prompt_too_long`                    |
+| `max_turns`         | the result subtype `error_max_turns`                     |
+| `max_budget`        | the result subtype `error_max_budget_usd`                |
+| `structured_output` | the result subtype `error_max_structured_output_retries` |
+| `other`             | anything else                                            |
 
 Before a `ClaudeCodeException` is raised by the call, the failure is recorded (`claude_code.failed`)
-and yielded as the `ProcessingEvent` `claude_code.failed` with the type of the exception as its
-`error` meta. A call which is closed while its cleanup fails raises the failure without the event.
+and yielded as the `ProcessingEvent` `claude_code.failed`. A call which is closed while its cleanup
+fails raises the failure without the event.
+
+### Structured output
+
+`output_schema` makes Claude Code return an object matching a JSON Schema. The agent then yields it
+as one `ArtifactContent` of the category `claude_code.structured_output`, before the
+`claude_code.result` event, and a run which succeeds without it fails with
+`ClaudeCodeStructuredOutputMissing`, and one which exhausts the retries of Claude Code with
+`ClaudeCodeErrored` of the kind `structured_output`. The schema has to describe an object
+(`"type": "object"`), which is checked when the configuration is created. Draive does not check that
+it is a valid JSON Schema otherwise: an invalid one surfaces when the process fails to start.
+
+```python
+from draive import ArtifactContent, ctx
+from draive.claude import ClaudeCode, ClaudeCodeConfig, claude_code_agent
+
+async with ctx.scope(
+    "extraction",
+    ClaudeCodeConfig(
+        output_schema={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["title", "tags"],
+        },
+    ),
+    disposables=(ClaudeCode(),),
+):
+    agent = claude_code_agent("extractor", instructions="Extract the title and the tags.")
+    async with ctx.closing(agent.call(input="Draive is a framework for Gen-AI apps.")) as stream:
+        async for chunk in stream:
+            if (
+                isinstance(chunk, ArtifactContent)
+                and chunk.category == "claude_code.structured_output"
+            ):
+                print(chunk.get_str("title"), chunk.artifact["tags"])
+```
+
+## Input
+
+The message of a call is built of these parts, anything else - and a message without text, an image
+or a document - is refused with a `ValueError` before the process starts:
+
+| Part                                                         | Sent as                                   |
+| ------------------------------------------------------------ | ----------------------------------------- |
+| `TextContent`                                                | text                                      |
+| `ResourceContent` of PNG, JPEG, GIF or WebP                  | image, inline                             |
+| `ResourceContent` of `application/pdf`                       | document, inline                          |
+| `ResourceContent` of `text/plain` (UTF-8)                    | text document, inline                     |
+| `ResourceReference` of PNG, JPEG, GIF or WebP, `http(s)` URI | image, fetched by the API from its URL    |
+| `ResourceReference` of `application/pdf` with `http(s)` URI  | document, fetched by the API from its URL |
+| hidden `ArtifactContent`                                     | left out                                  |
+
+A reference is accepted with an `http` or `https` URI only, any other scheme - `file://` included -
+is refused: the content of a message never makes the agent read a local file. The API fetches the
+URL, the agent does not. Media types are compared without parameters and case, images of any other
+type are refused with a `ValueError`. Inline blocks reach the API with the normalized media type.
 
 ## Context and memory
 
@@ -834,8 +946,79 @@ coder = claude_code_agent("coder", sessions=ClaudeCodeSessions(state_directory="
 
 The state directory has to be stable and persistent, as the sessions are files of Claude Code under
 it. With several replicas a thread has to run where its directory is, or the directory has to be on
-a shared, persistent volume. Injecting an arbitrary history into a session, or reading how much of
-the context is used, is not possible with Claude Code.
+a shared, persistent volume. Injecting an arbitrary history into a session is not possible with
+Claude Code. Draive reports the size of the context only when it is compacted (`pre_tokens` and
+`post_tokens` of `claude_code.compaction`), not how much of it is used continuously.
+
+### Managing sessions
+
+Beside the root of every session lies its record, `<state_directory>/runs/<session key>.json`, which
+a run writes under the lock of the session once Claude Code reports its session - a run which fails
+before that leaves no record, and `threads()` lists only sessions which reached it. It holds the
+`agent_uri` and the `thread` it belongs to, and `created` and `updated` times (ISO 8601, UTC) - the
+first is kept, the second is refreshed by every run. It is outside of the root, so the sandbox which
+hides `runs` hides it as well. A record is trusted only when its identifier matches its own file
+name, any other is skipped with a warning - sessions stored before records existed are not listed. A
+missing record or directory is empty or nothing, any other failure of the storage - a record which
+can not be read, a lock the filesystem refuses - is `ClaudeCodeUnavailable`.
+
+`ClaudeCodeSessions` lists, deletes and forks the sessions of its state directory, the same calls in
+a process other than the one running the agents:
+
+```python
+from uuid import UUID
+
+from draive import ctx
+from draive.claude import ClaudeCode, ClaudeCodeSessions, claude_code_agent
+
+sessions = ClaudeCodeSessions(state_directory="/var/lib/agent")
+coder = claude_code_agent("coder", sessions=sessions)
+
+
+async def manage(thread: UUID) -> None:
+    async with ctx.scope("manage", disposables=(ClaudeCode(),)):
+        # the threads of an agent, the most recently updated first
+        for info in await sessions.threads(coder.identity.uri):
+            print(info.thread, info.updated)
+
+        # the copy continues where the thread is and diverges from there
+        fork = await sessions.fork(coder.identity.uri, thread)
+        async for chunk in coder.call(thread=fork.thread, input="Try another approach"):
+            print(chunk)
+
+        await sessions.delete(coder.identity.uri, thread)
+```
+
+- `threads(agent_uri=None)` reads the records without taking any lock, so a session being created or
+    deleted may be missing or still listed.
+- `delete(agent_uri, thread)` waits for the lock of the session - `ClaudeCodeSessionBusy` after
+    `timeout` (30 seconds, never negative, a lock which is free is taken also with `0`) - removes
+    the root, then the record, then the lock file. Deleting what does not exist does nothing, and a
+    call which waited for the lock meanwhile starts a new session. A configured `directory` is never
+    removed.
+- `fork(agent_uri, thread, into=None)` takes the locks of both sessions and copies the root - the
+    managed workspace, the home and the configuration with the transcript - to a temporary directory
+    beside it, renames it to the new thread (the identifier of the session is a part of its project
+    directory, `session-env` and the paths of the transcript), and writes the record last, so a fork
+    is complete or absent. `into` is the identifier of the new thread, a random one by default.
+    `ClaudeCodeSessionMissing` is raised when the thread has no record or no transcript,
+    `ClaudeCodeSessionExists` when the new thread has a record or a root already. Sockets and pipes
+    are not copied, and what the agent made unreadable in the source is made accessible to its owner
+    to be copied. The call cleans up after itself: the copy of a failed or cancelled fork and the
+    lock files it made for sessions which do not exist are removed, and the temporaries of processes
+    which were killed (`.fork-<pid>-*`, `.record-<pid>-*`) are swept by the next fork or delete. A
+    configuration directory or its `projects` which is a link is refused. A call cancelled after the
+    fork was committed still raises `CancelledError` - pass `into` to know the thread of the copy
+    then.
+
+A fork is a snapshot of the managed workspace. A configured `directory` is shared between the
+threads and never copied, what one writes the other sees. Absolute paths and symbolic links inside
+of a copied workspace - virtual environments, scripts with a shebang - still point at the root of
+the source, and dangle once it is deleted. A fork depends on how Claude Code stores its sessions on
+disk (`projects/<project>/<session id>.jsonl` with the identifier inside), which was verified for
+Claude Code 2.1.335 (`tests/test_claude_sessions_live.py`); a session that its next run does not
+find fails that run, and the fork fails with `ClaudeCodeUnavailable` when the transcript could not
+be moved. Storage failures are `ClaudeCodeUnavailable`.
 
 ## Telemetry
 
@@ -887,10 +1070,11 @@ DRAIVE_CLAUDE_SMOKE=1 uv run --frozen pytest -q tests/test_claude_sandbox_live.p
 ```
 
 `tests/test_claude_sandbox_live.py` also covers the home of commands and the private home of the
-process. `tests/test_claude_toolchains_live.py` runs the recipes of
-[Developer tools in the sandbox](#developer-tools-in-the-sandbox) against real registries and
-GitHub, so it needs `DRAIVE_TOOLCHAINS_SMOKE=1` as well. `DRAIVE_TOOLCHAINS_GITLAB_HOST=<host>` adds
-the `glab` check against that host:
+process. `tests/test_claude_sessions_live.py` forks and deletes sessions of real runs, and checks
+that the forks share their history until they diverge. `tests/test_claude_toolchains_live.py` runs
+the recipes of [Developer tools in the sandbox](#developer-tools-in-the-sandbox) against real
+registries and GitHub, so it needs `DRAIVE_TOOLCHAINS_SMOKE=1` as well.
+`DRAIVE_TOOLCHAINS_GITLAB_HOST=<host>` adds the `glab` check against that host:
 
 ```bash
 DRAIVE_CLAUDE_SMOKE=1 DRAIVE_TOOLCHAINS_SMOKE=1 uv run --frozen pytest -q tests/test_claude_toolchains_live.py

@@ -4,6 +4,8 @@ from typing import Annotated, Final, final
 
 from haiway import Sensitive, State, Verifier
 
+from draive.claude._validation import not_negative_number
+
 __all__ = (
     "DEFAULT_LOGIN_DIRECTORY",
     "MAX_CREDENTIAL_BYTES",
@@ -41,15 +43,6 @@ def _aware(
 ) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("A moment has to carry its timezone")
-
-    return value
-
-
-def _not_negative(
-    value: float,
-) -> float:
-    if value < 0:
-        raise ValueError("Value can not be negative")
 
     return value
 
@@ -173,7 +166,7 @@ class ClaudeCodeLocalLogin(State):
     """
 
     config_directory: str = DEFAULT_LOGIN_DIRECTORY
-    refresh_margin: Annotated[float, Verifier(_not_negative)] = 1800.0
+    refresh_margin: Annotated[float, Verifier(not_negative_number)] = 1800.0
 
 
 type ClaudeCodeCredential = ClaudeCodeApiKey | ClaudeCodeOAuthToken | ClaudeCodeLocalLogin

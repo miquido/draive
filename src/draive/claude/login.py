@@ -1,17 +1,19 @@
 import asyncio
 import contextvars
-import fcntl
 import json
 import os
+import signal
 import sys
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import Path
 from typing import Any, Final, cast, final
 
 from haiway import ValidationError, ctx
 
-from draive.claude._completion import threaded
+from draive.claude._validation import positive_number
 from draive.claude.credentials import (
     DEFAULT_LOGIN_DIRECTORY,
     ClaudeCodeAccessToken,
@@ -23,12 +25,13 @@ from draive.claude.credentials import (
 )
 from draive.claude.exceptions import ClaudeCodeLoginUnusable, ClaudeCodeUnavailable
 from draive.claude.launch import ClaudeCodeLaunch
+from draive.utils._files import locked
+from draive.utils.processes import signal_group
 
 __all__ = ("ClaudeCodeLogins",)
 
 _CREDENTIALS_FILE: Final[str] = ".credentials.json"
 _LOCK_FILE: Final[str] = ".login-refresh.lock"
-_LOCK_POLL: Final[float] = 0.05
 # on macOS Claude Code keeps its login in the keychain, a credentials file there is a leftover which
 # a refresh never updates
 _KEYCHAIN_HINT: Final[str] = (
@@ -62,7 +65,7 @@ class ClaudeCodeLogins:
     Parameters
     ----------
     lock_timeout
-        Limit in seconds of waiting for the lock of another process.
+        Limit in seconds of waiting for the lock of another process, a finite positive number.
     refresh_timeout
         Limit in seconds of waiting for a refresh by a run whose token is still valid.
     refresh_limit
@@ -72,6 +75,11 @@ class ClaudeCodeLogins:
         Time in seconds after a refresh which did not extend the token or failed, in which no
         other refresh of the same login is attempted while its token is still valid - an expired
         token is always refreshed.
+
+    Raises
+    ------
+    ValueError
+        When ``lock_timeout`` is not a finite positive number.
     """
 
     __slots__ = (
@@ -93,7 +101,7 @@ class ClaudeCodeLogins:
         refresh_limit: float = 120.0,
         cooldown: float = 60.0,
     ) -> None:
-        self._lock_timeout: float = lock_timeout
+        self._lock_timeout: float = positive_number(lock_timeout)
         self._refresh_timeout: float = refresh_timeout
         self._refresh_limit: float = refresh_limit
         self._cooldown: float = cooldown
@@ -297,7 +305,7 @@ class ClaudeCodeLogins:
         path: str = _credentials_path(login)
         loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
         try:
-            async with _FileLock(os.path.join(directory, _LOCK_FILE), self._lock_timeout):
+            async with _refresh_lock(os.path.join(directory, _LOCK_FILE), self._lock_timeout):
                 # another process might have refreshed it while this was waiting
                 token: ClaudeCodeAccessToken = await asyncio.to_thread(_read_login, path)
                 if _remaining(token) >= login.refresh_margin:
@@ -338,6 +346,7 @@ class ClaudeCodeLogins:
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
                 env=environment,
+                start_new_session=True,  # own process group, stopped together with its children
             )
 
         except OSError as exc:
@@ -355,7 +364,7 @@ class ClaudeCodeLogins:
         finally:
             # only a hung refresh, or one torn down with its event loop, is still running here
             if process.returncode is None:
-                process.kill()
+                signal_group(process, signal.SIGKILL)
                 await process.wait()
 
 
@@ -392,79 +401,31 @@ def _refresh_environment(
     return environment
 
 
-def _release(
-    descriptor: int | None,
-    /,
-) -> None:
-    if descriptor is not None:
-        os.close(descriptor)  # closing releases the lock
-
-
-def _lock_attempt(
+@asynccontextmanager
+async def _refresh_lock(
     path: str,
+    timeout: float,
     /,
-) -> int | None:
-    descriptor: int = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-    except BlockingIOError:
-        os.close(descriptor)
-        return None
-
-    except BaseException:
-        os.close(descriptor)
-        raise
-
-    return descriptor
-
-
-class _FileLock:
-    """Exclusive ``flock`` of a file within a bounded wait, which never blocks the loop and
-    never holds a descriptor it is not going to release, also when cancelled."""
-
-    __slots__ = ("_descriptor", "_path", "_timeout")
-
-    def __init__(
-        self,
-        path: str,
-        timeout: float,
-        /,
-    ) -> None:
-        self._path: str = path
-        self._timeout: float = timeout
-        self._descriptor: int | None = None
-
-    async def __aenter__(self) -> None:
-        loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
-        deadline: float = loop.time() + self._timeout
-        while True:
-            try:
-                descriptor: int | None = await threaded(
-                    partial(_lock_attempt, self._path),
-                    cleanup=_release,
+) -> AsyncGenerator[None]:
+    # a failure of the body is not translated, only of the entering of the lock
+    async with AsyncExitStack() as stack:
+        try:
+            await stack.enter_async_context(
+                locked(
+                    Path(path),
+                    unavailable=lambda exc: ClaudeCodeUnavailable(
+                        f"the lock of the login refresh can not be used: {exc.strerror}"
+                    ),
+                    timeout=timeout,
                 )
+            )
 
-            except OSError as exc:
-                raise ClaudeCodeUnavailable(
-                    f"the lock of the login refresh can not be used: {exc.strerror}"
-                ) from exc
+        except TimeoutError:
+            raise ClaudeCodeUnavailable(
+                "another process is refreshing the login for too long"
+            ) from None
 
-            if descriptor is not None:
-                self._descriptor = descriptor
-                return
-
-            if loop.time() >= deadline:
-                raise ClaudeCodeUnavailable("another process is refreshing the login for too long")
-
-            await asyncio.sleep(_LOCK_POLL)
-
-    async def __aexit__(
-        self,
-        *_: object,
-    ) -> None:
-        _release(self._descriptor)
-        self._descriptor = None
+        yield
 
 
 def _read_login(

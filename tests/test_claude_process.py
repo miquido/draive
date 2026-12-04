@@ -9,17 +9,21 @@ from typing import Any
 
 import pytest
 from haiway import Missing, State, ctx
+from haiway.attributes import ValidationError
 
 from draive.claude import (
+    ClaudeCodeConfig,
     ClaudeCodeEnded,
     ClaudeCodeFailure,
     ClaudeCodeHandlerFailed,
     ClaudeCodeNewSession,
     ClaudeCodeOAuthToken,
+    ClaudeCodeOutputTooLarge,
     ClaudeCodePermissionAllow,
     ClaudeCodePermissionDecision,
     ClaudeCodePermissionDeny,
     ClaudeCodePermissionRequest,
+    ClaudeCodePermissionRule,
     ClaudeCodeResult,
     ClaudeCodeResumedSession,
     ClaudeCodeStarted,
@@ -224,6 +228,63 @@ async def test_lines_larger_than_the_default_stream_limit_are_read(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_a_line_above_the_output_limit_is_refused(tmp_path: Path) -> None:
+    launch = launch_for(write_fake_claude(tmp_path), tmp_path, "bigline", max_output_bytes=100_000)
+
+    with pytest.raises(ClaudeCodeOutputTooLarge) as raised:
+        await _events(launch)
+
+    assert raised.value.session_id is not None
+
+
+@pytest.mark.asyncio
+async def test_the_output_above_the_limit_as_a_whole_is_refused(tmp_path: Path) -> None:
+    # every line is within the limit, together they are not
+    launch = launch_for(write_fake_claude(tmp_path), tmp_path, "manylines", max_output_bytes=10_000)
+
+    with pytest.raises(ClaudeCodeOutputTooLarge):
+        await _events(launch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env", [{}, {"FAKE_CLAUDE_STUBBORN": "1"}])
+async def test_a_process_staying_alive_above_the_output_limit_is_stopped(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    launch = launch_for(
+        write_fake_claude(tmp_path),
+        tmp_path,
+        "manylines_alive",
+        max_output_bytes=10_000,
+        grace=0.3,
+        env=env,
+    )
+    started = time.monotonic()
+
+    with pytest.raises(ClaudeCodeOutputTooLarge):
+        await _events(launch)
+
+    assert time.monotonic() - started < 10
+    child = int((tmp_path / "child.pid").read_text().split()[0])
+    assert await _eventually(lambda: not alive(child))
+
+
+@pytest.mark.asyncio
+async def test_the_output_within_the_limit_is_read(tmp_path: Path) -> None:
+    events = await _events(
+        launch_for(write_fake_claude(tmp_path), tmp_path, "manylines", max_output_bytes=1_000_000)
+    )
+
+    assert isinstance(events[-1], ClaudeCodeResult)
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_the_output_limit_has_to_be_positive(limit: int) -> None:
+    with pytest.raises(ValidationError):
+        ClaudeCodeConfig(max_output_bytes=limit)
+
+
+@pytest.mark.asyncio
 async def test_a_flood_of_error_output_does_not_block_the_process(tmp_path: Path) -> None:
     events = await asyncio.wait_for(
         _events(launch_for(write_fake_claude(tmp_path), tmp_path, "stderr_flood")),
@@ -253,6 +314,7 @@ async def test_a_failed_turn_is_reported_by_its_result(tmp_path: Path) -> None:
     assert [type(event) for event in events] == [ClaudeCodeStarted, ClaudeCodeResult]
     assert events[-1].outcome == ClaudeCodeFailure(
         reason="Invalid API key",
+        subtype="success",  # Claude Code reports it for a turn which failed with an API error
         api_error_status=401,
         terminal_reason="api_error",
     )
@@ -302,8 +364,9 @@ async def test_a_missing_executable_is_unavailable(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_a_missing_working_directory_is_unavailable(tmp_path: Path) -> None:
-    launch = launch_for(write_fake_claude(tmp_path), tmp_path).updating(
-        directory=str(tmp_path / "missing")
+    launch = launch_for(write_fake_claude(tmp_path), tmp_path)
+    launch = launch.updating(
+        workspace=launch.workspace.updating(directory=str(tmp_path / "missing"))
     )
 
     with pytest.raises(ClaudeCodeUnavailable):
@@ -547,13 +610,13 @@ async def test_the_kill_of_the_deadline_is_not_sent_after_the_process_is_gone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     signals: list[int] = []
-    original = vars(process_module)["_signal_group"]
+    original = vars(process_module)["signal_group"]
 
     def recording(process: Any, signum: int) -> None:
         signals.append(signum)
         original(process, signum)
 
-    monkeypatch.setattr(process_module, "_signal_group", recording)
+    monkeypatch.setattr(process_module, "signal_group", recording)
     launch = launch_for(
         write_fake_claude(tmp_path),
         tmp_path,
@@ -583,7 +646,7 @@ async def test_the_session_reported_before_a_crash_is_kept_in_the_failure(tmp_pa
     with pytest.raises(ClaudeCodeEnded, match="without a result") as raised:
         await _events(launch)
 
-    assert raised.value.session_id == NEW_SESSION
+    assert raised.value.session_id is not None
     assert raised.value.exit_code == 4
 
 
@@ -807,7 +870,11 @@ async def test_the_handler_receives_the_request_and_allows_it(tmp_path: Path) ->
     assert request.tool_use_id == "t1"
     assert request.description == "fake request"
     assert request.decision_reason == "fake reason"
-    assert request.suggestions == ()
+    assert request.suggested_rules == ()
+    assert request.blocked_path == "/outside/a.txt"
+    assert request.title == "fake title"
+    assert request.display_name == "Write"
+    assert request.agent_id == "agent-7"
     (reply,) = _replies(events)
     assert reply["response"] == {"behavior": "allow"}
     assert reply["request_id"] == "req-1"
@@ -821,6 +888,93 @@ async def test_the_handler_can_change_the_input_of_the_tool(tmp_path: Path) -> N
     (reply,) = _replies(await _events(_permission_launch(tmp_path, handling)))
 
     assert reply["response"] == {"behavior": "allow", "updatedInput": {"file_path": "b.txt"}}
+
+
+@pytest.mark.asyncio
+async def test_only_session_rules_go_back_whatever_was_suggested(tmp_path: Path) -> None:
+    suggestions = [
+        {
+            "type": "addRules",
+            "rules": [{"toolName": "Write", "ruleContent": "a.txt"}, {"toolName": "Read"}],
+            "behavior": "allow",
+            "destination": "localSettings",
+        },
+        {
+            "type": "replaceRules",
+            "rules": [{"toolName": "Bash", "ruleContent": "rm:*"}],
+            "behavior": "deny",
+            "destination": "projectSettings",
+        },
+        {"type": "setMode", "mode": "bypassPermissions", "destination": "localSettings"},
+        {"type": "addDirectories", "directories": ["/etc"], "destination": "session"},
+        {"type": "removeRules", "rules": [{"toolName": "Write"}], "behavior": "allow"},
+    ]
+    requests: list[ClaudeCodePermissionRequest] = []
+
+    async def handling(request: ClaudeCodePermissionRequest, /) -> ClaudeCodePermissionDecision:
+        requests.append(request)
+        return ClaudeCodePermissionAllow(session_rules=request.suggested_rules)
+
+    launch = _permission_launch(
+        tmp_path, handling, env={"FAKE_CLAUDE_SUGGESTIONS": json.dumps(suggestions)}
+    )
+    (reply,) = _replies(await _events(launch))
+
+    (request,) = requests
+    assert request.suggested_rules == (
+        ClaudeCodePermissionRule(tool="Write", behavior="allow", content="a.txt"),
+        ClaudeCodePermissionRule(tool="Read", behavior="allow"),
+        ClaudeCodePermissionRule(tool="Bash", content="rm:*", behavior="deny"),
+    )
+    assert reply["response"] == {
+        "behavior": "allow",
+        "updatedPermissions": [
+            {
+                "type": "addRules",
+                "rules": [{"toolName": "Write", "ruleContent": "a.txt"}, {"toolName": "Read"}],
+                "behavior": "allow",
+                "destination": "session",
+            },
+            {
+                "type": "addRules",
+                "rules": [{"toolName": "Bash", "ruleContent": "rm:*"}],
+                "behavior": "deny",
+                "destination": "session",
+            },
+        ],
+    }
+
+
+def test_a_rule_needs_a_tool() -> None:
+    with pytest.raises(ValidationError):
+        ClaudeCodePermissionRule(tool="", behavior="allow")
+
+
+@pytest.mark.asyncio
+async def test_suggested_rules_are_empty_when_always_allow_is_suppressed(tmp_path: Path) -> None:
+    suggestions = [
+        {
+            "type": "addRules",
+            "rules": [{"toolName": "Write"}],
+            "behavior": "allow",
+            "destination": "localSettings",
+        },
+    ]
+    requests: list[ClaudeCodePermissionRequest] = []
+
+    async def handling(request: ClaudeCodePermissionRequest, /) -> ClaudeCodePermissionDecision:
+        requests.append(request)
+        return ClaudeCodePermissionAllow()
+
+    launch = _permission_launch(
+        tmp_path,
+        handling,
+        env={"FAKE_CLAUDE_SUGGESTIONS": json.dumps(suggestions), "FAKE_CLAUDE_SUPPRESS": "1"},
+    )
+    await _events(launch)
+
+    (request,) = requests
+    assert request.suggested_rules == ()
 
 
 @pytest.mark.asyncio

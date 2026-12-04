@@ -4,24 +4,30 @@ import math
 import os
 import signal
 import sys
-import tempfile
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Any, Final, cast, final
+from typing import Any, Final, NamedTuple, cast, final
 
 from haiway import BasicValue
 
-from draive.codex._completion import completed
-from draive.codex.sessions import Commit
+from draive.codex._callbacks import within
+from draive.codex._commit import Commit
+from draive.codex._deadline import Deadline
+from draive.codex._directories import Directories
+from draive.codex._json import strict_loads
 from draive.codex.types import (
+    CodexEnded,
     CodexFailed,
     CodexOutputTooLarge,
     CodexProtocolError,
     CodexTimedOut,
     CodexUnavailable,
 )
-from draive.utils.processes import ProcessReaper
+from draive.utils._files import write_atomic
+from draive.utils._pipes import OutputPipe, StderrTail, output_pipe
+from draive.utils._tasks import completed
+from draive.utils.processes import ProcessReaper, signal_group
 
 
 def _toml(value: BasicValue) -> str:
@@ -42,14 +48,24 @@ def _toml(value: BasicValue) -> str:
     raise ValueError("Unsupported Codex setting value")
 
 
-def _signal_group(process: asyncio.subprocess.Process, signum: int) -> None:
-    try:
-        os.killpg(process.pid, signum)
-    except ProcessLookupError, PermissionError:
-        pass
-
-
 RUN_MARKER_VARIABLE: Final[str] = "DRAIVE_CODEX_RUN"
+_ENDED_WAIT: Final[float] = 0.5  # the exit and the end of the error output follow the output
+
+
+def _overflow() -> CodexOutputTooLarge:
+    return CodexOutputTooLarge("Codex output exceeded the limit")
+
+
+@final
+class Turn(NamedTuple):
+    thread: str
+    turn: str
+    model: str | None
+
+
+@final
+class _Malformed(NamedTuple):
+    reason: str
 
 
 @final
@@ -57,51 +73,56 @@ class CodexConnection:
     def __init__(
         self,
         process: asyncio.subprocess.Process,
+        stdout: OutputPipe,
+        stderr: OutputPipe,
         *,
-        deadline: float,
+        deadline: Deadline,
         stop_grace: float,
         max_output_bytes: int,
         marker: str,
+        secrets: Sequence[str] = (),
     ) -> None:
         self._process = process
-        self._end = deadline
+        self._deadline = deadline
         self._max_output_bytes = max_output_bytes
         self._output_bytes = 0
         self._timed_out = False
         self._failure: CodexFailed | None = None
         self._grace = stop_grace
-        self._turn: tuple[str, str] | None = None
-        self._turn_ended = asyncio.Event()
+        self._stdout = stdout
+        self._stderr = stderr
+        self._turn: Turn | None = None
+        self._turn_ended = asyncio.Event()  # also set when nothing else will arrive
         self._output_ended = False
         self._completed_turns: set[str] = set()
-        self._messages: asyncio.Queue[bytes | CodexFailed] = asyncio.Queue()
+        self._messages: asyncio.Queue[Mapping[str, Any] | CodexFailed | _Malformed] = (
+            asyncio.Queue()
+        )
         self._reaper = ProcessReaper(process.pid, marker=(RUN_MARKER_VARIABLE, marker))
         self._stopping: asyncio.Task[None] | None = None
+        self._stderr_tail = StderrTail(secrets)
+        self._draining = asyncio.create_task(self._stderr_tail.drain(stderr.reader))
         self._pump = asyncio.create_task(self._pumping())
-        self._timer = asyncio.get_running_loop().call_at(deadline, self._expire)
+        self._timer = asyncio.get_running_loop().call_at(deadline.at, self._expire)
 
     @property
-    def deadline(self) -> float:
-        return self._end
-
-    @property
-    def remaining(self) -> float:
-        return max(0.0, self._end - asyncio.get_running_loop().time())
+    def deadline(self) -> Deadline:
+        return self._deadline
 
     @property
     def timed_out(self) -> bool:
         return self._timed_out
 
-    def begin_turn(self, thread: str, turn: str) -> None:
-        self._turn = (thread, turn)
-        if self._output_ended or turn in self._completed_turns:
+    def hide(self, secret: str) -> None:
+        # a credential which appears while the process runs, a refreshed token, is redacted from
+        # its error output too, the ones known upfront are given at construction
+        self._stderr_tail.hide(secret)
+
+    def begin_turn(self, turn: Turn) -> None:
+        self._turn = turn
+        if self._output_ended or turn.turn in self._completed_turns:
             # its end was read before the caller got to know the turn, or nothing else will arrive
             self._turn_ended.set()
-        else:
-            self._turn_ended.clear()
-
-    def end_turn(self) -> None:
-        self._turn = None
 
     def _expire(self) -> None:
         self._timed_out = True
@@ -122,7 +143,11 @@ class CodexConnection:
         except (BrokenPipeError, ConnectionResetError) as exc:
             if self.timed_out:
                 raise CodexTimedOut() from None
-            raise CodexFailed("Codex process input closed") from exc
+            raise CodexEnded(
+                "Codex process input closed",
+                exit_code=self._process.returncode,
+                stderr=self._stderr_tail.text,
+            ) from exc
         except TypeError, ValueError, UnicodeError:
             raise CodexProtocolError("Unable to encode Codex message") from None
 
@@ -134,49 +159,59 @@ class CodexConnection:
 
     async def _pumping(self) -> None:
         # the only reader of the output, so teardown can watch it while nobody consumes it
-        assert self._process.stdout is not None  # nosec: B101
         try:
             while True:
                 try:
-                    line = await self._process.stdout.readuntil(b"\n")
+                    line = await self._stdout.reader.readuntil(b"\n")
                 except asyncio.LimitOverrunError:
-                    self._messages.put_nowait(
-                        CodexOutputTooLarge("Codex output exceeded the limit")
-                    )
+                    self._messages.put_nowait(_overflow())
                     return
                 except asyncio.IncompleteReadError as exc:
                     self._messages.put_nowait(
                         CodexProtocolError("Incomplete Codex message")
                         if exc.partial
-                        else CodexFailed("Codex process output closed")
+                        else await self._ended("Codex process output closed")
                     )
                     return
                 self._output_bytes += len(line)
                 if self._output_bytes > self._max_output_bytes:
-                    self._messages.put_nowait(
-                        CodexOutputTooLarge("Codex output exceeded the limit")
-                    )
+                    self._messages.put_nowait(_overflow())
                     return
-                self._watch(line)
-                self._messages.put_nowait(line)
+                self._messages.put_nowait(self._parsed(line))
         finally:
             self._output_ended = True
             self._turn_ended.set()  # nothing else will arrive
 
-    def _watch(self, line: bytes) -> None:
-        if b"turn/completed" not in line:
-            return
+    async def _ended(self, reason: str) -> CodexEnded:
+        exiting = asyncio.create_task(self._process.wait())
         try:
-            value = json.loads(line)
-            if value["method"] != "turn/completed":
+            await asyncio.wait((exiting, self._draining), timeout=_ENDED_WAIT)
+        finally:
+            exiting.cancel()
+        return CodexEnded(reason, exit_code=self._process.returncode, stderr=self._stderr_tail.text)
+
+    def _parsed(self, line: bytes) -> Mapping[str, Any] | _Malformed:
+        try:
+            value = strict_loads(line)
+        except ValueError, UnicodeError:
+            return _Malformed("Invalid Codex message")
+        if not isinstance(value, dict):
+            return _Malformed("Codex message is not an object")
+        message = cast(dict[str, Any], value)
+        self._watch(message)
+        return message
+
+    def _watch(self, message: Mapping[str, Any]) -> None:
+        try:
+            if message["method"] != "turn/completed":
                 return
-            identifier = value["params"]["turn"]["id"]
-        except ValueError, LookupError, TypeError:
+            identifier = message["params"]["turn"]["id"]
+        except LookupError, TypeError:
             return
         if not isinstance(identifier, str):
             return
         self._completed_turns.add(identifier)
-        if self._turn is not None and identifier == self._turn[1]:
+        if self._turn is not None and identifier == self._turn.turn:
             self._turn_ended.set()
 
     async def receive(self) -> Mapping[str, Any]:
@@ -190,13 +225,9 @@ class CodexConnection:
         if isinstance(item, CodexFailed):
             self._failure = item
             raise item
-        try:
-            value = json.loads(item, parse_constant=_reject_constant)
-        except ValueError, UnicodeError:
-            raise CodexProtocolError("Invalid Codex message") from None
-        if not isinstance(value, dict):
-            raise CodexProtocolError("Codex message is not an object")
-        return cast(dict[str, Any], value)
+        if isinstance(item, _Malformed):
+            raise CodexProtocolError(item.reason)
+        return item
 
     async def _exited(self) -> bool:
         try:
@@ -209,14 +240,13 @@ class CodexConnection:
         turn = self._turn
         if turn is None or self._process.returncode is not None or self._turn_ended.is_set():
             return
-        thread, identifier = turn
 
         async def interrupting() -> None:
             await self._write(
                 {
                     "id": "draive-interrupt",
                     "method": "turn/interrupt",
-                    "params": {"threadId": thread, "turnId": identifier},
+                    "params": {"threadId": turn.thread, "turnId": turn.turn},
                 }
             )
             await self._turn_ended.wait()
@@ -236,50 +266,32 @@ class CodexConnection:
             process.stdin.close()  # end of input is the orderly way for the app-server to leave
         if not await self._exited():
             await self._reaper.snapshot()
-            _signal_group(process, signal.SIGTERM)
+            signal_group(process, signal.SIGTERM)
             if not await self._exited():
                 await self._reaper.snapshot()
         if process.returncode is None:  # the group is no longer ours to signal once reaped
-            _signal_group(process, signal.SIGKILL)
-        transport: asyncio.SubprocessTransport | None = getattr(process, "_transport", None)
-        if transport is not None:
-            for fd in (1, 2):
-                pipe = transport.get_pipe_transport(fd)
-                if pipe is not None:
-                    pipe.close()
+            signal_group(process, signal.SIGKILL)
+        self._stdout.close()  # a command which left holds the pipes open, the readers end here
+        self._stderr.close()
         await process.wait()
         await self._reaper.kill()
 
-    async def dispose(self, stderr_task: asyncio.Task[None]) -> None:
+    async def dispose(self) -> None:
         self._timer.cancel()
         await completed(self._start_stopping())
         self._pump.cancel()
-        stderr_task.cancel()
-        await asyncio.gather(self._pump, stderr_task, return_exceptions=True)
-
-
-def _reject_constant(value: str) -> None:
-    raise ValueError("Invalid JSON constant")
-
-
-async def _drain(stderr: asyncio.StreamReader) -> None:
-    while await stderr.read(4096):
-        pass
+        self._draining.cancel()
+        await asyncio.gather(self._pump, self._draining, return_exceptions=True)
 
 
 def _write_config(directory: str, files: Mapping[str, str], commit: Commit) -> None:
     root = Path(directory)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     for name, content in files.items():
-        descriptor, temporary = tempfile.mkstemp(prefix=".config-", dir=root)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-                file.write(content)
-            if not commit.replace(temporary, root / name):
-                return  # abandoned, the directory belongs to someone else by now
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+        if not write_atomic(
+            root / name, content, prefix=".config-", durable=False, replace=commit.replace
+        ):
+            return  # abandoned, the directory belongs to someone else by now
 
 
 def _remove_config(directory: str, names: Sequence[str]) -> None:
@@ -309,19 +321,42 @@ _INHERITED: Final[tuple[str, ...]] = (
 
 
 def _environment(
-    environment: Mapping[str, str],
-    *,
-    home: str,
-    config_directory: str,
-    temporary_directory: str,
-    marker: str | None = None,
+    environment: Mapping[str, str], directories: Directories, marker: str | None
 ) -> dict[str, str]:
     env = {key: os.environ[key] for key in _INHERITED if key in os.environ}
     env.update(environment)
-    env.update(HOME=home, CODEX_HOME=config_directory, TMPDIR=temporary_directory)
+    env.update(HOME=directories.home, CODEX_HOME=directories.config, TMPDIR=directories.temporary)
     if marker is not None:
         env[RUN_MARKER_VARIABLE] = marker
     return env
+
+
+async def _spawn(
+    binary: str,
+    *arguments: str,
+    directory: str,
+    directories: Directories,
+    environment: Mapping[str, str],
+    marker: str | None,
+    stdin: int,
+    stdout: int,
+    stderr: int,
+) -> asyncio.subprocess.Process:
+    if sys.platform == "win32":
+        raise CodexUnavailable("Codex requires a POSIX platform")
+    try:
+        return await asyncio.create_subprocess_exec(
+            binary,
+            *arguments,
+            cwd=directory,
+            env=_environment(environment, directories, marker),
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
+        )
+    except OSError:
+        raise CodexUnavailable("Unable to start Codex process") from None
 
 
 async def _read_bounded(stream: asyncio.StreamReader, limit: int) -> bytes:
@@ -330,7 +365,7 @@ async def _read_bounded(stream: asyncio.StreamReader, limit: int) -> bytes:
     while chunk := await stream.read(65536):
         size += len(chunk)
         if size > limit:
-            raise CodexOutputTooLarge("Codex output exceeded the limit")
+            raise _overflow()
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -338,54 +373,42 @@ async def _read_bounded(stream: asyncio.StreamReader, limit: int) -> bytes:
 async def bundled_catalog(
     *,
     binary: str,
-    home: str,
-    config_directory: str,
-    temporary_directory: str,
+    directories: Directories,
     environment: Mapping[str, str],
-    deadline: float,
+    deadline: Deadline,
     max_output_bytes: int,
 ) -> Mapping[str, Any]:
-    if sys.platform == "win32":
-        raise CodexUnavailable("Codex requires a POSIX platform")
-    try:
-        process = await asyncio.create_subprocess_exec(
-            binary,
-            "debug",
-            "models",
-            "--bundled",
-            cwd=temporary_directory,
-            env=_environment(
-                environment,
-                home=home,
-                config_directory=config_directory,
-                temporary_directory=temporary_directory,
-            ),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except OSError:
-        raise CodexUnavailable("Unable to start Codex process") from None
+    process = await _spawn(
+        binary,
+        "debug",
+        "models",
+        "--bundled",
+        directory=directories.temporary,
+        directories=directories,
+        environment=environment,
+        marker=None,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
     assert process.stdout is not None  # nosec: B101
     try:
-        output = await asyncio.wait_for(
+        output = await within(
             _read_bounded(process.stdout, max_output_bytes),
-            timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
+            deadline=deadline,
+            what="Codex timed out reading its model catalog",
         )
-        status = await asyncio.wait_for(
-            process.wait(), timeout=max(0.0, deadline - asyncio.get_running_loop().time())
+        status = await within(
+            process.wait(), deadline=deadline, what="Codex timed out reading its model catalog"
         )
-    except TimeoutError:
-        raise CodexTimedOut("Codex timed out reading its model catalog") from None
     finally:
         if process.returncode is None:
-            _signal_group(process, signal.SIGKILL)
+            signal_group(process, signal.SIGKILL)
             await completed(asyncio.create_task(process.wait()))
     if status != 0:
         raise CodexUnavailable("Unable to read the Codex model catalog")
     try:
-        catalog = json.loads(output, parse_constant=_reject_constant)
+        catalog = strict_loads(output)
     except ValueError:
         raise CodexProtocolError("Invalid Codex model catalog") from None
     if not isinstance(catalog, dict):
@@ -399,14 +422,12 @@ async def _discard(directory: str, files: Sequence[str], writing: asyncio.Task[N
     await asyncio.to_thread(_remove_config, directory, files)
 
 
-async def _stage(directory: str, files: Mapping[str, str], *, deadline: float) -> None:
+async def _stage(directory: str, files: Mapping[str, str], *, deadline: Deadline) -> None:
     names = tuple(files)
     commit = Commit()
     writing = asyncio.create_task(asyncio.to_thread(_write_config, directory, files, commit))
     try:
-        done, _ = await asyncio.wait(
-            (writing,), timeout=max(0.0, deadline - asyncio.get_running_loop().time())
-        )
+        done, _ = await asyncio.wait((writing,), timeout=deadline.remaining())
     except asyncio.CancelledError:
         await completed(asyncio.create_task(_discard(directory, names, writing)))
         raise
@@ -435,66 +456,86 @@ async def _remove(directory: str, names: Sequence[str], failure: str) -> None:
         raise CodexUnavailable(failure) from None
 
 
+async def _spawn_server(
+    binary: str,
+    *,
+    directories: Directories,
+    environment: Mapping[str, str],
+    marker: str,
+    limit: int,
+) -> tuple[asyncio.subprocess.Process, OutputPipe, OutputPipe]:
+    pipes: list[OutputPipe] = []
+    writers: list[int] = []
+    try:
+        for _ in range(2):  # the output and the error output
+            pipe, writer = await output_pipe(limit)
+            pipes.append(pipe)
+            writers.append(writer)
+        process = await _spawn(
+            binary,
+            "app-server",
+            "--listen",
+            "stdio://",
+            directory=directories.workspace,
+            directories=directories,
+            environment=environment,
+            marker=marker,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=writers[0],
+            stderr=writers[1],
+        )
+        return process, pipes[0], pipes[1]
+    except BaseException:
+        for pipe in pipes:
+            pipe.close()
+        raise
+    finally:
+        for writer in writers:  # the process holds its own copies
+            os.close(writer)
+
+
 @asynccontextmanager
 async def connect(
     *,
     binary: str,
-    directory: str,
-    home: str,
-    config_directory: str,
-    temporary_directory: str,
+    directories: Directories,
     settings: Mapping[str, BasicValue],
     environment: Mapping[str, str],
-    deadline: float,
+    deadline: Deadline,
     stop_grace: float,
     max_output_bytes: int,
     marker: str,
-    files: Mapping[str, str] | None = None,
+    files: Mapping[str, str],
+    secrets: Sequence[str] = (),
 ) -> AsyncGenerator[CodexConnection]:
-    if sys.platform == "win32":
-        raise CodexUnavailable("Codex requires a POSIX platform")
     content = "".join(f"{_toml(key)} = {_toml(value)}\n" for key, value in settings.items())
-    arguments = ["app-server", "--listen", "stdio://"]
-    env = _environment(
-        environment,
-        home=home,
-        config_directory=config_directory,
-        temporary_directory=temporary_directory,
-        marker=marker,
-    )
-    staged = {**(files or {}), "config.toml": content}
-    await _stage(config_directory, staged, deadline=deadline)
+    staged = {**files, "config.toml": content}
+    await _stage(directories.config, staged, deadline=deadline)
     try:
-        if asyncio.get_running_loop().time() >= deadline:
+        if deadline.expired():
             raise CodexTimedOut("Codex timed out preparing its configuration")
-        try:
-            process = await asyncio.create_subprocess_exec(
-                binary,
-                *arguments,
-                cwd=directory,
-                env=env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-                limit=max(1, max_output_bytes),
-            )
-        except OSError:
-            raise CodexUnavailable("Unable to start Codex process") from None
-        assert process.stderr is not None  # nosec: B101
-        stderr_task = asyncio.create_task(_drain(process.stderr))
+        process, stdout, stderr = await _spawn_server(
+            binary,
+            directories=directories,
+            environment=environment,
+            marker=marker,
+            limit=max(1, max_output_bytes),
+        )
         connection = CodexConnection(
             process,
+            stdout,
+            stderr,
             deadline=deadline,
             stop_grace=stop_grace,
             max_output_bytes=max_output_bytes,
             marker=marker,
+            secrets=secrets,
         )
         try:
-            if connection.remaining <= 0:
+            if deadline.expired():
                 raise CodexTimedOut("Codex timed out starting the process")
             yield connection
         finally:
-            await completed(asyncio.create_task(connection.dispose(stderr_task)))
+            await completed(asyncio.create_task(connection.dispose()))
     finally:
-        await _remove(config_directory, tuple(staged), "Unable to remove the Codex configuration")
+        await _remove(directories.config, tuple(staged), "Unable to remove the Codex configuration")

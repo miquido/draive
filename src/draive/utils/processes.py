@@ -12,6 +12,7 @@ __all__ = (
     "ProcessReaper",
     "descendant_processes",
     "marked_processes",
+    "signal_group",
 )
 
 
@@ -314,3 +315,24 @@ class ProcessReaper:
         marked = () if self._marker is None else marked_processes(*self._marker)
         _kill(tuple(self._known.values()), marked)
         self._known.clear()
+
+
+def signal_group(
+    process: asyncio.subprocess.Process,
+    signum: int,
+    /,
+) -> None:
+    """Send a signal to the process group led by a process, a group which is gone is ignored.
+
+    Parameters
+    ----------
+    process : asyncio.subprocess.Process
+        Process started in its own session, its identifier is the group identifier.
+    signum : int
+        Signal to send.
+    """
+    try:
+        os.killpg(process.pid, signum)
+
+    except ProcessLookupError, PermissionError:
+        pass  # the group is gone already

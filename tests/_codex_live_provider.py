@@ -66,6 +66,7 @@ class LiveProvider:
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
         self.responses: list[Sequence[Mapping[str, Any]]] = []
+        self.failures: list[tuple[int, Mapping[str, Any]]] = []
         self.tasks: set[asyncio.Task[None]] = set()
         self.writers: set[asyncio.StreamWriter] = set()
         self.base_url = ""
@@ -84,6 +85,16 @@ class LiveProvider:
                 next(value for key, value in headers.items() if key.lower() == b"content-length")
             )
             self.requests.append(json.loads(await reader.readexactly(count)))
+            if self.failures:
+                status, error = self.failures.pop(0)
+                body = json.dumps({"error": error}).encode()
+                writer.write(
+                    f"HTTP/1.1 {status} Failure\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                    + body
+                )
+                await writer.drain()
+                return
             items: Sequence[Mapping[str, Any]] = (
                 self.responses.pop(0)
                 if self.responses

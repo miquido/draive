@@ -17,10 +17,8 @@ from draive.claude import (
     ClaudeCodeUnavailable,
 )
 from draive.claude.launch import ClaudeCodeLaunch
-from draive.claude.workspace import ClaudeCodeWorkspace
-from tests._claude_cli import mcp_servers_of, prepare_arguments
+from tests._claude_cli import WORKSPACE, mcp_servers_of, prepare_arguments
 
-WORKSPACE = ClaudeCodeWorkspace(runs="/runs", root="/private", directory="/private/work")
 TOKEN = "sk-ant-oat01-access-token-value"
 
 
@@ -145,7 +143,7 @@ def test_launches_refuse_connectors_with_credentials_without_the_scope() -> None
 
 
 def _settings(config: ClaudeCodeConfig) -> Any:
-    return json.loads(ClaudeCodeLaunch.prepare_settings(config))
+    return json.loads(ClaudeCodeLaunch.prepare_settings(config, workspace=WORKSPACE))
 
 
 def test_connectors_have_no_filters_by_default() -> None:
@@ -202,9 +200,9 @@ def test_the_tools_server_is_allowed_next_to_the_allowed_connectors() -> None:
     )
     tools_server = {"type": "http", "url": "http://127.0.0.1:1/mcp"}
 
-    allowed = json.loads(ClaudeCodeLaunch.prepare_settings(config, tools_server=tools_server))[
-        "allowedMcpServers"
-    ]
+    allowed = json.loads(
+        ClaudeCodeLaunch.prepare_settings(config, tools_server=tools_server, workspace=WORKSPACE)
+    )["allowedMcpServers"]
     arguments = prepare_arguments(config, tools_server=tools_server)
     servers = mcp_servers_of(config, tools_server=tools_server)
     assert "--mcp-config" in arguments
