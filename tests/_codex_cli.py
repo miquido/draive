@@ -59,7 +59,8 @@ if scenario == "nonobject":
     print("[]", flush=True)
     sys.exit(0)
 if scenario == "nested":
-    print('{"a":' * 200000 + "1" + "}" * 200000, flush=True)
+    # deeper than the 64 MiB stack macOS allows at most (make raises it there) lets the parser reach
+    print('{"a":' * 2000000 + "1" + "}" * 2000000, flush=True)
     sys.exit(0)
 if scenario == "large":
     print(json.dumps({"data": "x" * 10000}), flush=True)

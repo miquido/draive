@@ -34,8 +34,27 @@
 - `ToolError`, exported from `draive` and `draive.tools`, reports a failure of a tool to the model: its
   message is presented to the model as it is (truncated like argument errors) and logged. Remote MCP
   tools answering with an error result raise it with the remote content.
+- Jobs of haiway 0.68 are exported from `draive`: `Jobs`, `Job`, `JobFunction`, `JobException`,
+  `JobSummary`, `JobStatus`, `JobAttempt` with its ends (`JobAttemptEnd`, `JobAttemptFailed`,
+  `JobAttemptFinished`, `JobAttemptRetried`, `JobAttemptReturned`), `JobsStore`,
+  `InMemoryJobsStore`, `JobsMissing`, `JobDecodeFailure` and `JobContentRejected`, along with
+  `ObservabilityLink`. `draive.postgres` exports `PostgresJobStore` and `migrate_postgres_jobs`,
+  `draive.rabbitmq` the queue protocols `RabbitMQQueueAccessing`, `RabbitMQQueueDeclaring`,
+  `RabbitMQQueueDeleting` and `RabbitMQQueuePurging`.
 
 ### Changed
+
+- **Breaking:** requires haiway 0.68: `ctx.spawn_background`, `BackgroundTaskGroup` and
+  `ctx.shutdown_background_tasks` are gone - work outliving its scope is a job (`Jobs.register`,
+  `Jobs.scope`, `Jobs.spawn`), and `ctx.spawn` outside of any scope raises `ContextMissing`. Draive
+  keeps the cleanup it leaves running and the records `CloudwatchObservability` delivers alive on
+  its own.
+- `CloudwatchObservability` accepts the `links` of a scope: a linked scope starts a trace of its own
+  with no parent span and lists the linked traces and spans in its `span.start` event
+  (`span.links.trace_id`, `span.links.span_id`). Entering a scope returns the hex of its trace, as
+  haiway requires, where it returned the scope identifier.
+- Dependencies updated to their latest releases, among them anthropic 2.17, openai 3.63,
+  mistralai 3.11, google-genai 3.7, mcp 2.3, qdrant-client 1.20 and fastapi 0.165.
 
 - **Breaking:** the model sees a failure of a tool only through `ToolError` and
   `ToolArgumentsException` messages; any other exception is reported by its type only

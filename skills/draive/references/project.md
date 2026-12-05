@@ -112,14 +112,9 @@ adding `# type: ignore`, `cast` or `Any`; do not widen ruff ignores to make a fi
 
 ## Tests
 
-Mirror the package layout in `tests/`. Add an autouse fixture so no task leaks between tests:
-
-```python
-@pytest.fixture(autouse=True)
-def cleanup_background_tasks() -> Generator[None]:
-    yield
-    ctx.shutdown_background_tasks()
-```
+Mirror the package layout in `tests/`. Run everything a test starts inside `ctx.scope(...)`, which
+joins its tasks on exit, and jobs inside a `Jobs.scope(store=InMemoryJobsStore())` the test opens,
+so no task leaks between tests.
 
 Capture an edge case as a regression test before fixing it. How to fake dependencies is in
 `patterns.md` and `recipes.md`.

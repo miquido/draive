@@ -5,7 +5,7 @@ relational storage into your workflows without writing adapters. All helpers liv
 `draive.postgres` and reuse the shared `haiway.postgres.Postgres` connection states.
 
 Current adapters include `PostgresConfigurationRepository`, `PostgresTemplatesRepository`,
-`PostgresVectorIndex`, `PostgresConversationMemory`, and `PostgresAgentMemory`.
+`PostgresVectorIndex`, `PostgresConversationMemory`, `PostgresAgentMemory`, and `PostgresJobStore`.
 
 ## Bootstrapping the Postgres context
 
@@ -325,6 +325,73 @@ Storage semantics:
     lifetime of a thread.
 - A single memory instance can serve multiple agents; recalled and remembered context is isolated
     per agent URI and thread, both taken from the executing `AgentThread` at call time.
+
+## Job store
+
+Jobs are work which outlives the scope that starts it. A job is a coroutine function taking one
+`State` argument and returning a `State`, registered with `@Jobs.register`. `Jobs`, `Missing` and
+`InMemoryJobsStore` are exported from `draive`; `draive.postgres` re-exports haiway's
+`PostgresJobStore(pool)` and `migrate_postgres_jobs(pool, timeout=300.0)`.
+
+`PostgresJobStore` keeps jobs in the `haiway_jobs` and `haiway_job_attempts` tables, so they survive
+a restart. The tables are shared by every runtime on the database, which makes them one shared work
+queue - registered job names must be unique per database. The store never deletes rows; cleaning up
+settled jobs is up to the deployment.
+
+Install the schema first with `await migrate_postgres_jobs(pool)`. It enters and exits the pool
+itself, so the pool must not be entered already, and it needs no `Postgres` in the context. It does
+not use the `migrations` table of `Postgres.execute_migrations`.
+
+The store owns its pool. Give it a dedicated pool which nobody else enters and which job bodies do
+not share, and create one store per runtime. Create the pool with `connection_reset="minimal"`.
+
+```python
+import asyncio
+
+from draive import Jobs, Missing, State, ctx
+from draive.postgres import PostgresConnectionPool, PostgresJobStore, migrate_postgres_jobs
+
+DSN = "postgresql://draive:secret@localhost:5432/draive"
+
+
+class Report(State):
+    topic: str
+
+
+class Summary(State):
+    text: str
+
+
+@Jobs.register
+async def summarize(report: Report) -> Summary:
+    return Summary(text=f"Summary of {report.topic}")
+
+
+# migrate_postgres_jobs enters and exits its pool, so the store gets a separate one
+await migrate_postgres_jobs(PostgresConnectionPool.of(dsn=DSN))
+
+async with ctx.scope("jobs-demo"):
+    async with Jobs.scope(
+        store=PostgresJobStore(PostgresConnectionPool.of(dsn=DSN, connection_reset="minimal")),
+        concurrency_limit=2,
+    ):
+        job = await Jobs.spawn(summarize, Report(topic="quarterly sales"))
+
+        # result() does not wait - it returns Missing while the job is pending
+        while (result := await job.result()) is Missing:
+            await asyncio.sleep(0.5)
+
+        print(result.text)
+```
+
+`Jobs.spawn(...)` returns a `Job` right away. Its `result()` returns the stored result at the time
+of the call, or `Missing` while the job is pending, so poll it to wait.
+
+Jobs are not retried by default (`retry_limit=0`). A job can still run more than once, so write job
+bodies to be idempotent.
+
+`ServerContext(jobs_store=...)` from `draive.starlette` or `draive.fastapi` runs the jobs runtime
+within the application lifespan.
 
 ## Putting it together
 

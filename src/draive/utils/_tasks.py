@@ -1,14 +1,22 @@
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Coroutine, Sequence
+from contextvars import Context
+from functools import partial
+from typing import Any
 
 from haiway import ctx
 
 __all__ = (
     "abandon",
     "completed",
-    "reap",
+    "detached",
+    "supervised",
     "threaded",
 )
+
+# tasks outliving whoever started them - the loop keeps its tasks weakly, they are referenced
+# here until done. created and discarded on the thread of their loop only, no lock is needed
+_SUPERVISED: set[asyncio.Task[Any]] = set()
 
 
 async def completed[Result](
@@ -62,15 +70,46 @@ def _release[Result](
         asyncio.get_running_loop().run_in_executor(None, cleanup, done.result())
 
 
-async def reap[Result](
-    task: asyncio.Task[Result],
+def detached(
+    coroutine: Coroutine[Any, Any, Any],
     /,
+    *,
+    failure: str,
 ) -> None:
-    await asyncio.wait((task,))
+    # the scope which starts the work is free to complete while it still runs - an empty context
+    # keeps it from recording into a scope which is gone, records go to the root logger
+    supervised(
+        asyncio.get_running_loop().create_task(coroutine, context=Context()),
+        failure=failure,
+    )
+
+
+def supervised(
+    task: asyncio.Task[Any],
+    /,
+    *,
+    failure: str,
+) -> None:
+    # nobody waits for the task anymore - it is kept alive until done and its failure is
+    # reported instead of being dropped
+    if task.done():
+        _report(task, failure=failure)
+        return
+
+    _SUPERVISED.add(task)
+    task.add_done_callback(partial(_report, failure=failure), context=Context())
+
+
+def _report(
+    task: asyncio.Task[Any],
+    /,
+    *,
+    failure: str,
+) -> None:
+    _SUPERVISED.discard(task)
     if not task.cancelled() and (error := task.exception()) is not None:
-        # the message can carry sensitive data, the type only - not raised, the background
-        # task group would log it
-        ctx.log_error(f"Task failed during cleanup with {type(error).__name__}")
+        # the message can carry sensitive data, the type only
+        ctx.log_error(f"{failure} with {type(error).__name__}")
 
 
 async def abandon[Result](
@@ -80,7 +119,7 @@ async def abandon[Result](
     grace: float,
 ) -> None:
     # cleanup finishing within the grace period stays inside the scope of the caller, anything
-    # slower is handed over to background supervision
+    # slower is left running under supervision
     for task in tasks:
         if not task.cancelling():  # a second cancellation would cut its cleanup short
             task.cancel()
@@ -92,5 +131,5 @@ async def abandon[Result](
         await asyncio.wait(tasks, timeout=grace)
 
     finally:
-        for task in tasks:
-            ctx.spawn_background(reap, task)  # also the finished, their failures are retrieved
+        for task in tasks:  # also the finished, their failures are retrieved
+            supervised(task, failure="Task failed during cleanup")

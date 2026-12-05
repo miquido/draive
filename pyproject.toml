@@ -24,26 +24,26 @@ classifiers = [
 ]
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["numpy~=2.5", "haiway~=0.67.0", "pyyaml~=6.0"]
+dependencies = ["numpy~=2.5", "haiway~=0.68.1", "pyyaml~=6.0"]
 
 [project.urls]
 Homepage = "https://miquido.com"
 Repository = "https://github.com/miquido/draive.git"
 
 [project.optional-dependencies]
-cohere = ["cohere~=7.0"]
-cohere_bedrock = ["cohere~=7.0", "boto3~=1.43"]
-openai = ["openai~=3.2"]
-openai_realtime = ["openai[realtime]~=3.2"]
-anthropic = ["anthropic~=2.6"]
-anthropic_bedrock = ["anthropic[bedrock]~=2.6"]
-mistral = ["mistralai~=3.7"]
-gemini = ["google-genai~=3.6.1"]
-ollama = ["ollama~=0.6.3"]
-bedrock = ["boto3~=1.43"]
-aws = ["boto3~=1.43"]
-vllm = ["openai~=3.2"]
-mcp = ["mcp~=2.1", "httpx2~=2.16"]
+cohere = ["cohere~=7.3"]
+cohere_bedrock = ["cohere~=7.3", "boto3~=1.44"]
+openai = ["openai~=3.63"]
+openai_realtime = ["openai[realtime]~=3.63"]
+anthropic = ["anthropic~=2.17"]
+anthropic_bedrock = ["anthropic[bedrock]~=2.17"]
+mistral = ["mistralai~=3.11"]
+gemini = ["google-genai~=3.7.0"]
+ollama = ["ollama~=0.6.5"]
+bedrock = ["boto3~=1.44"]
+aws = ["boto3~=1.44"]
+vllm = ["openai~=3.63"]
+mcp = ["mcp~=2.3", "httpx2~=2.18"]
 opentelemetry = [
   "haiway[opentelemetry]",
   "opentelemetry-api",
@@ -53,10 +53,10 @@ opentelemetry = [
 httpx = ["haiway[httpx]"]
 systemone = ["haiway[httpx]"]
 starlette = ["haiway[starlette]", "starlette~=1.10"]
-fastapi = ["haiway[fastapi]", "fastapi~=0.162", "starlette~=1.10"]
+fastapi = ["haiway[fastapi]", "fastapi~=0.165", "starlette~=1.10"]
 postgres = ["haiway[postgres]", "asyncpg"]
 rabbitmq = ["haiway[rabbitmq]", "pika"]
-qdrant = ["qdrant-client~=1.19"]
+qdrant = ["qdrant-client~=1.20"]
 surrealdb = ["surrealdb~=3.0"]
 surrealdb_embedded = ["surrealdb[embedded]~=3.0"]
 
@@ -69,7 +69,7 @@ dev = [
   "jsonschema~=4.26",
   "pyright~=1.1",
   "pytest~=9.2",
-  "pytest-asyncio~=1.4",
+  "pytest-asyncio~=1.5",
   "pytest-cov~=7.1",
   "ruff~=0.17",
 ]
@@ -82,7 +82,7 @@ docs = [
   "mdformat-gfm~=1.0",
   "pymarkdownlnt~=0.9",
   "mkdocs-build-plantuml-plugin~=2.1",
-  "mdformat-mkdocs~=5.3",
+  "mdformat-mkdocs~=6.0",
 ]
 
 [tool.uv]

@@ -17,10 +17,10 @@ from draive.claude.tools import (
     TOOLS_SERVER_KEY,
     TOOLS_SERVER_RULE,
     ClaudeCodeToolsBridge,
-    _reap,  # pyright: ignore[reportPrivateUsage]
 )
 from draive.mcp import MCPClient
 from draive.tools import Toolbox
+from draive.utils._tasks import supervised
 
 
 class _Marker(State):
@@ -405,7 +405,7 @@ async def test_a_slow_cleanup_of_a_tool_does_not_hold_the_teardown_beyond_the_gr
 
 
 @pytest.mark.asyncio
-async def test_the_reaper_reports_the_type_of_a_failure_only(
+async def test_a_supervised_connection_reports_the_type_of_a_failure_only(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def failing() -> None:
@@ -414,7 +414,9 @@ async def test_the_reaper_reports_the_type_of_a_failure_only(
     task = asyncio.create_task(failing())
 
     with caplog.at_level("ERROR"):
-        await _reap(task)
+        supervised(task, failure="Claude Code tools connection failed during cleanup")
+        await asyncio.wait((task,))
+        await asyncio.sleep(0)  # the done callback reports it
 
     assert "RuntimeError" in caplog.text
     assert "sk-secret-token" not in caplog.text

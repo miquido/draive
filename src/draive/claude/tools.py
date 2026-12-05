@@ -15,7 +15,7 @@ from draive.claude._storage import private_parent, unavailable_on_os_error
 from draive.claude.exceptions import ClaudeCodeUnavailable
 from draive.tools import Toolbox
 from draive.utils._files import remove_tree
-from draive.utils._tasks import completed
+from draive.utils._tasks import completed, supervised
 
 if TYPE_CHECKING:
     from draive.mcp import MCPServer
@@ -202,7 +202,11 @@ class ClaudeCodeToolsBridge:
                         connection.exception()  # retrieved, the connection reported it
 
                 else:
-                    ctx.spawn_background(_reap, connection)
+                    # the message can carry what the tool handled, the type only
+                    supervised(
+                        connection,
+                        failure="Claude Code tools connection failed during cleanup",
+                    )
 
             if listening is not None:
                 with suppress(Exception):
@@ -261,18 +265,6 @@ class ClaudeCodeToolsBridge:
 
             except Exception:
                 writer.transport.abort()
-
-
-async def _reap(
-    connection: asyncio.Task[None],
-    /,
-) -> None:
-    await asyncio.wait((connection,))
-    if not connection.cancelled() and (error := connection.exception()) is not None:
-        # the message can carry what the tool handled, the type only
-        ctx.log_error(
-            f"Claude Code tools connection failed during cleanup with {type(error).__name__}"
-        )
 
 
 async def _serve_connection(

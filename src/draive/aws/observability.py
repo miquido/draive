@@ -3,7 +3,6 @@ import json
 import traceback
 from collections.abc import Mapping, MutableMapping, MutableSequence, Sequence
 from datetime import UTC, datetime
-from functools import partial
 from time import monotonic, time_ns
 from typing import Any, Self, cast
 from uuid import UUID, uuid4
@@ -16,7 +15,7 @@ from haiway import (
     Observability,
     ObservabilityAttribute,
     ObservabilityLevel,
-    ctx,
+    ObservabilityLink,
 )
 from haiway.context import ObservabilityMetricKind
 
@@ -30,6 +29,7 @@ from draive.aws.types import (
     AWSCloudwatchLogPutting,
     AWSCloudwatchMetricPutting,
 )
+from draive.utils._tasks import detached
 
 __all__ = ("CloudwatchObservability",)
 
@@ -266,14 +266,22 @@ def CloudwatchObservability(  # noqa: C901, PLR0915
     def scope_entering(
         scope: ContextIdentifier,
         /,
+        *,
+        links: Sequence[ObservabilityLink],
     ) -> str:
         assert scope.scope_id not in scopes  # nosec: B101
 
         scope_store: ScopeStore
-        if scope.is_root:
+        if links and not scope.is_root:
+            # a linked scope starts a trace of its own, its tree still completes with the parent
+            assert scope.parent_id in scopes  # nosec: B101
+            scope_store = scopes[scope.parent_id].linked(scope, trace_id=uuid4(), links=links)
+
+        elif scope.is_root:
             scope_store = ScopeStore(
                 scope,
                 trace_id=uuid4(),
+                links=links,
                 log_group=log_group,
                 log_stream=log_stream,
                 event_bus=event_bus,
@@ -293,7 +301,7 @@ def CloudwatchObservability(  # noqa: C901, PLR0915
 
         scope_store.record_scope_start()
 
-        return str(scope_store.identifier.scope_id)
+        return scope_store.trace_id.hex
 
     def scope_exiting(
         scope: ContextIdentifier,
@@ -350,6 +358,7 @@ class ScopeStore:
         "event_putting",
         "event_source",
         "identifier",
+        "links",
         "log_group",
         "log_putting",
         "log_stream",
@@ -375,8 +384,11 @@ class ScopeStore:
         metric_putting: AWSCloudwatchMetricPutting,
         event_putting: AWSCloudwatchEventPutting,
         loop: asyncio.AbstractEventLoop | None = None,
+        links: Sequence[ObservabilityLink] = (),
     ) -> None:
         self.identifier: ContextIdentifier = identifier
+        # scopes of other traces this one refers to, a linked scope starts a trace of its own
+        self.links: Sequence[ObservabilityLink] = links
         # loop running the scopes, records made from worker threads are scheduled onto it
         self.loop: asyncio.AbstractEventLoop | None = loop
         self.trace_id: UUID = trace_id
@@ -413,6 +425,31 @@ class ScopeStore:
         )
         self.nested.append(child)
         return child
+
+    def linked(
+        self,
+        identifier: ContextIdentifier,
+        /,
+        *,
+        trace_id: UUID,
+        links: Sequence[ObservabilityLink],
+    ) -> Self:
+        linked: Self = self.__class__(
+            identifier,
+            trace_id=trace_id,
+            log_group=self.log_group,
+            log_stream=self.log_stream,
+            event_bus=self.event_bus,
+            event_source=self.event_source,
+            metrics_namespace=self.metrics_namespace,
+            log_putting=self.log_putting,
+            metric_putting=self.metric_putting,
+            event_putting=self.event_putting,
+            loop=self.loop,
+            links=links,
+        )
+        self.nested.append(linked)
+        return linked
 
     @property
     def exited(self) -> bool:
@@ -451,7 +488,7 @@ class ScopeStore:
             "scope.name": self.identifier.name,
             "scope.id": str(self.identifier.scope_id),
         }
-        parent_span_id: str | None = _parent_span_id(self.identifier)
+        parent_span_id: str | None = None if self.links else _parent_span_id(self.identifier)
         if parent_span_id is not None:
             attributes["span.parent_id"] = parent_span_id
 
@@ -459,7 +496,7 @@ class ScopeStore:
             attributes["exception.type"] = exception.__class__.__name__
             attributes["exception.message"] = str(exception)
 
-        _spawn_background(
+        _deliver(
             self.loop,
             self.log_putting,
             log_stream=self.log_stream,
@@ -482,7 +519,7 @@ class ScopeStore:
         exception: BaseException,
         /,
     ) -> None:
-        _spawn_background(
+        _deliver(
             self.loop,
             self.event_putting,
             event_bus=self.event_bus,
@@ -521,7 +558,7 @@ class ScopeStore:
         level: ObservabilityLevel,
         attributes: Mapping[str, ObservabilityAttribute],
     ) -> None:
-        _spawn_background(
+        _deliver(
             self.loop,
             self.event_putting,
             event_bus=self.event_bus,
@@ -560,7 +597,7 @@ class ScopeStore:
             _sanitized_attributes(attributes)
         )
         metric_attributes.setdefault("otel.metric.kind", kind)
-        _spawn_background(
+        _deliver(
             self.loop,
             self.metric_putting,
             namespace=self.metrics_namespace,
@@ -587,10 +624,15 @@ class ScopeStore:
         )
 
     def record_scope_start(self) -> None:
+        attributes: dict[str, ObservabilityAttribute] = {"span.name": self.identifier.name}
+        if self.links:
+            attributes["span.links.trace_id"] = tuple(str(link.trace_id) for link in self.links)
+            attributes["span.links.span_id"] = tuple(link.scope_id.hex[-16:] for link in self.links)
+
         self.record_event(
             "span.start",
             level=ObservabilityLevel.INFO,
-            attributes={"span.name": self.identifier.name},
+            attributes=attributes,
         )
 
     def record_scope_end(
@@ -695,21 +737,30 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
         return None
 
 
-def _spawn_background(
+def _deliver(
     loop: asyncio.AbstractEventLoop | None,
     function: Any,
     /,
     **kwargs: Any,
 ) -> None:
     if _running_loop() is not None:
-        ctx.spawn_background(function, **kwargs)
+        _put(function, kwargs)
         return
 
-    # called from a worker thread, background tasks can be created only on the loop,
-    # the callback keeps the context of the caller so the task joins the right scope
+    # called from a worker thread, tasks can be created only on the loop
     if loop is None or loop.is_closed():
         return  # nothing to deliver the record to
 
-    loop.call_soon_threadsafe(
-        partial(ctx.spawn_background, function, **kwargs),
+    loop.call_soon_threadsafe(_put, function, kwargs)
+
+
+def _put(
+    function: Any,
+    kwargs: Mapping[str, Any],
+    /,
+) -> None:
+    # delivery outlives the scope which recorded it, each record is put on its own
+    detached(
+        function(**kwargs),
+        failure="Cloudwatch observability failed to deliver a record",
     )
