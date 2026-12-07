@@ -56,7 +56,7 @@ Public exports are centralized in `src/draive/__init__.py`.
 ### Concurrency & Async
 
 - All I/O is async; keep boundaries async
-- Use context task helpers (`ctx.spawn`, `ctx.spawn_background`) for concurrent/detached work where appropriate
+- Use `ctx.spawn` for concurrent work and haiway `Jobs` for durable or detached work
 - Rely on Haiway/asyncio coroutine patterns; avoid custom threading
 - Never block the event loop with synchronous long-running operations
 
@@ -95,6 +95,7 @@ Public exports are centralized in `src/draive/__init__.py`.
 - If behavior/API changes, update relevant docs in `docs/` and examples
 - Skip module docstrings
 - Include usage snippets that exercise async scopes and state wiring through `ctx`
+- Design specifications live in `specs/` (catalog rules in `specs/README.md`, technical designs in `specs/design/`); they are linted by `make docs-lint`
 
 ### Docs (MkDocs)
 
