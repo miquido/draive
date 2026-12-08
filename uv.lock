@@ -536,7 +536,7 @@ wheels = [
 
 [[package]]
 name = "draive"
-version = "0.125.1"
+version = "0.125.0"
 source = { editable = "." }
 default-groups = "all"
 dependencies = [
