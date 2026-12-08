@@ -4,25 +4,24 @@ import re
 import shlex
 import shutil
 from collections.abc import Callable, Mapping, Sequence
-from os.path import join, normpath
+from os.path import join
 from typing import Annotated, Any, Final, Self, final
 from urllib.parse import quote
 from uuid import uuid4
 
 from haiway import BasicValue, Missing, Sensitive, State, Verifier
 
-from draive.claude._rules import file_pattern, hidden_patterns
 from draive.claude._settings import (
     BUILTIN_PLUGIN_PREFIX,
-    all_spellings,
+    additional_directories,
     builtin_key,
+    credential_variables,
     derived_claude_md,
     derived_connectors,
     enabled_plugins,
+    file_tool_denials,
     is_linux,
     json_value,
-    project_settings,
-    read_scopes,
     settings_json,
 )
 from draive.claude.config import (
@@ -35,9 +34,7 @@ from draive.claude.config import (
     ClaudeCodeNoClaudeMd,
     ClaudeCodeNoCompaction,
     ClaudeCodeNoConnectors,
-    ClaudeCodeNoSandbox,
     ClaudeCodeProjectClaudeMd,
-    ClaudeCodeSandbox,
     ClaudeCodeSkipAdditionalClaudeMd,
     ClaudeCodeTelemetry,
 )
@@ -55,7 +52,7 @@ from draive.claude.sessions import (
     ClaudeCodeResumedSession,
     ClaudeCodeSession,
 )
-from draive.claude.tools import TOOLS_SERVER_KEY, TOOLS_SERVER_RULE
+from draive.claude.tools import TOOLS_SERVER_KEY
 from draive.claude.workspace import ClaudeCodeWorkspace
 
 __all__ = ("ClaudeCodeLaunch",)
@@ -74,14 +71,11 @@ _SANDBOX_TOOLS: Final[Sequence[tuple[str, str]]] = (("bwrap", "bubblewrap"), ("s
 
 # files of a launch, written by the run to its private directory
 _SETTINGS_FILE: Final[str] = "settings.json"
-# the rules of the file tools hiding what the sandbox hides from commands, the ones of ``Edit``
-# apply to every tool which changes files
-_FILE_TOOL_RULES: Final[tuple[str, ...]] = ("Read", "Edit")
 _MCP_FILE: Final[str] = "mcp.json"
 _INSTRUCTIONS_FILE: Final[str] = "instructions.md"
 _AGENTS_FILE: Final[str] = "agents.json"
-# read by the CLI into the script of every ``Bash`` command, so it runs inside of the sandbox -
-# gives the commands a home of their own while the process keeps its one
+# read by the CLI into every ``Bash`` command to hide inherited credentials and give sandboxed
+# commands a home of their own while the process keeps its one
 _SHELL_ENVIRONMENT_FILE: Final[str] = "shell-environment.sh"
 
 # the process gets nothing of the parent environment but these, anything else of it, i.e. the
@@ -143,6 +137,19 @@ class ClaudeCodeLaunch(State):
         representation.
     prompt
         The ``user`` message sent to the process within a single ``stream-json`` line.
+    denied_tools
+        Rules refusing the file tools what the sandbox hides from commands, derived from the
+        configuration. They are sent to the process as the first message of its input, before the
+        prompt, and the run fails unless the process confirms it applied them - they never are
+        arguments, a part of the settings nor of the representation.
+    additional_directories
+        Directories the process works within besides the working one, sent within the same
+        message - the process has to confirm it applied them as well.
+    plugin_directories
+        Directories of the plugins to load, sent within the same message - the process has to
+        confirm it loaded them.
+    output_schema
+        JSON Schema of the structured output, sent within the same message.
     credential
         The only credential of the run, handed over through a file descriptor.
     marker
@@ -169,6 +176,10 @@ class ClaudeCodeLaunch(State):
     environment: Annotated[Mapping[str, str], Sensitive()]
     workspace: ClaudeCodeWorkspace
     prompt: str
+    denied_tools: Annotated[Sequence[str], Sensitive()]
+    additional_directories: Sequence[str]
+    plugin_directories: Sequence[str]
+    output_schema: Mapping[str, BasicValue] | Missing
     credential: ClaudeCodeResolvedCredential | Missing
     marker: Annotated[str, Verifier(_marker)]
     timeout: float
@@ -176,6 +187,35 @@ class ClaudeCodeLaunch(State):
     grace: float
     max_output_bytes: int
     handling: ClaudeCodePermissionHandling | Missing = Missing
+
+    def initialize_request(self) -> Mapping[str, BasicValue]:
+        """Prepare the ``initialize`` control request, the first line of the process input.
+
+        It carries what grows with the configuration and is never an argument of the process:
+        ``denied_tools``, ``additional_directories``, ``plugin_directories`` and
+        ``output_schema``. The process confirms the rules, the directories and the plugins in its
+        response, the output schema is not reported back.
+
+        Returns
+        -------
+        Mapping[str, BasicValue]
+            The ``request`` of the control request.
+        """
+        request: dict[str, BasicValue] = {
+            "subtype": "initialize",
+            "disallowedTools": list(self.denied_tools),
+            "additionalDirectories": list(self.additional_directories),
+            "forwardSubagentText": True,
+        }
+        if self.plugin_directories:
+            request["plugins"] = [
+                {"type": "local", "path": directory} for directory in self.plugin_directories
+            ]
+
+        if self.output_schema is not Missing:
+            request["jsonSchema"] = self.output_schema
+
+        return request
 
     @property
     def redactions(self) -> Sequence[str]:
@@ -284,6 +324,10 @@ class ClaudeCodeLaunch(State):
                 {"type": "user", "message": {"role": "user", "content": list(prompt)}},
                 separators=(",", ":"),
             ),
+            denied_tools=file_tool_denials(config, workspace),
+            additional_directories=additional_directories(config, workspace),
+            plugin_directories=tuple(config.plugin_directories),
+            output_schema=config.output_schema,
             credential=credential,
             marker=uuid4().hex,
             timeout=config.timeout,
@@ -362,13 +406,21 @@ class ClaudeCodeLaunch(State):
         The lists ``claudeMdExcludes``, ``allowedMcpServers`` and ``deniedMcpServers`` derived
         from ``claude_md`` and ``connectors`` are not replaced by the configured settings, the
         entries of the configured ones are added to them instead. ``claudeMdExcludes`` always
-        starts with the ``CLAUDE.md`` of the user. The ``sandbox`` derived from ``sandbox`` of
-        the configuration, when ``Bash`` is among the tools, is merged with the configured one
-        key by key, the configured keys win - except lists within its ``filesystem`` and
-        ``network``, which the configured entries are added to. Reads of the home of the user,
-        of the protected directories and of the directories of the other runs are denied by
-        it, except for the directories of this run - the working and the additional ones, the
-        private ones of ``workspace`` and the ``allowed_reads`` of the configuration.
+        starts with the ``CLAUDE.md`` of the user. ``permissions.allow`` and ``permissions.deny``
+        start with the ``allowed_tools`` (the default ones when not set, and the draive tools)
+        and ``disallowed_tools`` of the configuration, followed by the configured ones, the
+        other ``permissions`` keys are kept as configured, ``defaultMode`` is the
+        ``permission_mode`` of the configuration and the settings can not give another. The
+        rules refusing the file tools what the sandbox hides are not among them, Claude Code
+        would apply them to the commands of the sandbox as well - see ``denied_tools`` of the
+        launch. The ``sandbox`` derived from ``sandbox`` of the configuration, when ``Bash`` is
+        among the tools, is merged with the configured one key by key, the configured keys win -
+        except lists within its ``filesystem`` and ``network``, which the configured entries are
+        added to. Reads of the home of the user, of the protected directories and of the
+        directories of the other runs are denied by it, except for the directories of this run -
+        the working and the additional ones, the private ones of ``workspace`` and the
+        ``allowed_reads`` of the configuration. Writes to the protected directories are denied
+        as well.
 
         Parameters
         ----------
@@ -440,7 +492,7 @@ class ClaudeCodeLaunch(State):
             _AGENTS_FILE: lambda: json.dumps(
                 config.subagents, separators=(",", ":"), default=json_value
             ),
-            _SHELL_ENVIRONMENT_FILE: lambda: _shell_environment(workspace),
+            _SHELL_ENVIRONMENT_FILE: lambda: _shell_environment(config, workspace),
         }
         return {name: builders[name]() for name in _file_names(config, instructions, tools_server)}
 
@@ -494,22 +546,22 @@ class ClaudeCodeLaunch(State):
             ",".join(config.setting_sources),
             "--settings",
             join(files_directory, _SETTINGS_FILE),
+            # the first line carries initialization settings which the process must confirm
+            "--await-initialize",
+            "--initialize-fields=disallowedTools,additionalDirectories",
             *derived_connectors(config, tools_server).arguments,
-            "--forward-subagent-text",
             "--no-chrome",
             # the host answers what the rules do not decide, see ``ClaudeCodePermissionHandling``
             "--permission-prompt-tool",
             "stdio",
-            "--permission-mode",
-            config.permission_mode,
+            # an argument wins over ``ANTHROPIC_MODEL`` of the environment and of the loaded
+            # settings, a setting of the file does not
             "--model",
             config.model,
             "--tools",
             ",".join(config.tools),
             *_plugin_arguments(config),
-            *_permission_arguments(config, tools_server, workspace),
-            *_extension_arguments(config, names, files_directory),
-            *derived_claude_md(config, workspace).arguments,
+            *_extension_arguments(names, files_directory),
             *_session_arguments(session),
         ]
         if _INSTRUCTIONS_FILE in names:
@@ -520,20 +572,16 @@ class ClaudeCodeLaunch(State):
             )
             arguments.extend((flag, join(files_directory, _INSTRUCTIONS_FILE)))
 
+        # Only what has no setting nor a field of the initialize request is an argument, none of
+        # them grows with the configuration - the session and turn limits, the model, which wins
+        # over ``ANTHROPIC_MODEL`` only as an argument, and ``--tools``, a short list of names.
+        # The rules, directories, plugins and the output schema are sent within the initialize
+        # request, see ``run_process``
         if config.max_turns is not Missing:
             arguments.extend(("--max-turns", str(config.max_turns)))
 
         if config.max_budget_usd is not Missing:
             arguments.extend(("--max-budget-usd", str(config.max_budget_usd)))
-
-        if config.fallback_model is not Missing:
-            arguments.extend(("--fallback-model", config.fallback_model))
-
-        if config.output_schema is not Missing:
-            arguments.extend(("--json-schema", json.dumps(config.output_schema)))
-
-        if config.effort is not Missing:
-            arguments.extend(("--effort", config.effort))
 
         if config.stream_deltas:
             arguments.append("--include-partial-messages")
@@ -597,11 +645,9 @@ class ClaudeCodeLaunch(State):
                 "CLAUDE_CODE_MCP_ALLOWLIST_ENV": "1",
             }
         )
-        if not is_linux():
-            # the commands get no credentials of the process - not set on Linux, where the
-            # scrubbing profile of the sandbox opens host-wide writable roots (/tmp, /var, /home...)
-            environment["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
-
+        # ``CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`` is never set - Claude Code forces the permission mode
+        # to ``default`` with it. The shell environment file hides the process variables from
+        # every Bash command, see ``credential_variables``.
         if base_url:
             environment["ANTHROPIC_BASE_URL"] = base_url
 
@@ -625,9 +671,8 @@ class ClaudeCodeLaunch(State):
                 _telemetry_environment(config.telemetry, trace_context, resource_attributes)
             )
 
-        if config.sandboxes_bash:
-            # sandboxed commands of ``Bash`` run with a home of their own - the file is read by
-            # the process, never by the commands, the launch directory is hidden from them
+        if "Bash" in config.tools:
+            # the process reads the file into every command, including excluded ones
             environment["CLAUDE_ENV_FILE"] = join(
                 workspace.launch_directory, _SHELL_ENVIRONMENT_FILE
             )
@@ -825,40 +870,7 @@ def _plugin_arguments(
     if not config.plugin_directories:
         return ("--disable-slash-commands",)  # plugins bring their own
 
-    return tuple(
-        argument for plugin in config.plugin_directories for argument in ("--plugin-dir", plugin)
-    )
-
-
-def _permission_arguments(
-    config: ClaudeCodeConfig,
-    tools_server: Mapping[str, BasicValue] | None,
-    workspace: ClaudeCodeWorkspace,
-    /,
-) -> Sequence[str]:
-    allowed: Sequence[str] = (
-        config.default_allowed_tools if config.allowed_tools is Missing else config.allowed_tools
-    )
-    if tools_server is not None:
-        allowed = (*allowed, TOOLS_SERVER_RULE)
-
-    arguments: list[str] = []
-    if allowed:
-        arguments.extend(("--allowedTools", ",".join(allowed)))
-
-    # the file tools do not run within the sandbox, they are refused what it hides as well
-    denied: Sequence[str] = (
-        *config.disallowed_tools,
-        *_file_tool_denials(config, workspace),
-        *(
-            f"Edit({file_pattern(spelling)})"
-            for spelling in all_spellings(project_settings(config, workspace))
-        ),
-    )
-    if denied:
-        arguments.extend(("--disallowedTools", ",".join(denied)))
-
-    return tuple(arguments)
+    return ()  # loaded through the initialize request
 
 
 def _file_names(
@@ -876,13 +888,14 @@ def _file_names(
             (_MCP_FILE, bool(_servers(config, tools_server))),
             (_INSTRUCTIONS_FILE, bool(instructions)),
             (_AGENTS_FILE, bool(config.subagents)),
-            (_SHELL_ENVIRONMENT_FILE, config.sandboxes_bash),
+            (_SHELL_ENVIRONMENT_FILE, "Bash" in config.tools),
         )
         if carried
     )
 
 
 def _shell_environment(
+    config: ClaudeCodeConfig,
     workspace: ClaudeCodeWorkspace,
     /,
 ) -> str:
@@ -890,31 +903,9 @@ def _shell_environment(
     # outside of the sandbox and must keep the home of the process - the writable one of
     # sandboxed commands would let them plant files (`.gitconfig`) read by excluded commands.
     # Only the sandboxed commands have SANDBOX_RUNTIME set
+    names: str = " ".join(shlex.quote(name) for name in credential_variables(config))
     home: str = shlex.quote(workspace.shell_home)
-    return f'if [ "${{SANDBOX_RUNTIME-}}" = 1 ]; then export HOME={home}; fi\n'
-
-
-def _file_tool_denials(
-    config: ClaudeCodeConfig,
-    workspace: ClaudeCodeWorkspace,
-    /,
-) -> Sequence[str]:
-    denied: Sequence[str]
-    allowed: Sequence[str]
-    match config.sandbox:
-        case ClaudeCodeSandbox() as sandbox:
-            denied, allowed = read_scopes(config, sandbox, workspace)
-
-        case ClaudeCodeNoSandbox():  # only what is never for the run
-            denied = all_spellings(workspace.protected)
-            allowed = ()
-
-    return tuple(
-        f"{tool}({pattern})"
-        for root in denied
-        for pattern in hidden_patterns(normpath(root), tuple(normpath(path) for path in allowed))
-        for tool in _FILE_TOOL_RULES
-    )
+    return f'unset -- {names}\nif [ "${{SANDBOX_RUNTIME-}}" = 1 ]; then export HOME={home}; fi\n'
 
 
 def _servers(
@@ -934,7 +925,6 @@ def _servers(
 
 
 def _extension_arguments(
-    config: ClaudeCodeConfig,
     names: Sequence[str],
     files_directory: str,
     /,
@@ -945,9 +935,6 @@ def _extension_arguments(
 
     if _AGENTS_FILE in names:
         arguments.extend(("--agents", join(files_directory, _AGENTS_FILE)))
-
-    for additional in config.additional_directories:
-        arguments.extend(("--add-dir", additional))
 
     return tuple(arguments)
 

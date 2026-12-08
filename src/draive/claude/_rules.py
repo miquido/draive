@@ -1,4 +1,5 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from functools import cache
 from typing import Final
 
 __all__ = (
@@ -42,7 +43,7 @@ def hidden_patterns(
     names: dict[str, list[str]] = {}
     for relative in inside:
         head, _, rest = relative.partition("/")
-        names.setdefault(head, []).append(rest)
+        names.setdefault(_case_key(head), []).append(rest)
 
     base: str = _escaped_pattern(root.rstrip("/"))
     for pattern in _siblings_except(tuple(names)):
@@ -68,17 +69,22 @@ def _other_characters(
     /,
 ) -> str:
     # the matcher of the rules has no negated classes - `[^.]` and `[!.]` both match a dot - and
-    # ignores the case, so the class lists every other character in either case, printable ASCII
-    # and the rest of the basic plane, all by ranges of what is not hidden
-    hidden: frozenset[int] = frozenset(
-        ord(variant)
-        for char in excluded
-        for variant in (char, char.lower(), char.upper())
-        if len(variant) == 1
-    ) | {ord("/")}
+    # ignores case, so the class lists every other valid filename character in either case
+    # throughout the basic plane, all by ranges of what is not hidden
+    variants: Mapping[str, Sequence[int]] = _case_variants()
+    hidden: frozenset[int] = (
+        frozenset(
+            ord(variant)
+            for char in excluded
+            for variant in (char, char.lower(), char.upper())
+            if len(variant) == 1
+        )
+        | {code for char in excluded for code in variants.get(_case_key(char), ())}
+        | {ord("/")}
+    )
     # the spans are split around the few hidden characters, never walked character by character
     ranges: list[tuple[int, int]] = []
-    for first, last in ((0x20, 0x7E), (0x80, 0xFFFF)):
+    for first, last in ((0x01, 0xFFFF),):
         start: int = first
         for code in sorted(code for code in hidden if first <= code <= last):
             if start < code:
@@ -99,13 +105,34 @@ def _other_characters(
     )
 
 
+def _case_key(value: str, /) -> str:
+    # Keep one character per filename character; full casefold can expand e.g. ß to ss.
+    return "".join(
+        folded if len(folded := char.casefold()) == 1 else char.lower() for char in value
+    )
+
+
+@cache
+def _case_variants() -> Mapping[str, Sequence[int]]:
+    groups: dict[str, list[int]] = {}
+    for code in range(1, 0x10000):
+        char: str = chr(code)
+        if char.lower() != char.upper():
+            groups.setdefault(_case_key(char), []).append(code)
+
+    # Regex case-insensitive ranges can also equate dotted/dotless I with ASCII I.
+    groups["i"] = [*groups["i"], 0x130, 0x131]  # dotted capital and dotless small I
+    return groups
+
+
 def _siblings_except(
     names: Sequence[str],
     /,
 ) -> Sequence[str]:
     # patterns matching every name but the given ones, glob patterns can not negate - they differ
     # in a character or in the length
-    kept: frozenset[str] = frozenset(names)
+    # Claude Code compares rules without case sensitivity: /usr and /Users must share a trie.
+    kept: frozenset[str] = frozenset(_case_key(name) for name in names)
     patterns: list[str] = []
 
     def walk(prefix: str) -> None:
@@ -117,7 +144,7 @@ def _siblings_except(
             }
         )
         literal: str = _escaped_pattern(prefix)
-        if prefix and prefix not in kept:
+        if prefix not in ("", ".", "..") and prefix not in kept:
             patterns.append(literal)  # a name which is a part of a kept one
 
         if followers:

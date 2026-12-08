@@ -12,9 +12,13 @@ __all__ = (
     "WireContentBlockDelta",
     "WireControlCancel",
     "WireControlRequest",
+    "WireControlResponse",
     "WireEntry",
     "WireErrorResult",
     "WireInit",
+    "WireInitializeFailure",
+    "WireInitializeSuccess",
+    "WireInitialized",
     "WireInvalidCanUseTool",
     "WireMalformedPermission",
     "WireMalformedResult",
@@ -336,6 +340,34 @@ class WireUnsupportedControl(State):
 
 
 @final
+class WireInitialized(State):
+    # whether the rules sent with the request are the ones applied - not reported by a process
+    # which does not take them
+    disallowed_tools_applied: BasicValue = None
+    additional_directories_applied: BasicValue = None
+    plugins_applied: BasicValue = None
+
+
+@final
+class WireInitializeSuccess(State):
+    subtype: Literal["success"]
+    request_id: str
+    response: WireInitialized
+
+
+@final
+class WireInitializeFailure(State):
+    subtype: Literal["error"]
+    request_id: str
+
+
+@final
+class WireControlResponse(State):
+    type: Literal["control_response"]
+    response: WireInitializeSuccess | WireInitializeFailure
+
+
+@final
 class WireControlCancel(State):
     type: Literal["control_cancel_request"]
     request_id: str
@@ -361,6 +393,7 @@ type WireMessage = (
     | WireMalformedPermission
     | WireUnsupportedControl
     | WireControlCancel
+    | WireControlResponse
     | WireOther
 )
 

@@ -169,6 +169,7 @@ async def test_agent_runs_isolated_with_its_instructions(tmp_path: Path) -> None
     assert recorded["instructions"] == "be careful"
     assert "be careful" not in json.dumps(arguments)
     assert arguments[arguments.index("--model") + 1] == "opus"
+    assert "model" not in json.loads(recorded["settings"])
     assert arguments[arguments.index("--tools") + 1] == "Read"
     assert recorded["key"] == SECRET
     assert SECRET not in json.dumps(arguments)
@@ -193,7 +194,8 @@ async def test_the_configuration_of_the_agent_wins_over_the_scope(tmp_path: Path
     async with setup.scope():
         await _call(agent)
 
-    arguments = setup.recorded()["arguments"]
+    recorded = setup.recorded()
+    arguments = recorded["arguments"]
     assert arguments[arguments.index("--model") + 1] == "agent-model"
 
 
@@ -225,7 +227,8 @@ async def test_tools_are_exposed_to_the_run_as_the_draive_server(tmp_path: Path)
     server = json.loads(recorded["mcp_config"])["mcpServers"]["draive"]
     assert "-I" not in arguments and "mcp.sock" not in json.dumps(arguments)
     assert server["args"][0] == "-I"
-    assert arguments[arguments.index("--allowedTools") + 1].split(",")[-1] == "mcp__draive"
+    assert "--allowedTools" not in arguments
+    assert json.loads(recorded["settings"])["permissions"]["allow"][-1] == "mcp__draive"
 
 
 def _started_runner(*servers: ClaudeCodeMCPServer) -> Any:
@@ -332,8 +335,7 @@ async def test_the_directory_of_a_login_is_protected_from_the_run(
     filesystem = json.loads(launch.files["settings.json"])["sandbox"]["filesystem"]
     assert protected in filesystem["denyRead"]
     assert protected not in filesystem.get("allowRead", ())
-    arguments = launch.arguments
-    assert f"Read(/{protected}/**)" in arguments[arguments.index("--disallowedTools") + 1]
+    assert f"Read(/{protected}/**)" in launch.denied_tools
 
 
 @pytest.mark.asyncio
@@ -343,8 +345,8 @@ async def test_a_key_leaves_nothing_protected(tmp_path: Path) -> None:
     async with setup.scope():
         await _call(claude_code_agent("coder"))
 
-    arguments = setup.recorded()["arguments"]
-    assert "login" not in arguments[arguments.index("--disallowedTools") + 1]  # only what hides
+    denied = setup.recorded()["initialize"]["request"]["disallowedTools"]
+    assert "login" not in "".join(denied)  # only what hides
 
 
 @pytest.mark.asyncio
@@ -925,9 +927,12 @@ async def test_without_a_configuration_the_defaults_apply(tmp_path: Path) -> Non
     ):
         await _call(claude_code_agent("coder"))
 
-    arguments = setup.recorded()["arguments"]
+    recorded = setup.recorded()
+    arguments = recorded["arguments"]
+    settings = json.loads(recorded["settings"])
     assert arguments[arguments.index("--model") + 1] == "sonnet"
-    assert arguments[arguments.index("--permission-mode") + 1] == "dontAsk"
+    assert settings["permissions"]["defaultMode"] == "dontAsk"
+    assert "--permission-mode" not in arguments
     assert arguments[arguments.index("--tools") + 1] == ""  # no built-in tools by default
     assert "--allowedTools" not in arguments
 

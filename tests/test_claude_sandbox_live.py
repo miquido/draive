@@ -331,7 +331,10 @@ async def test_commands_get_no_credentials_of_the_process(
         stub,
         "RUN-ENV",
         inherit_env=("DRAIVE_LIVE_SERVICE_TOKEN",),
-        env={"DRAIVE_LIVE_CONFIGURED": "configured-value"},
+        env={
+            "DRAIVE_LIVE_CONFIGURED": "configured-value",
+            "DRAIVE_LIVE_ENV_SECRET": "env-secret-value",  # a secret-looking name, for the commands
+        },
         telemetry=ClaudeCodeTelemetry(
             endpoint="http://127.0.0.1:9",
             headers="authorization=configured-otel-secret",
@@ -348,14 +351,17 @@ async def test_commands_get_no_credentials_of_the_process(
     ):
         assert secret not in environment
     assert "OTEL_EXPORTER_OTLP_HEADERS" not in environment
-    if sys.platform.startswith("linux"):
-        # the scrubbing of Claude Code is not used there, the inherited ones reach the commands
-        assert "inherited-token-value" in environment
-    else:
-        assert "inherited-token-value" not in environment
+    # on both platforms the inherited variables are for the process, not for the commands
+    assert "inherited-token-value" not in environment
+    assert "DRAIVE_LIVE_SERVICE_TOKEN" not in environment
+    # a guard only: Claude Code reads `CLAUDE_CODE_MESSAGING_TOKEN` when a host gives it one, draive
+    # never does and `CLAUDE*` names can not be inherited, so nothing sets it in this process
+    assert "CLAUDE_CODE_MESSAGING_TOKEN" not in environment
+    assert "CLAUDE_CONFIG_DIR" not in environment
 
-    # observed on both platforms, the variables of `env` are meant for the commands
+    # the variables of `env` are meant for the commands
     assert "configured-value" in environment
+    assert "env-secret-value" in environment
     assert "DRAIVE_CLAUDE_RUN=" in environment  # what finds the leftovers of a run
 
 
@@ -559,7 +565,10 @@ async def test_a_write_which_needs_approval_is_decided_by_the_handler(
     stub: Stub,
     tmp_path: Path,
 ) -> None:
-    target = tmp_path / "approved.txt"
+    # within the working directory, the sandbox hides everything else from the file tools
+    work = tmp_path / "work"
+    work.mkdir()
+    target = work / "approved.txt"
     run = stub.add(
         Run(
             "RUN-APPROVE",
@@ -575,6 +584,7 @@ async def test_a_write_which_needs_approval_is_decided_by_the_handler(
     await call(
         stub,
         "RUN-APPROVE",
+        directory=str(work),
         handling=handling,
         native=("Write",),
         allowed_tools=(),
@@ -591,7 +601,10 @@ async def test_a_write_which_needs_approval_is_denied_without_a_handler(
     stub: Stub,
     tmp_path: Path,
 ) -> None:
-    target = tmp_path / "refused.txt"
+    # within the working directory, the sandbox hides everything else from the file tools
+    work = tmp_path / "work"
+    work.mkdir()
+    target = work / "refused.txt"
     run = stub.add(
         Run(
             "RUN-REFUSE",
@@ -602,6 +615,7 @@ async def test_a_write_which_needs_approval_is_denied_without_a_handler(
     await call(
         stub,
         "RUN-REFUSE",
+        directory=str(work),
         native=("Write",),
         allowed_tools=(),
         permission_mode="default",

@@ -9,7 +9,6 @@ import json
 import os
 import shutil
 import socket
-import sys
 from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path
 from typing import Any
@@ -131,42 +130,43 @@ async def test_gh_authenticates_with_the_token_of_the_host(stub: Stub, tmp_path:
 async def test_glab_authenticates_with_the_token_of_the_host(stub: Stub, tmp_path: Path) -> None:
     host = toolchains.gitlab_host()
     token = toolchains.glab_token(host)
-    # the token is passed under a name Claude Code does not scrub, and named for glab inline
     output, status = await _run(
         stub,
         tmp_path,
-        f"GITLAB_TOKEN=$DRAIVE_GITLAB_ACCESS GITLAB_HOST={host} {toolchains.GLAB}",
+        f"GITLAB_HOST={host} {toolchains.GLAB}",
         sandbox=ClaudeCodeSandbox(allowed_domains=(host,)),
         settings=_GO_CLIENTS,
         secrets=(token,),
-        env={"DRAIVE_GITLAB_ACCESS": token},
+        env={"GITLAB_TOKEN": token},
     )
     _succeeded(output, status, toolchains.EXPECTED["glab"])
 
 
-async def test_claude_code_scrubs_the_names_of_credentials_from_env(
-    stub: Stub, tmp_path: Path
+async def test_env_reaches_commands_intact_and_inherited_variables_do_not(
+    stub: Stub,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # observed with Claude Code 2.1.335 - a change of the names which are dropped is to be noticed
-    if sys.platform == "linux":
-        pytest.skip("Draive does not request the scrub of the environment on Linux")
+    monkeypatch.setenv("DRAIVE_LIVE_INHERITED_TOKEN", "inherited-value")
     output, status = await _run(
         stub,
         tmp_path,
         'echo "gitlab=${GITLAB_TOKEN-unset}"; echo "github=${GH_TOKEN-unset}"; '
-        'echo "renamed=${DRAIVE_GITLAB_ACCESS-unset}"',
+        'echo "cache=${XDG_CACHE_HOME-unset}"; '
+        'echo "inherited=${DRAIVE_LIVE_INHERITED_TOKEN-unset}"',
         sandbox=ClaudeCodeSandbox(),
+        inherit_env=("DRAIVE_LIVE_INHERITED_TOKEN",),
         env={
             "GITLAB_TOKEN": "gitlab-value",
             "GH_TOKEN": "github-value",
-            # the name the glab recipe passes the token under
-            "DRAIVE_GITLAB_ACCESS": "renamed-value",
+            "XDG_CACHE_HOME": "/cache-value",
         },
     )
     assert status == "0", output
-    assert "gitlab=unset" in output, output
+    assert "gitlab=gitlab-value" in output, output
     assert "github=github-value" in output, output
-    assert "renamed=renamed-value" in output, output
+    assert "cache=/cache-value" in output, output
+    assert "inherited=unset" in output, output
 
 
 async def test_git_clones_over_https(stub: Stub, tmp_path: Path) -> None:

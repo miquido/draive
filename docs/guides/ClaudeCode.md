@@ -4,8 +4,8 @@
 the `claude` executable as a managed process, streams its work as agent output and stops it whatever
 way the call ends. Nothing of the Claude Code SDK is imported - the protocol is spoken directly, so
 there is no extra to install, only the `claude` executable itself. It requires a POSIX platform -
-Linux, macOS, or WSL on Windows. Native Windows is not supported. It is verified with Claude Code
-2.1.334.
+Linux, macOS, or WSL on Windows. Native Windows is not supported. Directory initialization requires
+Claude Code 2.1.336 or newer; runs are verified with 2.1.339.
 
 ```python
 from draive import ctx
@@ -233,13 +233,51 @@ differently: `"default"` hands it to the permission handler of `ClaudeCode`, `"a
 classifier, which may approve beyond the rules, and `acceptEdits` and `bypassPermissions` allow more
 than the rules do (see [Permission handling](#permission-handling)).
 
-The settings, the MCP servers and the instructions reach the process as files (`--settings`,
-`--mcp-config` and `--system-prompt-file` or `--append-system-prompt-file`), not as arguments, which
-anybody on the machine can read from the process list. The files are written readable by their owner
-only (`0600`) within a directory of the run which the sandbox of `Bash` never reads, and removed
-after the process. `CLAUDE_CODE_MCP_ALLOWLIST_ENV` is set, and on macOS
-`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` as well, so the commands and the MCP servers of a run get no
-credentials of the parent process (see [Sandboxing](#sandboxing) for Linux).
+The settings, MCP servers, subagents and instructions reach the process through private files,
+readable only by their owner (`0600`) and removed after the process. The encoded settings file is
+limited to 2 MiB; exceeding that limit raises `ClaudeCodeUnavailable` before launch. Nothing which
+grows with the configuration is an argument of the process: the output schema and the plugin
+directories are sent within the `initialize` request (below). The model stays an argument because it
+overrides `ANTHROPIC_MODEL` from the environment and loaded settings. Tool selection, protocol,
+session and turn limits also use flags, none of them has a setting. `effort` and `fallback_model`
+are settings (`effortLevel` and `fallbackModel`); when provided, the configuration fields override
+those in `settings`.
+
+The first input is an `initialize` control request containing `disallowedTools`,
+`additionalDirectories` and `forwardSubagentText: true`, the `plugins` of `plugin_directories` and
+the `jsonSchema` of `output_schema` when set. The directories include the working directory when
+needed to load its `CLAUDE.md`. The file tool denials keep the tools out of paths hidden from
+sandboxed commands; they can be numerous. The prompt is sent only after both
+`disallowed_tools_applied` and `additional_directories_applied` are literally `true`, and
+`plugins_applied` as well when plugins are given. A missing or negative confirmation, a premature
+successful result or control request, or an exit without a result before confirmation fails with
+`ClaudeCodeUnavailable`. An error result before confirmation is returned as the run result. A
+response arriving after the run deadline fails with `ClaudeCodeTimedOut`. Arbitrary stderr is not
+used as the exception reason. Claude Code 2.1.336 or newer is required for directory initialization;
+2.1.339 is verified.
+
+Custom runners must send the initialization request and wait for its confirmations before the
+prompt. Direct constructors of `ClaudeCodeLaunch` must provide `additional_directories`,
+`denied_tools`, `plugin_directories` and `output_schema`; `ClaudeCodeLaunch.of` derives them. The
+file tool denials are not settings rules: Claude Code also applies settings deny rules to the `Bash`
+sandbox, where their size and character classes can break it.
+
+`CLAUDE_CODE_MCP_ALLOWLIST_ENV` limits the environment passed to MCP servers, and Bash commands have
+inherited credential variables removed (see [Sandboxing](#sandboxing)).
+`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is not set: Claude Code forces the permission mode to `default`
+whenever it is, which would ignore `dontAsk`, `acceptEdits` and `bypassPermissions`.
+
+`allowed_tools` and `disallowed_tools` are rules of the settings file (`permissions.allow` and
+`permissions.deny`), followed by the ones of `settings`. Claude Code applies the rules of its
+settings to the sandbox of `Bash` as well, so they reach further than the tools: an `Edit(...)`
+allow widens where commands may write, a `WebFetch(domain:...)` allow which domains they reach, and
+a `Read(...)` or `Edit(...)` deny denies the path to commands too. The default rules are scoped to
+the working and additional directories and keep `Bash` and the files of the run working. The
+protected directories are denied to commands as writes whatever rule allows the file tools to edit
+them. The roots of the other runs are not: an `Edit(...)` allow covering the root of all runs lets
+commands write into the others, as the own root lies within it. `permission_mode` is
+`permissions.defaultMode` of the settings, and `settings` can not set it nor `model` (the
+configuration refuses them, use `permission_mode` and `model`).
 
 `ClaudeCodeConfig` is a regular configuration state. It refuses what can not work when it is created
 (`ValidationError`) - non-positive limits, relative directories, reserved environment variables,
@@ -254,7 +292,7 @@ so it has to be a mapping of names to strings and is validated like `env`:
 | ------------------------------------------------------------ | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `model`, `effort`                                            | `sonnet`, model default    | model alias or name, reasoning effort                                                                                                                                                                    |
 | `permission_mode`                                            | `dontAsk`                  | `default`, `dontAsk`, `acceptEdits`, `plan`, `bypassPermissions`, `auto` (a model classifier decides what the rules do not)                                                                              |
-| `tools`, `allowed_tools`, `disallowed_tools`                 | none                       | available tools, allowed ones (the available when not set, file tools within the directories of the run only), denied rules                                                                              |
+| `tools`, `allowed_tools`, `disallowed_tools`                 | none                       | available tools, allowed ones (the available when not set, file tools within the directories of the run only), denied rules (settings file, see above)                                                   |
 | `max_turns`, `max_budget_usd`                                | none                       | limits of a run                                                                                                                                                                                          |
 | `fallback_model`                                             | none                       | model Claude Code falls back to when the main one is busy or unavailable                                                                                                                                 |
 | `output_schema`                                              | none                       | JSON Schema of the structured output of a run, see [Structured output](#structured-output)                                                                                                               |
@@ -396,18 +434,21 @@ an unsandboxed process, i.e. no startup file of a shell or `.gitconfig` they lea
 applied outside of the sandbox. This applies when `Bash` is sandboxed, with `ClaudeCodeNoSandbox()`
 commands use the home of the CLI. Network is blocked unless `allowed_domains` are given.
 
-Reads are confined as well. A command can not read the home of the user (`~` and the home of the
-user entry, by every name it has), the configuration directory of a `ClaudeCodeLocalLogin` - the
-file tools are refused it too - nor the directories of other runs. It reads the working and the
-additional directories, the homes (its own and the one of the process), configuration and temporary
-directories of the run, the `plugin_directories` and `allowed_reads`. A working directory within the
-home stays readable. Plugin directories are readable only, by commands and by the file tools, never
-writable. Whatever a command needs within the home, i.e. a toolchain like `~/.bun/bin`, has to be
-listed in `allowed_reads`. The default rules of `Read`, `Grep` and `Glob` cover the plugin
-directories and `allowed_reads` as well (they are read-only for the file tools too), while the
-editing tools stay scoped to the working and additional directories. Use `denied_reads` or a
-container to keep other secrets out of reach. `ClaudeCodeSandbox` opens up or narrows the defaults,
-every field is empty by default:
+Reads are confined as well: the default sandbox denies `/` and allows explicit runtime executable,
+library and device roots and exact public OS configuration paths, as well as the run's own
+directories, plugin directories, `allowed_reads` and `allowed_writes`. Absolute paths in configured
+`sandbox.filesystem.allowRead`, `allowWrite` and `permissions.additionalDirectories` are also
+allowed. Other host files are not readable by default. On macOS commands may also read the time zone
+database and the developer tools - `/usr/bin/git`, `python3`, `make` and similar are `xcrun` shims
+reading the selected developer directory through `/var/select`, so the selected Xcode or Command
+Line Tools are readable (`xcrun` still warns it can not write its cache within the temporary
+directory of the user, the commands run). The links of the root (`/etc`, `/var`, `/tmp`) are
+readable as links only, `/var` does not make `/private/var` readable, and every allowed path is
+spelled through them as well. Toolchains outside the runtime roots, such as `/opt/homebrew`, need an
+explicit `allowed_reads` entry. The default rules of `Read`, `Grep` and `Glob` cover plugin
+directories and `allowed_reads` as well; editing tools stay scoped to the working and additional
+directories. Use `denied_reads` to narrow access or a container for additional isolation.
+`ClaudeCodeSandbox` opens up or narrows the defaults, every field is empty by default:
 
 ```python
 ClaudeCodeConfig(
@@ -457,7 +498,8 @@ It never runs unsandboxed.
 Additional keys of the sandbox are given in `settings["sandbox"]` (a mapping). It is merged over the
 derived keys one by one, the configured ones win - `{"enabled": False}` switches the sandbox off,
 prefer `ClaudeCodeNoSandbox()` for that. Within `filesystem` and `network` the configured lists are
-added to the derived ones:
+added to the derived ones. `filesystem` must be a mapping, and its path lists must contain absolute
+strings; invalid values are rejected:
 
 ```python
 ClaudeCodeConfig(
@@ -477,14 +519,15 @@ machine. Run agents which have `Bash` within a container or a disposable environ
 The sandboxed `Bash` takes its temporary files from a directory which Claude Code derives from
 `CLAUDE_CODE_TMPDIR` only when the path is at most 44 bytes, and from `/tmp/claude-<uid>` - shared
 by all runs and the interactive Claude Code of the user - otherwise. Each run with `Bash` within the
-default `ClaudeCodeSandbox` therefore gets a short directory `/tmp/drv-<uid>/<random>` (owner only),
-and is refused with `ClaudeCodeUnavailable` if the path would exceed the limit, which draive
-enforces for the current version of Claude Code. The parent `/tmp/drv-<uid>` is created when missing
-and verified before every use - a link, or a directory of another user, is refused, as `/tmp` is
-writable by everybody. Only the directory of the run is removed with it, also when it fails or is
-cancelled. Runs of a session get such a directory as well, as Claude Code creates the Unix sockets
-of the Linux sandbox within it and the path of a socket is limited in length; the state of a session
-persists only within its home and configuration directories, not within the temporary one.
+default `ClaudeCodeSandbox` therefore gets a short directory under the canonical temporary path
+(`/tmp/drv-<uid>/<random>` on Linux, `/private/tmp/drv-<uid>/<random>` on macOS), owner only, and is
+refused with `ClaudeCodeUnavailable` if the path would exceed the limit, which draive enforces for
+the current version of Claude Code. The parent `/tmp/drv-<uid>` is created when missing and verified
+before every use - a link, or a directory of another user, is refused, as `/tmp` is writable by
+everybody. Only the directory of the run is removed with it, also when it fails or is cancelled.
+Runs of a session get such a directory as well, as Claude Code creates the Unix sockets of the Linux
+sandbox within it and the path of a socket is limited in length; the state of a session persists
+only within its home and configuration directories, not within the temporary one.
 
 The same parent holds the other directories of a run which have to be short or private: the root of
 a run without a session (`run-*`, with its home, configuration, temporary and - unless `directory`
@@ -504,32 +547,32 @@ covering `/tmp` makes them, and the parent `/tmp/drv-<uid>`, writable, though st
 since Claude Code applies denied writes after allowed ones and the parent can not be denied without
 denying the run's own directory.
 
-On Linux `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is not set. With it the sandbox of Claude Code lets
-commands write the host's `/tmp`, `/var`, `/opt`, `/home` and others, and makes concurrent runs
-race. Without it the host filesystem is read-only to sandboxed commands except for the directories
-of the run; the sandbox mounts private, empty in-memory directories over the home of the user and
+`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is not set on any platform. On Linux its profile lets sandboxed
+commands write the host's `/tmp`, `/var`, `/opt`, `/home` and others and makes concurrent runs race;
+without it the host filesystem is read-only to sandboxed commands except for the directories of the
+run, and the sandbox mounts private, empty in-memory directories over the home of the user and
 `/tmp/claude-<uid>`, which accept writes that never reach the host and are gone with the command.
-The consequence is that on Linux the variables named in `inherit_env`, `CLAUDE_CONFIG_DIR` and
-`CLAUDE_CODE_MESSAGING_TOKEN` are visible to sandboxed commands (the variables of `env` are on every
-platform, except the names Claude Code's scrub drops on macOS, see
-[Environment scrub](#network-and-credentials)), so do not put secrets in `inherit_env` unless the
-commands may see them. API keys and OAuth tokens are never visible on any platform, as they are
-handed over through a file descriptor. macOS keeps the scrub.
+Draive uses a Bash environment file for every command, including excluded commands and commands run
+with `ClaudeCodeNoSandbox()`. It unsets the names in `inherit_env` unless `env` explicitly gives the
+same name, as well as `CLAUDE_CONFIG_DIR` and `CLAUDE_CODE_MESSAGING_TOKEN`. Configured
+`sandbox.credentials.envVars` entries are also added to the sandbox settings. Explicit `env` values
+reach commands intact. Environment names must be shell identifiers. The environment file changes
+`HOME` only when `SANDBOX_RUNTIME=1`, so excluded and unsandboxed commands keep the CLI home. API
+keys and OAuth tokens are handed over through a file descriptor.
 
 When `directory` is given, Claude Code leaves a `.claude/` directory in it (`.claude/.cc-writes` on
 Linux). A working directory managed by draive is removed with the run.
 
 ## Developer tools in the sandbox
 
-The recipes below show what the default sandbox needs for common developer tools. They were verified
-live on macOS with Claude Code 2.1.335 (`tests/test_claude_toolchains_live.py`, see
+The recipes below were verified before the current read restrictions and may need explicit
+`allowed_reads` for toolchains outside the runtime roots, such as `/opt/homebrew`. They were
+verified live on macOS with Claude Code 2.1.335 (`tests/test_claude_toolchains_live.py`, see
 [Live tests](#live-tests)), and on Linux (Debian 13 arm64, bubblewrap 0.12.0): all of them pass
 there except swift (not installed) and gh and glab (not run, no credentials). Every recipe needs
 `Bash` in `tools`; `allowed_tools` defaults to all of `tools`, so no permission rule is required.
 Linux differs in a few points:
 
-- Claude Code's scrub of `env` is not enabled there (see [Sandboxing](#sandboxing)), the variables
-    pass intact.
 - go needs no `enableWeakerNetworkIsolation` (gh and glab were not tried there).
 - Chromium works without `--single-process`.
 - Blocked writes report `Read-only file system`.
@@ -546,18 +589,12 @@ not covered by the live tests).
 
 ### Network and credentials
 
-**Environment scrub.** On macOS Claude Code removes credential-looking variables from what commands
-see, and draive keeps that scrub (see [Isolation and permissions](#isolation-and-permissions)). The
-live test asserts that `GITLAB_TOKEN` is dropped while `GH_TOKEN` and a name ending in `_ACCESS` are
-kept. The rest is an observation of Claude Code 2.1.335, which may change: names containing `TOKEN`,
-`KEY`, `SECRET` or `AUTH` were dropped (i.e. `GITLAB_TOKEN`, and `GL_PAT` as well), so were some
-others (`CARGO_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `GH_CONFIG_DIR`), while `GH_TOKEN` and
-`GITHUB_TOKEN` survived. The scrub is macOS only - on Linux Draive does not enable it and `env`
-passes intact (verified on Linux). Pass a token under a name which survives, i.e. one ending in
-`_ACCESS`, and rename it inline in the command. Logins of the host, such as a keyring of `gh` or
-`glab`, are not visible to commands - their home is private - so pass tokens explicitly. Values of
-`env` are visible to sandboxed commands, which means the model can read them: use narrowly scoped
-tokens.
+**Environment.** Draive does not enable the environment scrub of Claude Code (see
+[Isolation and permissions](#isolation-and-permissions)), so the variables of `env` reach sandboxed
+commands intact, whatever their names - `GITLAB_TOKEN` included. The variables of `inherit_env` do
+not, see [Sandboxing](#sandboxing). Logins of the host, such as a keyring of `gh` or `glab`, are not
+visible to commands - their home is private - so pass tokens explicitly. Values of `env` are visible
+to sandboxed commands, which means the model can read them: use narrowly scoped tokens.
 
 **Weaker network isolation.** Go-based tools (`gh`, `glab`, `go`) fail TLS verification with
 `x509: OSStatus -26276` in the sandbox (observed manually, not covered by the live tests - the tests
@@ -568,23 +605,23 @@ need it:
 ```python
 ClaudeCodeConfig(
     tools=("Bash",),
-    env={"GH_TOKEN": github_token},  # kept by the scrub
+    env={"GH_TOKEN": github_token},
     sandbox=ClaudeCodeSandbox(allowed_domains=("api.github.com",)),  # add "github.com" if needed
     settings={"sandbox": {"enableWeakerNetworkIsolation": True}},
 )
 ```
 
-For `glab` allow the host of the GitLab instance and pass the token under a surviving name, naming
-it and the host for `glab` inline in the command:
+For `glab` allow the host of the GitLab instance and pass the token, naming the host for `glab`
+inline in the command:
 
 ```python
 ClaudeCodeConfig(
     tools=("Bash",),
-    env={"DRAIVE_GITLAB_ACCESS": gitlab_token},
+    env={"GITLAB_TOKEN": gitlab_token},
     sandbox=ClaudeCodeSandbox(allowed_domains=("gitlab.example.com",)),
     settings={"sandbox": {"enableWeakerNetworkIsolation": True}},
 )
-# the command: GITLAB_TOKEN=$DRAIVE_GITLAB_ACCESS GITLAB_HOST=gitlab.example.com glab api user
+# the command: GITLAB_HOST=gitlab.example.com glab api user
 ```
 
 `curl` needs only the domain, `ClaudeCodeSandbox(allowed_domains=("api.github.com",))`.

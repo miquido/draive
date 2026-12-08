@@ -204,6 +204,6 @@ async def test_default_allowed_tools_are_what_a_launch_allows_by_default(tmp_pat
     ):
         arguments = ClaudeCodeLaunch.prepare_arguments(config, workspace=workspace)
 
-    assert arguments[arguments.index("--allowedTools") + 1].split(",") == list(
-        config.default_allowed_tools
-    )
+    assert "--allowedTools" not in arguments
+    permissions = json.loads(ClaudeCodeLaunch.prepare_settings(config, workspace=workspace))
+    assert permissions["permissions"]["allow"] == list(config.default_allowed_tools)

@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
-from typing import Final, final
+from typing import Final, NamedTuple, final
 from uuid import uuid4
 
 from haiway import BasicValue, Missing, State, ctx
@@ -17,10 +17,15 @@ from draive.claude._wire import (
     WireCanUseTool,
     WireControlCancel,
     WireControlRequest,
+    WireControlResponse,
     WireErrorResult,
+    WireInitialized,
+    WireInitializeFailure,
+    WireInitializeSuccess,
     WireMalformedPermission,
     WireMalformedResult,
     WireMessage,
+    WireOther,
     WireSuccessResult,
     WireSuggestion,
     WireUnrecognized,
@@ -744,6 +749,170 @@ async def _ended(
     return ClaudeCodeEnded(exit_code=exit_code, stderr=stderr, session_id=observed.session_id)
 
 
+async def _begun(
+    launch: ClaudeCodeLaunch,
+    input: _Input,  # noqa: A002
+    lines: _Lines,
+    observed: _Observed,
+    stopper: _Stopper,
+    handlers: _Handlers,
+    process: asyncio.subprocess.Process,
+    stderr_task: asyncio.Task[None],
+    stderr_tail: StderrTail,
+    /,
+) -> list[WireMessage]:
+    # initialization first, the prompt only when its settings were applied - the messages the
+    # process wrote meanwhile are returned last first
+    initialized: _Initialized = await _initialized(
+        launch, input, lines, observed, stopper, handlers, process, stderr_task, stderr_tail
+    )
+    _check_initialization_timeout(launch, stopper, observed)
+    if initialized.confirmed:  # otherwise the run ended already, with no prompt to answer
+        await input.line(launch.prompt)  # the user message of the turn
+
+    return list(reversed(initialized.pending))
+
+
+async def _next_message(
+    pending: list[WireMessage],
+    lines: _Lines,
+    observed: _Observed,
+    /,
+) -> WireMessage | Missing | None:
+    # what was read before the prompt goes first, ``Missing`` is the end of the output
+    if pending:
+        return pending.pop()
+
+    if line := await lines.next(observed):
+        return decode_message(line)
+
+    return Missing
+
+
+def _unconfirmed(
+    detail: str,
+    /,
+) -> ClaudeCodeUnavailable:
+    return ClaudeCodeUnavailable(
+        "Claude Code did not confirm it applied the initialization settings of the run, "
+        f"the prompt was not sent: {detail[:_SANDBOX_REASON_LIMIT]}"
+    )
+
+
+def _check_initialization_timeout(
+    launch: ClaudeCodeLaunch,
+    stopper: _Stopper,
+    observed: _Observed,
+    /,
+) -> None:
+    if stopper.expired:
+        raise ClaudeCodeTimedOut(timeout=launch.timeout, session_id=observed.session_id)
+
+
+def _check_initialization_message(message: WireMessage | None, /) -> None:
+    match message:
+        case (
+            WireSuccessResult(is_error=False)
+            | WireControlRequest()
+            | WireMalformedPermission()
+            | WireUnsupportedControl()
+            | WireOther(type="control_request")
+        ):
+            raise _unconfirmed("the process started before confirming initialization")
+
+        case _:
+            pass
+
+
+class _Initialized(NamedTuple):
+    # whether the process applied the rules, and what it wrote before it answered - when it
+    # ended the run instead, i.e. refused to start, the result is the last of them
+    confirmed: bool
+    pending: Sequence[WireMessage]
+
+
+async def _initialized(
+    launch: ClaudeCodeLaunch,
+    input: _Input,  # noqa: A002
+    lines: _Lines,
+    observed: _Observed,
+    stopper: _Stopper,
+    handlers: _Handlers,
+    process: asyncio.subprocess.Process,
+    stderr_task: asyncio.Task[None],
+    stderr_tail: StderrTail,
+    /,
+) -> _Initialized:
+    # The process waits for initialization before it does anything. The file-tool rules and
+    # additional directories can be too large for arguments; the prompt follows only after the
+    # process confirms both were applied.
+    request_id: str = f"draive-initialize-{uuid4().hex}"
+    pending: list[WireMessage] = []
+    await input.send(
+        {
+            "type": "control_request",
+            "request_id": request_id,
+            "request": launch.initialize_request(),
+        }
+    )
+    while line := await lines.next(observed):
+        _check_initialization_timeout(launch, stopper, observed)
+        message: WireMessage | None = decode_message(line)
+        _check_initialization_message(message)
+        match message:
+            case None:
+                continue
+
+            case WireControlResponse(
+                response=WireInitializeSuccess(
+                    request_id=answered,
+                    response=WireInitialized(
+                        disallowed_tools_applied=True,
+                        additional_directories_applied=True,
+                        plugins_applied=plugins_applied,
+                    ),
+                )
+            ) if answered == request_id and (
+                plugins_applied is True or not launch.plugin_directories
+            ):
+                return _Initialized(True, pending)
+
+            case WireControlResponse(response=WireInitializeSuccess(request_id=answered)) if (
+                answered == request_id
+            ):
+                raise _unconfirmed("the response reports initialization settings as not applied")
+
+            case WireControlResponse(response=WireInitializeFailure(request_id=answered)) if (
+                answered == request_id
+            ):
+                raise _unconfirmed("the request was refused")
+
+            case WireOther(type="control_response"):  # not the shape it should have
+                raise _unconfirmed("the response is malformed")
+
+            case WireControlResponse():  # an answer to another request
+                continue
+
+            case WireSuccessResult() | WireErrorResult() | WireMalformedResult():
+                # the run ended before the process read the request, i.e. it refused to start -
+                # the result is the one of the run, which is never given a prompt
+                pending.append(message)
+                return _Initialized(False, pending)
+
+            case _:
+                pending.append(message)  # reported in its order once the run goes on
+
+    # the output ended before the answer
+    exit_code: int | None = await _exit_code(process, _drained_within(launch.grace))
+    failure: ClaudeCodeFailed | ClaudeCodeUnavailable = await _ended(
+        launch, stopper, handlers, observed, exit_code, stderr_task, stderr_tail
+    )
+    if isinstance(failure, ClaudeCodeEnded | ClaudeCodeUnfinished):
+        raise _unconfirmed("the process ended before confirming initialization") from None
+
+    raise failure
+
+
 def _verify_sandbox(
     event: ClaudeCodeEvent,
     observed: _Observed,
@@ -879,10 +1048,21 @@ async def run_process(
     Raises
     ------
     ClaudeCodeUnavailable
-        When the process can not be started or its sandbox can not start.
+        When the process can not be started or its sandbox can not start, or it did not confirm
+        that it applied the initialization settings (it answered otherwise, with an error, or
+        ended before answering) - the prompt is never sent then.
+    ClaudeCodeTimedOut
+        When the budget of the run expired, also while initialization was not confirmed yet.
+    ClaudeCodeOutputTooLarge
+        When the output of the process exceeded its limit.
     ClaudeCodeFailed
         When the process timed out, its permission handler failed, it ended without reporting a
         result or its output was not readable.
+
+    Notes
+    -----
+    A process which ends the run before it reads the request of the denied tools, i.e. it refuses
+    to start, reports a result - which is yielded as the result of the run, no prompt is sent.
     """
     if sys.platform == "win32":
         raise ClaudeCodeUnavailable("Claude Code runs require a POSIX platform")
@@ -906,9 +1086,10 @@ async def run_process(
     observed: _Observed = _Observed()
     lines: _Lines = _Lines(spawned.stdout, limit=launch.max_output_bytes)
     try:
-        await input.line(launch.prompt)  # the user message of the turn
-        while line := await lines.next(observed):
-            message: WireMessage | None = decode_message(line)
+        pending: list[WireMessage] = await _begun(
+            launch, input, lines, observed, stopper, handlers, process, stderr_task, stderr_tail
+        )
+        while (message := await _next_message(pending, lines, observed)) is not Missing:
             match message:
                 case None:
                     continue

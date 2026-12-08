@@ -3,11 +3,13 @@ import os
 import pwd
 import sys
 from collections.abc import Iterable, Mapping, Sequence
+from functools import cache
 from os.path import join, normpath, realpath
 from typing import Any, Final, NamedTuple, cast
 
 from haiway import BasicValue, Missing
 
+from draive.claude._rules import file_pattern, hidden_patterns
 from draive.claude._storage import parent_path
 from draive.claude.config import (
     ClaudeCodeAccountConnectors,
@@ -23,21 +25,27 @@ from draive.claude.config import (
     ClaudeCodeSandbox,
     ClaudeCodeSkipAdditionalClaudeMd,
 )
-from draive.claude.tools import TOOLS_SERVER_KEY
+from draive.claude.exceptions import ClaudeCodeUnavailable
+from draive.claude.tools import TOOLS_SERVER_KEY, TOOLS_SERVER_RULE
 from draive.claude.workspace import ClaudeCodeWorkspace
 
 __all__ = (
     "BUILTIN_PLUGIN_PREFIX",
     "Derived",
+    "additional_directories",
     "all_spellings",
     "builtin_key",
+    "command_reads",
+    "credential_variables",
     "derived_claude_md",
     "derived_connectors",
     "enabled_plugins",
+    "file_tool_denials",
     "is_linux",
     "json_value",
     "project_settings",
     "read_scopes",
+    "runtime_reads",
     "settings_json",
     "spellings",
 )
@@ -73,6 +81,11 @@ _BUILTIN_PLUGINS: Final[Sequence[str]] = (
     "cc-plugin-verbs",
     "cc-plugin-you-should-know",
 )
+
+
+# the rules of the file tools hiding what the sandbox hides from commands, the ones of ``Edit``
+# apply to every tool which changes files
+_FILE_TOOL_RULES: Final[tuple[str, ...]] = ("Read", "Edit")
 
 
 def builtin_key(
@@ -163,6 +176,19 @@ def derived_connectors(
     return Derived(arguments, environment, settings)
 
 
+def additional_directories(
+    config: ClaudeCodeConfig,
+    workspace: ClaudeCodeWorkspace,
+    /,
+) -> Sequence[str]:
+    if isinstance(config.claude_md, ClaudeCodeProjectClaudeMd) and normpath(
+        workspace.directory
+    ) not in map(normpath, config.additional_directories):
+        return (*config.additional_directories, workspace.directory)
+
+    return tuple(config.additional_directories)
+
+
 def derived_claude_md(
     config: ClaudeCodeConfig,
     workspace: ClaudeCodeWorkspace,
@@ -173,16 +199,10 @@ def derived_claude_md(
             return Derived((), {}, {})
 
         case ClaudeCodeProjectClaudeMd(additional_directories=additional):
-            # passed on its own, the permissions derived from the additional ones stay as they are
-            arguments: Sequence[str] = (
-                ()
-                if normpath(workspace.directory) in map(normpath, config.additional_directories)
-                else ("--add-dir", workspace.directory)
-            )
             environment: Mapping[str, str] = {"CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "1"}
             match additional:
                 case ClaudeCodeLoadAdditionalClaudeMd():
-                    return Derived(arguments, environment, {})
+                    return Derived((), environment, {})
 
                 case ClaudeCodeSkipAdditionalClaudeMd():
                     excluded: Sequence[str] = tuple(
@@ -191,7 +211,7 @@ def derived_claude_md(
                         for path in (join(other, "CLAUDE.md"), join(other, ".claude", "CLAUDE.md"))
                     )
                     return Derived(
-                        arguments,
+                        (),
                         environment,
                         {"claudeMdExcludes": excluded} if excluded else {},
                     )
@@ -208,8 +228,35 @@ def spellings(
     path: str,
     /,
 ) -> tuple[str, ...]:
-    # a path can be a link, /tmp is one on macOS - the sandbox sees either of the spellings
-    return tuple(dict.fromkeys((path, realpath(path))))
+    # a path can be a link, /tmp is one on macOS - the sandbox sees either of the spellings. A real
+    # path within the target of a link of the root is spelled through that link as well, Claude
+    # Code checks the paths of commands, i.e. their redirections, as `/tmp/...` and not as
+    # `/private/tmp/...`
+    real: str = realpath(path)
+    aliases: list[str] = []
+    for link, target in _root_links():
+        for spelling in (path, real):
+            if spelling == target or spelling.startswith(target + os.sep):
+                aliases.append(link + spelling[len(target) :])
+
+    return tuple(dict.fromkeys((path, real, *aliases)))
+
+
+@cache
+def _root_links() -> tuple[tuple[str, str], ...]:
+    # the links of the root and their targets, ``/tmp``, ``/var`` and ``/etc`` on macOS
+    try:
+        with os.scandir(os.sep) as entries:
+            links: tuple[str, ...] = tuple(entry.path for entry in entries if entry.is_symlink())
+
+    except OSError:
+        return ()
+
+    return tuple(
+        (link, target)
+        for link in sorted(links)
+        if (target := realpath(link)) != link and os.path.isdir(target)
+    )
 
 
 def _unique(
@@ -271,6 +318,89 @@ def is_linux() -> bool:
     return sys.platform.startswith("linux")
 
 
+def runtime_reads() -> tuple[str, ...]:
+    # Executables, shared libraries, devices and public OS configuration needed by shells.
+    # User toolchains outside these roots must be given explicitly as allowed_reads.
+    # Within the root read denial these are the only paths commands read besides the directories
+    # of the run.
+    paths: tuple[str, ...] = (
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/dev",
+        "/etc/hosts",
+        "/etc/resolv.conf",
+        "/etc/nsswitch.conf",
+        "/etc/passwd",
+        "/etc/group",
+        "/etc/localtime",
+        "/etc/ssl",
+        "/etc/ld.so.cache",
+        "/etc/zshenv",
+        "/etc/zprofile",
+        "/etc/zshrc",
+        "/etc/bashrc",
+        "/etc/bash.bashrc",
+    )
+    if not is_linux():
+        paths = (*paths, "/System", "/Library/Apple")
+
+    return _unique(all_spellings(paths))
+
+
+def command_reads() -> tuple[str, ...]:
+    # what commands read besides ``runtime_reads``, never the file tools - the rules of the file
+    # tools spelled under ``/var`` would hide ``/private/var`` too. On macOS the time zone and the
+    # developer tools: ``/usr/bin/git``, ``python3``, ``make`` and the like are shims of ``xcrun``,
+    # which reads the selected developer directory through ``/var/select`` and the license record,
+    # then runs the tool from that directory. Within the paths the links they go through, see
+    # ``link_spellings``
+    if is_linux():
+        return ()
+
+    selected: str = realpath("/var/db/xcode_select_link")
+    bundle: str = selected.split(".app/", 1)[0] + ".app" if ".app/" in selected else selected
+    paths: tuple[str, ...] = _unique(
+        all_spellings(
+            (
+                "/var/db/timezone",
+                "/var/select",
+                "/var/db/xcode_select_link",
+                "/Library/Preferences/com.apple.dt.Xcode.plist",
+                "/Library/Developer/CommandLineTools",
+                "/Applications/Xcode.app",  # the default one when nothing is selected
+                bundle,
+            )
+        )
+    )
+    return _unique((*paths, *link_spellings((*paths, *runtime_reads()))))
+
+
+def link_spellings(
+    paths: Sequence[str],
+    /,
+) -> tuple[str, ...]:
+    # the macOS sandbox checks every symbolic link a path goes through - ``/etc``, ``/var`` and
+    # ``/tmp`` are links to ``/private`` - so reading ``/etc/hosts`` needs the link ``/etc`` too.
+    # A rule of the spelling of a link covers the link only, the paths it leads to are checked
+    # under their real spelling, ``/var`` does not make ``/private/var`` readable
+    if is_linux():
+        return ()  # the sandbox of Linux binds the real paths
+
+    links: list[str] = []
+    for path in paths:
+        ancestor: str = os.path.dirname(normpath(path))
+        while ancestor != os.sep:
+            if os.path.islink(ancestor):
+                links.append(ancestor)
+
+            ancestor = os.path.dirname(ancestor)
+
+    return _unique(links)
+
+
 def read_scopes(
     config: ClaudeCodeConfig,
     sandbox: ClaudeCodeSandbox,
@@ -282,8 +412,16 @@ def read_scopes(
     # do within the denied ones. The only owner of what is hidden, the sandbox of ``Bash`` and the
     # rules of the file tools are derived from it
     # the launch directory of the root is not among them, what it holds is not for the commands
+    # These shapes and absolute paths are checked at the configuration boundary.
+    permissions = cast(Mapping[str, BasicValue], config.settings.get("permissions", {}))
+    configured_sandbox = cast(Mapping[str, BasicValue], config.settings.get("sandbox", {}))
+    filesystem = cast(Mapping[str, BasicValue], configured_sandbox.get("filesystem", {}))
     own: list[str] = [
         *config.additional_directories,
+        *cast(Sequence[str], permissions.get("additionalDirectories", ())),
+        *cast(Sequence[str], filesystem.get("allowRead", ())),
+        *cast(Sequence[str], filesystem.get("allowWrite", ())),
+        *sandbox.allowed_writes,
         *config.plugin_directories,  # read only, nothing makes them writable
         workspace.directory,
         workspace.home,
@@ -302,6 +440,7 @@ def read_scopes(
         _unique(
             (
                 *sandbox.denied_reads,
+                os.sep,
                 *runs,
                 *_home_directories(),
                 *protected,
@@ -310,11 +449,44 @@ def read_scopes(
         ),
         _unique(
             (
-                *sandbox.allowed_reads,
+                *all_spellings(sandbox.allowed_reads),
                 *all_spellings(own),
+                *runtime_reads(),
             )
         ),
     )
+
+
+def credential_variables(
+    config: ClaudeCodeConfig,
+    /,
+) -> tuple[str, ...]:
+    # the variables of the process which sandboxed commands do not see: the inherited ones - unless
+    # the configuration gives the variable to the commands as well - and the ones Claude Code sets
+    # for itself. Only the owner of this list, ``env`` of the configuration reaches the commands
+    return tuple(
+        dict.fromkeys(
+            (
+                *(name for name in config.inherit_env if name not in config.env),
+                "CLAUDE_CODE_MESSAGING_TOKEN",
+                "CLAUDE_CONFIG_DIR",
+                # set by the launch for the process: headers of telemetry carry its credentials
+                # and an endpoint of a gateway may carry them too
+                "OTEL_EXPORTER_OTLP_HEADERS",
+                "ANTHROPIC_BASE_URL",
+            )
+        )
+    )
+
+
+def write_scopes(
+    workspace: ClaudeCodeWorkspace,
+    /,
+) -> tuple[str, ...]:
+    # what commands never write, however a rule allows the file tools to: the protected
+    # directories, plain roots which hold nothing of the run. The roots of the runs are not here,
+    # the own one is within them and denied writes win over the allowed ones
+    return all_spellings(workspace.protected)
 
 
 def _sandbox_settings(
@@ -340,22 +512,36 @@ def _sandbox_settings(
             filesystem: dict[str, Any] = {
                 key: tuple(paths)
                 for key, paths in (
-                    ("allowWrite", _unique((*sandbox.allowed_writes, *home_allowed))),
+                    (
+                        "allowWrite",
+                        _unique((*all_spellings(sandbox.allowed_writes), *home_allowed)),
+                    ),
                     (
                         "denyWrite",
                         (
                             *sandbox.denied_writes,
                             *_shared_writes(),
+                            *write_scopes(workspace),
                             *all_spellings(project_settings(config, workspace)),
                         ),
                     ),
                     ("denyRead", denied_reads),
-                    ("allowRead", allowed_reads),
+                    (
+                        "allowRead",
+                        _unique((*allowed_reads, *command_reads(), *link_spellings(allowed_reads))),
+                    ),
                 )
                 if paths
             }
             if filesystem:
                 settings["filesystem"] = filesystem
+
+            # unset before each sandboxed command
+            settings["credentials"] = {
+                "envVars": tuple(
+                    {"name": name, "mode": "deny"} for name in credential_variables(config)
+                )
+            }
 
             if sandbox.excluded_commands:
                 settings["excludedCommands"] = tuple(sandbox.excluded_commands)
@@ -388,7 +574,7 @@ def _merged_sandbox(
     # the configuration verifies it is a mapping
     configured_settings: Mapping[str, Any] = cast(Mapping[str, Any], configured)
     merged: dict[str, Any] = {**derived, **configured_settings}
-    for key in ("filesystem", "network"):
+    for key in ("filesystem", "network", "credentials"):
         derived_section: object = derived.get(key, Missing)
         configured_section: object = configured_settings.get(key, Missing)
         if not isinstance(derived_section, Mapping) or not isinstance(configured_section, Mapping):
@@ -449,6 +635,74 @@ def project_settings(
     return (join(root, "settings.json"), join(root, "settings.local.json"))
 
 
+def file_tool_denials(
+    config: ClaudeCodeConfig,
+    workspace: ClaudeCodeWorkspace,
+    /,
+) -> Sequence[str]:
+    # the only owner of the rules refusing the file tools what the sandbox hides from commands, they
+    # are sent to the process as a request - never within the settings, whose deny rules Claude
+    # Code turns into the denied paths of the sandbox of ``Bash`` too, nor as arguments
+    denied: Sequence[str]
+    allowed: Sequence[str]
+    match config.sandbox:
+        case ClaudeCodeSandbox() as sandbox:
+            denied, allowed = read_scopes(config, sandbox, workspace)
+
+        case ClaudeCodeNoSandbox():  # only what is never for the run
+            denied = all_spellings(workspace.protected)
+            allowed = ()
+
+    return (
+        *(
+            f"{tool}({pattern})"
+            for root in denied
+            for pattern in hidden_patterns(
+                normpath(root), tuple(normpath(path) for path in allowed)
+            )
+            for tool in _FILE_TOOL_RULES
+        ),
+        *(
+            f"Edit({file_pattern(spelling)})"
+            for spelling in all_spellings(project_settings(config, workspace))
+        ),
+    )
+
+
+def _permissions(
+    config: ClaudeCodeConfig,
+    tools_server: Mapping[str, BasicValue] | None,
+    /,
+) -> Mapping[str, Any]:
+    # the rules of the caller reach Claude Code within the settings file - their number is not
+    # bounded and a single argument of a process is on Linux. Configured rules of the settings
+    # extend the derived ones instead of replacing them. Claude Code applies the rules of its
+    # settings to the sandbox of ``Bash`` as well, see ``file_tool_denials``
+    allowed: Sequence[str] = (
+        config.default_allowed_tools if config.allowed_tools is Missing else config.allowed_tools
+    )
+    if tools_server is not None:
+        allowed = (*allowed, TOOLS_SERVER_RULE)
+
+    derived: Mapping[str, Sequence[str]] = {
+        "allow": tuple(dict.fromkeys(allowed)),
+        "deny": tuple(dict.fromkeys(config.disallowed_tools)),
+    }
+    # the configuration verifies it is a mapping
+    permissions: dict[str, Any] = dict(
+        cast(Mapping[str, Any], config.settings.get("permissions", {}))
+    )
+    for key, rules in derived.items():
+        merged: Sequence[Any] = _merged_list(rules, permissions.get(key, Missing))
+        if merged:
+            permissions[key] = merged
+
+    # the configuration refuses a mode of the settings, the one of the configuration is this
+    permissions["defaultMode"] = config.permission_mode
+
+    return permissions
+
+
 def settings_json(
     config: ClaudeCodeConfig,
     workspace: ClaudeCodeWorkspace,
@@ -462,6 +716,14 @@ def settings_json(
         settings["autoCompactEnabled"] = False
 
     settings.update(config.settings)
+    if config.effort is not Missing:
+        settings["effortLevel"] = config.effort
+
+    if config.fallback_model is not Missing:
+        settings["fallbackModel"] = [
+            name.strip() for name in config.fallback_model.split(",") if name.strip()
+        ]
+
     settings["enabledPlugins"] = enabled_plugins(config)
     derived: dict[str, DerivedSetting] = {
         **derived_claude_md(config, workspace).settings,
@@ -477,6 +739,8 @@ def settings_json(
     for key, value in derived.items():
         settings[key] = _merged_list(value, config.settings.get(key, Missing))
 
+    settings["permissions"] = _permissions(config, tools_server)
+
     sandbox: Mapping[str, Any] = _sandbox_settings(config, workspace)
     if sandbox:
         settings["sandbox"] = _merged_sandbox(
@@ -484,7 +748,11 @@ def settings_json(
             config.settings.get("sandbox", Missing),
         )
 
-    return json.dumps(settings, separators=(",", ":"), default=json_value)
+    encoded: str = json.dumps(settings, separators=(",", ":"), default=json_value)
+    if len(encoded.encode()) > 2 * 1024 * 1024:
+        raise ClaudeCodeUnavailable("Claude Code settings exceed its 2 MiB file limit")
+
+    return encoded
 
 
 def json_value(

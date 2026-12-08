@@ -17,7 +17,7 @@ from draive.claude import (
     ClaudeCodeUnavailable,
 )
 from draive.claude.launch import ClaudeCodeLaunch
-from tests._claude_cli import WORKSPACE, mcp_servers_of, prepare_arguments
+from tests._claude_cli import WORKSPACE, mcp_servers_of, prepare_arguments, rules_of
 
 TOKEN = "sk-ant-oat01-access-token-value"
 
@@ -213,7 +213,7 @@ def test_the_tools_server_is_allowed_next_to_the_allowed_connectors() -> None:
         {"serverName": "draive"},
     ]
     assert set(servers) == {"docs", "draive"}
-    assert "mcp__draive" in arguments[arguments.index("--allowedTools") + 1].split(",")
+    assert "mcp__draive" in rules_of(config, "allow", tools_server=tools_server)
     # nothing to allow without the tools
     assert {"serverName": "draive"} not in _settings(config)["allowedMcpServers"]
 
