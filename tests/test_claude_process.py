@@ -17,6 +17,7 @@ from draive.claude import (
     ClaudeCodeFailure,
     ClaudeCodeHandlerFailed,
     ClaudeCodeNewSession,
+    ClaudeCodeNoSandbox,
     ClaudeCodeOAuthToken,
     ClaudeCodeOutputTooLarge,
     ClaudeCodePermissionAllow,
@@ -406,7 +407,15 @@ async def test_the_deadline_stops_the_process_and_its_children(tmp_path: Path) -
 
 @pytest.mark.asyncio
 async def test_closing_the_stream_stops_the_process_and_its_children(tmp_path: Path) -> None:
-    stream = run_process(launch_for(write_fake_claude(tmp_path), tmp_path, "hang", tools=("Bash",)))
+    stream = run_process(
+        launch_for(
+            write_fake_claude(tmp_path),
+            tmp_path,
+            "hang",
+            tools=("Bash",),
+            sandbox=ClaudeCodeNoSandbox(),
+        )
+    )
     try:
         async for event in stream:
             if isinstance(event, ClaudeCodeText):
@@ -737,6 +746,7 @@ async def test_the_files_of_the_launch_are_private_and_removed_with_the_run(tmp_
         write_fake_claude(tmp_path),
         tmp_path,
         tools=("Bash",),
+        sandbox=ClaudeCodeNoSandbox(),
         instructions="rules of very-secret",
         mcp_servers={"docs": {"url": "https://docs", "headers": {"Authorization": "very-secret"}}},
     )
@@ -755,7 +765,15 @@ async def test_the_files_of_the_launch_are_private_and_removed_with_the_run(tmp_
 
 @pytest.mark.asyncio
 async def test_the_files_of_the_launch_are_removed_when_the_run_is_closed(tmp_path: Path) -> None:
-    stream = run_process(launch_for(write_fake_claude(tmp_path), tmp_path, "hang", tools=("Bash",)))
+    stream = run_process(
+        launch_for(
+            write_fake_claude(tmp_path),
+            tmp_path,
+            "hang",
+            tools=("Bash",),
+            sandbox=ClaudeCodeNoSandbox(),
+        )
+    )
     try:
         async for event in stream:
             if isinstance(event, ClaudeCodeText):
@@ -785,7 +803,11 @@ async def test_a_file_left_by_an_earlier_run_is_replaced_and_not_followed(tmp_pa
     (tmp_path / "launch").mkdir()
     (tmp_path / "launch" / "shell-environment.sh").symlink_to(victim)
 
-    await _events(launch_for(write_fake_claude(tmp_path), tmp_path, tools=("Bash",)))
+    await _events(
+        launch_for(
+            write_fake_claude(tmp_path), tmp_path, tools=("Bash",), sandbox=ClaudeCodeNoSandbox()
+        )
+    )
 
     assert victim.read_text() == "untouched"
     assert "unset" in _recorded(tmp_path)["files"]["shell-environment.sh"]["content"]
@@ -796,7 +818,14 @@ async def test_files_which_can_not_be_written_make_the_run_unavailable(tmp_path:
     (tmp_path / "launch").write_text("a file where the directory should be")
 
     with pytest.raises(ClaudeCodeUnavailable, match="files of its launch"):
-        await _events(launch_for(write_fake_claude(tmp_path), tmp_path, tools=("Bash",)))
+        await _events(
+            launch_for(
+                write_fake_claude(tmp_path),
+                tmp_path,
+                tools=("Bash",),
+                sandbox=ClaudeCodeNoSandbox(),
+            )
+        )
 
     assert not (tmp_path / "record.json").exists()  # nothing was started
 

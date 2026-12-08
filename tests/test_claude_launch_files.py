@@ -67,6 +67,7 @@ async def test_the_run_writes_the_prepared_files_before_the_process_starts_and_i
         tmp_path,
         instructions="rules of sentinel-instructions",
         tools=("Bash",),
+        sandbox=ClaudeCodeNoSandbox(),
         subagents=_SUBAGENTS,
         mcp_servers=_SERVERS,
         settings={"custom": {"nested": ["a", 1]}},
@@ -91,7 +92,12 @@ async def test_the_run_writes_the_prepared_files_before_the_process_starts_and_i
 @pytest.mark.asyncio
 async def test_the_files_are_removed_after_a_failed_run(tmp_path: Path) -> None:
     launch = launch_for(
-        write_fake_claude(tmp_path), tmp_path, "noresult", tools=("Bash",), mcp_servers=_SERVERS
+        write_fake_claude(tmp_path),
+        tmp_path,
+        "noresult",
+        tools=("Bash",),
+        sandbox=ClaudeCodeNoSandbox(),
+        mcp_servers=_SERVERS,
     )
 
     with pytest.raises(ClaudeCodeEnded):
@@ -104,7 +110,12 @@ async def test_the_files_are_removed_after_a_failed_run(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_the_files_are_removed_after_a_cancelled_run(tmp_path: Path) -> None:
     launch = launch_for(
-        write_fake_claude(tmp_path), tmp_path, "hang", tools=("Bash",), mcp_servers=_SERVERS
+        write_fake_claude(tmp_path),
+        tmp_path,
+        "hang",
+        tools=("Bash",),
+        sandbox=ClaudeCodeNoSandbox(),
+        mcp_servers=_SERVERS,
     )
     reading = asyncio.Event()
 
