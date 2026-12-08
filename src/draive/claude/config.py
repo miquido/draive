@@ -1,4 +1,4 @@
-import json
+import re
 from collections.abc import Iterable, Mapping, Sequence, Set
 from os.path import isabs
 from typing import Annotated, Final, Literal, Self, final
@@ -7,6 +7,7 @@ from haiway import (
     BasicValue,
     Configuration,
     Default,
+    DefaultFactory,
     Missing,
     Sensitive,
     State,
@@ -15,7 +16,12 @@ from haiway import (
 )
 
 from draive.claude._rules import scoped_tools
-from draive.claude._validation import not_negative_number, positive_integer, positive_number
+from draive.claude._validation import (
+    not_negative_number,
+    positive_integer,
+    positive_number,
+    unless_missing,
+)
 
 __all__ = (
     "RUN_MARKER_VARIABLE",
@@ -78,8 +84,6 @@ _MERGED_SETTINGS: Final[tuple[str, ...]] = (
     "deniedMcpServers",
 )
 _MAXIMAL_PERCENT: Final[int] = 100
-# Linux limits a single argument of a process, the schema is passed as one
-_MAXIMAL_SCHEMA_BYTES: Final[int] = 131072
 _MINIMAL_COMPACTION_WINDOW: Final[int] = 100_000
 
 
@@ -89,6 +93,12 @@ def _settings(
     for key in _RESERVED_SETTINGS:
         if key in value:
             raise ValueError(f"Setting '{key}' is reserved")
+
+    if "model" in value:
+        raise ValueError("Setting 'model' is reserved, use 'model' of the configuration")
+
+    if "verbose" in value:
+        raise ValueError("Setting 'verbose' is reserved, a run is always verbose")
 
     for key in _MERGED_SETTINGS:
         configured: BasicValue | Missing = value.get(key, Missing)
@@ -108,13 +118,69 @@ def _settings(
         ):
             raise ValueError("Setting 'enabledPlugins' has to be a mapping of names to booleans")
 
-    sandbox: BasicValue | Missing = value.get("sandbox", Missing)
-    if sandbox is not Missing and not isinstance(sandbox, Mapping):
-        raise ValueError("Setting 'sandbox' has to be a mapping")
+    _verified_permissions(value)
+
+    _verified_sandbox(value)
 
     _unreserved_settings_environment(value)
 
     return value
+
+
+def _verified_sandbox(
+    value: Mapping[str, BasicValue],
+) -> None:
+    sandbox: BasicValue | Missing = value.get("sandbox", Missing)
+    if sandbox is not Missing and not isinstance(sandbox, Mapping):
+        raise ValueError("Setting 'sandbox' has to be a mapping")
+
+    if isinstance(sandbox, Mapping):
+        filesystem: BasicValue | Missing = sandbox.get("filesystem", Missing)
+        if filesystem is not Missing and not isinstance(filesystem, Mapping):
+            raise ValueError("Setting 'sandbox.filesystem' has to be a mapping")
+
+        if isinstance(filesystem, Mapping):
+            for key in ("allowRead", "denyRead", "allowWrite", "denyWrite"):
+                paths: BasicValue | Missing = filesystem.get(key, Missing)
+                if paths is Missing:
+                    continue
+
+                if (
+                    not isinstance(paths, Sequence)
+                    or isinstance(paths, str | bytes)
+                    or not all(isinstance(path, str) and isabs(path) for path in paths)
+                ):
+                    raise ValueError(
+                        f"Setting 'sandbox.filesystem.{key}' has to be a list of absolute paths"
+                    )
+
+
+def _verified_permissions(
+    value: Mapping[str, BasicValue],
+) -> None:
+    permissions: BasicValue | Missing = value.get("permissions", Missing)
+    if permissions is Missing:
+        return
+
+    if not isinstance(permissions, Mapping):
+        raise ValueError("Setting 'permissions' has to be a mapping")
+
+    if "defaultMode" in permissions:
+        raise ValueError("Setting 'permissions.defaultMode' is reserved, use 'permission_mode'")
+
+    for key in ("allow", "deny", "additionalDirectories"):
+        rules: BasicValue | Missing = permissions.get(key, Missing)
+        if rules is not Missing and (
+            not isinstance(rules, Sequence)
+            or isinstance(rules, str | bytes)
+            or not all(isinstance(rule, str) for rule in rules)
+        ):
+            raise ValueError(f"Setting 'permissions.{key}' has to be a list of rules")
+
+        if key == "additionalDirectories" and rules is not Missing:
+            for directory in rules:
+                if isinstance(directory, str):
+                    _absolute(directory)
 
 
 def _unreserved_settings_environment(
@@ -136,11 +202,6 @@ def _object_schema(
 ) -> Mapping[str, BasicValue]:
     if value.get("type") != "object":
         raise ValueError("Output schema has to be a JSON Schema of an object")
-
-    if len(json.dumps(value).encode()) > _MAXIMAL_SCHEMA_BYTES:
-        raise ValueError(
-            f"Output schema is too large, it can not exceed {_MAXIMAL_SCHEMA_BYTES} bytes as JSON"
-        )
 
     return value
 
@@ -185,6 +246,9 @@ def _unreserved_names[Names: Iterable[str]](
     value: Names,
 ) -> Names:
     for name in value:
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
+            raise ValueError("Environment variable names have to be shell identifiers")
+
         if name in _RESERVED_ENV_NAMES or name.startswith(_RESERVED_ENV_PREFIXES):
             raise ValueError(f"Environment variable '{name}' is reserved")
 
@@ -248,8 +312,12 @@ class ClaudeCodeAutoCompaction(State, serializable=True):
         Context window in tokens used to compute when to compact, at least 100000.
     """
 
-    percent: Annotated[int, Verifier(_percent)] | Missing = Missing
-    window: Annotated[int, Verifier(_compaction_window)] | Missing = Missing
+    percent: Annotated[int | Missing, Verifier(unless_missing(_percent))] = DefaultFactory(
+        lambda: Missing
+    )
+    window: Annotated[int | Missing, Verifier(unless_missing(_compaction_window))] = DefaultFactory(
+        lambda: Missing
+    )
     type: Literal["auto"] = "auto"
 
 
@@ -417,10 +485,10 @@ class ClaudeCodeSandbox(State, serializable=True):
     Commands are confined to the working and the additional directories and a home of their own,
     which caches and tool configuration go to - writes anywhere else are refused by the operating
     system. That home is separate from the private home of the process, which the CLI, its hooks,
-    MCP servers and git use outside of the sandbox and commands can not write. Reads of the home of
-    the user, of the directory of a
-    ``ClaudeCodeLocalLogin`` and of the directories of the other runs are refused as well, only
-    the directories of the run are readable within them: the working and the additional ones, the
+    MCP servers and git use outside of the sandbox and commands can not write. Reads outside
+    the OS runtime paths and explicit directories are refused. This includes the user home,
+    local login and other runs. The readable directories of the run are the working and additional
+    directories, the
     private home, configuration and temporary ones, and ``allowed_reads``. Whatever a command needs
     within the home, i.e. a toolchain, has to be listed there. The commands themselves are allowed
     by the permission rules of ``allowed_tools``, i.e. ``Bash(git:*)`` - the sandbox confines what
@@ -437,7 +505,7 @@ class ClaudeCodeSandbox(State, serializable=True):
     denied_reads
         Absolute paths which are not readable, reads of them are refused by permission rules too.
     allowed_reads
-        Absolute paths readable again within ``denied_reads``, takes precedence over them.
+        Absolute paths readable in addition to the workspace and mandatory runtime paths.
     excluded_commands
         Command patterns in the syntax of ``Bash`` permission rules, i.e. ``docker:*``, which run
         outside of the sandbox. It is a convenience and not a security boundary - these commands
@@ -532,7 +600,7 @@ class ClaudeCodeTelemetry(State, serializable=True):
 
     endpoint: str | Missing = Missing
     protocol: Literal["grpc", "http/protobuf", "http/json"] = "grpc"
-    headers: Annotated[str, Sensitive()] | Missing = Missing
+    headers: Annotated[str | Missing, Sensitive()] = Missing
     signals: Annotated[Set[Literal["metrics", "logs", "traces"]], Verifier(_signals)] = frozenset(
         ("metrics", "logs")
     )
@@ -572,9 +640,15 @@ class ClaudeCodeConfig(Configuration):
         (``Read``, ``Grep``, ``Glob``, ``Edit``, ``Write``, ``MultiEdit``, ``NotebookEdit``)
         within the working and the additional directories only, which includes symlinks and
         ``..`` leading out of them. Other tools, i.e. ``Bash``, are not confined to the
-        directories.
+        directories. The rules reach Claude Code within the ``permissions.allow`` of its settings
+        file, followed by the ones of ``settings``. Claude Code applies the rules of its settings
+        to the sandbox of ``Bash`` as well: an ``Edit(...)`` rule widens where commands may write
+        and a ``WebFetch(domain:...)`` rule which domains they reach.
     disallowed_tools
-        Tools and rules which are always denied.
+        Tools and rules which are always denied. They reach Claude Code within the
+        ``permissions.deny`` of its settings file, followed by the ones of ``settings``, and
+        Claude Code applies them to the sandbox of ``Bash`` as well: a ``Read(...)`` or
+        ``Edit(...)`` rule also denies reading or writing the path to commands.
     fallback_model
         Model Claude Code falls back to when the main one is busy or unavailable, no fallback
         when not set.
@@ -585,8 +659,8 @@ class ClaudeCodeConfig(Configuration):
         and a run which succeeds without it fails with ``ClaudeCodeStructuredOutputMissing``,
         while one which exhausts the retries of Claude Code fails with ``ClaudeCodeErrored`` of
         the kind ``structured_output``. The failure event of both has the kind
-        ``structured_output``. The schema has to fit a single argument of a process, 128 KiB as
-        JSON. No structured output when not set.
+        ``structured_output``. The schema is sent within the initialize request of the
+        process, never as an argument. No structured output when not set.
     max_turns
         Limit of the agentic turns of a run.
     max_budget_usd
@@ -620,15 +694,19 @@ class ClaudeCodeConfig(Configuration):
         Absolute directories of plugins to load, skills and commands are disabled without them.
     settings
         Additional settings of Claude Code, merged over the isolating ones. The lists
-        ``claudeMdExcludes``, ``allowedMcpServers`` and ``deniedMcpServers`` and the mapping
-        ``enabledPlugins`` are the exception - they are added to the isolating entries and the
-        ones derived from ``claude_md`` and ``connectors``, so a filter of the configuration is
-        never silently replaced. They have to be lists (of patterns for ``claudeMdExcludes``)
-        and a mapping of names to booleans then. Settings which run commands of the host or take
-        the credentials over are refused: ``hooks``, ``statusLine``, ``fileSuggestion``,
-        ``apiKeyHelper``, ``awsAuthRefresh``, ``awsCredentialExport``, ``gcpAuthRefresh``,
-        ``otelHeadersHelper``, ``proxyAuthHelper``, ``forceLoginMethod`` and
-        ``forceLoginOrgUUID``.
+        ``claudeMdExcludes``, ``allowedMcpServers`` and ``deniedMcpServers``, ``allow`` and
+        ``deny`` of the mapping ``permissions`` and the mapping ``enabledPlugins`` are the
+        exception - they are added to the isolating entries and the ones derived from
+        ``claude_md``, ``connectors``, ``allowed_tools`` and ``disallowed_tools``, so a filter
+        of the configuration is never silently replaced. They have to be lists (of patterns for
+        ``claudeMdExcludes``, of rules for ``permissions``) and a mapping of names to booleans
+        then. The other keys of ``permissions`` are kept as given. ``model``,
+        ``verbose`` and ``permissions.defaultMode`` are refused, ``model`` and
+        ``permission_mode`` of the configuration are the ones to use, a run is always verbose.
+        Settings which run commands of the host or take the credentials over are refused:
+        ``hooks``, ``statusLine``, ``fileSuggestion``, ``apiKeyHelper``, ``awsAuthRefresh``,
+        ``awsCredentialExport``, ``gcpAuthRefresh``, ``otelHeadersHelper``, ``proxyAuthHelper``,
+        ``forceLoginMethod`` and ``forceLoginOrgUUID``.
     setting_sources
         Settings Claude Code loads besides the given ones, none by default. ``project`` loads
         the ``.claude`` settings of the working directory and the ``CLAUDE.md`` of it and of its
@@ -647,11 +725,14 @@ class ClaudeCodeConfig(Configuration):
         Environment variables of the process, ``CLAUDE*``, ``ANTHROPIC_*``, ``OTEL_*`` and
         similar are reserved - also within ``env`` of ``settings``, which has to be a mapping
         of names to strings. These variables also reach the commands of the sandboxed ``Bash``,
-        except the names the scrub of Claude Code drops on macOS, i.e. ``GITLAB_TOKEN``.
+        intact, whatever their names.
     inherit_env
         Names of environment variables taken from the parent process, besides ``PATH``,
-        locale, proxy and certificate ones which are always inherited. On Linux these variables
-        also reach the commands of the sandboxed ``Bash``.
+        locale, proxy and certificate ones which are always inherited. They are for the Claude Code
+        process: the sandbox hides them from the commands of ``Bash``, unless ``env`` gives the
+        same name to them. The shell environment file removes them from excluded and unsandboxed
+        commands too. Names in ``env``, ``inherit_env`` and the settings environment must be
+        shell identifiers.
     compaction
         Whether Claude Code compacts the context of a session when it grows, and when.
     sandbox
@@ -676,9 +757,15 @@ class ClaudeCodeConfig(Configuration):
     allowed_tools: Sequence[str] | Missing = Missing
     disallowed_tools: Sequence[str] = ()
     fallback_model: str | Missing = Missing
-    output_schema: Annotated[Mapping[str, BasicValue], Verifier(_object_schema)] | Missing = Missing
-    max_turns: Annotated[int, Verifier(positive_integer)] | Missing = Missing
-    max_budget_usd: Annotated[float, Verifier(positive_number)] | Missing = Missing
+    output_schema: Annotated[
+        Mapping[str, BasicValue] | Missing, Verifier(unless_missing(_object_schema))
+    ] = DefaultFactory(lambda: Missing)
+    max_turns: Annotated[int | Missing, Verifier(unless_missing(positive_integer))] = (
+        DefaultFactory(lambda: Missing)
+    )
+    max_budget_usd: Annotated[float | Missing, Verifier(unless_missing(positive_number))] = (
+        DefaultFactory(lambda: Missing)
+    )
     timeout: Annotated[float, Verifier(positive_number)] = 1800.0
     stop_grace: Annotated[float, Verifier(not_negative_number)] = 10.0
     max_output_bytes: Annotated[int, Verifier(positive_integer)] = 67108864
@@ -697,7 +784,9 @@ class ClaudeCodeConfig(Configuration):
         factory=dict[str, BasicValue]
     )
     setting_sources: Sequence[Literal["user", "project", "local"]] = ()
-    directory: Annotated[str, Verifier(_absolute)] | Missing = Missing
+    directory: Annotated[str | Missing, Verifier(unless_missing(_absolute))] = DefaultFactory(
+        lambda: Missing
+    )
     additional_directories: Annotated[Sequence[str], Verifier(_absolute_directories)] = ()
     env: Annotated[Mapping[str, str], Verifier(_unreserved_names)] = Default(factory=dict[str, str])
     inherit_env: Annotated[Sequence[str], Verifier(_unreserved_names)] = ()

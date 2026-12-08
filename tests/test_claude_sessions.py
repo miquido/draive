@@ -77,7 +77,7 @@ async def test_every_session_runs_within_directories_of_its_own(tmp_path: Path) 
         assert runs["again"][name] == runs["first"][name]
 
     for label in runs:  # the temporary files are the ones of the run, never within the state
-        assert Path(runs[label]["TMPDIR"]).parent == _parent()
+        assert Path(runs[label]["TMPDIR"]).parent == _parent().resolve()
         assert not Path(runs[label]["TMPDIR"]).exists()
 
     assert len({places["TMPDIR"] for places in runs.values()}) == len(runs)
@@ -524,7 +524,7 @@ async def test_a_timeout_reports_the_configured_one(tmp_path: Path) -> None:
 @pytest.fixture(autouse=True)
 def _own_parent(monkeypatch: pytest.MonkeyPatch) -> Generator[Path]:
     # never the real parent of the user, a run or a test of another process could be using it
-    base = Path(tempfile.mkdtemp(prefix="dt-", dir="/tmp"))
+    base = Path(tempfile.mkdtemp(prefix="", dir="/tmp"))
     parent = base / "p"  # short enough for the limit of Claude Code
     monkeypatch.setattr("draive.claude._storage._parent_path", lambda: parent)
     yield parent
@@ -547,7 +547,7 @@ async def test_sandboxed_bash_gets_a_short_directory_removed_with_the_run() -> N
     async with ClaudeCodeWorkspace.prepare(config, None) as workspace:
         short = workspace.sandbox_temporary
         assert isinstance(short, str)
-        assert short.startswith(f"{_parent()}/")  # not resolved, the limit counts this spelling
+        assert short.startswith(f"{_parent().resolve()}/")  # canonical, no hidden symlink traversal
         assert len(short) + len("/claude-") + len(str(os.getuid())) <= 44
         assert stat.S_IMODE(Path(short).stat().st_mode) == 0o700
         (Path(short) / f"claude-{os.getuid()}" / "cc-socks").mkdir(parents=True)
@@ -647,7 +647,7 @@ async def test_a_symlink_in_place_of_the_shared_parent_is_refused(tmp_path: Path
 async def test_runs_without_sessions_live_within_the_private_parent_of_the_user() -> None:
     async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace:
         root = Path(workspace.root)
-        assert root.parent == _parent()
+        assert root.parent == _parent().resolve()
         assert stat.S_IMODE(_parent().stat().st_mode) == 0o700
         assert stat.S_IMODE(root.stat().st_mode) == 0o700
         # the sandbox hides the parent, which holds the roots of all runs
@@ -666,7 +666,7 @@ async def test_runs_with_sessions_launch_within_the_private_parent_of_the_user(
     root = _root(tmp_path / "state")
     async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), root) as workspace:
         launch = Path(workspace.launch_directory)
-        assert launch.parent == _parent()  # the root of the session is not within it
+        assert launch.parent == _parent().resolve()  # the root of the session is not within it
         assert stat.S_IMODE(launch.stat().st_mode) == 0o700
         assert not Path(workspace.root).is_relative_to(_parent())
 
@@ -682,7 +682,7 @@ async def test_runs_with_sessions_get_a_short_temporary_directory_removed_with_t
     async with ClaudeCodeWorkspace.prepare(config, root) as workspace:
         temporary = Path(workspace.temporary_directory)
         # the sockets of the sandbox are created within it, a path of the state is too long for them
-        assert temporary.parent == _parent()
+        assert temporary.parent == _parent().resolve()
         assert stat.S_IMODE(temporary.stat().st_mode) == 0o700
         assert not temporary.is_relative_to(tmp_path)
         assert not (Path(workspace.root) / "tmp").exists()

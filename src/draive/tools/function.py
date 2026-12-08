@@ -105,7 +105,7 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
             "additionalProperties": False,
         }
 
-    def _invoke(
+    def _invoke_tool(
         self,
         **arguments: BasicValue,
     ) -> Output:
@@ -193,7 +193,7 @@ class CoroutineTool[**Args, Result: Multimodal = MultimodalContent](
         ToolOutputChunk
             Content parts produced from the multimodal return value.
         """
-        result: Multimodal = await self._invoke(**arguments)
+        result: Multimodal = await self._invoke_tool(**arguments)
         content: MultimodalContent
         try:
             content = MultimodalContent.of(result)
@@ -238,7 +238,7 @@ class GeneratorTool[**Args](_ToolFunction[Args, AsyncGenerator[ToolOutputChunk]]
             Original stream emitted by the wrapped tool function. Consumers stopping
             before the stream ends have to close it explicitly.
         """
-        return self._invoke(**arguments)
+        return self._invoke_tool(**arguments)
 
 
 class FunctionToolWrapper(Protocol):

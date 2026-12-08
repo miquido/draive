@@ -18,6 +18,7 @@ from draive.claude import (
     ClaudeCodeResolvedCredential,
     ClaudeCodeSession,
 )
+from draive.claude._settings import file_tool_denials
 from draive.claude.workspace import ClaudeCodeWorkspace
 
 SECRET = "sk-ant-api03-secret-credential"
@@ -40,26 +41,173 @@ variable = next(
 )
 key = os.read(int(os.environ[variable]), 4096).decode() if variable else None
 arguments = sys.argv[1:]
+initialize = None
+if "--await-initialize" in arguments:
+    # the first line of the input is the request with the denied tools, FAKE_CLAUDE_INIT selects
+    # the answer - ok, unapplied, missing, error, malformed, wrong_id (for another request),
+    # silent, exit (before answering), result_first, event_then_result, plugins-absent,
+    # plugins-not-applied, settings-not-applied, settings-absent, mcp-not-applied or
+    # agents-missing
+    initialize = json.loads(line)
+    answer = os.environ.get("FAKE_CLAUDE_INIT", "ok")
+    request_id = initialize["request_id"]
+    if answer == "exit":
+        sys.stderr.write("fatal: unknown option\\n")
+        sys.exit(5)
+
+    def send(payload):
+        sys.stdout.write(json.dumps(payload) + "\\n")
+        sys.stdout.flush()
+
+    if answer in ("result_first", "event_then_result"):
+        # the run ends before the request is read, i.e. a session to resume which is missing
+        if answer == "event_then_result":
+            send({{"type": "assistant", "message": {{"role": "assistant", "content": [
+                {{"type": "text", "text": "before the answer"}}]}}}})
+        send({{
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "errors": ["no conversation found"],
+            "startup_failure_reason": "resume_target_not_found",
+        }})
+        sys.exit(0)
+
+    if answer in ("success_first", "permission_first"):
+        if answer == "success_first":
+            send({{"type": "result", "subtype": "success", "is_error": False}})
+        else:
+            send({{"type": "control_request", "request_id": "tool", "request": {{
+                "subtype": "can_use_tool", "tool_name": "Read", "input": {{}}
+            }}}})
+        with open(os.environ["FAKE_CLAUDE_AFTER_INIT"], "w") as after_init:
+            for later in iter(sys.stdin.readline, ""):
+                after_init.write(later)
+                after_init.flush()
+        sys.exit(0)
+
+    # the plugins are confirmed when the request carried them, the settings always, the servers
+    # when it carried them and the subagents are listed (with keys of no interest as well)
+    sent = initialize["request"]
+    plugins_applied = {{"plugins_applied": True}} if sent.get("plugins") else {{}}
+    confirmed = {{"settings_applied": True}}
+    if sent.get("mcpServers"):
+        confirmed["mcp_servers_applied"] = True
+    confirmed["agents"] = [
+        {{"name": name, "source": "flagSettings"}} for name in sent.get("agents", {{}})
+    ]
+    applied = {{"disallowed_tools_applied": True, "additional_directories_applied": True,
+               **plugins_applied, **confirmed}}
+    bodies = {{
+        "ok": {{"subtype": "success", "request_id": request_id, "response": applied}},
+        "plugins-absent": {{
+            "subtype": "success",
+            "request_id": request_id,
+            "response": {{"disallowed_tools_applied": True,
+                         "additional_directories_applied": True, **confirmed}},
+        }},
+        "plugins-not-applied": {{
+            "subtype": "success",
+            "request_id": request_id,
+            "response": {{"disallowed_tools_applied": True,
+                         "additional_directories_applied": True, "plugins_applied": False,
+                         **confirmed}},
+        }},
+        "settings-not-applied": {{
+            "subtype": "success", "request_id": request_id,
+            "response": {{**applied, "settings_applied": False}},
+        }},
+        "settings-absent": {{
+            "subtype": "success", "request_id": request_id,
+            "response": {{
+                key: value for key, value in applied.items() if key != "settings_applied"
+            }},
+        }},
+        "mcp-not-applied": {{
+            "subtype": "success", "request_id": request_id,
+            "response": {{**applied, "mcp_servers_applied": False}},
+        }},
+        "agents-missing": {{
+            "subtype": "success", "request_id": request_id,
+            "response": {{**applied, "agents": []}},
+        }},
+        "wrong_id": {{
+            "subtype": "success",
+            "request_id": "another-request",
+            "response": applied,
+        }},
+        "unapplied": {{
+            "subtype": "success",
+            "request_id": request_id,
+            "response": {{"disallowed_tools_applied": False,
+                         "additional_directories_applied": True, **confirmed}},
+        }},
+        "directory_unapplied": {{
+            "subtype": "success", "request_id": request_id,
+            "response": {{"disallowed_tools_applied": True,
+                         "additional_directories_applied": False, **confirmed}},
+        }},
+        "directory_missing": {{
+            "subtype": "success", "request_id": request_id,
+            "response": {{"disallowed_tools_applied": True, **confirmed}},
+        }},
+        "missing": {{"subtype": "success", "request_id": request_id, "response": {{}}}},
+        "error": {{"subtype": "error", "request_id": request_id, "error": "refused"}},
+        "malformed": {{"subtype": "success", "request_id": request_id, "response": "yes"}},
+    }}
+    if answer in ("tools_one", "tools_string", "directory_one", "directory_string"):
+        field = ("disallowed_tools_applied" if answer.startswith("tools")
+                 else "additional_directories_applied")
+        value = 1 if answer.endswith("one") else "true"
+        bodies[answer] = {{
+            "subtype": "success", "request_id": request_id,
+            "response": {{**applied, field: value}},
+        }}
+    if answer == "delayed":
+        time.sleep(0.65)
+        bodies["delayed"] = bodies["ok"]
+
+    if answer != "silent":  # silent never answers
+        send({{"type": "control_response", "response": bodies[answer]}})
+
+    # plugins-absent is the answer of a process which does not report plugins, fine without them -
+    # the same goes for the servers and the subagents which were not sent
+    if answer != "ok" and not (
+        (answer == "plugins-absent" and not sent.get("plugins"))
+        or (answer == "mcp-not-applied" and not sent.get("mcpServers"))
+        or (answer == "agents-missing" and not sent.get("agents"))
+    ):
+        # whatever follows is written to FAKE_CLAUDE_AFTER_INIT, a line per line, until the end
+        # of the input - the process does nothing else
+        with open(os.environ.get("FAKE_CLAUDE_AFTER_INIT", os.devnull), "w") as after_init:
+            for later in iter(sys.stdin.readline, ""):
+                after_init.write(later)
+                after_init.flush()
+
+        sys.exit(0)
+
+    line = sys.stdin.readline()
 
 
 def after(flag):
     return arguments[arguments.index(flag) + 1] if flag in arguments else None
 
 
-def contents(flag):
-    path = after(flag)
-    return open(path).read() if path else None
-
-
-def mode(flag):
-    path = after(flag)
-    return oct(os.stat(path).st_mode & 0o777) if path else None
-
-
-directory_mode = oct(os.stat(os.path.dirname(after("--settings"))).st_mode & 0o777)
-settings = contents("--settings")
-mcp_config = contents("--mcp-config")
-instructions = contents("--append-system-prompt-file") or contents("--system-prompt-file")
+sent = initialize["request"] if initialize else {{}}
+settings = sent.get("settings")
+mcp_servers = sent.get("mcpServers")
+agents = sent.get("agents")
+append_system_prompt = sent.get("appendSystemPrompt")
+system_prompt = sent.get("systemPrompt")
+instructions = append_system_prompt if system_prompt is None else system_prompt
+env_file = os.environ.get("CLAUDE_ENV_FILE")
+files = {{}}
+if env_file:
+    files[os.path.basename(env_file)] = {{
+        "mode": oct(os.stat(env_file).st_mode & 0o777),
+        "content": open(env_file).read(),
+    }}
+directory_mode = oct(os.stat(os.path.dirname(env_file)).st_mode & 0o777) if env_file else None
 session = after("--session-id") or after("--resume") or str(uuid.uuid4())
 if "--no-session-persistence" not in arguments and os.environ.get("CLAUDE_CONFIG_DIR"):
     # the transcript is written while the session runs, a finished one or not
@@ -74,11 +222,15 @@ if record:
             {{
                 "arguments": arguments,
                 "settings": settings,
-                "mcp_config": mcp_config,
+                "mcp_servers": mcp_servers,
+                "agents": agents,
                 "instructions": instructions,
-                "file_modes": [mode("--settings"), mode("--mcp-config")],
+                "append_system_prompt": append_system_prompt,
+                "system_prompt": system_prompt,
+                "files": files,
                 "directory_mode": directory_mode,
                 "environment": dict(os.environ),
+                "initialize": initialize,
                 "line": line,
                 "key": key,
                 "variable": variable,
@@ -238,7 +390,7 @@ emit(
         if "FAKE_CLAUDE_MCP" in os.environ
         else [
             {{"name": name, "status": "connected"}}
-            for name in json.loads(mcp_config or "{{}}").get("mcpServers", {{}})
+            for name in (mcp_servers or {{}})
         ],
         "plugins": {plugins},
         "mcp_server_errors": json.loads(os.environ.get("FAKE_CLAUDE_MCP_ERRORS", "[]")),
@@ -633,12 +785,10 @@ def workspace_at(
 def prepare_arguments(
     config: ClaudeCodeConfig,
     /,
-    *,
-    workspace: ClaudeCodeWorkspace = WORKSPACE,
     **arguments: Any,
 ) -> Sequence[str]:
-    """Arguments of a launch within the fixed directory of files."""
-    return ClaudeCodeLaunch.prepare_arguments(config, workspace=workspace, **arguments)
+    """Arguments of a launch."""
+    return ClaudeCodeLaunch.prepare_arguments(config, **arguments)
 
 
 def launch_files(
@@ -646,10 +796,31 @@ def launch_files(
     /,
     *,
     workspace: ClaudeCodeWorkspace = WORKSPACE,
-    **arguments: Any,
 ) -> Mapping[str, str]:
     """Contents of the files of a launch by their names."""
-    return ClaudeCodeLaunch.prepare_files(config, workspace=workspace, **arguments)
+    return ClaudeCodeLaunch.prepare_files(config, workspace=workspace)
+
+
+def denials_of(
+    config: ClaudeCodeConfig,
+    /,
+    *,
+    workspace: ClaudeCodeWorkspace = WORKSPACE,
+) -> list[str]:
+    """Rules refusing the file tools what the sandbox hides, sent to the process on its start."""
+    return list(file_tool_denials(config, workspace))
+
+
+def rules_of(
+    config: ClaudeCodeConfig,
+    key: str,
+    /,
+    *,
+    workspace: ClaudeCodeWorkspace = WORKSPACE,
+    **arguments: Any,
+) -> list[str]:
+    """Permission rules (``allow`` or ``deny``) of the settings of a launch."""
+    return settings_of(config, workspace=workspace, **arguments).get("permissions", {}).get(key, [])
 
 
 def settings_of(
@@ -659,8 +830,8 @@ def settings_of(
     workspace: ClaudeCodeWorkspace = WORKSPACE,
     **arguments: Any,
 ) -> Any:
-    """Parsed settings of a launch."""
-    return json.loads(ClaudeCodeLaunch.prepare_settings(config, workspace=workspace, **arguments))
+    """Settings of a launch."""
+    return ClaudeCodeLaunch.prepare_settings(config, workspace=workspace, **arguments)
 
 
 def mcp_servers_of(
@@ -670,7 +841,12 @@ def mcp_servers_of(
     workspace: ClaudeCodeWorkspace = WORKSPACE,
     **arguments: Any,
 ) -> Any:
-    """Parsed MCP servers handed over within the files of a launch."""
-    return json.loads(
-        ClaudeCodeLaunch.prepare_files(config, workspace=workspace, **arguments)["mcp.json"]
-    )["mcpServers"]
+    """MCP servers sent within the initialize request of a launch."""
+    launch = ClaudeCodeLaunch.of(
+        config,
+        binary="/bin/claude",
+        prompt=[],
+        workspace=workspace,
+        **arguments,
+    )
+    return json.loads(json.dumps(launch.mcp_servers))

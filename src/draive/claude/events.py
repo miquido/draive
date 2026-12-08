@@ -10,6 +10,7 @@ from draive.claude._wire import (
     WireContentBlockDelta,
     WireControlCancel,
     WireControlRequest,
+    WireControlResponse,
     WireEntry,
     WireErrorResult,
     WireInit,
@@ -541,6 +542,7 @@ def events_of(
             | WireMalformedPermission()
             | WireUnsupportedControl()
             | WireControlCancel()
+            | WireControlResponse()
             | WireOther()
         ):
             pass  # control messages are answered by the process, the unknown ones are not needed

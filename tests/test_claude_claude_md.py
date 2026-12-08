@@ -14,8 +14,9 @@ from draive.claude import (
     ClaudeCodeSkipAdditionalClaudeMd,
     ClaudeCodeUnavailable,
 )
+from draive.claude._settings import additional_directories
 from draive.claude.launch import ClaudeCodeLaunch
-from tests._claude_cli import WORKSPACE, prepare_arguments, settings_of, workspace_at
+from tests._claude_cli import WORKSPACE, rules_of, settings_of, workspace_at
 
 VARIABLE = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
 _HOME = os.path.realpath(os.path.expanduser("~"))
@@ -26,10 +27,6 @@ USER_EXCLUDES = [
     f"{_HOME}/.claude/CLAUDE.md",
     f"{_HOME}/.claude/**",
 ]
-
-
-def _add_directories(arguments: Any) -> list[str]:
-    return [arguments[index + 1] for index, item in enumerate(arguments) if item == "--add-dir"]
 
 
 def _environment(config: ClaudeCodeConfig) -> Any:
@@ -47,21 +44,15 @@ def test_no_claude_md_is_the_default_and_changes_nothing(credential: Any) -> Non
     launch = ClaudeCodeLaunch.of(
         config, binary="/bin/claude", prompt=[], workspace=WORKSPACE, credential=credential
     )
-    assert launch.arguments == ClaudeCodeLaunch.prepare_arguments(
-        explicit,
-        workspace=WORKSPACE,
-    )
+    assert launch.arguments == ClaudeCodeLaunch.prepare_arguments(explicit)
     assert "--mcp-config" not in launch.arguments
-    assert _add_directories(launch.arguments) == ["/data"]
+    assert list(launch.additional_directories) == ["/data"]
     assert VARIABLE not in launch.environment
-    assert settings_of(config) == {
-        "enabledPlugins": settings_of(ClaudeCodeConfig())["enabledPlugins"],
-        "autoMemoryEnabled": False,
-        "claudeMdExcludes": USER_EXCLUDES,
-    }
+    # the settings are the same in full, with nothing of `CLAUDE.md` but the exclusion of the user's
     assert ClaudeCodeLaunch.prepare_settings(
         config, workspace=WORKSPACE
-    ) == ClaudeCodeLaunch.prepare_settings(ClaudeCodeConfig(), workspace=WORKSPACE)
+    ) == ClaudeCodeLaunch.prepare_settings(explicit, workspace=WORKSPACE)
+    assert settings_of(config)["claudeMdExcludes"] == USER_EXCLUDES
 
 
 def test_project_claude_md_adds_the_working_directory_and_enables_the_variable() -> None:
@@ -75,7 +66,7 @@ def test_project_claude_md_adds_the_working_directory_and_enables_the_variable()
         config, binary="/bin/claude", prompt=[], workspace=WORKSPACE, credential=Missing
     )
 
-    assert _add_directories(launch.arguments) == ["/private/work"]
+    assert list(launch.additional_directories) == ["/private/work"]
     assert launch.environment[VARIABLE] == "1"
     assert _environment(config)[VARIABLE] == "1"
     # nothing is excluded without additional directories
@@ -83,9 +74,12 @@ def test_project_claude_md_adds_the_working_directory_and_enables_the_variable()
         settings_of(config, workspace=workspace_at("/private/work"))["claudeMdExcludes"]
         == USER_EXCLUDES
     )
-    arguments = prepare_arguments(config, workspace=workspace_at("/project"))
     # the permissions are the ones of the working directory only
-    assert arguments[arguments.index("--allowedTools") + 1] == "Read(./**),Grep(./**),Glob(./**)"
+    assert rules_of(config, "allow", workspace=workspace_at("/project")) == [
+        "Read(./**)",
+        "Grep(./**)",
+        "Glob(./**)",
+    ]
 
 
 def test_the_working_directory_is_not_added_twice() -> None:
@@ -94,9 +88,9 @@ def test_the_working_directory_is_not_added_twice() -> None:
         claude_md=ClaudeCodeProjectClaudeMd(),
     )
 
-    arguments = prepare_arguments(config, workspace=workspace_at("/project"))
+    directories = additional_directories(config, workspace_at("/project"))
 
-    assert _add_directories(arguments) == ["/data", "/project/"]
+    assert list(directories) == ["/data", "/project/"]
     # the working directory is not an additional one when it comes to excluding
     assert settings_of(config, workspace=workspace_at("/project"))["claudeMdExcludes"] == [
         *USER_EXCLUDES,
@@ -109,11 +103,10 @@ def test_permissions_of_additional_directories_are_not_changed_by_the_working_on
     base = ClaudeCodeConfig(tools=("Read",), additional_directories=("/data",))
     config = base.updating(claude_md=ClaudeCodeProjectClaudeMd())
 
-    def allowed(value: ClaudeCodeConfig) -> str:
-        arguments = prepare_arguments(value, workspace=workspace_at("/project"))
-        return arguments[arguments.index("--allowedTools") + 1]
+    def allowed(value: ClaudeCodeConfig) -> list[str]:
+        return rules_of(value, "allow", workspace=workspace_at("/project"))
 
-    assert allowed(config) == allowed(base) == "Read(./**),Read(//data/**)"
+    assert allowed(config) == allowed(base) == ["Read(./**)", "Read(//data/**)"]
 
 
 @pytest.mark.parametrize(
@@ -191,9 +184,7 @@ def test_the_working_directory_is_required_to_run_with_its_claude_md() -> None:
     # also what is completed after the creation, nothing of it is checked before a run
     completed = config.updating(directory="/project")
     ClaudeCodeLaunch.verify_claude_md(completed)
-    assert _add_directories(prepare_arguments(completed, workspace=workspace_at("/project"))) == [
-        "/project"
-    ]
+    assert list(additional_directories(completed, workspace_at("/project"))) == ["/project"]
 
 
 @pytest.mark.parametrize("directory", ["/data/a*b", "/data/a?b", "/data/[x]", "/data/{a,b}"])
@@ -228,7 +219,7 @@ def test_directories_are_compared_as_given() -> None:
     )
 
     # symlinks are not resolved - the real path has to be passed
-    assert _add_directories(prepare_arguments(config, workspace=workspace_at("/project"))) == [
+    assert list(additional_directories(config, workspace_at("/project"))) == [
         "/link-to-project",
         "/project",
     ]

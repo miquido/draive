@@ -281,7 +281,7 @@ def _make_private_directory(
     # a directory of its own within the one the sandbox hides, never allowed to it unless the
     # run owns it - short, Claude Code creates the sockets of its Linux sandbox within the
     # temporary directory of its process and the path of a unix socket is limited to ~100 bytes
-    return tempfile.mkdtemp(prefix=prefix, dir=private_parent())
+    return os.path.realpath(tempfile.mkdtemp(prefix=prefix, dir=private_parent()))
 
 
 @asynccontextmanager
@@ -296,7 +296,7 @@ async def _sandbox_temporary(
         return
 
     with unavailable_on_os_error("Claude Code could not prepare temporary files of its sandbox"):
-        # literally under /tmp, the limit counts its spelling and not the real path
+        # Canonical paths avoid hidden symlink traversal under the root read denial.
         path: str = await threaded(_short_temporary, cleanup=_remove_path)
 
     try:
@@ -316,7 +316,7 @@ async def _sandbox_temporary(
 def _short_temporary() -> str:
     # all of them within a directory of the user, which the sandbox hides - their owner is the
     # same, so only the sandbox keeps the runs apart
-    return tempfile.mkdtemp(dir=private_parent())
+    return os.path.realpath(tempfile.mkdtemp(prefix="", dir=private_parent()))
 
 
 def _remove_path(
@@ -331,7 +331,7 @@ def _create_run(
     /,
 ) -> ClaudeCodeWorkspace:
     parent: Path = private_parent()
-    root: Path = Path(tempfile.mkdtemp(prefix="run-", dir=parent))  # owned from here on
+    root: Path = Path(tempfile.mkdtemp(prefix="run-", dir=parent)).resolve()  # owned from here on
     try:
         return _prepare_run_directories(root, directory, parent)
 
@@ -401,7 +401,7 @@ def _prepare_session_directories(
         working = root / "workspace"
 
     else:
-        working = Path(directory)
+        working = Path(directory).resolve()
         if not working.is_dir():
             raise ValueError(f"Claude Code directory '{directory}' has to be an existing directory")
 

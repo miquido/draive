@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from haiway import BasicValue, Configuration, Default, Sensitive, State, Verifier
 
-from draive.codex._validation import nonempty, positive_integer, positive_number
+from draive.codex._validation import nonempty, positive_integer, positive_number, unless_none
 
 __all__ = (
     "CodexConfig",
@@ -436,11 +436,11 @@ class CodexStdioMCPServer(State, serializable=True):
     secrets: Annotated[Mapping[str, str], Sensitive(), Verifier(_secret_names)] = Default(
         factory=dict[str, str]
     )
-    directory: Annotated[str, Verifier(_absolute_directory)] | None = None
-    startup_timeout: Annotated[float, Verifier(positive_number)] | None = None
-    tool_timeout: Annotated[float, Verifier(positive_number)] | None = None
-    enabled_tools: Annotated[Sequence[str], Verifier(_tool_names)] | None = None
-    disabled_tools: Annotated[Sequence[str], Verifier(_tool_names)] | None = None
+    directory: Annotated[str | None, Verifier(unless_none(_absolute_directory))] = None
+    startup_timeout: Annotated[float | None, Verifier(unless_none(positive_number))] = None
+    tool_timeout: Annotated[float | None, Verifier(unless_none(positive_number))] = None
+    enabled_tools: Annotated[Sequence[str] | None, Verifier(unless_none(_tool_names))] = None
+    disabled_tools: Annotated[Sequence[str] | None, Verifier(unless_none(_tool_names))] = None
     type: Literal["stdio"] = "stdio"
 
     def options(self, *, secret_variables: Sequence[str] = ()) -> Mapping[str, BasicValue]:
@@ -501,12 +501,12 @@ class CodexHTTPMCPServer(State, serializable=True):
     """
 
     url: Annotated[str, Verifier(_http_url)]
-    bearer_token: Annotated[str, Sensitive(), Verifier(nonempty)] | None = None
+    bearer_token: Annotated[str | None, Sensitive(), Verifier(unless_none(nonempty))] = None
     headers: Annotated[Mapping[str, str], Verifier(_headers)] = Default(factory=dict[str, str])
-    startup_timeout: Annotated[float, Verifier(positive_number)] | None = None
-    tool_timeout: Annotated[float, Verifier(positive_number)] | None = None
-    enabled_tools: Annotated[Sequence[str], Verifier(_tool_names)] | None = None
-    disabled_tools: Annotated[Sequence[str], Verifier(_tool_names)] | None = None
+    startup_timeout: Annotated[float | None, Verifier(unless_none(positive_number))] = None
+    tool_timeout: Annotated[float | None, Verifier(unless_none(positive_number))] = None
+    enabled_tools: Annotated[Sequence[str] | None, Verifier(unless_none(_tool_names))] = None
+    disabled_tools: Annotated[Sequence[str] | None, Verifier(unless_none(_tool_names))] = None
     type: Literal["http"] = "http"
 
     def options(self, *, token_variable: str | None = None) -> Mapping[str, BasicValue]:
@@ -696,8 +696,8 @@ class CodexConfig(Configuration):
     """
 
     model: str | None = None
-    directory: Annotated[str, Verifier(_absolute_directory)] | None = None
-    effort: Annotated[str, Verifier(nonempty)] | None = None
+    directory: Annotated[str | None, Verifier(unless_none(_absolute_directory))] = None
+    effort: Annotated[str | None, Verifier(unless_none(nonempty))] = None
     sandbox: CodexSandboxing = CodexReadOnlySandbox()
     approval_policy: Literal["never", "untrusted", "on-request"] = "never"
     timeout: Annotated[float, Verifier(positive_number)] = 600.0
@@ -723,7 +723,9 @@ class CodexConfig(Configuration):
     )
     experimental_api: bool = False
     reasoning_summary: Literal["auto", "concise", "detailed", "none"] | None = None
-    output_schema: Annotated[Mapping[str, BasicValue], Verifier(_object_schema)] | None = None
+    output_schema: Annotated[
+        Mapping[str, BasicValue] | None, Verifier(unless_none(_object_schema))
+    ] = None
 
     def options(self) -> Mapping[str, BasicValue]:
         """Build Codex settings with feature and raw-setting overrides applied.

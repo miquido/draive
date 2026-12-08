@@ -12,9 +12,13 @@ __all__ = (
     "WireContentBlockDelta",
     "WireControlCancel",
     "WireControlRequest",
+    "WireControlResponse",
     "WireEntry",
     "WireErrorResult",
     "WireInit",
+    "WireInitializeFailure",
+    "WireInitializeSuccess",
+    "WireInitialized",
     "WireInvalidCanUseTool",
     "WireMalformedPermission",
     "WireMalformedResult",
@@ -336,6 +340,38 @@ class WireUnsupportedControl(State):
 
 
 @final
+class WireInitialized(State):
+    # whether what was sent with the request is applied - not reported by a process which does
+    # not take it
+    disallowed_tools_applied: BasicValue = None
+    additional_directories_applied: BasicValue = None
+    plugins_applied: BasicValue = None
+    settings_applied: BasicValue = None
+    mcp_servers_applied: BasicValue = None
+    # the subagents the process knows, no flag reports the ones which were sent
+    agents: Sequence[WireNamed | WireEntry] = ()
+
+
+@final
+class WireInitializeSuccess(State):
+    subtype: Literal["success"]
+    request_id: str
+    response: WireInitialized
+
+
+@final
+class WireInitializeFailure(State):
+    subtype: Literal["error"]
+    request_id: str
+
+
+@final
+class WireControlResponse(State):
+    type: Literal["control_response"]
+    response: WireInitializeSuccess | WireInitializeFailure
+
+
+@final
 class WireControlCancel(State):
     type: Literal["control_cancel_request"]
     request_id: str
@@ -361,6 +397,7 @@ type WireMessage = (
     | WireMalformedPermission
     | WireUnsupportedControl
     | WireControlCancel
+    | WireControlResponse
     | WireOther
 )
 

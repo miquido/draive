@@ -1361,12 +1361,12 @@ async def test_the_filters_of_connectors_reach_the_run_with_the_configured_serve
         _ = [chunk async for chunk in claude_code_agent("coder").call(input="hello")]
 
     recorded = json.loads(record.read_text())
-    settings = json.loads(recorded["settings"])
+    settings = recorded["settings"]
     assert settings["allowedMcpServers"] == [
         {"serverUrl": "https://mcp.slack.com/*"},
         {"serverName": "docs"},
     ]
-    assert "docs" in recorded["mcp_config"]
+    assert "docs" in recorded["mcp_servers"]
 
 
 @pytest.mark.asyncio
