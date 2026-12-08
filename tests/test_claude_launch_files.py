@@ -1,10 +1,9 @@
-"""Settings, MCP servers, subagents and instructions reach the process through private files."""
+"""Only the shell environment reaches the process through a private file."""
 
 import asyncio
 import json
 import shutil
 import subprocess
-from os.path import dirname, join
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,6 +18,7 @@ from draive.claude import (
     ClaudeCodeSandbox,
     ClaudeCodeText,
 )
+from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.process import run_process
 from tests._claude_cli import (
     FILES,
@@ -26,7 +26,6 @@ from tests._claude_cli import (
     alive,
     launch_files,
     launch_for,
-    prepare_arguments,
     settings_of,
     write_fake_claude,
 )
@@ -45,47 +44,29 @@ def _full_config(**settings: Any) -> ClaudeCodeConfig:
 
 
 @pytest.mark.parametrize("system_prompt", ["append", "replace"])
-def test_every_file_argument_is_a_path_within_the_launch_directory(
+def test_no_argument_points_to_a_file_of_the_launch(
     system_prompt: Literal["append", "replace"],
 ) -> None:
     config = _full_config().updating(system_prompt=system_prompt)
-    arguments = prepare_arguments(config, instructions="rules")
-    files = launch_files(config, instructions="rules")
-    instructions_flag = (
-        "--system-prompt-file" if system_prompt == "replace" else "--append-system-prompt-file"
+    launch = ClaudeCodeLaunch.of(
+        config, binary="/bin/claude", prompt=[], workspace=WORKSPACE, instructions="rules"
     )
-    names = {
-        "--settings": "settings.json",
-        "--mcp-config": "mcp.json",
-        "--agents": "agents.json",
-        instructions_flag: "instructions.md",
-    }
 
-    for flag, name in names.items():
-        value = arguments[arguments.index(flag) + 1]
-        assert value == join(FILES, name), flag  # a path, never inline JSON or text
-        assert dirname(value) == WORKSPACE.launch_directory
-    # nothing is carried which no argument points to, and the other way around
-    assert set(files) == set(names.values())
-
-
-def test_files_not_needed_are_neither_carried_nor_referenced() -> None:
-    config = ClaudeCodeConfig()
-    arguments = prepare_arguments(config)
-
-    assert set(launch_files(config)) == {"settings.json"}
-    for flag in ("--mcp-config", "--agents", "--append-system-prompt-file", "--system-prompt-file"):
-        assert flag not in arguments
+    assert not any(FILES in argument for argument in launch.arguments)
+    assert not any(argument.endswith((".json", ".md")) for argument in launch.arguments)
+    assert launch.files == {}  # no `Bash`, no shell environment
+    assert set(launch_files(config.updating(tools=("Bash",)))) == {"shell-environment.sh"}
 
 
 @pytest.mark.asyncio
-async def test_the_run_writes_exactly_the_prepared_files_before_the_process_starts(
+async def test_the_run_writes_the_prepared_files_before_the_process_starts_and_initializes_it(
     tmp_path: Path,
 ) -> None:
     launch = launch_for(
         write_fake_claude(tmp_path),
         tmp_path,
         instructions="rules of sentinel-instructions",
+        tools=("Bash",),
         subagents=_SUBAGENTS,
         mcp_servers=_SERVERS,
         settings={"custom": {"nested": ["a", 1]}},
@@ -95,28 +76,23 @@ async def test_the_run_writes_exactly_the_prepared_files_before_the_process_star
 
     recorded = json.loads((tmp_path / "record.json").read_text())
     files = recorded["files"]  # what the process found when it started
-    assert set(files) == {
-        "--settings",
-        "--mcp-config",
-        "--agents",
-        "--append-system-prompt-file",
-    }
-    for flag, name in (
-        ("--settings", "settings.json"),
-        ("--mcp-config", "mcp.json"),
-        ("--agents", "agents.json"),
-        ("--append-system-prompt-file", "instructions.md"),
-    ):
-        assert files[flag]["path"] == join(launch.workspace.launch_directory, name)
-        assert files[flag]["content"] == launch.files[name]
-        assert files[flag]["mode"] == "0o600"  # readable by its owner only
+    assert set(files) == {"shell-environment.sh"}
+    assert files["shell-environment.sh"]["content"] == launch.files["shell-environment.sh"]
+    assert files["shell-environment.sh"]["mode"] == "0o600"  # readable by its owner only
     assert recorded["directory_mode"] == "0o700"
+    assert recorded["settings"]["custom"] == {"nested": ["a", 1]}
+    assert recorded["settings"]["verbose"] is True
+    assert recorded["mcp_servers"] == _SERVERS
+    assert recorded["agents"] == _SUBAGENTS
+    assert recorded["append_system_prompt"] == "rules of sentinel-instructions"
     assert not Path(launch.workspace.launch_directory).exists()  # removed after the run
 
 
 @pytest.mark.asyncio
 async def test_the_files_are_removed_after_a_failed_run(tmp_path: Path) -> None:
-    launch = launch_for(write_fake_claude(tmp_path), tmp_path, "noresult", mcp_servers=_SERVERS)
+    launch = launch_for(
+        write_fake_claude(tmp_path), tmp_path, "noresult", tools=("Bash",), mcp_servers=_SERVERS
+    )
 
     with pytest.raises(ClaudeCodeEnded):
         _ = [event async for event in run_process(launch)]
@@ -127,13 +103,15 @@ async def test_the_files_are_removed_after_a_failed_run(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_the_files_are_removed_after_a_cancelled_run(tmp_path: Path) -> None:
-    launch = launch_for(write_fake_claude(tmp_path), tmp_path, "hang", mcp_servers=_SERVERS)
+    launch = launch_for(
+        write_fake_claude(tmp_path), tmp_path, "hang", tools=("Bash",), mcp_servers=_SERVERS
+    )
     reading = asyncio.Event()
 
     async def consume() -> None:
         async for event in run_process(launch):
             if isinstance(event, ClaudeCodeText):
-                assert (Path(launch.workspace.launch_directory) / "settings.json").exists()
+                assert (Path(launch.workspace.launch_directory) / "shell-environment.sh").exists()
                 reading.set()
 
     task = asyncio.create_task(consume())

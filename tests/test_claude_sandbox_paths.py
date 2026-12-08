@@ -115,3 +115,14 @@ def test_credential_variables_include_telemetry_headers_and_the_gateway() -> Non
 
     assert "OTEL_EXPORTER_OTLP_HEADERS" in variables
     assert "ANTHROPIC_BASE_URL" in variables
+
+
+@pytest.mark.parametrize("path", ["//Users/person/project", "/", "//"])
+def test_link_spellings_end_at_the_root_of_any_spelling(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    # POSIX keeps two leading slashes, `//` is its own parent as `/` is - the walk ends there
+    monkeypatch.setattr(settings_module, "is_linux", lambda: False)
+
+    assert "//" not in link_spellings((path,))

@@ -25,7 +25,6 @@ from draive.claude.config import (
     ClaudeCodeSandbox,
     ClaudeCodeSkipAdditionalClaudeMd,
 )
-from draive.claude.exceptions import ClaudeCodeUnavailable
 from draive.claude.tools import TOOLS_SERVER_KEY, TOOLS_SERVER_RULE
 from draive.claude.workspace import ClaudeCodeWorkspace
 
@@ -46,7 +45,7 @@ __all__ = (
     "project_settings",
     "read_scopes",
     "runtime_reads",
-    "settings_json",
+    "settings_value",
     "spellings",
 )
 
@@ -392,11 +391,12 @@ def link_spellings(
     links: list[str] = []
     for path in paths:
         ancestor: str = os.path.dirname(normpath(path))
-        while ancestor != os.sep:
+        # up to the root, which is its own parent - `//` as well, POSIX keeps two leading slashes
+        while (parent := os.path.dirname(ancestor)) != ancestor:
             if os.path.islink(ancestor):
                 links.append(ancestor)
 
-            ancestor = os.path.dirname(ancestor)
+            ancestor = parent
 
     return _unique(links)
 
@@ -703,12 +703,12 @@ def _permissions(
     return permissions
 
 
-def settings_json(
+def settings_value(
     config: ClaudeCodeConfig,
     workspace: ClaudeCodeWorkspace,
     tools_server: Mapping[str, BasicValue] | None,
     /,
-) -> str:
+) -> Mapping[str, BasicValue]:
     settings: dict[str, Any] = {
         "autoMemoryEnabled": False,
     }
@@ -748,11 +748,11 @@ def settings_json(
             config.settings.get("sandbox", Missing),
         )
 
-    encoded: str = json.dumps(settings, separators=(",", ":"), default=json_value)
-    if len(encoded.encode()) > 2 * 1024 * 1024:
-        raise ClaudeCodeUnavailable("Claude Code settings exceed its 2 MiB file limit")
+    # the process needs it to stream its output, the configuration can not turn it off
+    settings["verbose"] = True
 
-    return encoded
+    # plain mappings and lists, the value of a request
+    return json.loads(json.dumps(settings, separators=(",", ":"), default=json_value))
 
 
 def json_value(

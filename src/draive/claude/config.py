@@ -97,6 +97,9 @@ def _settings(
     if "model" in value:
         raise ValueError("Setting 'model' is reserved, use 'model' of the configuration")
 
+    if "verbose" in value:
+        raise ValueError("Setting 'verbose' is reserved, a run is always verbose")
+
     for key in _MERGED_SETTINGS:
         configured: BasicValue | Missing = value.get(key, Missing)
         if configured is not Missing and (
@@ -697,9 +700,9 @@ class ClaudeCodeConfig(Configuration):
         ``claude_md``, ``connectors``, ``allowed_tools`` and ``disallowed_tools``, so a filter
         of the configuration is never silently replaced. They have to be lists (of patterns for
         ``claudeMdExcludes``, of rules for ``permissions``) and a mapping of names to booleans
-        then. The other keys of ``permissions`` are kept as given. ``model`` and
-        ``permissions.defaultMode`` are refused, ``model`` and ``permission_mode`` of the
-        configuration are the ones to use.
+        then. The other keys of ``permissions`` are kept as given. ``model``,
+        ``verbose`` and ``permissions.defaultMode`` are refused, ``model`` and
+        ``permission_mode`` of the configuration are the ones to use, a run is always verbose.
         Settings which run commands of the host or take the credentials over are refused:
         ``hooks``, ``statusLine``, ``fileSuggestion``, ``apiKeyHelper``, ``awsAuthRefresh``,
         ``awsCredentialExport``, ``gcpAuthRefresh``, ``otelHeadersHelper``, ``proxyAuthHelper``,

@@ -12,12 +12,14 @@ from uuid import uuid4
 
 from haiway import BasicValue, Missing, State, ctx
 
+from draive.claude._settings import json_value
 from draive.claude._storage import private_directory
 from draive.claude._wire import (
     WireCanUseTool,
     WireControlCancel,
     WireControlRequest,
     WireControlResponse,
+    WireEntry,
     WireErrorResult,
     WireInitialized,
     WireInitializeFailure,
@@ -25,6 +27,7 @@ from draive.claude._wire import (
     WireMalformedPermission,
     WireMalformedResult,
     WireMessage,
+    WireNamed,
     WireOther,
     WireSuccessResult,
     WireSuggestion,
@@ -324,7 +327,7 @@ class _Input:
         /,
     ) -> None:
         # escaped to ASCII, text which can not be encoded - a lone surrogate - would not be sent
-        await self.line(json.dumps(payload))
+        await self.line(json.dumps(payload, default=json_value))
 
     async def line(
         self,
@@ -824,6 +827,16 @@ def _check_initialization_message(message: WireMessage | None, /) -> None:
             pass
 
 
+def _reported(
+    subagents: Mapping[str, BasicValue],
+    agents: Sequence[WireNamed | WireEntry],
+    /,
+) -> bool:
+    # no flag confirms the subagents, the process lists the ones it knows
+    known: set[str] = {agent.name for agent in agents if isinstance(agent, WireNamed)}
+    return all(name in known for name in subagents)
+
+
 class _Initialized(NamedTuple):
     # whether the process applied the rules, and what it wrote before it answered - when it
     # ended the run instead, i.e. refused to start, the result is the last of them
@@ -843,9 +856,10 @@ async def _initialized(
     stderr_tail: StderrTail,
     /,
 ) -> _Initialized:
-    # The process waits for initialization before it does anything. The file-tool rules and
-    # additional directories can be too large for arguments; the prompt follows only after the
-    # process confirms both were applied.
+    # The process waits for initialization before it does anything. The settings, MCP servers,
+    # subagents, instructions, file-tool rules and additional directories can be too large for
+    # arguments or carry credentials; the prompt follows only after the process confirms they
+    # were applied.
     request_id: str = f"draive-initialize-{uuid4().hex}"
     pending: list[WireMessage] = []
     await input.send(
@@ -869,11 +883,17 @@ async def _initialized(
                     response=WireInitialized(
                         disallowed_tools_applied=True,
                         additional_directories_applied=True,
+                        settings_applied=True,
                         plugins_applied=plugins_applied,
+                        mcp_servers_applied=mcp_servers_applied,
+                        agents=agents,
                     ),
                 )
-            ) if answered == request_id and (
-                plugins_applied is True or not launch.plugin_directories
+            ) if (
+                answered == request_id
+                and (plugins_applied is True or not launch.plugin_directories)
+                and (mcp_servers_applied is True or not launch.mcp_servers)
+                and _reported(launch.subagents, agents)
             ):
                 return _Initialized(True, pending)
 

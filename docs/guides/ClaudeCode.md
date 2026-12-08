@@ -233,41 +233,49 @@ differently: `"default"` hands it to the permission handler of `ClaudeCode`, `"a
 classifier, which may approve beyond the rules, and `acceptEdits` and `bypassPermissions` allow more
 than the rules do (see [Permission handling](#permission-handling)).
 
-The settings, MCP servers, subagents and instructions reach the process through private files,
-readable only by their owner (`0600`) and removed after the process. The encoded settings file is
-limited to 2 MiB; exceeding that limit raises `ClaudeCodeUnavailable` before launch. Nothing which
-grows with the configuration is an argument of the process: the output schema and the plugin
-directories are sent within the `initialize` request (below). The model stays an argument because it
-overrides `ANTHROPIC_MODEL` from the environment and loaded settings. Tool selection, protocol,
-session and turn limits also use flags, none of them has a setting. `effort` and `fallback_model`
-are settings (`effortLevel` and `fallbackModel`); when provided, the configuration fields override
-those in `settings`.
+Nothing which grows with the configuration or can carry credentials is an argument of the process,
+nor a file on disk: the settings, MCP servers, subagents, instructions, output schema and plugin
+directories are sent within the `initialize` request (below), through the input of the process. A
+request longer than the 268,435,456 characters Claude Code reads as its first line raises
+`ClaudeCodeUnavailable` before launch. The only file of a launch is the environment file of `Bash`
+commands. What remains an argument has no other form, verified with Claude Code 2.1.339: the model
+(it overrides `ANTHROPIC_MODEL` of the environment and of loaded settings only as an argument), the
+tools, the setting sources, the permission prompts of the host, `--strict-mcp-config`,
+`--no-chrome`, `--disable-slash-commands`, the protocol, the session and the turn and budget limits.
+`verbose` is always set in the settings, `stream-json` output needs it, and `settings` can not
+change it. `effort` and `fallback_model` are settings (`effortLevel` and `fallbackModel`); when
+provided, the configuration fields override those in `settings`.
 
-The first input is an `initialize` control request containing `disallowedTools`,
-`additionalDirectories` and `forwardSubagentText: true`, the `plugins` of `plugin_directories` and
-the `jsonSchema` of `output_schema` when set. The directories include the working directory when
-needed to load its `CLAUDE.md`. The file tool denials keep the tools out of paths hidden from
-sandboxed commands; they can be numerous. The prompt is sent only after both
-`disallowed_tools_applied` and `additional_directories_applied` are literally `true`, and
-`plugins_applied` as well when plugins are given. A missing or negative confirmation, a premature
-successful result or control request, or an exit without a result before confirmation fails with
+The first input is an `initialize` control request containing the `settings`, `disallowedTools`,
+`additionalDirectories` and `forwardSubagentText: true`, and when set the `mcpServers`, the `agents`
+of `subagents`, the instructions (`appendSystemPrompt`, or `systemPrompt` when they replace it), the
+`plugins` of `plugin_directories` and the `jsonSchema` of `output_schema`. The directories include
+the working directory when needed to load its `CLAUDE.md`. The file tool denials keep the tools out
+of paths hidden from sandboxed commands; they can be numerous. The prompt is sent only after
+`settings_applied`, `disallowed_tools_applied` and `additional_directories_applied` are literally
+`true`, `plugins_applied` and `mcp_servers_applied` as well when plugins or servers are given, and
+the response lists every configured subagent among its `agents`. Claude Code confirms neither the
+instructions nor the output schema. A missing or negative confirmation, a premature successful
+result or control request, or an exit without a result before confirmation fails with
 `ClaudeCodeUnavailable`. An error result before confirmation is returned as the run result. A
 response arriving after the run deadline fails with `ClaudeCodeTimedOut`. Arbitrary stderr is not
 used as the exception reason. Claude Code 2.1.336 or newer is required for directory initialization;
 2.1.339 is verified.
 
 Custom runners must send the initialization request and wait for its confirmations before the
-prompt. Direct constructors of `ClaudeCodeLaunch` must provide `additional_directories`,
-`denied_tools`, `plugin_directories` and `output_schema`; `ClaudeCodeLaunch.of` derives them. The
-file tool denials are not settings rules: Claude Code also applies settings deny rules to the `Bash`
-sandbox, where their size and character classes can break it.
+prompt. Direct constructors of `ClaudeCodeLaunch` must provide the content of the request,
+`settings`, `mcp_servers`, `subagents`, `instructions`, `system_prompt`, `additional_directories`,
+`denied_tools`, `plugin_directories` and `output_schema`, which
+`ClaudeCodeLaunch.initialize_request` encodes; `ClaudeCodeLaunch.of` derives them. The file tool
+denials are not settings rules: Claude Code also applies settings deny rules to the `Bash` sandbox,
+where their size and character classes can break it.
 
 `CLAUDE_CODE_MCP_ALLOWLIST_ENV` limits the environment passed to MCP servers, and Bash commands have
 inherited credential variables removed (see [Sandboxing](#sandboxing)).
 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is not set: Claude Code forces the permission mode to `default`
 whenever it is, which would ignore `dontAsk`, `acceptEdits` and `bypassPermissions`.
 
-`allowed_tools` and `disallowed_tools` are rules of the settings file (`permissions.allow` and
+`allowed_tools` and `disallowed_tools` are rules of the settings (`permissions.allow` and
 `permissions.deny`), followed by the ones of `settings`. Claude Code applies the rules of its
 settings to the sandbox of `Bash` as well, so they reach further than the tools: an `Edit(...)`
 allow widens where commands may write, a `WebFetch(domain:...)` allow which domains they reach, and
@@ -292,7 +300,7 @@ so it has to be a mapping of names to strings and is validated like `env`:
 | ------------------------------------------------------------ | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `model`, `effort`                                            | `sonnet`, model default    | model alias or name, reasoning effort                                                                                                                                                                    |
 | `permission_mode`                                            | `dontAsk`                  | `default`, `dontAsk`, `acceptEdits`, `plan`, `bypassPermissions`, `auto` (a model classifier decides what the rules do not)                                                                              |
-| `tools`, `allowed_tools`, `disallowed_tools`                 | none                       | available tools, allowed ones (the available when not set, file tools within the directories of the run only), denied rules (settings file, see above)                                                   |
+| `tools`, `allowed_tools`, `disallowed_tools`                 | none                       | available tools, allowed ones (the available when not set, file tools within the directories of the run only), denied rules (settings, see above)                                                        |
 | `max_turns`, `max_budget_usd`                                | none                       | limits of a run                                                                                                                                                                                          |
 | `fallback_model`                                             | none                       | model Claude Code falls back to when the main one is busy or unavailable                                                                                                                                 |
 | `output_schema`                                              | none                       | JSON Schema of the structured output of a run, see [Structured output](#structured-output)                                                                                                               |

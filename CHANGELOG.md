@@ -4,12 +4,13 @@
 
 ### Fixed
 
-- `draive.claude` no longer fails to start for too long command lines: settings, MCP servers,
-    subagents and instructions go through private files, settings capped at 2 MiB. The output
-    schema (no longer capped at 128 KiB) and plugin directories go within the `initialize` request,
-    plugins confirmed by `plugins_applied`. Only the model, tools, protocol and session and turn
-    limits remain command-line arguments. Effort and fallback model use settings, with explicit
-    configuration fields taking precedence.
+- `draive.claude` no longer fails to start for too long command lines: the settings, MCP servers,
+    subagents, instructions, output schema (no longer capped at 128 KiB) and plugin directories go
+    within the `initialize` request, never as arguments nor files on disk. Claude Code confirms the
+    settings, servers, subagents and plugins before the prompt. Only what has no other form remains
+    an argument - the model, tools, setting sources, protocol, session and turn limits and a few
+    switches. `verbose` is always set in the settings and refused within `settings`. Effort and
+    fallback model use settings, with explicit configuration fields taking precedence.
 - `draive.claude` requires Claude Code 2.1.336 or newer for directory initialization, verified with
     2.1.339. The initialization request carries file tool denials, additional directories and
     `forwardSubagentText`; both denials and directories must be confirmed before the prompt. Late
@@ -31,8 +32,10 @@
 ### Changed
 
 - **Breaking:** Direct `ClaudeCodeLaunch` constructors and custom runners must provide and honor
-    `additional_directories`, `denied_tools`, `plugin_directories` and `output_schema` and wait for
-    the initialization confirmations.
+    `settings`, `mcp_servers`, `subagents`, `instructions`, `system_prompt`,
+    `additional_directories`, `denied_tools`, `plugin_directories` and `output_schema` and send
+    `initialize_request()` and wait for its confirmations. `ClaudeCodeLaunch.prepare_settings`
+    returns the settings as a mapping, `prepare_files` only the environment file of `Bash`.
     `ClaudeCodeLaunch.of` derives the fields.
 - `allowed_tools` and `disallowed_tools` are settings permission rules. Claude Code also applies
     these rules to the `Bash` sandbox: `Edit(...)` allows can widen writes and

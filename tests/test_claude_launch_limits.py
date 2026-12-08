@@ -1,10 +1,11 @@
 """The command line of Claude Code carries no variable-length data, whatever the configuration.
 
 Everything which grows with the configuration - rules, settings, instructions, subagents,
-connection details - reaches the process through files. A process can be started with a limited
-argument list only: Linux limits every single argument and environment string.
+connection details - reaches the process within its initialize request. A process can be started
+with a limited argument list only: Linux limits every single argument and environment string.
 """
 
+import json
 import pwd
 import shutil
 from collections.abc import Callable, Mapping, Sequence
@@ -23,28 +24,22 @@ from draive.claude.workspace import ClaudeCodeWorkspace
 MAX_ARG_STRLEN = 131072
 
 # The only flags the command line may carry. Everything else - permission rules, settings, MCP
-# servers, subagents, instructions - has a file or a settings entry. Tighten it when a flag turns
-# out to have one as well.
+# servers, subagents, instructions - has a field of the initialize request. Tighten it when a flag
+# turns out to have one as well.
 ALLOWED_FLAGS = frozenset(
     {
         "-p",
         "--input-format",
         "--output-format",
-        "--verbose",
         "--setting-sources",
-        "--settings",
         "--await-initialize",  # the denied tools are sent as the first message of the input
-        "--initialize-fields=disallowedTools,additionalDirectories",
+        "--initialize-fields=settings,disallowedTools,additionalDirectories",
         "--strict-mcp-config",
         "--no-chrome",
         "--permission-prompt-tool",
         "--model",
         "--tools",
         "--disable-slash-commands",
-        "--mcp-config",
-        "--agents",
-        "--system-prompt-file",
-        "--append-system-prompt-file",
         "--session-id",
         "--resume",
         "--no-session-persistence",
@@ -233,11 +228,7 @@ STRESS: Sequence[Any] = (
 
 
 def _arguments(scenario: Scenario) -> Sequence[str]:
-    return ClaudeCodeLaunch.prepare_arguments(
-        scenario.config,
-        workspace=scenario.workspace,
-        instructions=scenario.instructions,
-    )
+    return ClaudeCodeLaunch.prepare_arguments(scenario.config)
 
 
 def _launch(scenario: Scenario) -> ClaudeCodeLaunch:
@@ -333,16 +324,19 @@ def test_content_of_the_configuration_never_appears_on_the_command_line(tmp_path
         },
     )
     workspace = _workspace(tmp_path)
-    arguments = ClaudeCodeLaunch.prepare_arguments(
-        config, workspace=workspace, instructions=SENTINELS["instructions"]
+    launch = ClaudeCodeLaunch.of(
+        config,
+        binary="/bin/claude",
+        prompt=[],
+        workspace=workspace,
+        instructions=SENTINELS["instructions"],
     )
-    files = ClaudeCodeLaunch.prepare_files(
-        config, workspace=workspace, instructions=SENTINELS["instructions"]
-    )
+    arguments = launch.arguments
+    request = json.dumps(launch.initialize_request())
     environment = ClaudeCodeLaunch.prepare_environment(config, workspace=workspace, parent={})
 
     for kind, marker in SENTINELS.items():
         assert not any(marker in argument for argument in arguments), kind
         assert not any(marker in value for value in environment.values()), kind
-        # a control - the content is not lost, it is in the files of the launch
-        assert any(marker in content for content in files.values()), kind
+        # a control - the content is not lost, it is in the initialize request
+        assert marker in request, kind

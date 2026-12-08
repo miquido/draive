@@ -341,11 +341,15 @@ class WireUnsupportedControl(State):
 
 @final
 class WireInitialized(State):
-    # whether the rules sent with the request are the ones applied - not reported by a process
-    # which does not take them
+    # whether what was sent with the request is applied - not reported by a process which does
+    # not take it
     disallowed_tools_applied: BasicValue = None
     additional_directories_applied: BasicValue = None
     plugins_applied: BasicValue = None
+    settings_applied: BasicValue = None
+    mcp_servers_applied: BasicValue = None
+    # the subagents the process knows, no flag reports the ones which were sent
+    agents: Sequence[WireNamed | WireEntry] = ()
 
 
 @final

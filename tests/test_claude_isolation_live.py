@@ -62,7 +62,9 @@ async def test_bash_reads_only_workspace_runtime_and_explicit_directories(
                     f"cat {shlex.quote(str(writable / 'made.txt'))}"
                 ),
                 lambda _: "echo private-home > ~/note.txt; cat ~/note.txt",
-                lambda _: f"cat {shlex.quote(str(Path('/etc/hosts').resolve()))}; echo runtime-ok",
+                lambda _: (
+                    f"cat {shlex.quote(str(Path('/etc/hosts').resolve()))} && echo runtime-ok"
+                ),
             ),
         )
     )

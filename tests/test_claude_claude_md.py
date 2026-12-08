@@ -44,10 +44,7 @@ def test_no_claude_md_is_the_default_and_changes_nothing(credential: Any) -> Non
     launch = ClaudeCodeLaunch.of(
         config, binary="/bin/claude", prompt=[], workspace=WORKSPACE, credential=credential
     )
-    assert launch.arguments == ClaudeCodeLaunch.prepare_arguments(
-        explicit,
-        workspace=WORKSPACE,
-    )
+    assert launch.arguments == ClaudeCodeLaunch.prepare_arguments(explicit)
     assert "--mcp-config" not in launch.arguments
     assert list(launch.additional_directories) == ["/data"]
     assert VARIABLE not in launch.environment

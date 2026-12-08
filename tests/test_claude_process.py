@@ -406,7 +406,7 @@ async def test_the_deadline_stops_the_process_and_its_children(tmp_path: Path) -
 
 @pytest.mark.asyncio
 async def test_closing_the_stream_stops_the_process_and_its_children(tmp_path: Path) -> None:
-    stream = run_process(launch_for(write_fake_claude(tmp_path), tmp_path, "hang"))
+    stream = run_process(launch_for(write_fake_claude(tmp_path), tmp_path, "hang", tools=("Bash",)))
     try:
         async for event in stream:
             if isinstance(event, ClaudeCodeText):
@@ -736,6 +736,7 @@ async def test_the_files_of_the_launch_are_private_and_removed_with_the_run(tmp_
     launch = launch_for(
         write_fake_claude(tmp_path),
         tmp_path,
+        tools=("Bash",),
         instructions="rules of very-secret",
         mcp_servers={"docs": {"url": "https://docs", "headers": {"Authorization": "very-secret"}}},
     )
@@ -744,21 +745,21 @@ async def test_the_files_of_the_launch_are_private_and_removed_with_the_run(tmp_
 
     recorded = _recorded(tmp_path)
     assert "very-secret" not in json.dumps(recorded["arguments"])
-    assert "very-secret" in recorded["mcp_config"]
+    assert "very-secret" in json.dumps(recorded["mcp_servers"])
     assert recorded["instructions"] == "rules of very-secret"
-    assert "enabledPlugins" in json.loads(recorded["settings"])
-    assert recorded["file_modes"] == ["0o600", "0o600"]
+    assert "enabledPlugins" in recorded["settings"]
+    assert recorded["files"]["shell-environment.sh"]["mode"] == "0o600"
     assert recorded["directory_mode"] == "0o700"
     assert not (tmp_path / "launch").exists()
 
 
 @pytest.mark.asyncio
 async def test_the_files_of_the_launch_are_removed_when_the_run_is_closed(tmp_path: Path) -> None:
-    stream = run_process(launch_for(write_fake_claude(tmp_path), tmp_path, "hang"))
+    stream = run_process(launch_for(write_fake_claude(tmp_path), tmp_path, "hang", tools=("Bash",)))
     try:
         async for event in stream:
             if isinstance(event, ClaudeCodeText):
-                assert (tmp_path / "launch" / "settings.json").exists()
+                assert (tmp_path / "launch" / "shell-environment.sh").exists()
                 break
 
     finally:
@@ -782,12 +783,12 @@ async def test_a_file_left_by_an_earlier_run_is_replaced_and_not_followed(tmp_pa
     victim = tmp_path / "victim"
     victim.write_text("untouched")
     (tmp_path / "launch").mkdir()
-    (tmp_path / "launch" / "settings.json").symlink_to(victim)
+    (tmp_path / "launch" / "shell-environment.sh").symlink_to(victim)
 
-    await _events(launch_for(write_fake_claude(tmp_path), tmp_path))
+    await _events(launch_for(write_fake_claude(tmp_path), tmp_path, tools=("Bash",)))
 
     assert victim.read_text() == "untouched"
-    assert "enabledPlugins" in json.loads(_recorded(tmp_path)["settings"])
+    assert "unset" in _recorded(tmp_path)["files"]["shell-environment.sh"]["content"]
 
 
 @pytest.mark.asyncio
@@ -795,7 +796,7 @@ async def test_files_which_can_not_be_written_make_the_run_unavailable(tmp_path:
     (tmp_path / "launch").write_text("a file where the directory should be")
 
     with pytest.raises(ClaudeCodeUnavailable, match="files of its launch"):
-        await _events(launch_for(write_fake_claude(tmp_path), tmp_path))
+        await _events(launch_for(write_fake_claude(tmp_path), tmp_path, tools=("Bash",)))
 
     assert not (tmp_path / "record.json").exists()  # nothing was started
 

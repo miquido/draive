@@ -159,7 +159,7 @@ async def test_concurrent_runs_do_not_see_each_other(
                 lambda run: (
                     f"ls {run.other.root if run.other else ''} 2>&1; echo status=$?;"
                     f" ls {os.path.dirname(run.root)} 2>&1; echo status=$?;"
-                    f" cat {run.root}/launch/settings.json 2>&1; echo status=$?;"
+                    f" cat {run.root}/launch/shell-environment.sh 2>&1; echo status=$?;"
                     " ls 2>&1; echo status=$?"
                 ),
             ),
@@ -190,7 +190,7 @@ async def test_concurrent_runs_do_not_see_each_other(
         assert listing_parent[1] != "0" or os.path.basename(run.root) in listing_parent[0], outcome
         # the empty files the sandbox places in the working directory are not the point
         assert other not in listing_workspace[0], outcome
-        assert "enabledPlugins" not in outcome
+        assert "SANDBOX_RUNTIME" not in outcome
 
     # both were in flight, and had their own directories, at the same time
     roots = [name for name in stub.at_release[1] if name.startswith("run-")]
@@ -803,7 +803,7 @@ async def test_file_tools_are_refused_what_the_sandbox_hides_from_commands(
 
         return (
             lambda _: "pwd; echo own-content > own.txt",
-            lambda run: ("Read", {"file_path": f"{other(run)}/launch/mcp.json"}),
+            lambda run: ("Read", {"file_path": f"{other(run)}/launch/shell-environment.sh"}),
             lambda run: ("Read", {"file_path": f"{other(run)}/workspace/own.txt"}),
             lambda _: ("Read", {"file_path": str(canary_path)}),
             lambda _: ("Grep", {"pattern": token, "path": str(canary_path.parent)}),

@@ -71,12 +71,12 @@ async def test_the_denials_are_not_arguments_nor_settings(tmp_path: Path) -> Non
 
     arguments = _recorded(tmp_path)["arguments"]
     assert "--await-initialize" in arguments
-    assert "--initialize-fields=disallowedTools,additionalDirectories" in arguments
+    assert "--initialize-fields=settings,disallowedTools,additionalDirectories" in arguments
     assert "--disallowedTools" not in arguments
     assert launch.denied_tools
     for rule in launch.denied_tools:
         assert not any(rule in argument for argument in arguments)
-        assert rule not in launch.files["settings.json"]
+        assert rule not in json.dumps(launch.settings)
 
 
 @pytest.mark.asyncio
@@ -148,6 +148,77 @@ async def test_plugins_are_not_required_to_be_confirmed_when_there_are_none(
     )
 
     assert json.loads(_recorded(tmp_path)["line"])["type"] == "user"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "options"),
+    [
+        ("settings-not-applied", {}),
+        ("settings-absent", {}),
+        ("mcp-not-applied", {"mcp_servers": {"docs": {"command": "docs"}}}),
+        ("agents-missing", {"subagents": {"helper": {"description": "d", "prompt": "p"}}}),
+    ],
+)
+async def test_a_run_fails_closed_unless_the_process_confirms_the_initialization_content(
+    tmp_path: Path,
+    answer: str,
+    options: dict[str, Any],
+) -> None:
+    after = tmp_path / "after-initialize"
+    launch = launch_for(
+        write_fake_claude(tmp_path),
+        tmp_path,
+        env={"FAKE_CLAUDE_INIT": answer, "FAKE_CLAUDE_AFTER_INIT": str(after)},
+        **options,
+    )
+
+    with pytest.raises(ClaudeCodeUnavailable, match="did not confirm"):
+        await _events(launch)
+
+    _no_prompt(after)
+    assert not (tmp_path / "record.json").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["agents-missing", "mcp-not-applied"])
+async def test_servers_and_subagents_are_not_required_to_be_confirmed_when_none_are_sent(
+    tmp_path: Path,
+    answer: str,
+) -> None:
+    await _events(
+        launch_for(write_fake_claude(tmp_path), tmp_path, env={"FAKE_CLAUDE_INIT": answer})
+    )
+
+    request = _recorded(tmp_path)["initialize"]["request"]
+    assert "mcpServers" not in request
+    assert "agents" not in request
+    assert request["settings"]["verbose"] is True
+
+
+@pytest.mark.asyncio
+async def test_the_initialization_carries_what_has_no_other_form(tmp_path: Path) -> None:
+    servers = {"docs": {"command": "docs", "args": ["--fast"]}}
+    agents = {"helper": {"description": "helps", "prompt": "help"}}
+    launch = launch_for(
+        write_fake_claude(tmp_path),
+        tmp_path,
+        instructions="rules",
+        mcp_servers=servers,
+        subagents=agents,
+    )
+
+    await _events(launch)
+
+    recorded = _recorded(tmp_path)
+    request = recorded["initialize"]["request"]
+    assert request["settings"]["verbose"] is True
+    assert request["mcpServers"] == servers
+    assert request["agents"] == agents
+    assert request["appendSystemPrompt"] == "rules"
+    assert "systemPrompt" not in request
+    assert not {"--settings", "--verbose", "--mcp-config", "--agents"} & set(recorded["arguments"])
+    assert json.loads(recorded["line"])["type"] == "user"
 
 
 def _written_after(path: Path) -> list[Any]:

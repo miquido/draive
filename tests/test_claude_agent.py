@@ -165,11 +165,12 @@ async def test_agent_runs_isolated_with_its_instructions(tmp_path: Path) -> None
 
     recorded = setup.recorded()
     arguments = recorded["arguments"]
-    assert "--append-system-prompt-file" in arguments
-    assert recorded["instructions"] == "be careful"
+    assert "--append-system-prompt-file" not in arguments
+    assert recorded["append_system_prompt"] == "be careful"
+    assert recorded["system_prompt"] is None
     assert "be careful" not in json.dumps(arguments)
     assert arguments[arguments.index("--model") + 1] == "opus"
-    assert "model" not in json.loads(recorded["settings"])
+    assert "model" not in recorded["settings"]
     assert arguments[arguments.index("--tools") + 1] == "Read"
     assert recorded["key"] == SECRET
     assert SECRET not in json.dumps(arguments)
@@ -224,11 +225,11 @@ async def test_tools_are_exposed_to_the_run_as_the_draive_server(tmp_path: Path)
 
     recorded = setup.recorded()
     arguments = recorded["arguments"]
-    server = json.loads(recorded["mcp_config"])["mcpServers"]["draive"]
+    server = recorded["mcp_servers"]["draive"]
     assert "-I" not in arguments and "mcp.sock" not in json.dumps(arguments)
     assert server["args"][0] == "-I"
     assert "--allowedTools" not in arguments
-    assert json.loads(recorded["settings"])["permissions"]["allow"][-1] == "mcp__draive"
+    assert recorded["settings"]["permissions"]["allow"][-1] == "mcp__draive"
 
 
 def _started_runner(*servers: ClaudeCodeMCPServer) -> Any:
@@ -332,7 +333,7 @@ async def test_the_directory_of_a_login_is_protected_from_the_run(
             await _call(claude_code_agent("coder"))
 
     (launch,) = launches
-    filesystem = json.loads(launch.files["settings.json"])["sandbox"]["filesystem"]
+    filesystem = launch.settings["sandbox"]["filesystem"]
     assert protected in filesystem["denyRead"]
     assert protected not in filesystem.get("allowRead", ())
     assert f"Read(/{protected}/**)" in launch.denied_tools
@@ -358,6 +359,7 @@ async def test_no_tools_leave_the_launch_untouched(tmp_path: Path) -> None:
 
     arguments = setup.recorded()["arguments"]
     assert "--mcp-config" not in arguments
+    assert setup.recorded()["mcp_servers"] is None
     assert "--allowedTools" not in arguments
 
 
@@ -929,7 +931,7 @@ async def test_without_a_configuration_the_defaults_apply(tmp_path: Path) -> Non
 
     recorded = setup.recorded()
     arguments = recorded["arguments"]
-    settings = json.loads(recorded["settings"])
+    settings = recorded["settings"]
     assert arguments[arguments.index("--model") + 1] == "sonnet"
     assert settings["permissions"]["defaultMode"] == "dontAsk"
     assert "--permission-mode" not in arguments

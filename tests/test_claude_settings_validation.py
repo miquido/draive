@@ -2,6 +2,7 @@ import pytest
 from haiway import ValidationError
 
 from draive.claude import ClaudeCodeConfig, ClaudeCodeUnavailable
+from draive.claude import launch as launch_module
 from draive.claude.launch import ClaudeCodeLaunch
 from tests._claude_cli import WORKSPACE
 
@@ -19,8 +20,11 @@ def test_filesystem_settings_require_absolute_path_lists(key: str, value: object
         ClaudeCodeConfig(settings={"sandbox": {"filesystem": {key: value}}})
 
 
-def test_oversized_settings_fail_before_starting_a_process() -> None:
-    config = ClaudeCodeConfig(settings={"custom": "x" * (2 * 1024 * 1024)})
+def test_oversized_settings_fail_before_starting_a_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(launch_module, "_MAX_INITIALIZE_REQUEST", 10_000)
+    config = ClaudeCodeConfig(settings={"custom": "x" * 20_000})
 
-    with pytest.raises(ClaudeCodeUnavailable, match="2 MiB file limit"):
-        ClaudeCodeLaunch.prepare_files(config, workspace=WORKSPACE)
+    with pytest.raises(ClaudeCodeUnavailable, match="initialize request"):
+        ClaudeCodeLaunch.of(config, binary="/bin/claude", prompt=[], workspace=WORKSPACE)
