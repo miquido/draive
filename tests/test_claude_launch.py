@@ -25,7 +25,7 @@ from draive.claude import (
 from draive.claude import _rules as rules_module
 from draive.claude import _settings as settings_module
 from draive.claude import launch as launch_module
-from draive.claude._settings import command_reads, link_spellings, runtime_reads
+from draive.claude._settings import runtime_reads
 from draive.claude._storage import parent_path
 from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.workspace import ClaudeCodeWorkspace
@@ -552,10 +552,21 @@ def _on_linux(monkeypatch: pytest.MonkeyPatch, linux: bool) -> None:
         monkeypatch.setattr(module, "is_linux", lambda: linux)
 
 
+# what only commands read, the developer tools of macOS and the links of the root - they depend on
+# the machine, `test_claude_sandbox_paths` covers them, here they are fixed
+COMMAND_READS = ("/command/reads",)
+
+
 @pytest.fixture(autouse=True)
 def _not_linux(monkeypatch: pytest.MonkeyPatch) -> None:
     # the settings of the sandbox differ on Linux, which the tests of it select explicitly
     _on_linux(monkeypatch, False)
+    monkeypatch.setattr(settings_module, "command_reads", lambda: COMMAND_READS)
+    monkeypatch.setattr(settings_module, "link_spellings", _no_links)
+
+
+def _no_links(_: Sequence[str], /) -> tuple[str, ...]:
+    return ()
 
 
 def _private_parent() -> list[str]:
@@ -570,7 +581,7 @@ def _unique(*paths: str) -> list[str]:
 def _command_allowed(*reads: str) -> list[str]:
     # what the sandbox may read: the reads of the run, those of developer tools which only the
     # commands need, and the links the paths go through
-    return _unique(*reads, *command_reads(), *link_spellings(reads))
+    return _unique(*reads, *COMMAND_READS)
 
 
 SHARED_WRITES = ["/tmp/claude", "/private/tmp/claude"]  # writable by default, shared by all runs

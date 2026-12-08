@@ -6,6 +6,7 @@ argument list only: Linux limits every single argument and environment string.
 """
 
 import pwd
+import shutil
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -71,6 +72,12 @@ def _home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(pwd, "getpwuid", unknown)
+    # the sandbox tools of Linux, bubblewrap and socat, are not needed to measure a launch
+    monkeypatch.setattr(shutil, "which", _found)
+
+
+def _found(tool: str, mode: int = 0, path: str | None = None) -> str:
+    return f"/usr/bin/{tool}"
 
 
 def _name(level: int, length: int, index: int = 0) -> str:
