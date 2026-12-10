@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import IO, Any
 
 import pytest
-from haiway import BasicValue, SubprocessException
+from haiway import BasicValue, SubprocessException, SubprocessMarker
 from haiway.helpers import processes as haiway_processes
 
 from draive.codex._deadline import Deadline
@@ -50,6 +50,7 @@ async def _connection(
         stop_grace=grace,
         max_output_bytes=limit,
         files={},
+        marker=SubprocessMarker.fresh(),
     ) as connection:
         yield connection
 
@@ -182,6 +183,32 @@ async def test_timeout_stops_the_process_of_a_paused_consumer(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_timeout_stops_the_process_of_a_paused_consumer_when_the_interrupt_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def failing(self: CodexConnection) -> None:
+        raise RuntimeError("interrupt failed")
+
+    monkeypatch.setattr(CodexConnection, "_interrupt", failing)
+
+    async def consuming() -> AsyncGenerator[None]:
+        async with _connection(tmp_path, scenario="hang", timeout=1.0) as connection:
+            assert await connection.receive() == {"ready": True}
+            yield
+
+    with _child_liveness(tmp_path) as descriptor:
+        consumer = consuming()
+        try:
+            await anext(consumer)
+            # never resumed - the failed interrupt does not keep the process running
+            await asyncio.sleep(1.0)
+            await _wait_for_child_exit(descriptor)
+        finally:
+            with pytest.raises(RuntimeError, match="interrupt failed"):
+                await consumer.aclose()
+
+
+@pytest.mark.asyncio
 async def test_cancellation_kills_group(tmp_path: Path) -> None:
     ready = asyncio.Event()
 
@@ -299,6 +326,7 @@ async def test_expired_deadline_during_config_staging_does_not_launch(
             stop_grace=0.1,
             max_output_bytes=1000,
             files={},
+            marker=SubprocessMarker.fresh(),
         ):
             pass
     assert not launched.exists()
@@ -421,6 +449,7 @@ async def test_missing_executable_is_unavailable(tmp_path: Path) -> None:
             stop_grace=0.1,
             max_output_bytes=1000,
             files={},
+            marker=SubprocessMarker.fresh(),
         ):
             pytest.fail("connected")
     assert str(tmp_path) not in str(raised.value)

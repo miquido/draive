@@ -54,6 +54,9 @@ _RESERVED_ENV_NAMES: Final[tuple[str, ...]] = (
     "DO_NOT_TRACK",
     "NODE_OPTIONS",
     "MCP_CONNECTION_NONBLOCKING",
+    # haiway finds what a run left running by this marker on Linux, where alone its marker names
+    # it - a configured value would replace it in the commands, an inherited name removes it
+    "HAIWAY_SUBPROCESS",
 )
 # settings which run commands of the host or take the credentials over, the credential of draive
 # is the only one of a run

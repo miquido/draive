@@ -140,7 +140,8 @@ async def _workspace(
             directory = await stack.enter_async_context(
                 TemporaryDirectory.prepared(prefix="draive-codex-", parent=tempfile.gettempdir())
             )
-        except FileException:
+        # no usable system temporary directory is reported by gettempdir as FileNotFoundError
+        except FileException, FileNotFoundError:
             raise CodexUnavailable("Unable to prepare Codex workspace") from None
         yield directory.path, None
 

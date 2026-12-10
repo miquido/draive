@@ -9,7 +9,8 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from haiway import Missing, ValidationError, ctx
+from haiway import Missing, SubprocessException, ValidationError, ctx
+from haiway.helpers import processes as haiway_processes
 
 from draive import (
     Agent,
@@ -385,6 +386,26 @@ async def test_failed_runs_raise_with_the_reason_reported_by_the_run(tmp_path: P
     assert raised.value.api_error_status == 401
     assert raised.value.terminal_reason == "api_error"
     assert raised.value.session_id
+
+
+@pytest.mark.asyncio
+async def test_a_failed_stop_does_not_replace_the_failure_of_the_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a stop of a real process does not fail - this one stops it, then reports a failure
+    stop = vars(haiway_processes)["_stop"]
+
+    async def failing(running: Any) -> None:
+        await stop(running)
+        raise SubprocessException("Subprocess did not exit after SIGKILL")
+
+    monkeypatch.setattr(haiway_processes, "_stop", failing)
+    setup = _Setup(tmp_path, scenario="error401")
+
+    async with setup.scope():
+        with pytest.raises(ClaudeCodeErrored, match="Invalid API key"):
+            await _call(claude_code_agent("coder"))
 
 
 @pytest.mark.asyncio

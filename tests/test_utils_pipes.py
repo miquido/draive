@@ -1,8 +1,9 @@
 import asyncio
 import os
+import signal
 import sys
 from collections.abc import Sequence
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, suppress
 
 import pytest
 from haiway import Subprocess, ctx
@@ -288,3 +289,102 @@ async def test_ending_lines_after_a_read_completed_returns_the_end() -> None:
 
     assert await asyncio.wait_for(pending, 5) == b""
     assert await lines.next() == b""
+
+
+@pytest.mark.asyncio
+async def test_lines_ending_after_waiting_return_what_was_written_before_a_pause() -> None:
+    # more than the reader buffers before it pauses, the rest waits in the pipe - written before
+    # the process closed its output, which its grandchild holds open
+    written = [f"{index:05d}".encode() * 20 + b"\n" for index in range(2000)]
+    grandchild: int | None = None
+    try:
+        async with (
+            ctx.scope("test"),
+            _running(
+                "import os, subprocess, sys\n"
+                "child = subprocess.Popen([sys.executable, '-c', "
+                f"'# {_MARK}\\nimport time; time.sleep(60)'])\n"
+                "sys.stdout.write(f'{child.pid}\\n')\n"
+                "for index in range(2000):\n"
+                "    sys.stdout.write(f'{index:05d}' * 20 + '\\n')\n"
+                "sys.stdout.flush()\n"
+                "os.close(1)\n"
+                "sys.stdin.read()"
+            ) as process,
+        ):
+            lines = Lines(process.stdout, limit=1024 * 1024)
+            grandchild = int(await asyncio.wait_for(lines.next(), 5))
+            await asyncio.sleep(1.5)  # a consumer pausing after the output was written
+            lines.end_after_waiting(0.5)
+
+            assert await asyncio.wait_for(_all(lines), 5) == written
+            assert await lines.next() == b""
+
+    finally:
+        if grandchild is not None:
+            with suppress(ProcessLookupError):
+                os.kill(grandchild, signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+async def test_lines_ending_after_waiting_end_a_pending_call_with_the_partial_last_line() -> None:
+    reader = asyncio.StreamReader()
+    lines = Lines(reader, limit=1024)
+    pending = asyncio.create_task(lines.next())
+    reader.feed_data(b"partial")
+    await asyncio.sleep(0.05)
+    assert not pending.done()  # the output is held open
+
+    lines.end_after_waiting(0.1)
+
+    assert await asyncio.wait_for(pending, 5) == b"partial"
+    assert await asyncio.wait_for(lines.next(), 5) == b""
+    reader.feed_data(b"late\n")  # left to the next reader
+    reader.feed_eof()
+    assert await reader.read() == b"late\n"
+
+
+@pytest.mark.asyncio
+async def test_lines_ending_after_waiting_return_what_arrives_within_the_time() -> None:
+    reader = asyncio.StreamReader()
+    lines = Lines(reader, limit=1024)
+    lines.end_after_waiting(1.0)
+    pending = asyncio.create_task(lines.next())
+    await asyncio.sleep(0.2)
+    reader.feed_data(b"line\n")
+
+    assert await asyncio.wait_for(pending, 5) == b"line\n"
+
+
+@pytest.mark.asyncio
+async def test_lines_ending_after_waiting_are_still_ended_at_once() -> None:
+    reader = asyncio.StreamReader()
+    lines = Lines(reader, limit=1024)
+    lines.end_after_waiting(60)
+    pending = asyncio.create_task(lines.next())
+    await asyncio.sleep(0.05)
+    reader.feed_data(b"buffered")
+
+    lines.end()
+
+    assert await asyncio.wait_for(pending, 1) == b""
+
+
+@pytest.mark.asyncio
+async def test_lines_ending_after_waiting_count_every_wait_of_a_writer_which_never_stops() -> None:
+    reader = asyncio.StreamReader()
+    lines = Lines(reader, limit=1024 * 1024)
+
+    async def writing() -> None:
+        while True:
+            reader.feed_data(b"noise\n")
+            await asyncio.sleep(0.1)
+
+    writer = asyncio.create_task(writing())
+    try:
+        lines.end_after_waiting(0.5)
+        # each wait is shorter than the time, together they exceed it
+        assert b"noise\n" in await asyncio.wait_for(_all(lines), 5)
+
+    finally:
+        writer.cancel()

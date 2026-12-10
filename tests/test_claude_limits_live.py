@@ -27,11 +27,11 @@ from draive.claude import (
     ClaudeCodeStarted,
     ClaudeCodeSuccess,
 )
-from draive.claude import process as process_module
 from draive.claude._settings import file_tool_denials
 from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.process import run_process
 from draive.claude.workspace import ClaudeCodeWorkspace
+from draive.utils import _processes as processes_module
 from draive.utils._pipes import StderrTail
 from tests._claude_cli import launch_at
 from tests._claude_live_stub import Run, Stub, call, outputs
@@ -399,7 +399,7 @@ async def test_the_permission_mode_is_the_one_requested(
             super().__init__(*arguments, **options)
             tails.append(self)
 
-    monkeypatch.setattr(process_module, "StderrTail", RecordingTail)
+    monkeypatch.setattr(processes_module, "StderrTail", RecordingTail)
     config = ClaudeCodeConfig(
         tools=("Write",),
         allowed_tools=(),  # no rule allows the write

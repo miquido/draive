@@ -8,11 +8,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from haiway import Subprocess, SubprocessException, SubprocessMarker, ctx
+from haiway import SubprocessException, SubprocessMarker, ctx
 from haiway.helpers import processes as haiway_processes
 
-from draive.utils._pipes import Lines
-from draive.utils._processes import ProcessHold, held_process
+from draive.utils._processes import (
+    ProcessHold,
+    ProcessStartFailed,
+    ProcessStopFailed,
+    held_process,
+)
 
 _MARK = "draive-held-process-test"  # every test process carries it, to find survivors
 
@@ -37,6 +41,8 @@ def _held(
         environment={},
         directory=os.getcwd(),
         grace=grace,
+        output_limit=1024 * 1024,
+        secrets=(),
     )
 
 
@@ -66,19 +72,21 @@ def _killed(pid: int) -> None:
         os.kill(pid, signal.SIGKILL)
 
 
-async def _ready(process: Subprocess) -> None:
-    assert await asyncio.wait_for(process.stdout.readline(), 5) == b"ready\n"
+async def _ready(hold: ProcessHold) -> None:
+    assert await asyncio.wait_for(hold.lines.next(), 5) == b"ready\n"
 
 
 @pytest.mark.asyncio
 async def test_a_process_which_fails_to_start_raises_on_entry() -> None:
     async with ctx.scope("test"):
-        with pytest.raises(SubprocessException, match="ENOENT"):
+        with pytest.raises(ProcessStartFailed, match="ENOENT"):
             async with held_process(
                 "/nonexistent/draive-missing-executable",
                 environment={},
                 directory=os.getcwd(),
                 grace=0.5,
+                output_limit=1024,
+                secrets=(),
             ):
                 pytest.fail("entered")
 
@@ -95,8 +103,10 @@ async def test_a_process_carries_the_environment_of_its_marker() -> None:
             directory=os.getcwd(),
             grace=0.5,
             marker=marker,
+            output_limit=1024,
+            secrets=(),
         ) as hold:
-            line = await asyncio.wait_for(hold.process.stdout.readline(), 5)
+            line = await asyncio.wait_for(hold.lines.next(), 5)
 
     assert line.decode().strip() == marker.environment.get("HAIWAY_SUBPROCESS", "None")
 
@@ -105,7 +115,7 @@ async def test_a_process_carries_the_environment_of_its_marker() -> None:
 async def test_a_process_is_stopped_on_exit() -> None:
     async with ctx.scope("test"):
         async with _held("import sys\nprint('ready', flush=True)\nsys.stdin.read()") as hold:
-            await _ready(hold.process)
+            await _ready(hold)
             assert hold.process.returncode is None
 
         assert hold.process.returncode == 0  # left at the end of its input
@@ -115,7 +125,7 @@ async def test_a_process_is_stopped_on_exit() -> None:
 async def test_a_release_stops_the_process_while_its_holder_is_suspended() -> None:
     async def holding() -> AsyncGenerator[ProcessHold]:
         async with _held(_STUBBORN, grace=0.2) as hold:
-            await _ready(hold.process)
+            await _ready(hold)
             yield hold
 
     async with ctx.scope("test"):
@@ -139,7 +149,7 @@ async def test_cancellation_during_the_stop_waits_for_its_end() -> None:
     async def holding() -> None:
         async with _held(_STUBBORN, grace=0.3) as hold:
             holds.append(hold)
-            await _ready(hold.process)
+            await _ready(hold)
             entered.set()
 
     async with ctx.scope("test"):
@@ -195,13 +205,12 @@ async def test_ending_lines_frees_the_reader_held_open_by_a_grandchild() -> None
                 "os.close(1)\n"  # only the grandchild writes to the output now
                 "sys.stdin.read()",
             ) as hold:
-                lines = Lines(hold.process.stdout, limit=1024)
-                grandchild = int(await asyncio.wait_for(lines.next(), 5))
-                pending = asyncio.create_task(lines.next())
+                grandchild = int(await asyncio.wait_for(hold.lines.next(), 5))
+                pending = asyncio.create_task(hold.lines.next())
                 await asyncio.sleep(0.1)
                 assert not pending.done()
 
-                lines.end()
+                hold.lines.end()
 
                 assert await asyncio.wait_for(pending, 5) == b""
                 assert _alive(grandchild)
@@ -230,9 +239,9 @@ async def test_a_failed_stop_is_raised_when_the_body_succeeded(
 ) -> None:
     _failing_stop(monkeypatch)
     async with ctx.scope("test"):
-        with pytest.raises(SubprocessException, match="did not exit after SIGKILL"):
+        with pytest.raises(ProcessStopFailed, match="did not exit after SIGKILL"):
             async with _held(_STUBBORN, grace=0.2) as hold:
-                await _ready(hold.process)
+                await _ready(hold)
 
         assert not _alive(hold.process.pid)
 
@@ -245,7 +254,7 @@ async def test_a_failed_stop_does_not_replace_the_failure_of_the_body(
     async with ctx.scope("test"):
         with pytest.raises(ValueError, match="body failed"):
             async with _held(_STUBBORN, grace=0.2) as hold:
-                await _ready(hold.process)
+                await _ready(hold)
                 raise ValueError("body failed")
 
         assert not _alive(hold.process.pid)
@@ -262,7 +271,7 @@ async def test_a_failed_stop_does_not_replace_the_cancellation(
     async def holding() -> None:
         async with _held(_STUBBORN, grace=0.2) as hold:
             holds.append(hold)
-            await _ready(hold.process)
+            await _ready(hold)
             entered.set()
             await asyncio.Event().wait()
 
@@ -274,3 +283,45 @@ async def test_a_failed_stop_does_not_replace_the_cancellation(
             await task
 
         assert not _alive(holds[0].process.pid)
+
+
+@pytest.mark.asyncio
+async def test_a_failure_of_the_body_is_neither_a_start_nor_a_stop_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _failing_stop(monkeypatch)
+    async with ctx.scope("test"):
+        with pytest.raises(SubprocessException, match=r"^of the body$"):
+            async with _held(_STUBBORN, grace=0.2) as hold:
+                await _ready(hold)
+                raise SubprocessException("of the body")
+
+
+@pytest.mark.asyncio
+async def test_a_released_process_writing_both_outputs_while_it_stops_is_not_blocked() -> None:
+    # nobody but the hold reads the outputs once released - a process blocked on a full pipe
+    # would not end at the end of its input, it would be terminated
+    async with ctx.scope("test"):
+        async with held_process(
+            sys.executable,
+            "-c",
+            f"# {_MARK}\n"
+            "import sys\n"
+            "print('ready', flush=True)\n"
+            "sys.stdin.read()\n"
+            "sys.stdout.write('o' * (4 * 1024 * 1024))\n"
+            "sys.stderr.write('e' * (4 * 1024 * 1024) + 'SECRET end')\n",
+            environment={},
+            directory=os.getcwd(),
+            grace=5,
+            output_limit=1024,
+            secrets=("SECRET",),
+        ) as hold:
+            await _ready(hold)
+            pending = asyncio.create_task(hold.lines.next())
+            hold.release()
+
+            assert await asyncio.wait_for(pending, 5) == b""
+            assert await asyncio.wait_for(hold.process.wait(), 5) == 0
+            await hold.ended(5)
+            assert hold.stderr.text.endswith("*** end")

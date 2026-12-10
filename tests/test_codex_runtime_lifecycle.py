@@ -651,3 +651,16 @@ async def test_ephemeral_workspace_creation_failure_is_unavailable(
     with pytest.raises(CodexUnavailable, match="Unable to prepare Codex workspace"):
         async with _workspace(_request(), Deadline.after(5)):
             pytest.fail("the workspace must not be entered")
+
+
+@pytest.mark.asyncio
+async def test_a_missing_system_temporary_directory_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing() -> str:
+        raise FileNotFoundError("No usable temporary directory found")
+
+    monkeypatch.setattr("tempfile.gettempdir", missing)
+    with pytest.raises(CodexUnavailable, match="Unable to prepare Codex workspace"):
+        async with _workspace(_request(), Deadline.after(5)):
+            pytest.fail("the workspace must not be entered")

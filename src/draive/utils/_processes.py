@@ -1,45 +1,97 @@
 import asyncio
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import final
 
 from haiway import Subprocess, SubprocessException, SubprocessMarker, ctx
 
-from draive.utils._tasks import completed
+from draive.utils._pipes import Lines, StderrTail, discarding
+from draive.utils._tasks import completed, supervised
 
 __all__ = (
     "ProcessHold",
+    "ProcessStartFailed",
+    "ProcessStopFailed",
     "held_process",
 )
+
+
+@final
+class ProcessStartFailed(Exception):
+    """The held process could not be started, with the message of the failure."""
+
+
+@final
+class ProcessStopFailed(Exception):
+    """The held process or what it left running could not be stopped after its holder succeeded,
+    with the message of the failure."""
 
 
 @final
 class ProcessHold:
     """A running process, stopped once released or when its hold is left.
 
-    Its output has to be read until the stop completes, a process blocked on a full pipe
-    would not end by itself. A caller releasing the process ends its `Lines` first, hands
-    its output to `discarding` and keeps draining its error output, then releases it or
-    leaves the hold.
+    Its output is read by `lines` until released, its error output by `stderr` until the hold
+    is left - both are read until the stop completes, a process blocked on a full pipe would
+    not end by itself.
     """
 
-    __slots__ = ("_process", "_released")
+    __slots__ = ("_discard", "_draining", "_lines", "_process", "_released", "_stderr")
 
     def __init__(
         self,
         process: Subprocess,
+        lines: Lines,
+        stderr: StderrTail,
+        draining: asyncio.Task[None],
+        discard: Callable[[asyncio.StreamReader], None],
         released: asyncio.Event,
         /,
     ) -> None:
         self._process: Subprocess = process
+        self._lines: Lines = lines
+        self._stderr: StderrTail = stderr
+        self._draining: asyncio.Task[None] = draining
+        self._discard: Callable[[asyncio.StreamReader], None] = discard
         self._released: asyncio.Event = released
 
     @property
     def process(self) -> Subprocess:
         return self._process
 
+    @property
+    def lines(self) -> Lines:
+        """Lines of the output, ended once the process is released."""
+        return self._lines
+
+    @property
+    def stderr(self) -> StderrTail:
+        return self._stderr
+
+    async def ended(
+        self,
+        timeout: float,
+        /,
+    ) -> None:
+        """Wait up to `timeout` for the process to exit and its error output to end."""
+        exiting: asyncio.Task[int] = asyncio.create_task(self._process.wait())
+        try:
+            await asyncio.wait((exiting, self._draining), timeout=timeout)
+
+        finally:
+            exiting.cancel()
+
     def release(self) -> None:
-        """Stop the process now, whatever its holder does - also from a timer."""
+        """Stop the process now, whatever its holder does - also from a timer.
+
+        Its output is read in the background from then on, `lines` end.
+        """
+        if self._released.is_set():
+            return
+
+        # one reader of the output at a time, the lines end before it is taken over
+        self._lines.end()
+        self._discard(self._process.stdout)
         self._released.set()
 
 
@@ -58,12 +110,10 @@ async def _owned(
 
 async def _abandoned(
     owner: asyncio.Task[None],
-    released: asyncio.Event,
     /,
 ) -> None:
     # what the holder ended with takes precedence, a failure to stop is only logged - and
     # recorded by the scope of the process already
-    released.set()
     try:
         await completed(owner)
 
@@ -81,54 +131,89 @@ async def held_process(
     descriptors: Sequence[int] = (),
     grace: float,
     marker: SubprocessMarker | None = None,
+    output_limit: int,
+    secrets: Sequence[str],
 ) -> AsyncGenerator[ProcessHold]:
     """Start a process held by a task of its own until released or until the hold is left.
 
     Leaving the hold releases the process and waits until it is stopped, also when the
     caller is cancelled. See `Subprocess.running` for the start and the stop, `marker` has the
     same meaning there: `None` is a fresh private one, a marker is used by this process only.
+    The lines of the output are limited by `output_limit` as a whole, `secrets` are redacted
+    from the tail of the error output.
 
     Raises
     ------
-    SubprocessException
-        When the process fails to start, untranslated. When it fails to stop and the body
-        succeeded - otherwise the failure is logged and what the body ended with propagates.
+    ProcessStartFailed
+        When the process fails to start.
+    ProcessStopFailed
+        When it fails to stop and the body succeeded - otherwise the failure is logged and
+        what the body ended with propagates.
     """
-    started: asyncio.Future[Subprocess] = asyncio.get_running_loop().create_future()
-    released: asyncio.Event = asyncio.Event()
-    # a plain task: one spawned in the scope would raise its failures again at the exit of
-    # the scope, already handled here. it runs in the context of the caller nonetheless
-    owner: asyncio.Task[None] = asyncio.create_task(
-        _owned(
-            Subprocess.running(
-                executable,
-                *arguments,
-                environment=environment,
-                directory=directory,
-                descriptors=descriptors,
-                grace=grace,
-                marker=marker,
-            ),
-            started,
+    # encloses the stop, the output is read until it completes
+    with discarding(failure="Draining the output of a held process failed") as discard:
+        started: asyncio.Future[Subprocess] = asyncio.get_running_loop().create_future()
+        released: asyncio.Event = asyncio.Event()
+        # a plain task: one spawned in the scope would raise its failures again at the exit of
+        # the scope, already handled here. it runs in the context of the caller nonetheless
+        owner: asyncio.Task[None] = asyncio.create_task(
+            _owned(
+                Subprocess.running(
+                    executable,
+                    *arguments,
+                    environment=environment,
+                    directory=directory,
+                    descriptors=descriptors,
+                    grace=grace,
+                    marker=marker,
+                ),
+                started,
+                released,
+            )
+        )
+        try:
+            await asyncio.wait((started, owner), return_when=asyncio.FIRST_COMPLETED)
+
+        except BaseException:
+            released.set()
+            await _abandoned(owner)
+            raise
+
+        if not started.done():
+            try:
+                await owner  # it failed to start
+
+            except SubprocessException as exc:  # carries neither the arguments nor the environment
+                raise ProcessStartFailed(str(exc)) from exc
+
+        process: Subprocess = started.result()
+        stderr: StderrTail = StderrTail(secrets)
+        draining: asyncio.Task[None] = asyncio.create_task(stderr.drain(process.stderr))
+        hold: ProcessHold = ProcessHold(
+            process,
+            Lines(process.stdout, limit=output_limit),
+            stderr,
+            draining,
+            discard,
             released,
         )
-    )
-    try:
-        await asyncio.wait((started, owner), return_when=asyncio.FIRST_COMPLETED)
+        try:
+            try:
+                yield hold
 
-    except BaseException:
-        await _abandoned(owner, released)
-        raise
+            except BaseException:
+                hold.release()
+                await _abandoned(owner)
+                raise
 
-    if not started.done():
-        await owner  # it failed to start - raises the failure
+            hold.release()
+            try:
+                await completed(owner)
 
-    try:
-        yield ProcessHold(started.result(), released)
+            except SubprocessException as exc:
+                raise ProcessStopFailed(str(exc)) from exc
 
-    except BaseException:
-        await _abandoned(owner, released)
-        raise
-
-    released.set()
-    await completed(owner)
+        finally:
+            # the error output is read until the process is stopped, nothing waits for its end
+            draining.cancel()
+            supervised(draining, failure="Reading the error output of a held process failed")

@@ -357,6 +357,18 @@ async def test_a_failed_turn_is_reported_by_its_result(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_consumer_pausing_after_the_process_exited_receives_the_rest_of_its_output(
+    tmp_path: Path,
+) -> None:
+    events: list[Any] = []
+    async for event in run_process(launch_for(write_fake_claude(tmp_path), tmp_path, "error401")):
+        events.append(event)
+        await asyncio.sleep(2.5)  # the process wrote its result and exited meanwhile
+
+    assert [type(event) for event in events] == [ClaudeCodeStarted, ClaudeCodeResult]
+
+
+@pytest.mark.asyncio
 async def test_the_descriptions_of_load_errors_are_redacted(tmp_path: Path) -> None:
     errors = json.dumps(
         [{"name": "docs", "type": "auth", "message": f"rejected {SECRET} for the server"}]
@@ -1249,6 +1261,9 @@ class _RecordedHold:
         self._hold = hold
         self._record = record
 
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._hold, name)
+
     @property
     def process(self) -> _RecordedProcess:
         return _RecordedProcess(self._hold.process, self._record)
@@ -1368,6 +1383,19 @@ async def test_a_stop_which_failed_does_not_replace_how_the_run_ended(
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+
+
+@pytest.mark.asyncio
+async def test_a_stop_which_failed_after_an_error_result_does_not_replace_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fail_stops(monkeypatch)
+
+    events = await _events(launch_for(write_fake_claude(tmp_path), tmp_path, "error401"))
+
+    assert [type(event) for event in events] == [ClaudeCodeStarted, ClaudeCodeResult]
+    assert events[-1].failed
 
 
 def _fail_stops(monkeypatch: pytest.MonkeyPatch) -> None:

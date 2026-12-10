@@ -9,7 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from haiway import BasicValue, Meta, ctx
+from haiway import BasicValue, Meta, SubprocessMarker, ctx
 
 from draive.codex import (
     Codex,
@@ -57,6 +57,7 @@ async def test_literal_top_level_settings_cannot_inject_toml(tmp_path: Path) -> 
         stop_grace=0.1,
         max_output_bytes=100000,
         files={},
+        marker=SubprocessMarker.fresh(),
     ):
         assert tomllib.loads((tmp_path / "config" / "config.toml").read_text()) == settings
 

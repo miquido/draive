@@ -2,7 +2,7 @@ import asyncio
 import json
 import math
 import os
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Final, NamedTuple, final
@@ -24,8 +24,13 @@ from draive.codex.types import (
     CodexUnavailable,
 )
 from draive.utils._files import write_atomic
-from draive.utils._pipes import Lines, OutputOverLimit, StderrTail, discarding
-from draive.utils._processes import ProcessHold, held_process
+from draive.utils._pipes import OutputOverLimit, discarding
+from draive.utils._processes import (
+    ProcessHold,
+    ProcessStartFailed,
+    ProcessStopFailed,
+    held_process,
+)
 from draive.utils._tasks import completed
 
 
@@ -72,20 +77,15 @@ class CodexConnection:
     def __init__(
         self,
         hold: ProcessHold,
-        discard: Callable[[asyncio.StreamReader], None],
         *,
         deadline: Deadline,
         stop_grace: float,
-        max_output_bytes: int,
-        secrets: Sequence[str] = (),
     ) -> None:
         self._hold = hold
-        self._discard = discard
         self._deadline = deadline
         self._timed_out = False
         self._failure: CodexFailed | None = None
         self._grace = stop_grace
-        self._lines = Lines(hold.process.stdout, limit=max_output_bytes)
         self._turn: Turn | None = None
         self._turn_ended = asyncio.Event()  # also set when nothing else will arrive
         self._output_ended = False
@@ -94,8 +94,6 @@ class CodexConnection:
             asyncio.Queue()
         )
         self._stopping: asyncio.Task[None] | None = None
-        self._stderr_tail = StderrTail(secrets)
-        self._draining = asyncio.create_task(self._stderr_tail.drain(hold.process.stderr))
         self._pump = asyncio.create_task(self._pumping())
         self._timer = asyncio.get_running_loop().call_at(deadline.at, self._expire)
 
@@ -110,7 +108,7 @@ class CodexConnection:
     def hide(self, secret: str) -> None:
         # a credential which appears while the process runs, a refreshed token, is redacted from
         # its error output too, the ones known upfront are given at construction
-        self._stderr_tail.hide(secret)
+        self._hold.stderr.hide(secret)
 
     def begin_turn(self, turn: Turn) -> None:
         self._turn = turn
@@ -140,7 +138,7 @@ class CodexConnection:
             raise CodexEnded(
                 "Codex process input closed",
                 exit_code=self._hold.process.returncode,
-                stderr=self._stderr_tail.text,
+                stderr=self._hold.stderr.text,
             ) from exc
         except TypeError, ValueError, UnicodeError:
             raise CodexProtocolError("Unable to encode Codex message") from None
@@ -156,7 +154,7 @@ class CodexConnection:
         try:
             while True:
                 try:
-                    line = await self._lines.next()
+                    line = await self._hold.lines.next()
                 except OutputOverLimit:
                     self._messages.put_nowait(_overflow())
                     return
@@ -173,13 +171,10 @@ class CodexConnection:
             self._turn_ended.set()  # nothing else will arrive
 
     async def _ended(self, reason: str) -> CodexEnded:
-        process = self._hold.process
-        exiting = asyncio.create_task(process.wait())
-        try:
-            await asyncio.wait((exiting, self._draining), timeout=_ENDED_WAIT)
-        finally:
-            exiting.cancel()
-        return CodexEnded(reason, exit_code=process.returncode, stderr=self._stderr_tail.text)
+        await self._hold.ended(_ENDED_WAIT)
+        return CodexEnded(
+            reason, exit_code=self._hold.process.returncode, stderr=self._hold.stderr.text
+        )
 
     def _parsed(self, line: bytes) -> Mapping[str, Any] | _Malformed:
         try:
@@ -239,20 +234,16 @@ class CodexConnection:
             pass  # the process is stopped next
 
     async def _stop(self) -> None:
-        await self._interrupt()
-        # the output is read while the process is stopped, a full pipe would block it
-        self._lines.end()
-        self._discard(self._hold.process.stdout)
-        self._draining.cancel()  # what it did not read stays in the reader
-        await asyncio.wait((self._draining,))
-        self._discard(self._hold.process.stderr)
-        self._hold.release()
+        try:
+            await self._interrupt()
+        finally:
+            self._hold.release()
 
     async def dispose(self) -> None:
         self._timer.cancel()
         await completed(self._start_stopping())
         self._pump.cancel()
-        await asyncio.gather(self._pump, self._draining, return_exceptions=True)
+        await asyncio.gather(self._pump, return_exceptions=True)
 
 
 def _write_config(directory: str, files: Mapping[str, str], commit: Commit) -> None:
@@ -422,7 +413,7 @@ async def connect(
     max_output_bytes: int,
     files: Mapping[str, str],
     secrets: Sequence[str] = (),
-    marker: SubprocessMarker | None = None,
+    marker: SubprocessMarker,
 ) -> AsyncGenerator[CodexConnection]:
     content = "".join(f"{_toml(key)} = {_toml(value)}\n" for key, value in settings.items())
     staged = {**files, "config.toml": content}
@@ -430,34 +421,20 @@ async def connect(
     try:
         if deadline.expired():
             raise CodexTimedOut("Codex timed out preparing its configuration")
-        # encloses the process, its output is read until it is stopped
-        with discarding(failure="Draining the Codex output failed") as discard:
-            async with AsyncExitStack() as stack:
-                try:
-                    hold = await stack.enter_async_context(
-                        held_process(
-                            binary,
-                            "app-server",
-                            "--listen",
-                            "stdio://",
-                            environment=_environment(environment, directories),
-                            directory=directories.workspace,
-                            grace=stop_grace,
-                            marker=marker,
-                        )
-                    )
-
-                except SubprocessException as exc:  # names neither arguments nor environment
-                    raise CodexUnavailable(str(exc)) from None
-
-                connection = CodexConnection(
-                    hold,
-                    discard,
-                    deadline=deadline,
-                    stop_grace=stop_grace,
-                    max_output_bytes=max_output_bytes,
-                    secrets=secrets,
-                )
+        try:
+            async with held_process(
+                binary,
+                "app-server",
+                "--listen",
+                "stdio://",
+                environment=_environment(environment, directories),
+                directory=directories.workspace,
+                grace=stop_grace,
+                marker=marker,
+                output_limit=max_output_bytes,
+                secrets=secrets,
+            ) as hold:
+                connection = CodexConnection(hold, deadline=deadline, stop_grace=stop_grace)
                 try:
                     if deadline.expired():
                         raise CodexTimedOut("Codex timed out starting the process")
@@ -465,12 +442,12 @@ async def connect(
                 finally:
                     await completed(asyncio.create_task(connection.dispose()))
 
-                # the run succeeded, a failure to stop its process is its outcome now - the hold
-                # of a failed or cancelled run only logs it, the run keeps its own failure
-                try:
-                    await stack.aclose()
+        except ProcessStartFailed as exc:  # names neither arguments nor environment
+            raise CodexUnavailable(str(exc)) from None
 
-                except SubprocessException:
-                    raise CodexUnavailable("Unable to stop the Codex process") from None
+        # the run succeeded, a failure to stop its process is its outcome now - the hold of a
+        # failed or cancelled run only logs it, the run keeps its own failure
+        except ProcessStopFailed:
+            raise CodexUnavailable("Unable to stop the Codex process") from None
     finally:
         await _remove(directories.config, tuple(staged), "Unable to remove the Codex configuration")

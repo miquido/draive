@@ -27,11 +27,20 @@ class OutputOverLimit(Exception):
 class Lines:
     """Lines of an output read in chunks, which is limited as a whole.
 
-    The reader is not owned: it is read only by a pending `next` and, once `end` is called,
-    not at all - another reader can take it over at once. One `next` at a time.
+    The reader is not owned: it is read only by a pending `next` and, once ended, not at all -
+    another reader can take it over at once. One `next` at a time.
     """
 
-    __slots__ = ("_buffer", "_limit", "_read", "_reader", "_reading", "_scanned")
+    __slots__ = (
+        "_buffer",
+        "_limit",
+        "_read",
+        "_reader",
+        "_reading",
+        "_scanned",
+        "_waited",
+        "_waiting",
+    )
 
     def __init__(
         self,
@@ -47,6 +56,10 @@ class Lines:
         self._scanned: int = 0  # the beginning of the buffer known to hold no line end
         # a read kept for the next call when a call is cancelled, a second one would be refused
         self._reading: asyncio.Task[bytes] | Literal["ended"] | None = None
+        # the time calls may wait for more of the output in total once set, which also wakes a
+        # waiting call - and the time they waited since
+        self._waiting: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        self._waited: float = 0.0
 
     async def next(self) -> bytes:
         """Read the next line.
@@ -90,12 +103,10 @@ class Lines:
                 self._reader.read(_LINE_CHUNK)
             )
             self._reading = reading
-            await asyncio.wait((reading,))  # a cancelled read is the end, not a cancelled call
-            if self._reading is not reading:  # ended meanwhile
+            chunk: bytes | None = await self._chunk(reading)
+            if chunk is None:  # ended meanwhile
                 return b""
 
-            self._reading = None
-            chunk: bytes = reading.result()
             if not chunk:  # the end of the output, within the last line or after it
                 line = bytes(buffer)
                 buffer.clear()
@@ -104,6 +115,53 @@ class Lines:
                 return line
 
             buffer += chunk
+
+    async def _chunk(
+        self,
+        reading: asyncio.Task[bytes],
+        /,
+    ) -> bytes | None:
+        # the chunk read - empty at the end of the output or once waited for too long - and
+        # none when ended meanwhile. A cancelled read is the end, not a cancelled call
+        waiting: asyncio.Future[float] = self._waiting
+        if not waiting.done():
+            await asyncio.wait((reading, waiting), return_when=asyncio.FIRST_COMPLETED)
+
+        if waiting.done() and self._reading is reading:
+            loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+            began: float = loop.time()
+            try:
+                await asyncio.wait((reading,), timeout=max(waiting.result() - self._waited, 0.0))
+
+            finally:
+                self._waited += loop.time() - began
+
+        if self._reading is not reading:
+            return None
+
+        if reading.done():
+            self._reading = None
+            return reading.result()
+
+        # waited for too long, what the read did not take is left in the reader
+        reading.cancel()
+        self._reading = "ended"
+        return b""
+
+    def end_after_waiting(
+        self,
+        total: float,
+        /,
+    ) -> None:
+        """End once calls waited `total` seconds for more of the output from now on.
+
+        For an output a writer can hold open forever. What was written so far is still
+        returned, also to a call made much later - reading it takes no waiting. The call which
+        would wait longer returns the end of the output instead, the last line without its
+        line end first; a pending call is bound by it at once.
+        """
+        if not self._waiting.done():
+            self._waiting.set_result(total)
 
     def end(self) -> None:
         """Stop reading: a pending and every later call return the end of the output."""

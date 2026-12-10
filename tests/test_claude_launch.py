@@ -1,12 +1,13 @@
 import json
 import os
 import pwd
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
 import pytest
-from haiway import Missing, ValidationError
+from haiway import Missing, SubprocessMarker, ValidationError
 
 from draive.claude import (
     ClaudeCodeApiKey,
@@ -1305,6 +1306,7 @@ def test_telemetry_from_env_without_variables_leaves_defaults(
         lambda: ClaudeCodeTelemetry(export_interval_ms=0),
         lambda: ClaudeCodeConfig(inherit_env=("ANTHROPIC_API_KEY",)),
         lambda: ClaudeCodeConfig(inherit_env=("MCP_CONNECTION_NONBLOCKING",)),
+        lambda: ClaudeCodeConfig(inherit_env=("HAIWAY_SUBPROCESS",)),
         *[
             (lambda name=name: ClaudeCodeConfig(env={name: "x"}))
             for name in (
@@ -1318,6 +1320,7 @@ def test_telemetry_from_env_without_variables_leaves_defaults(
                 "TMPDIR",
                 "TRACEPARENT",
                 "MCP_CONNECTION_NONBLOCKING",
+                "HAIWAY_SUBPROCESS",
                 "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
             )
         ],
@@ -1594,7 +1597,15 @@ def test_without_the_sandbox_the_temporary_directory_stays_within_the_run() -> N
 
 
 @pytest.mark.parametrize(
-    "name", ["ANTHROPIC_API_KEY", "CLAUDE_CODE_TMPDIR", "OTEL_X", "HOME", "NODE_OPTIONS"]
+    "name",
+    [
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_TMPDIR",
+        "OTEL_X",
+        "HOME",
+        "NODE_OPTIONS",
+        "HAIWAY_SUBPROCESS",
+    ],
 )
 def test_reserved_variables_are_refused_by_env_and_by_the_env_of_settings(name: str) -> None:
     with pytest.raises(ValidationError, match="reserved"):
@@ -1602,6 +1613,13 @@ def test_reserved_variables_are_refused_by_env_and_by_the_env_of_settings(name: 
 
     with pytest.raises(ValidationError, match="reserved"):
         ClaudeCodeConfig(settings={"env": {name: "x"}})
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="processes are marked on Linux only")
+def test_the_variables_of_the_process_marker_are_refused() -> None:
+    for name in SubprocessMarker.fresh().environment:
+        with pytest.raises(ValidationError, match="reserved"):
+            ClaudeCodeConfig(inherit_env=(name,))
 
 
 @pytest.mark.parametrize("name", ["", "1NAME", "A-B", "NAME; echo BAD", "A B", "NAME\nBAD"])
