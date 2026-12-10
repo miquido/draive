@@ -56,7 +56,6 @@ async def test_literal_top_level_settings_cannot_inject_toml(tmp_path: Path) -> 
         deadline=Deadline.after(2),
         stop_grace=0.1,
         max_output_bytes=100000,
-        marker="test-marker",
         files={},
     ):
         assert tomllib.loads((tmp_path / "config" / "config.toml").read_text()) == settings

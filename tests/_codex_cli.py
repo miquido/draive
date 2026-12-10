@@ -28,6 +28,30 @@ if scenario in ("ordered", "interruptible"):
             print(json.dumps({"method": "turn/completed", "params": {"turn": turn}}), flush=True)
     log("EOF")
     sys.exit(0)
+if scenario == "orphaning":
+    # a command detaches a process into a session of its own, interrupting the turn stops the
+    # command and so orphans what it detached
+    descriptor = os.open(os.environ["CHILD"], os.O_WRONLY | os.O_NONBLOCK)
+    detached = os.environ["CHILD"] + ".pid"
+    sleeper = f"import os, time; open({detached!r}, 'w').write(str(os.getpid())); time.sleep(300)"
+    detaching = ("import subprocess, sys, time; subprocess.Popen([sys.executable, '-c',"
+                 f" {sleeper!r}], pass_fds=({descriptor},), start_new_session=True);"
+                 " time.sleep(300)")
+    command = subprocess.Popen([sys.executable, "-c", detaching], pass_fds=(descriptor,))
+    os.close(descriptor)
+    while not (os.path.exists(detached) and open(detached).read()):
+        time.sleep(0.01)
+    print(json.dumps({"ready": True}), flush=True)
+    for line in sys.stdin:
+        message = json.loads(line)
+        if message.get("method") == "turn/interrupt":
+            command.kill()
+            command.wait()
+            log("interrupt")
+            turn = {"id": message["params"]["turnId"], "status": "interrupted"}
+            print(json.dumps({"method": "turn/completed", "params": {"turn": turn}}), flush=True)
+    log("EOF")
+    sys.exit(0)
 if scenario == "closed":
     os.close(1)  # the output ends, the process lives on and listens
     for line in sys.stdin:

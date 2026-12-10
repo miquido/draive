@@ -32,7 +32,7 @@ from draive.codex import (
 )
 from draive.codex._deadline import Deadline
 from draive.codex._directories import Directories
-from draive.codex.process import RUN_MARKER_VARIABLE, bundled_catalog
+from draive.codex.process import bundled_catalog
 from draive.codex.runtime import _workspace  # pyright: ignore[reportPrivateUsage]
 from draive.codex.types import CodexOutputTooLarge
 from draive.multimodal import MultimodalContent, MultimodalContentPart, TextContent
@@ -204,17 +204,15 @@ async def test_configured_directory_keeps_the_project_root_markers(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_run_marker_reaches_server_and_commands(tmp_path: Path) -> None:
+async def test_policy_sets_only_the_managed_variables(tmp_path: Path) -> None:
     await _run(
         tmp_path,
         _config(tmp_path).updating(settings={"shell_environment_policy": {"inherit": "all"}}),
     )
     entry = _events(tmp_path)[0]
-    assert RUN_MARKER_VARIABLE in entry["environment_names"]
     policy = tomllib.loads(entry["config"])["shell_environment_policy"]
     assert policy["inherit"] == "all"
-    assert set(policy["set"]) == {RUN_MARKER_VARIABLE, "TMPDIR", "HOME", "TMPPREFIX"}
-    assert len(policy["set"][RUN_MARKER_VARIABLE]) == 32
+    assert set(policy["set"]) == {"TMPDIR", "HOME", "TMPPREFIX"}
 
 
 @pytest.mark.asyncio
@@ -225,7 +223,6 @@ async def test_run_marker_reaches_server_and_commands(tmp_path: Path) -> None:
         {"shell_environment_policy.set.TMPDIR": "/elsewhere"},
         {"shell_environment_policy": {"set": {"HOME": "/elsewhere"}}},
         {"shell_environment_policy.set.HOME": "/elsewhere"},
-        {"shell_environment_policy": {"set": {RUN_MARKER_VARIABLE: "forged"}}},
     ],
 )
 async def test_managed_policy_variables_are_rejected(
@@ -237,13 +234,12 @@ async def test_managed_policy_variables_are_rejected(
 
 
 @pytest.mark.asyncio
-async def test_default_policy_sets_path_and_marker(tmp_path: Path) -> None:
+async def test_default_policy_sets_path(tmp_path: Path) -> None:
     await _run(tmp_path, _config(tmp_path))
     entry = _events(tmp_path)[0]
     policy = tomllib.loads(entry["config"])["shell_environment_policy"]
     assert policy["inherit"] == "none"
     assert policy["set"]["PATH"] == "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-    assert RUN_MARKER_VARIABLE in policy["set"]
     assert policy["set"]["TMPDIR"] != entry["tmpdir"]  # apart from the app-server
 
 

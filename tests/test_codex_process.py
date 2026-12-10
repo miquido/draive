@@ -1,5 +1,7 @@
 import asyncio
 import os
+import signal
+import stat
 import tomllib
 from collections.abc import AsyncGenerator, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager
@@ -7,7 +9,8 @@ from pathlib import Path
 from typing import IO, Any
 
 import pytest
-from haiway import BasicValue
+from haiway import BasicValue, SubprocessException
+from haiway.helpers import processes as haiway_processes
 
 from draive.codex._deadline import Deadline
 from draive.codex.process import CodexConnection, Turn, connect
@@ -46,7 +49,6 @@ async def _connection(
         deadline=Deadline.after(timeout),
         stop_grace=grace,
         max_output_bytes=limit,
-        marker="test-marker",
         files={},
     ) as connection:
         yield connection
@@ -162,6 +164,24 @@ async def test_timeout_while_consumer_stalled_kills_group(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
+async def test_timeout_stops_the_process_of_a_paused_consumer(tmp_path: Path) -> None:
+    async def consuming() -> AsyncGenerator[None]:
+        async with _connection(tmp_path, scenario="hang", timeout=1.0) as connection:
+            assert await connection.receive() == {"ready": True}
+            yield
+
+    with _child_liveness(tmp_path) as descriptor:
+        consumer = consuming()
+        try:
+            await anext(consumer)
+            # never resumed - the deadline stops the process nonetheless
+            await asyncio.sleep(1.0)
+            await _wait_for_child_exit(descriptor)
+        finally:
+            await consumer.aclose()
+
+
+@pytest.mark.asyncio
 async def test_cancellation_kills_group(tmp_path: Path) -> None:
     ready = asyncio.Event()
 
@@ -259,23 +279,29 @@ async def test_expired_deadline_during_config_staging_does_not_launch(
     import time
 
     original = os.replace
-    launched = False
 
     def delayed_replace(source: str, destination: str | os.PathLike[str]) -> None:
         time.sleep(0.1)
         original(source, destination)
 
-    async def unexpected_launch(*args: object, **kwargs: object) -> None:
-        nonlocal launched
-        launched = True
-        pytest.fail("process launched after its deadline")
-
+    launched = tmp_path / "launched"
+    binary = tmp_path / "codex"
+    binary.write_text(f"#!/bin/sh\ntouch {launched}\n")
+    binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setattr(os, "replace", delayed_replace)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", unexpected_launch)
     with pytest.raises(CodexTimedOut):
-        async with _connection(tmp_path, timeout=0.03):
+        async with connect(
+            binary=str(binary),
+            directories=directories_in(tmp_path),
+            settings={},
+            environment={},
+            deadline=Deadline.after(0.03),
+            stop_grace=0.1,
+            max_output_bytes=1000,
+            files={},
+        ):
             pass
-    assert not launched
+    assert not launched.exists()
     assert not (tmp_path / "config" / "config.toml").exists()
 
 
@@ -339,6 +365,133 @@ async def test_detached_command_is_killed_with_the_run(tmp_path: Path) -> None:
         async with _connection(tmp_path, scenario="detached") as connection:
             assert await connection.receive() == {"ready": True}
         await _wait_for_child_exit(descriptor)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["cancelled", "timed out"])
+async def test_command_orphaned_by_the_interrupt_is_killed_with_the_run(
+    tmp_path: Path, ending: str
+) -> None:
+    # the descendants are recorded before the interrupt, which orphans what the command detached
+    ready = asyncio.Event()
+
+    async def consume() -> None:
+        async with _connection(
+            tmp_path, scenario="orphaning", grace=2, timeout=1.5 if ending == "timed out" else 10
+        ) as connection:
+            assert await connection.receive() == {"ready": True}
+            connection.begin_turn(Turn("thread", "turn", None))
+            ready.set()
+            await connection.receive()
+
+    with _child_liveness(tmp_path) as descriptor:
+        try:
+            task = asyncio.create_task(consume())
+            await asyncio.wait_for(ready.wait(), 5)
+            if ending == "cancelled":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                with pytest.raises(CodexTimedOut):
+                    await task
+            assert _log(tmp_path) == ["interrupt", "EOF"]
+            await _wait_for_child_exit(descriptor)
+        finally:
+            _kill(tmp_path / "child.pid")
+
+
+def _kill(identifier: Path) -> None:
+    if identifier.exists():
+        try:
+            os.kill(int(identifier.read_text()), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_missing_executable_is_unavailable(tmp_path: Path) -> None:
+    with pytest.raises(CodexUnavailable, match="ENOENT") as raised:
+        async with connect(
+            binary=str(tmp_path / "missing" / "codex"),
+            directories=directories_in(tmp_path),
+            settings={},
+            environment={"SECRET": "value"},
+            deadline=Deadline.after(5),
+            stop_grace=0.1,
+            max_output_bytes=1000,
+            files={},
+        ):
+            pytest.fail("connected")
+    assert str(tmp_path) not in str(raised.value)
+    assert "value" not in str(raised.value)
+    assert not (tmp_path / "config" / "config.toml").exists()
+
+
+def _failing_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    # a stop of a real process does not fail - this one stops it, then reports a failure
+    stop = haiway_processes._stop
+
+    async def failing(running: Any) -> None:
+        await stop(running)
+        raise SubprocessException("Subprocess did not exit after SIGKILL")
+
+    monkeypatch.setattr(haiway_processes, "_stop", failing)
+
+
+@pytest.mark.asyncio
+async def test_failed_stop_after_a_successful_run_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _failing_stop(monkeypatch)
+    with pytest.raises(CodexUnavailable, match=r"^Unable to stop the Codex process$"):
+        async with _connection(tmp_path) as connection:
+            await connection.send({"ok": True})
+            assert (await connection.receive())["input"] == {"ok": True}
+    assert not (tmp_path / "config" / "config.toml").exists()
+
+
+@pytest.mark.asyncio
+async def test_failed_stop_after_a_failed_run_keeps_its_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _failing_stop(monkeypatch)
+    with pytest.raises(CodexEnded):
+        async with _connection(tmp_path, scenario="crash") as connection:
+            await connection.receive()
+
+
+@pytest.mark.asyncio
+async def test_failed_stop_after_a_cancelled_run_keeps_the_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _failing_stop(monkeypatch)
+    ready = asyncio.Event()
+
+    async def consume() -> None:
+        async with _connection(tmp_path, scenario="ordered") as connection:
+            await connection.receive()
+            ready.set()
+            await connection.receive()
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(ready.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["stopped", "failing"])
+async def test_run_failing_with_a_process_error_of_its_own_keeps_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    # a failure of the run is never mistaken for a failure to stop its process
+    if stop == "failing":
+        _failing_stop(monkeypatch)
+    with pytest.raises(SubprocessException, match=r"^of the run$"):
+        async with _connection(tmp_path):
+            raise SubprocessException("of the run")
 
 
 @pytest.mark.asyncio

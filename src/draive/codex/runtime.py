@@ -9,7 +9,6 @@ from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Final, NamedTuple, final
-from uuid import uuid4
 
 from haiway import BasicValue, FileException, State, TemporaryDirectory, ctx
 
@@ -75,7 +74,6 @@ from draive.codex.config import (
 from draive.codex.credentials import CodexApiKey, CodexChatGPTToken
 from draive.codex.instructions import project_instructions, project_root
 from draive.codex.process import (
-    RUN_MARKER_VARIABLE,
     CodexConnection,
     Turn,
     bundled_catalog,
@@ -1007,8 +1005,8 @@ def _options(config: CodexConfig) -> CodexNativeOptions:
     )
 
 
-def _marked_policy(policy: BasicValue | None, marker: str, directories: Directories) -> BasicValue:
-    # the marker, the temporary directory and the home reach every command through the policy, which
+def _managed_policy(policy: BasicValue | None, directories: Directories) -> BasicValue:
+    # the temporary directory and the home reach every command through the policy, which
     # survives inherit "none" - the temporary directory of commands is not the one of the
     # app-server, which they must not write. Codex derives its automatic temporary root from the
     # environment of the app-server, so the policy of Draive always excludes it and grants the
@@ -1023,7 +1021,7 @@ def _marked_policy(policy: BasicValue | None, marker: str, directories: Director
     variables = policy.get("set", {})
     if not isinstance(variables, Mapping):
         raise ValueError("Codex shell_environment_policy.set must be a table")
-    for name in (RUN_MARKER_VARIABLE, "TMPDIR", "HOME"):
+    for name in ("TMPDIR", "HOME"):
         if name in variables:
             raise ValueError(f"Codex shell_environment_policy.set.{name} is managed by Draive")
     return {
@@ -1031,7 +1029,6 @@ def _marked_policy(policy: BasicValue | None, marker: str, directories: Director
         "set": {
             "TMPPREFIX": str(Path(directories.shell_temporary) / "zsh"),
             **variables,
-            RUN_MARKER_VARIABLE: marker,
             "TMPDIR": directories.shell_temporary,
             "HOME": directories.shell_home,
         },
@@ -1120,7 +1117,6 @@ class _Prepared(NamedTuple):
     session: _Session | None
     settings: Mapping[str, BasicValue]
     files: Mapping[str, str]
-    marker: str
     secrets: Mapping[str, str]
 
 
@@ -1153,16 +1149,15 @@ async def _prepare(
         )
         session = _Session(mapping, record, tools_hash, instructions_hash, stamp)
     options, secrets = _options(request.config)
-    marker = uuid4().hex
     # the thread overrides carry the policy as well, the one which is staged must be the same
     native = {
         **options,
-        "shell_environment_policy": _marked_policy(
-            options.get("shell_environment_policy"), marker, directories
+        "shell_environment_policy": _managed_policy(
+            options.get("shell_environment_policy"), directories
         ),
     }
     settings, files = await _staged(request, native, directories, deadline)
-    return _Prepared(directories, native, session, settings, files, marker, secrets)
+    return _Prepared(directories, native, session, settings, files, secrets)
 
 
 async def _converse(
@@ -1240,7 +1235,6 @@ async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart 
             stop_grace=config.stop_grace,
             max_output_bytes=config.max_output_bytes,
             deadline=deadline,
-            marker=prepared.marker,
             files=prepared.files,
             secrets=(*_secrets(request), *prepared.secrets.values()),
         ) as connection:
