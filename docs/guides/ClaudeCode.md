@@ -305,7 +305,7 @@ so it has to be a mapping of names to strings and is validated like `env`:
 | `max_turns`, `max_budget_usd`                                | none                       | limits of a run                                                                                                                                                                                          |
 | `fallback_model`                                             | none                       | model Claude Code falls back to when the main one is busy or unavailable                                                                                                                                 |
 | `output_schema`                                              | none                       | JSON Schema of the structured output of a run, see [Structured output](#structured-output)                                                                                                               |
-| `timeout`, `stop_grace`                                      | 30 min, 10 s               | the call is stopped after the deadline, preparation included, each step of stopping a process has the grace                                                                                              |
+| `timeout`, `stop_grace`                                      | 30 min, 10 s               | the call is stopped after the deadline, preparation included, the stop of a process takes several steps, each bounded by the grace, which must be positive                                               |
 | `directory`, `additional_directories`                        | temporary directory        | working directory (removed after the run when temporary) and more accessible directories                                                                                                                 |
 | `mcp_servers`, `subagents`, `plugin_directories`, `settings` | none                       | what Claude Code is given, nothing else is loaded (unless account connectors are on)                                                                                                                     |
 | `connectors`                                                 | `ClaudeCodeNoConnectors()` | account connectors, see [Account connectors and local login](#account-connectors-and-local-login)                                                                                                        |
@@ -541,10 +541,12 @@ only within its home and configuration directories, not within the temporary one
 The same parent holds the other directories of a run which have to be short or private: the root of
 a run without a session (`run-*`, with its home, configuration, temporary and - unless `directory`
 is configured - working directories), the sockets of the [draive tools](#draive-tools) (`mcp-*`) and
-the files handed to the process and the temporary directory of the process (`launch-*` and `tmp-*`
-for a run with a session, `launch` and `tmp` within the root otherwise) - the launch directory is
-always there, and the sandbox never allows reading it. The root of a run with a session stays in the
-state directory.
+the files handed to the process (`launch-*`, always, with a run with a session as well) and the
+temporary directory of the process (`tmp-*` for a run with a session, `tmp` within the root
+otherwise). The launch directory belongs to a single run: it is removed with it, and a prepared
+`ClaudeCodeWorkspace` serves one run only - a second `run_process` on it raises
+`ClaudeCodeUnavailable`. The sandbox never allows reading it. The root of a run with a session stays
+in the state directory.
 
 The runs are of one user, so only the sandbox keeps their temporary files apart: it denies reading
 `/tmp/drv-<uid>` except for the private directories of the run, reading `/tmp/claude-<uid>`, and -
@@ -806,20 +808,24 @@ tools with longer ones.
 `timeout` limits the whole call, not only the process: it starts with the call and covers resolving
 the instructions template, waiting for the session of the thread, preparing the directories, serving
 the draive tools and resolving the credential. The process gets what is left, so the call takes
-`timeout`, plus the time of stopping the process - each step of it takes up to `stop_grace` -, up to
+`timeout`, plus the time of stopping the process - the wait for the interrupt takes up to
+`stop_grace`, the release has the steps and waits below, each bounded by the same grace -, up to
 `stop_grace` for the cleanup of the tool calls in flight and a brief local cleanup. A step which
 does not finish in time raises `ClaudeCodeTimedOut` before the process is started. A loader or a
 resolution which blocks the event loop can not be interrupted.
 
 A run ends with its result. Everything else - the deadline, abandoning the call, cancelling the
-task, a failure of the consumer, a failing permission handler - stops the process in steps, each of
-them given `stop_grace` to end the run before the next one follows:
-
-1. an interrupt of the turn, a control request which lets Claude Code stop the commands of its tools
-    \- draive waits for the result of the interrupted turn,
-1. the end of its input (stdin EOF),
-1. `SIGTERM` to its process group,
-1. `SIGKILL` to its process group.
+task, a failure of the consumer, a failing permission handler - stops the process. The deadline does
+it also while the consumer is paused. Draive first records the current child processes of the
+process, then sends the interrupt of the turn, a control request which lets Claude Code stop the
+commands of its tools, and waits up to `stop_grace` for the result of the interrupted turn. It then
+releases the process to haiway, which snapshots its descendants, closes its input (stdin EOF) and
+waits up to `grace`, sends `SIGTERM` to its process group and waits up to `grace`, sends `SIGKILL`
+to what remains, and kills the recorded and the discovered descendants, each verified by its start
+time before the signal. See the Shutdown section of the haiway documentation of processes for the
+details; the `grace` is `stop_grace`. A stop therefore takes longer than one grace period in the
+worst case - the interrupt wait and every step above, each reading of the process table included, is
+bounded by it.
 
 The result of the turn, when it arrives, ends the stopping. An interrupted or timed out run leaves
 its session resumable, the next call of the thread continues it. The output is read until the
@@ -831,17 +837,20 @@ or failing within it, does not close it - the process would run on until the gen
 Close it explicitly, `ctx.closing(...)` or `contextlib.aclosing(...)` do, as the example above does.
 Cancelling the consuming task while it waits for the next chunk stops the run on its own.
 
-What the tools left running is stopped with the run. The descendants of the process are snapshotted
-before each step above, while the process still is their parent, and killed (`SIGKILL`, their own
+What the tools left running is stopped with the run. The descendants of the process are recorded
+before the interrupt, while the process still is their parent, and killed (`SIGKILL`, their own
 process groups included) once it is gone - also the commands which run in sessions or process groups
-of their own, which a signal to the group of the process never reaches. Every run also marks the
-environment of the process and of everything it starts. On Linux, where the environment of a process
-can be read exactly, the processes carrying the marker are killed as well, i.e. a `nohup` or a
-`setsid` command of the agent which was orphaned before the snapshot. A command started with a
-cleared environment is not found by the marker. On macOS there is no reliable way of finding the
-processes by their environment, so a process which detaches and whose spawner exits before any
-snapshot can outlive the run there. Run agents which have `Bash` within a container or a disposable
-environment.
+of their own, which a signal to the group of the process never reaches, and the ones the interrupt
+left without a parent. On Linux, every process the CLI starts also carries the marker
+`HAIWAY_SUBPROCESS` in its environment, which is not a secret, and the processes carrying it are
+killed as well, i.e. a `nohup` or a `setsid` command of the agent which was orphaned before the
+record. A command which drops the marker is not found by it. On macOS there is no marker, so a
+process which leaves the tree before any snapshot can outlive the run there. Run agents which have
+`Bash` within a container or a disposable environment.
+
+When the run delivered its result and only stopping the process, or what it left running, fails, the
+call raises `ClaudeCodeUnavailable`. When the run failed or was cancelled already, the failure of
+the stop is only logged and recorded as the haiway event `subprocess.stop_failed`.
 
 ## Output
 

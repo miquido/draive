@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.126.0
+
+### Changed
+
+- `draive.claude` and `draive.codex` run their CLI process through haiway `Subprocess.running` and
+    their temporary directories as haiway `TemporaryDirectory` scopes. Requires the haiway release
+    which provides `Subprocess.snapshot` and `SubprocessMarker`.
+- Stopping a run records the child processes of the CLI, sends the in-band interrupt (`interrupt`
+    control request, `turn/interrupt`), waits up to `stop_grace` for the turn to end and releases
+    the process to haiway, which closes its input, terminates the group, kills what remains and
+    kills the recorded and the discovered descendants. Each of these waits is bounded by
+    `stop_grace`, so the worst case of a stop is longer than before. The deadline still stops the
+    process while the consumer is paused.
+- Processes a command detached are killed because they were recorded before the interrupt and, on
+    Linux, because they carry the haiway marker `HAIWAY_SUBPROCESS`, which replaces `DRAIVE_CLAUDE_RUN`
+    and `DRAIVE_CODEX_RUN`. Codex copies the marker of the run into
+    `shell_environment_policy.set`, where setting it yourself is refused on Linux like `TMPDIR` and
+    `HOME`.
+- When a run delivered its result and only stopping the process, or what it left running, fails,
+    the call raises `ClaudeCodeUnavailable` or `CodexUnavailable`. After a failed or cancelled run
+    the failure is only logged and recorded as the haiway event `subprocess.stop_failed`.
+- **Breaking:** `ClaudeCodeConfig.stop_grace` must be positive.
+- **Breaking:** `ClaudeCodeWorkspace` has a required `launch` field, a haiway `TemporaryDirectory`,
+    and `ClaudeCodeRunDirectories.launch` is removed. The launch directory is always a private
+    `launch-*` directory of its own next to the other private directories of a run, also without a
+    session, and a prepared workspace serves a single run - a second `run_process` on it raises
+    `ClaudeCodeUnavailable`.
+
+### Removed
+
+- **Breaking:** `draive.utils.processes`, the process reaper of draive, and its output pipes. The
+    markers `DRAIVE_CLAUDE_RUN` and `DRAIVE_CODEX_RUN` are gone.
+
 ## 0.125.0
 
 ### Fixed
