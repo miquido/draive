@@ -32,6 +32,7 @@ from draive.claude.workspace import ClaudeCodeWorkspace
 from tests._claude_cli import (
     WORKSPACE,
     denials_of,
+    launch_at,
     launch_files,
     mcp_servers_of,
     prepare_arguments,
@@ -685,6 +686,7 @@ def test_the_sandbox_hides_the_home_of_the_user_and_the_other_runs() -> None:
         root="/state/runs/own",
         directory="/state/runs/own/workspace",
         runs="/state/runs",
+        launch=launch_at("/state/runs/own/launch"),
     )
 
     settings = ClaudeCodeLaunch.prepare_settings(config, workspace=workspace)
@@ -790,7 +792,11 @@ def test_the_root_is_denied_even_when_it_is_the_home(monkeypatch: pytest.MonkeyP
 def test_protected_directories_are_hidden_from_commands_and_file_tools() -> None:
     config = ClaudeCodeConfig(tools=("Read", "Bash"))
     workspace = ClaudeCodeWorkspace(
-        runs="/runs", root="/run", directory="/run/work", protected=("/login",)
+        runs="/runs",
+        root="/run",
+        directory="/run/work",
+        protected=("/login",),
+        launch=launch_at("/run/launch"),
     )
 
     filesystem = ClaudeCodeLaunch.prepare_settings(config, workspace=workspace)["sandbox"][
@@ -815,7 +821,9 @@ def test_project_settings_files_are_not_writable_when_loaded(
     protected: bool,
 ) -> None:
     config = ClaudeCodeConfig(tools=("Edit", "Bash"), setting_sources=sources)
-    workspace = ClaudeCodeWorkspace(runs="/runs", root="/run", directory="/run/work")
+    workspace = ClaudeCodeWorkspace(
+        runs="/runs", root="/run", directory="/run/work", launch=launch_at("/run/launch")
+    )
     files = ("/run/work/.claude/settings.json", "/run/work/.claude/settings.local.json")
 
     filesystem = ClaudeCodeLaunch.prepare_settings(config, workspace=workspace)["sandbox"][
@@ -832,7 +840,10 @@ def test_file_tools_are_refused_what_the_sandbox_hides_from_commands() -> None:
     parent = str(parent_path())
     config = ClaudeCodeConfig(tools=("Read",))
     workspace = ClaudeCodeWorkspace(
-        runs=parent, root=f"{parent}/run-abc", directory=f"{parent}/run-abc/workspace"
+        runs=parent,
+        root=f"{parent}/run-abc",
+        directory=f"{parent}/run-abc/workspace",
+        launch=launch_at(f"{parent}/run-abc/launch"),
     )
 
     denied = set(denials_of(config, workspace=workspace))
@@ -1018,7 +1029,12 @@ def test_configured_sandbox_is_passed_without_bash() -> None:
 
 
 def _workspace(directory: Path) -> ClaudeCodeWorkspace:
-    return ClaudeCodeWorkspace(runs="/runs", root=str(directory.parent), directory=str(directory))
+    return ClaudeCodeWorkspace(
+        runs="/runs",
+        root=str(directory.parent),
+        directory=str(directory),
+        launch=launch_at(str(directory.parent / "launch")),
+    )
 
 
 @pytest.mark.parametrize(
@@ -1511,7 +1527,11 @@ SHORT = f"/tmp/drv-{os.getuid()}/abcd1234"
 def test_sandboxed_bash_gets_a_short_private_temporary_directory() -> None:
     config = ClaudeCodeConfig(tools=("Bash",))
     workspace = ClaudeCodeWorkspace(
-        runs="/runs", root="/var/folders/long/root", directory="/work", sandbox_temporary=SHORT
+        runs="/runs",
+        root="/var/folders/long/root",
+        directory="/work",
+        sandbox_temporary=SHORT,
+        launch=launch_at("/var/folders/long/root/launch"),
     )
 
     environment = ClaudeCodeLaunch.prepare_environment(config, workspace=workspace)
@@ -1545,7 +1565,11 @@ def test_the_shared_temporary_directories_are_denied_next_to_the_configured_ones
         tools=("Bash",), sandbox=ClaudeCodeSandbox(denied_reads=("/a",), denied_writes=("/b",))
     )
     workspace = ClaudeCodeWorkspace(
-        runs="/runs", root="/run", directory="/work", sandbox_temporary=SHORT
+        runs="/runs",
+        root="/run",
+        directory="/work",
+        sandbox_temporary=SHORT,
+        launch=launch_at("/run/launch"),
     )
 
     filesystem = ClaudeCodeLaunch.prepare_settings(config, workspace=workspace)["sandbox"][
@@ -1559,7 +1583,9 @@ def test_the_shared_temporary_directories_are_denied_next_to_the_configured_ones
 
 def test_without_the_sandbox_the_temporary_directory_stays_within_the_run() -> None:
     config = ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox())
-    workspace = ClaudeCodeWorkspace(runs="/runs", root="/run/root", directory="/work")
+    workspace = ClaudeCodeWorkspace(
+        runs="/runs", root="/run/root", directory="/work", launch=launch_at("/run/root/launch")
+    )
 
     environment = ClaudeCodeLaunch.prepare_environment(config, workspace=workspace)
 
@@ -1751,7 +1777,9 @@ def test_commands_write_a_home_of_their_own_and_never_the_one_of_the_process() -
     config = ClaudeCodeConfig(
         tools=("Bash",), sandbox=ClaudeCodeSandbox(allowed_writes=("/draive-data",))
     )
-    workspace = ClaudeCodeWorkspace(runs="/runs", root="/run", directory="/run/work")
+    workspace = ClaudeCodeWorkspace(
+        runs="/runs", root="/run", directory="/run/work", launch=launch_at("/run/launch")
+    )
 
     filesystem = settings_of(config, workspace=workspace)["sandbox"]["filesystem"]
 
@@ -1774,7 +1802,9 @@ def test_the_home_of_commands_is_writable_by_the_spellings_of_its_path(
     link = tmp_path / "link"
     link.symlink_to(tmp_path / "real", target_is_directory=True)
     (tmp_path / "real").mkdir()
-    workspace = ClaudeCodeWorkspace(runs="/runs", root=str(link), directory="/work")
+    workspace = ClaudeCodeWorkspace(
+        runs="/runs", root=str(link), directory="/work", launch=launch_at(str(link / "launch"))
+    )
 
     filesystem = settings_of(ClaudeCodeConfig(tools=("Bash",)), workspace=workspace)["sandbox"][
         "filesystem"
@@ -1787,7 +1817,12 @@ def test_the_home_of_commands_is_writable_by_the_spellings_of_its_path(
 
 
 def test_sandboxed_commands_get_their_home_from_a_file_of_the_launch() -> None:
-    workspace = ClaudeCodeWorkspace(runs="/runs", root="/run dir/it's", directory="/work")
+    workspace = ClaudeCodeWorkspace(
+        runs="/runs",
+        root="/run dir/it's",
+        directory="/work",
+        launch=launch_at("/run dir/it's/launch"),
+    )
     config = ClaudeCodeConfig(tools=("Bash",))
 
     files = launch_files(config, workspace=workspace)
@@ -1815,7 +1850,9 @@ def test_sandboxed_commands_get_their_home_from_a_file_of_the_launch() -> None:
     ids=("no_sandbox", "no_bash", "sandbox_disabled"),
 )
 def test_shell_environment_is_prepared_for_bash(config: ClaudeCodeConfig) -> None:
-    workspace = ClaudeCodeWorkspace(runs="/runs", root="/run", directory="/work")
+    workspace = ClaudeCodeWorkspace(
+        runs="/runs", root="/run", directory="/work", launch=launch_at("/run/launch")
+    )
     files = launch_files(config, workspace=workspace)
     environment = ClaudeCodeLaunch.prepare_environment(config, workspace=workspace)
 
@@ -1833,7 +1870,9 @@ def test_the_file_of_the_shell_environment_is_not_settable() -> None:
 
 
 def test_the_home_is_not_writable_without_the_sandbox_or_bash() -> None:
-    workspace = ClaudeCodeWorkspace(runs="/runs", root="/run", directory="/run/work")
+    workspace = ClaudeCodeWorkspace(
+        runs="/runs", root="/run", directory="/run/work", launch=launch_at("/run/launch")
+    )
 
     unsandboxed = settings_of(
         ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox()), workspace=workspace

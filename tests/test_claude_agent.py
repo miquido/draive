@@ -57,7 +57,7 @@ from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.workspace import ClaudeCodeWorkspace
 from draive.multimodal import ArtifactContent, MultimodalContent
 from draive.utils import ProcessingEvent
-from tests._claude_cli import alive, write_fake_claude, write_fake_sandbox_tools
+from tests._claude_cli import alive, launch_at, write_fake_claude, write_fake_sandbox_tools
 
 SECRET = "sk-ant-api03-secret-credential"
 
@@ -1301,9 +1301,17 @@ async def test_stored_sessions_are_found_by_their_transcript(tmp_path: Path) -> 
     transcript.parent.mkdir(parents=True)
     transcript.write_text("{}")
 
-    workspace = ClaudeCodeWorkspace(runs="/runs", root=str(tmp_path), directory=str(tmp_path))
+    workspace = ClaudeCodeWorkspace(
+        runs="/runs",
+        root=str(tmp_path),
+        directory=str(tmp_path),
+        launch=launch_at(str(tmp_path / "launch")),
+    )
     missing = ClaudeCodeWorkspace(
-        runs="/runs", root=str(tmp_path / "missing"), directory=str(tmp_path)
+        runs="/runs",
+        root=str(tmp_path / "missing"),
+        directory=str(tmp_path),
+        launch=launch_at(str(tmp_path / "missing" / "launch")),
     )
 
     assert await workspace.has_session("abc-123")

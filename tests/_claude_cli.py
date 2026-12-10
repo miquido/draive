@@ -6,9 +6,9 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
-from haiway import Missing
+from haiway import Missing, TemporaryDirectory
 
 from draive.claude import (
     ClaudeCodeApiKey,
@@ -743,9 +743,13 @@ def launch_for(
     timeout: float = 30.0,
     grace: float = 2.0,
     env: Mapping[str, str] | None = None,
+    workspace: ClaudeCodeWorkspace | None = None,
     **config: object,
 ) -> ClaudeCodeLaunch:
-    """Prepare a launch of the fake executable within the given directory."""
+    """Prepare a launch of the fake executable within the given directory.
+
+    Without a workspace the launch directory refuses writes, a run with files needs a prepared one.
+    """
     (directory / "work").mkdir(exist_ok=True)
     return ClaudeCodeLaunch.of(
         ClaudeCodeConfig(
@@ -763,8 +767,12 @@ def launch_for(
         binary=binary,
         prompt=({"type": "text", "text": prompt},),
         instructions=instructions,
-        workspace=ClaudeCodeWorkspace(
-            runs="/runs", root=str(directory), directory=str(directory / "work")
+        workspace=workspace
+        or ClaudeCodeWorkspace(
+            runs="/runs",
+            root=str(directory),
+            directory=str(directory / "work"),
+            launch=launch_at(str(directory / "launch")),
         ),
         session=session,
         credential=credential,
@@ -792,7 +800,26 @@ def alive(
     return bool(state) and not state.startswith("Z")
 
 
-WORKSPACE = ClaudeCodeWorkspace(runs="/runs", root="/private", directory="/private/work")
+def launch_at(
+    path: str,
+    /,
+) -> TemporaryDirectory:
+    """A launch directory which was never created, every operation on it fails."""
+
+    def refused(*_: object, **__: object) -> NoReturn:
+        raise AssertionError(f"the launch directory {path} is not prepared")
+
+    async def refused_writing(*_: object, **__: object) -> NoReturn:
+        refused()
+
+    return TemporaryDirectory(
+        Path(path), writing=refused_writing, copying=refused_writing, accessing=refused
+    )
+
+
+WORKSPACE = ClaudeCodeWorkspace(
+    runs="/runs", root="/private", directory="/private/work", launch=launch_at("/private/launch")
+)
 FILES = WORKSPACE.launch_directory
 
 

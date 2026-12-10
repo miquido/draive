@@ -18,6 +18,7 @@ from haiway import Missing
 from draive.claude import ClaudeCodeConfig, ClaudeCodeSandbox
 from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.workspace import ClaudeCodeWorkspace
+from tests._claude_cli import launch_at
 
 # MAX_ARG_STRLEN of Linux: a single argument or `NAME=value` string of the environment can not be
 # longer than this many bytes, the terminating NUL included
@@ -95,7 +96,12 @@ def _deep_path(root: Path, depth: int, length: int, index: int) -> str:
 def _workspace(base: Path) -> ClaudeCodeWorkspace:
     runs = base / "home" / "state" / "runs"
     root = runs / "run-0a3b6f2e"
-    return ClaudeCodeWorkspace(runs=str(runs), root=str(root), directory=str(root / "workspace"))
+    return ClaudeCodeWorkspace(
+        runs=str(runs),
+        root=str(root),
+        directory=str(root / "workspace"),
+        launch=launch_at(str(root / "launch")),
+    )
 
 
 def _deep_home(depth: int, length: int) -> Build:

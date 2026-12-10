@@ -33,6 +33,7 @@ from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.process import run_process
 from draive.claude.workspace import ClaudeCodeWorkspace
 from draive.utils._pipes import StderrTail
+from tests._claude_cli import launch_at
 from tests._claude_live_stub import Run, Stub, call, outputs
 
 pytestmark = pytest.mark.skipif(
@@ -157,7 +158,10 @@ async def test_a_run_with_allowed_paths_deep_within_a_hidden_directory_starts(
             additional_directories=allowed[:5],
         )
         workspace = ClaudeCodeWorkspace(
-            runs=str(root / "runs"), root=str(root / "runs" / "one"), directory=str(work)
+            runs=str(root / "runs"),
+            root=str(root / "runs" / "one"),
+            directory=str(work),
+            launch=launch_at(str(root / "runs" / "one" / "launch")),
         )
         arguments = ClaudeCodeLaunch.prepare_arguments(config)
         assert sum(len(argument) + 1 for argument in arguments) < _ARGMAX // 10

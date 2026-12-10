@@ -6,6 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 import pytest
 
@@ -17,13 +18,15 @@ from draive.claude import (
     ClaudeCodeNoSandbox,
     ClaudeCodeSandbox,
     ClaudeCodeText,
+    ClaudeCodeUnavailable,
 )
+from draive.claude._storage import ClaudeCodeSessionRoot, private_parent
 from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.process import run_process
+from draive.claude.workspace import ClaudeCodeWorkspace
 from tests._claude_cli import (
     FILES,
     WORKSPACE,
-    alive,
     launch_files,
     launch_for,
     settings_of,
@@ -58,22 +61,34 @@ def test_no_argument_points_to_a_file_of_the_launch(
     assert set(launch_files(config.updating(tools=("Bash",)))) == {"shell-environment.sh"}
 
 
+_BASH = ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox())
+
+
+def _launches() -> list[Path]:
+    return list(private_parent().glob("launch-*"))
+
+
 @pytest.mark.asyncio
 async def test_the_run_writes_the_prepared_files_before_the_process_starts_and_initializes_it(
     tmp_path: Path,
 ) -> None:
-    launch = launch_for(
-        write_fake_claude(tmp_path),
-        tmp_path,
-        instructions="rules of sentinel-instructions",
-        tools=("Bash",),
-        sandbox=ClaudeCodeNoSandbox(),
-        subagents=_SUBAGENTS,
-        mcp_servers=_SERVERS,
-        settings={"custom": {"nested": ["a", 1]}},
-    )
+    async with ClaudeCodeWorkspace.prepare(_BASH, None) as workspace:
+        launch = launch_for(
+            write_fake_claude(tmp_path),
+            tmp_path,
+            instructions="rules of sentinel-instructions",
+            tools=("Bash",),
+            sandbox=ClaudeCodeNoSandbox(),
+            subagents=_SUBAGENTS,
+            mcp_servers=_SERVERS,
+            settings={"custom": {"nested": ["a", 1]}},
+            workspace=workspace,
+        )
 
-    _ = [event async for event in run_process(launch)]
+        _ = [event async for event in run_process(launch)]
+
+        # the run leaves its files to the workspace, their only owner
+        assert (Path(workspace.launch_directory) / "shell-environment.sh").exists()
 
     recorded = json.loads((tmp_path / "record.json").read_text())
     files = recorded["files"]  # what the process found when it started
@@ -86,59 +101,126 @@ async def test_the_run_writes_the_prepared_files_before_the_process_starts_and_i
     assert recorded["mcp_servers"] == _SERVERS
     assert recorded["agents"] == _SUBAGENTS
     assert recorded["append_system_prompt"] == "rules of sentinel-instructions"
-    assert not Path(launch.workspace.launch_directory).exists()  # removed after the run
+    assert not Path(launch.workspace.launch_directory).exists()  # removed with the workspace
 
 
 @pytest.mark.asyncio
-async def test_the_files_are_removed_after_a_failed_run(tmp_path: Path) -> None:
-    launch = launch_for(
-        write_fake_claude(tmp_path),
-        tmp_path,
-        "noresult",
-        tools=("Bash",),
-        sandbox=ClaudeCodeNoSandbox(),
-        mcp_servers=_SERVERS,
-    )
+@pytest.mark.parametrize("ending", ["success", "failure", "closed", "cancelled", "unstarted"])
+@pytest.mark.parametrize("with_session", [False, True], ids=("no_session", "session"))
+async def test_the_launch_directory_is_removed_with_the_workspace_however_the_run_ends(
+    tmp_path: Path,
+    ending: str,
+    with_session: bool,
+) -> None:
+    session: ClaudeCodeSessionRoot | None = None
+    if with_session:
+        session = ClaudeCodeSessionRoot(str(tmp_path / "state"), str(uuid4()))
+        session.prepare()
 
-    with pytest.raises(ClaudeCodeEnded):
-        _ = [event async for event in run_process(launch)]
-
-    assert (tmp_path / "record.json").exists()  # it started, so the files were there
-    assert not Path(launch.workspace.launch_directory).exists()
-
-
-@pytest.mark.asyncio
-async def test_the_files_are_removed_after_a_cancelled_run(tmp_path: Path) -> None:
-    launch = launch_for(
-        write_fake_claude(tmp_path),
-        tmp_path,
-        "hang",
-        tools=("Bash",),
-        sandbox=ClaudeCodeNoSandbox(),
-        mcp_servers=_SERVERS,
-    )
+    before = _launches()
+    binary = str(tmp_path / "missing") if ending == "unstarted" else write_fake_claude(tmp_path)
+    scenario = {"failure": "noresult", "closed": "hang", "cancelled": "hang"}.get(ending, "echo")
+    directories: list[Path] = []
     reading = asyncio.Event()
 
-    async def consume() -> None:
-        async for event in run_process(launch):
-            if isinstance(event, ClaudeCodeText):
-                assert (Path(launch.workspace.launch_directory) / "shell-environment.sh").exists()
-                reading.set()
+    async def run() -> None:
+        async with ClaudeCodeWorkspace.prepare(_BASH, session) as workspace:
+            directory = Path(workspace.launch_directory)
+            directories.append(directory)
+            stream = run_process(
+                launch_for(
+                    binary,
+                    tmp_path,
+                    scenario,
+                    tools=("Bash",),
+                    sandbox=ClaudeCodeNoSandbox(),
+                    workspace=workspace,
+                )
+            )
+            try:
+                async for event in stream:
+                    if isinstance(event, ClaudeCodeText):
+                        assert (directory / "shell-environment.sh").exists()
+                        reading.set()  # cancelled while it waits for the next event
+                        if ending == "closed":
+                            break
 
-    task = asyncio.create_task(consume())
-    await asyncio.wait_for(reading.wait(), timeout=10)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+            finally:
+                await stream.aclose()
 
-    assert not Path(launch.workspace.launch_directory).exists()
-    child = int((tmp_path / "child.pid").read_text().split()[0])
-    for _ in range(100):
-        if not alive(child):
-            break
+            # the run is over and its process stopped, the workspace still holds the directory
+            assert (directory / "shell-environment.sh").exists()
 
-        await asyncio.sleep(0.05)
-    assert not alive(child)
+    task = asyncio.create_task(run())
+    match ending:
+        case "cancelled":
+            await asyncio.wait_for(reading.wait(), timeout=10)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        case "failure":
+            with pytest.raises(ClaudeCodeEnded):
+                await task
+
+        case "unstarted":
+            with pytest.raises(ClaudeCodeUnavailable, match="failed to start"):
+                await task
+
+        case _:
+            await task
+
+    assert len(directories) == 1
+    assert not directories[0].exists()
+    assert _launches() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("left", ["run", "file", "symlink"])
+async def test_a_file_left_in_the_launch_directory_refuses_the_run_and_is_not_followed(
+    tmp_path: Path,
+    left: str,
+) -> None:
+    victim = tmp_path / "victim"
+    victim.write_text("untouched")
+    async with ClaudeCodeWorkspace.prepare(_BASH, None) as workspace:
+        existing = Path(workspace.launch_directory) / "shell-environment.sh"
+        match left:
+            case "run":  # a workspace serves a single run
+                launch = launch_for(
+                    write_fake_claude(tmp_path),
+                    tmp_path,
+                    tools=("Bash",),
+                    sandbox=ClaudeCodeNoSandbox(),
+                    workspace=workspace,
+                )
+                _ = [event async for event in run_process(launch)]
+                (tmp_path / "record.json").unlink()
+
+            case "file":
+                existing.write_text("left")
+
+            case _:
+                existing.symlink_to(victim)
+
+        with pytest.raises(ClaudeCodeUnavailable, match="files of its launch") as raised:
+            _ = [
+                event
+                async for event in run_process(
+                    launch_for(
+                        write_fake_claude(tmp_path),
+                        tmp_path,
+                        tools=("Bash",),
+                        sandbox=ClaudeCodeNoSandbox(),
+                        workspace=workspace,
+                    )
+                )
+            ]
+
+        assert workspace.launch_directory not in str(raised.value)
+        assert raised.value.__cause__ is None
+        assert victim.read_text() == "untouched"
+        assert not (tmp_path / "record.json").exists()  # nothing was started
 
 
 def test_settings_are_valid_json_and_keep_everything_configured(

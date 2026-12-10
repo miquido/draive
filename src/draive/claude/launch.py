@@ -116,8 +116,8 @@ class ClaudeCodeLaunch(State):
     files
         Contents of the files within the launch directory of ``workspace`` the process reads, by
         their names - the shell environment file only, when ``Bash`` is among the tools. The run
-        writes them readable by the user only before starting the process and removes them after
-        it, they are never a part of the representation.
+        writes them readable by the user only before starting the process, they are removed with
+        the launch directory of the workspace and never a part of the representation.
     workspace
         Directories of the run - the working directory of the process and the launch directory
         of its files, which is private to the run and never readable by its sandbox.

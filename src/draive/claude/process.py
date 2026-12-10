@@ -4,14 +4,13 @@ import os
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import suppress
 from functools import partial
-from pathlib import Path
 from typing import Final, NamedTuple, final
 from uuid import uuid4
 
 from haiway import BasicValue, Missing, State, Subprocess, SubprocessException, ctx
 
 from draive.claude._settings import json_value
-from draive.claude._storage import private_directory
+from draive.claude._storage import unavailable_on_os_error
 from draive.claude._wire import (
     WireCanUseTool,
     WireControlCancel,
@@ -60,10 +59,9 @@ from draive.claude.types import (
     ClaudeCodeUnavailable,
     ClaudeCodeUnfinished,
 )
-from draive.utils._files import remove_tree, removed
 from draive.utils._pipes import Lines, OutputOverLimit, StderrTail, discarding
 from draive.utils._processes import ProcessHold, held_process
-from draive.utils._tasks import abandon, completed, supervised, threaded
+from draive.utils._tasks import abandon, completed, supervised
 
 __all__ = ("run_process",)
 
@@ -137,43 +135,6 @@ def _credential_pipe(
         os.close(write_fd)
 
     return read_fd
-
-
-def _write_files(
-    launch: ClaudeCodeLaunch,
-    /,
-) -> str:
-    # readable by the user only, a file of an earlier run which was left is replaced
-    directory: Path = Path(launch.workspace.launch_directory)
-    try:
-        private_directory(directory)
-        for name, content in launch.files.items():
-            path: Path = directory / name
-            with suppress(FileNotFoundError):
-                path.unlink()
-
-            descriptor: int = os.open(
-                path,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
-                0o600,
-            )
-            with os.fdopen(descriptor, "wb") as file:
-                file.write(content.encode())
-
-    except OSError as exc:
-        remove_tree(directory)
-        raise ClaudeCodeUnavailable(
-            f"Claude Code could not prepare the files of its launch: {exc.strerror}"
-        ) from None
-
-    return str(directory)
-
-
-def _remove_files(
-    directory: str,
-    /,
-) -> None:
-    remove_tree(Path(directory))
 
 
 async def _next_line(
@@ -969,7 +930,9 @@ async def run_process(
         that it applied the initialization settings (it answered otherwise, with an error, or
         ended before answering) - the prompt is never sent then. Also when the run yielded its
         result and the process or what it left running could not be stopped - a failure to stop
-        a run which failed or was stopped otherwise is logged only.
+        a run which failed or was stopped otherwise is logged only. Also when its files can not be
+        written to the launch directory of the workspace - a workspace serves a single run, the
+        files of an earlier one refuse the next.
     ClaudeCodeTimedOut
         When the budget of the run expired, also while initialization was not confirmed yet.
     ClaudeCodeOutputTooLarge
@@ -983,7 +946,12 @@ async def run_process(
     A process which ends the run before it reads the request of the denied tools, i.e. it refuses
     to start, reports a result - which is yielded as the result of the run, no prompt is sent.
     """
-    await threaded(partial(_write_files, launch), cleanup=_remove_files)
+    with unavailable_on_os_error("Claude Code could not prepare the files of its launch"):
+        for name, content in launch.files.items():
+            # exclusively, readable by the user only and never through a link - the directory
+            # is removed with the workspace, a file left by an earlier run refuses this one
+            await launch.workspace.launch.write(name, content, mode=0o600)
+
     environment: dict[str, str] = dict(launch.environment)
     credential: int | None = None  # the descriptor until the process has its own copy
     stderr_tail: StderrTail = StderrTail(launch.redactions)
@@ -1035,8 +1003,6 @@ async def run_process(
         if stderr_task is not None:
             stderr_task.cancel()
             supervised(stderr_task, failure="Reading the error output of Claude Code failed")
-
-        await removed(Path(launch.workspace.launch_directory))
 
 
 async def _streamed(

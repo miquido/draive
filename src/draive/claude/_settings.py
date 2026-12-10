@@ -411,7 +411,7 @@ def read_scopes(
     # and the directories of the other runs. The own directories take precedence as allowed reads
     # do within the denied ones. The only owner of what is hidden, the sandbox of ``Bash`` and the
     # rules of the file tools are derived from it
-    # the launch directory of the root is not among them, what it holds is not for the commands
+    # the launch directory is not among them, what it holds is not for the commands
     # These shapes and absolute paths are checked at the configuration boundary.
     permissions = cast(Mapping[str, BasicValue], config.settings.get("permissions", {}))
     configured_sandbox = cast(Mapping[str, BasicValue], config.settings.get("sandbox", {}))

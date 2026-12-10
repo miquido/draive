@@ -4,7 +4,7 @@ import os
 import re
 import sys
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from typing import Any, Final, cast
 
 from haiway import ctx
@@ -13,8 +13,11 @@ from draive.claude import (
     ClaudeCode,
     ClaudeCodeApiKey,
     ClaudeCodeConfig,
+    ClaudeCodeEvent,
+    ClaudeCodeLaunch,
     ClaudeCodeLocalLogin,
     ClaudeCodePermissionHandling,
+    ClaudeCodeRunner,
     claude_code_agent,
 )
 from draive.claude._storage import private_parent
@@ -38,6 +41,13 @@ class Run:
         self.results: list[str] = []
         self.systems: list[str] = []
         self.other: Run | None = None
+        self.launched: str | None = None  # the launch directory, once the run started
+
+    @property
+    def launch(self) -> str:
+        # beside the root, within the directory of the user which the sandbox hides
+        assert self.launched is not None, f"{self.marker} was not launched"
+        return self.launched
 
     @property
     def root(self) -> str:
@@ -356,8 +366,18 @@ async def call(
             ),
         ),
     ):
-        agent = claude_code_agent("live", instructions=instructions, tools=tools)
-        return [chunk async for chunk in agent.call(input=f"{marker} start")]
+        runner = ctx.state(ClaudeCodeRunner)
+        run = next((run for run in stub.runs if run.marker == marker), None)
+
+        def running(launch: ClaudeCodeLaunch) -> AsyncGenerator[ClaudeCodeEvent]:
+            if run is not None:
+                run.launched = launch.workspace.launch_directory
+
+            return runner.running(launch)
+
+        async with ctx.scope("recording", runner.updating(running=running)):
+            agent = claude_code_agent("live", instructions=instructions, tools=tools)
+            return [chunk async for chunk in agent.call(input=f"{marker} start")]
 
 
 def outputs(

@@ -43,6 +43,7 @@ from draive.claude import (
 from draive.claude import process as process_module
 from draive.claude.permissions import DENIED_WITHOUT_HANDLER
 from draive.claude.process import run_process
+from draive.claude.workspace import ClaudeCodeWorkspace
 from tests._claude_cli import (
     SECRET,
     alive,
@@ -441,22 +442,26 @@ async def test_the_deadline_stops_the_process_and_its_children(tmp_path: Path) -
 
 @pytest.mark.asyncio
 async def test_closing_the_stream_stops_the_process_and_its_children(tmp_path: Path) -> None:
-    stream = run_process(
-        launch_for(
-            write_fake_claude(tmp_path),
-            tmp_path,
-            "hang",
-            tools=("Bash",),
-            sandbox=ClaudeCodeNoSandbox(),
+    async with ClaudeCodeWorkspace.prepare(
+        ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox()), None
+    ) as workspace:
+        stream = run_process(
+            launch_for(
+                write_fake_claude(tmp_path),
+                tmp_path,
+                "hang",
+                tools=("Bash",),
+                sandbox=ClaudeCodeNoSandbox(),
+                workspace=workspace,
+            )
         )
-    )
-    try:
-        async for event in stream:
-            if isinstance(event, ClaudeCodeText):
-                break  # the consumer is done before the end of the run
+        try:
+            async for event in stream:
+                if isinstance(event, ClaudeCodeText):
+                    break  # the consumer is done before the end of the run
 
-    finally:
-        await stream.aclose()
+        finally:
+            await stream.aclose()
 
     child = int((tmp_path / "child.pid").read_text().split()[0])
     assert await _eventually(lambda: not alive(child))
@@ -786,17 +791,23 @@ async def test_output_written_after_the_run_reaches_nobody(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_the_files_of_the_launch_are_private_and_removed_with_the_run(tmp_path: Path) -> None:
-    launch = launch_for(
-        write_fake_claude(tmp_path),
-        tmp_path,
-        tools=("Bash",),
-        sandbox=ClaudeCodeNoSandbox(),
-        instructions="rules of very-secret",
-        mcp_servers={"docs": {"url": "https://docs", "headers": {"Authorization": "very-secret"}}},
-    )
+async def test_the_files_of_the_launch_are_private(tmp_path: Path) -> None:
+    async with ClaudeCodeWorkspace.prepare(
+        ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox()), None
+    ) as workspace:
+        launch = launch_for(
+            write_fake_claude(tmp_path),
+            tmp_path,
+            tools=("Bash",),
+            sandbox=ClaudeCodeNoSandbox(),
+            instructions="rules of very-secret",
+            mcp_servers={
+                "docs": {"url": "https://docs", "headers": {"Authorization": "very-secret"}}
+            },
+            workspace=workspace,
+        )
 
-    await _events(launch)
+        await _events(launch)
 
     recorded = _recorded(tmp_path)
     assert "very-secret" not in json.dumps(recorded["arguments"])
@@ -805,74 +816,6 @@ async def test_the_files_of_the_launch_are_private_and_removed_with_the_run(tmp_
     assert "enabledPlugins" in recorded["settings"]
     assert recorded["files"]["shell-environment.sh"]["mode"] == "0o600"
     assert recorded["directory_mode"] == "0o700"
-    assert not (tmp_path / "launch").exists()
-
-
-@pytest.mark.asyncio
-async def test_the_files_of_the_launch_are_removed_when_the_run_is_closed(tmp_path: Path) -> None:
-    stream = run_process(
-        launch_for(
-            write_fake_claude(tmp_path),
-            tmp_path,
-            "hang",
-            tools=("Bash",),
-            sandbox=ClaudeCodeNoSandbox(),
-        )
-    )
-    try:
-        async for event in stream:
-            if isinstance(event, ClaudeCodeText):
-                assert (tmp_path / "launch" / "shell-environment.sh").exists()
-                break
-
-    finally:
-        await stream.aclose()
-
-    assert not (tmp_path / "launch").exists()
-
-
-@pytest.mark.asyncio
-async def test_the_files_of_the_launch_are_removed_when_the_process_does_not_start(
-    tmp_path: Path,
-) -> None:
-    with pytest.raises(ClaudeCodeUnavailable, match="failed to start"):
-        await _events(launch_for(str(tmp_path / "missing"), tmp_path))
-
-    assert not (tmp_path / "launch").exists()
-
-
-@pytest.mark.asyncio
-async def test_a_file_left_by_an_earlier_run_is_replaced_and_not_followed(tmp_path: Path) -> None:
-    victim = tmp_path / "victim"
-    victim.write_text("untouched")
-    (tmp_path / "launch").mkdir()
-    (tmp_path / "launch" / "shell-environment.sh").symlink_to(victim)
-
-    await _events(
-        launch_for(
-            write_fake_claude(tmp_path), tmp_path, tools=("Bash",), sandbox=ClaudeCodeNoSandbox()
-        )
-    )
-
-    assert victim.read_text() == "untouched"
-    assert "unset" in _recorded(tmp_path)["files"]["shell-environment.sh"]["content"]
-
-
-@pytest.mark.asyncio
-async def test_files_which_can_not_be_written_make_the_run_unavailable(tmp_path: Path) -> None:
-    (tmp_path / "launch").write_text("a file where the directory should be")
-
-    with pytest.raises(ClaudeCodeUnavailable, match="files of its launch"):
-        await _events(
-            launch_for(
-                write_fake_claude(tmp_path),
-                tmp_path,
-                tools=("Bash",),
-                sandbox=ClaudeCodeNoSandbox(),
-            )
-        )
-
-    assert not (tmp_path / "record.json").exists()  # nothing was started
 
 
 class _Marker(State):
