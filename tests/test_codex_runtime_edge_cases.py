@@ -517,7 +517,8 @@ async def test_directory_preparation_obeys_deadline(
     def stalled(
         self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
     ) -> None:
-        time.sleep(0.6)
+        if "draive-codex-" in str(self):  # inside the workspace, not its creation
+            time.sleep(0.6)
         original_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
 
     monkeypatch.setattr(Path, "mkdir", stalled)

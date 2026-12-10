@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Final, NamedTuple, final
 from uuid import uuid4
 
-from haiway import BasicValue, State, ctx
+from haiway import BasicValue, FileException, State, TemporaryDirectory, ctx
 
 from draive.codex._callbacks import CallbackExpired, callback_result, within
 from draive.codex._catalog import CATALOG_FILE, minimal_catalog
@@ -110,7 +110,6 @@ from draive.multimodal import (
 )
 from draive.tools import ToolException
 from draive.utils import ProcessingEvent
-from draive.utils._files import removed
 from draive.utils._sessions import SessionStamp
 
 _INVALID_PARAMS: Final[int] = -32600
@@ -138,15 +137,14 @@ async def _workspace(
                 raise CodexUnavailable("Unable to prepare Codex session storage") from None
             yield root, mapping
         return
-    try:
-        root = Path(tempfile.mkdtemp(prefix="draive-codex-"))
-    except OSError:
-        raise CodexUnavailable("Unable to prepare Codex workspace") from None
-    try:
-        yield root, None
-    finally:
-        if not await removed(root):
-            ctx.log_warning("Unable to fully remove the Codex workspace")
+    async with AsyncExitStack() as stack:
+        try:
+            directory = await stack.enter_async_context(
+                TemporaryDirectory.prepared(prefix="draive-codex-", parent=tempfile.gettempdir())
+            )
+        except FileException:
+            raise CodexUnavailable("Unable to prepare Codex workspace") from None
+        yield directory.path, None
 
 
 class _ThreadMissing(CodexUnavailable):

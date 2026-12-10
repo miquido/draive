@@ -23,6 +23,7 @@ from draive.codex import (
     CodexNoSandbox,
     CodexProtocolError,
     CodexReadOnlySandbox,
+    CodexRequest,
     CodexSessions,
     CodexTimedOut,
     CodexUnavailable,
@@ -32,8 +33,9 @@ from draive.codex import (
 from draive.codex._deadline import Deadline
 from draive.codex._directories import Directories
 from draive.codex.process import RUN_MARKER_VARIABLE, bundled_catalog
+from draive.codex.runtime import _workspace  # pyright: ignore[reportPrivateUsage]
 from draive.codex.types import CodexOutputTooLarge
-from draive.multimodal import MultimodalContentPart, TextContent
+from draive.multimodal import MultimodalContent, MultimodalContentPart, TextContent
 from draive.tools import Tool, Toolbox, tool
 from draive.utils import ProcessingEvent
 from tests._codex_agent_cli import write_fake_agent_codex
@@ -567,3 +569,52 @@ async def test_reused_session_directories_are_cleared_and_private(tmp_path: Path
     assert (run / "shell-home" / "cache").read_text() == "previous run"  # persists with the session
     for name in ("home", "codex", "tmp", "shell-home", "shell-tmp"):
         assert stat.S_IMODE((run / name).stat().st_mode) == 0o700
+
+
+def _request() -> CodexRequest:
+    return CodexRequest(
+        binary="codex",
+        credential=CodexApiKey(value="dummy"),
+        config=CodexConfig(),
+        instructions="",
+        content=MultimodalContent.of("hi"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancellation"])
+async def test_ephemeral_workspace_exists_during_the_run_and_is_gone_after(outcome: str) -> None:
+    raised: type[BaseException] | None = {
+        "success": None,
+        "failure": RuntimeError,
+        "cancellation": asyncio.CancelledError,
+    }[outcome]
+    root: Path | None = None
+    try:
+        async with _workspace(_request(), Deadline.after(5)) as (workspace, mapping):
+            root = workspace
+            assert mapping is None
+            assert root.is_dir()
+            assert root.name.startswith("draive-codex-")
+            (root / "file").write_text("content")
+            if raised is not None:
+                raise raised()
+    except BaseException as exc:
+        assert raised is not None
+        assert isinstance(exc, raised)
+    else:
+        assert raised is None
+    assert root is not None
+    assert not root.exists()
+
+
+@pytest.mark.asyncio
+async def test_ephemeral_workspace_creation_failure_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    occupied = tmp_path / "occupied"
+    occupied.write_text("")
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(occupied))
+    with pytest.raises(CodexUnavailable, match="Unable to prepare Codex workspace"):
+        async with _workspace(_request(), Deadline.after(5)):
+            pytest.fail("the workspace must not be entered")
