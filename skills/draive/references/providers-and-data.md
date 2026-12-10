@@ -147,9 +147,11 @@ config, tools: Toolbox | Iterable[Tool] = Toolbox.empty, meta)`.
   known; `stderr` is `None` for a custom runner), `ClaudeCodeOutputTooLarge`; a missing
   binary/credential is `ClaudeCodeUnavailable` (`ClaudeCodeLoginUnusable` when a `ClaudeCodeLocalLogin`
   gives no valid token - log in again). Limits: `max_turns`,
-  `max_budget_usd`, `timeout` (terminated gracefully so Claude Code stops its own commands, killed
-  after `stop_grace`; on Linux detached commands which keep the run marker of their environment are
-  stopped too, elsewhere they can outlive the run), `stop_grace`.
+  `max_budget_usd`, `timeout` (the turn is interrupted so Claude Code stops its own commands, then the
+  process is released to haiway: stdin closed, SIGTERM, SIGKILL, each wait bounded by `stop_grace`;
+  descendants recorded before the interrupt are killed, on Linux also detached commands carrying
+  the `HAIWAY_SUBPROCESS` marker, on macOS a command which leaves the tree before a snapshot can
+  outlive the run), `stop_grace`.
 - Telemetry: `ClaudeCodeTelemetry` exports Claude Code's OTLP metrics/events (traces are beta) and
   continues the trace of the calling agent (`TRACEPARENT`); draive also records `model.*` usage
   (provider `claude_code`) and `agent.claude_code.cost`.

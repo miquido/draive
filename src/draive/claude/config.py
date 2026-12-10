@@ -721,16 +721,16 @@ class ClaudeCodeConfig(Configuration):
         Absolute directories Claude Code can access besides the working one.
     env
         Environment variables of the process, ``CLAUDE*``, ``ANTHROPIC_*``, ``OTEL_*`` and
-        similar are reserved - also within ``env`` of ``settings``, which has to be a mapping
-        of names to strings. These variables also reach the commands of the sandboxed ``Bash``,
-        intact, whatever their names.
+        similar are reserved, ``HAIWAY_SUBPROCESS`` on every platform - also within ``env`` of
+        ``settings``, which has to be a mapping of names to strings. These variables also
+        reach the commands of the sandboxed ``Bash``, intact, whatever their names.
     inherit_env
         Names of environment variables taken from the parent process, besides ``PATH``,
         locale, proxy and certificate ones which are always inherited. They are for the Claude Code
         process: the sandbox hides them from the commands of ``Bash``, unless ``env`` gives the
         same name to them. The shell environment file removes them from excluded and unsandboxed
         commands too. Names in ``env``, ``inherit_env`` and the settings environment must be
-        shell identifiers.
+        shell identifiers, and ``HAIWAY_SUBPROCESS`` is reserved in all of them.
     compaction
         Whether Claude Code compacts the context of a session when it grows, and when.
     sandbox

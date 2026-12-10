@@ -908,8 +908,8 @@ async def run_process(
         successful result and the process or what it left running could not be stopped - a
         failure to stop a run which failed, also by its result, or was stopped otherwise is
         logged only. Also when its files can not be
-        written to the launch directory of the workspace - a workspace serves a single run, the
-        files of an earlier one refuse the next.
+        written to the launch directory of the workspace - a workspace is meant for one run, the
+        launch files are written exclusively and those of an earlier run refuse the next.
     ClaudeCodeTimedOut
         When the budget of the run expired, also while initialization was not confirmed yet.
     ClaudeCodeOutputTooLarge

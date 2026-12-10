@@ -630,8 +630,10 @@ class CodexConfig(Configuration):
         Teardown then closes the app-server input and waits for it to exit, sends SIGTERM
         to its process group and waits again, then kills the group and every recorded
         descendant, also one orphaned since, with the descendants recorded again before
-        each step. A command which detaches and loses its parent between two records, or
-        which was orphaned by an app-server crash, can survive. Cleanup can extend beyond
+        each step. On Linux the commands carrying the marker of the run are killed as well.
+        A command can survive on macOS, which has no marker, when it detaches and loses its
+        parent between two records, or was orphaned by an app-server crash; on Linux when it
+        also drops the marker (``HAIWAY_SUBPROCESS``). Cleanup can extend beyond
         the invocation deadline. When the run succeeded but its process could not be
         stopped, it raises ``CodexUnavailable``.
     max_output_bytes

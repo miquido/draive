@@ -81,8 +81,8 @@ class ClaudeCodeWorkspace(State):
 
         Runs without a session get private directories removed after the run, within a directory
         of the user shared by all of them, runs with a session live within its root in the state
-        directory of the sessions and are kept. Every run gets a launch directory of its own
-        there, removed after it - a workspace serves a single run. Every session gets
+        directory of the sessions and are kept. Every run gets a launch directory of its own,
+        removed after it - a workspace is meant for one run. Every session gets
         directories of its own, nothing is shared with other threads or agents.
 
         Parameters
