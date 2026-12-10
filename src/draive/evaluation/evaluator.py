@@ -15,7 +15,7 @@ from haiway import (
     concurrently,
     ctx,
 )
-from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
+from haiway.types import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 
 from draive.evaluation.reference import EvaluationReference, reference_conformance
 from draive.evaluation.score import EvaluationScore

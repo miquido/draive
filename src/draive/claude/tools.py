@@ -3,18 +3,16 @@ import contextvars
 import os
 import re
 import sys
-import tempfile
 from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Self, final
 
 from haiway import BasicValue, ctx
 
-from draive.claude._storage import private_parent, unavailable_on_os_error
+from draive.claude._storage import private_temporary
 from draive.claude.exceptions import ClaudeCodeUnavailable
 from draive.tools import Toolbox
-from draive.utils._files import remove_tree
 from draive.utils._tasks import completed, supervised
 
 if TYPE_CHECKING:
@@ -47,7 +45,7 @@ class ClaudeCodeToolsBridge:
     script, started by Claude Code, connects its stdio to it.
     """
 
-    __slots__ = ("_connections", "_directory", "_grace", "_socket", "_stopping", "_writers")
+    __slots__ = ("_connections", "_grace", "_socket", "_stopping", "_writers")
 
     def __init__(
         self,
@@ -56,7 +54,6 @@ class ClaudeCodeToolsBridge:
         *,
         grace: float,
     ) -> None:
-        self._directory: Final[str] = directory
         self._grace: Final[float] = grace
         self._socket: Final[str] = os.path.join(directory, "mcp.sock")
         self._connections: Final[set[asyncio.Task[None]]] = set()
@@ -138,31 +135,35 @@ class ClaudeCodeToolsBridge:
             ) from exc
 
         server: MCPServer = MCPServer(name=TOOLS_SERVER_KEY, tools=toolbox)
-        with unavailable_on_os_error("Claude Code could not prepare the directory of its tools"):
-            # within the directory of the user which the sandbox of the runs hides, owned from
-            # here on
-            directory: str = tempfile.mkdtemp(prefix="mcp-", dir=private_parent())
-
-        bridge: Self = cls(directory, grace=grace)
-        listening: asyncio.Server | None = None
-        try:
-            if len(os.fsencode(bridge._socket)) > _SOCKET_LIMIT:
-                raise ClaudeCodeUnavailable(
-                    f"the socket path of draive tools is too long: {bridge._socket}"
+        # removed by its scope once the bridge is torn down
+        async with AsyncExitStack() as stack:
+            # within the directory of the user which the sandbox of the runs hides
+            directory: Path = await stack.enter_async_context(
+                private_temporary(
+                    "mcp-",
+                    "Claude Code could not prepare the directory of its tools",
                 )
-
-            # tools see the state of the agent - every connection runs within a copy of the
-            # context entering the bridge, not whichever asyncio gives its callbacks
-            context: contextvars.Context = contextvars.copy_context()
-            listening = await asyncio.start_unix_server(
-                lambda reader, writer: bridge._connected(server, reader, writer, context),
-                path=bridge._socket,
-                limit=_LINE_LIMIT,
             )
-            yield bridge
+            bridge: Self = cls(str(directory), grace=grace)
+            listening: asyncio.Server | None = None
+            try:
+                if len(os.fsencode(bridge._socket)) > _SOCKET_LIMIT:
+                    raise ClaudeCodeUnavailable(
+                        f"the socket path of draive tools is too long: {bridge._socket}"
+                    )
 
-        finally:
-            await completed(asyncio.create_task(bridge._teardown(listening)))
+                # tools see the state of the agent - every connection runs within a copy of the
+                # context entering the bridge, not whichever asyncio gives its callbacks
+                context: contextvars.Context = contextvars.copy_context()
+                listening = await asyncio.start_unix_server(
+                    lambda reader, writer: bridge._connected(server, reader, writer, context),
+                    path=bridge._socket,
+                    limit=_LINE_LIMIT,
+                )
+                yield bridge
+
+            finally:
+                await completed(asyncio.create_task(bridge._teardown(listening)))
 
     @property
     def mcp_server(self) -> Mapping[str, BasicValue]:
@@ -177,46 +178,39 @@ class ClaudeCodeToolsBridge:
         listening: asyncio.Server | None,
         /,
     ) -> None:
-        try:
-            # a connection accepted meanwhile is delivered later, it is closed instead of served
-            self._stopping = True
-            if listening is not None:
-                listening.close()
+        # a connection accepted meanwhile is delivered later, it is closed instead of served
+        self._stopping = True
+        if listening is not None:
+            listening.close()
 
-            connections: list[asyncio.Task[None]] = list(self._connections)
-            for connection in connections:
-                connection.cancel()
+        connections: list[asyncio.Task[None]] = list(self._connections)
+        for connection in connections:
+            connection.cancel()
 
-            # the transports are owned here, a handler cancelled before its first step never
-            # closes its own and the listener would wait for it
-            for writer in tuple(self._writers):
-                writer.transport.abort()
+        # the transports are owned here, a handler cancelled before its first step never
+        # closes its own and the listener would wait for it
+        for writer in tuple(self._writers):
+            writer.transport.abort()
 
-            if connections and self._grace > 0:
-                await asyncio.wait(connections, timeout=self._grace)
+        if connections and self._grace > 0:
+            await asyncio.wait(connections, timeout=self._grace)
 
-            # a call which does not finish its cleanup is not to hold the run any longer
-            for connection in connections:
-                if connection.done():
-                    if not connection.cancelled():
-                        connection.exception()  # retrieved, the connection reported it
+        # a call which does not finish its cleanup is not to hold the run any longer
+        for connection in connections:
+            if connection.done():
+                if not connection.cancelled():
+                    connection.exception()  # retrieved, the connection reported it
 
-                else:
-                    # the message can carry what the tool handled, the type only
-                    supervised(
-                        connection,
-                        failure="Claude Code tools connection failed during cleanup",
-                    )
-
-            if listening is not None:
-                with suppress(Exception):
-                    await asyncio.wait_for(listening.wait_closed(), _CLOSE_LIMIT)
-
-        finally:
-            if not await asyncio.to_thread(remove_tree, Path(self._directory)):
-                ctx.log_warning(
-                    f"Claude Code could not remove the directory of its tools {self._directory}"
+            else:
+                # the message can carry what the tool handled, the type only
+                supervised(
+                    connection,
+                    failure="Claude Code tools connection failed during cleanup",
                 )
+
+        if listening is not None:
+            with suppress(Exception):
+                await asyncio.wait_for(listening.wait_closed(), _CLOSE_LIMIT)
 
     def _connected(
         self,

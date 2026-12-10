@@ -11,19 +11,22 @@ from haiway import Missing, State, ctx
 
 from draive.claude._storage import (
     ClaudeCodeSessionRoot,
+    parent_path,
     private_directory,
     private_parent,
+    private_temporary,
     unavailable_on_os_error,
 )
 from draive.claude.config import ClaudeCodeConfig
 from draive.claude.exceptions import ClaudeCodeUnavailable
 from draive.utils._files import remove_tree, removed
-from draive.utils._tasks import threaded
+from draive.utils._tasks import completed, threaded
 
 __all__ = ("ClaudeCodeWorkspace",)
 
 _CLAUDE_TEMPORARY: Final[str] = "/claude-"
 _TEMPORARY_LIMIT: Final[int] = 44  # of Claude Code, longer paths are not used
+_PREPARATION_FAILED: Final[str] = "Claude Code could not prepare its directories"
 
 
 @final
@@ -112,32 +115,33 @@ class ClaudeCodeWorkspace(State):
             )
             async with (
                 _private_directory("launch-") as launch,
-                _private_directory("tmp-") as temporary,
+                private_temporary("tmp-", _PREPARATION_FAILED) as temporary,
                 _sandbox_temporary(config) as short,
             ):
                 yield prepared_session.updating(
                     protected=protected,
                     sandbox_temporary=short,
-                    run_directories=ClaudeCodeRunDirectories(launch=launch, temporary=temporary),
+                    run_directories=ClaudeCodeRunDirectories(
+                        launch=launch, temporary=str(temporary)
+                    ),
                 )
 
             return
 
-        with unavailable_on_os_error("Claude Code could not prepare its directories"):
-            prepared: ClaudeCodeWorkspace = await threaded(
-                partial(_create_run, config.directory),
-                cleanup=_remove_run,
-            )
+        async with private_temporary("run-", _PREPARATION_FAILED) as root:
+            with unavailable_on_os_error(_PREPARATION_FAILED):
+                # waited for also when cancelled - a thread still creating within the root would
+                # recreate it once the scope removed it
+                prepared: ClaudeCodeWorkspace = await completed(
+                    asyncio.create_task(
+                        asyncio.to_thread(
+                            partial(_prepare_run_directories, root, config.directory, parent_path())
+                        )
+                    )
+                )
 
-        try:
             async with _sandbox_temporary(config) as short:
                 yield prepared.updating(protected=protected, sandbox_temporary=short)
-
-        finally:
-            if not await removed(Path(prepared.root)):
-                ctx.log_warning(
-                    f"Claude Code could not remove its temporary directory {prepared.root}"
-                )
 
     root: str
     directory: str
@@ -263,7 +267,7 @@ async def _private_directory(
     prefix: str,
     /,
 ) -> AsyncGenerator[str]:
-    with unavailable_on_os_error("Claude Code could not prepare its directories"):
+    with unavailable_on_os_error(_PREPARATION_FAILED):
         path: str = await threaded(partial(_make_private_directory, prefix), cleanup=_remove_path)
 
     try:
@@ -295,11 +299,12 @@ async def _sandbox_temporary(
         yield Missing
         return
 
-    with unavailable_on_os_error("Claude Code could not prepare temporary files of its sandbox"):
-        # Canonical paths avoid hidden symlink traversal under the root read denial.
-        path: str = await threaded(_short_temporary, cleanup=_remove_path)
-
-    try:
+    # all of them within a directory of the user, which the sandbox hides - their owner is the
+    # same, so only the sandbox keeps the runs apart
+    async with private_temporary(
+        "", "Claude Code could not prepare temporary files of its sandbox"
+    ) as directory:
+        path: str = str(directory)
         if len(path) + len(_CLAUDE_TEMPORARY) + len(str(os.getuid())) > _TEMPORARY_LIMIT:
             raise ClaudeCodeUnavailable(
                 "the temporary directory of the sandbox is too long for Claude Code,"
@@ -308,43 +313,12 @@ async def _sandbox_temporary(
 
         yield path
 
-    finally:
-        if not await removed(Path(path)):
-            ctx.log_warning(f"Claude Code could not remove its temporary directory {path}")
-
-
-def _short_temporary() -> str:
-    # all of them within a directory of the user, which the sandbox hides - their owner is the
-    # same, so only the sandbox keeps the runs apart
-    return os.path.realpath(tempfile.mkdtemp(prefix="", dir=private_parent()))
-
 
 def _remove_path(
     path: str,
     /,
 ) -> None:
     remove_tree(Path(path))
-
-
-def _create_run(
-    directory: str | Missing,
-    /,
-) -> ClaudeCodeWorkspace:
-    parent: Path = private_parent()
-    root: Path = Path(tempfile.mkdtemp(prefix="run-", dir=parent)).resolve()  # owned from here on
-    try:
-        return _prepare_run_directories(root, directory, parent)
-
-    except BaseException:
-        remove_tree(root)
-        raise
-
-
-def _remove_run(
-    workspace: ClaudeCodeWorkspace,
-    /,
-) -> None:
-    remove_tree(Path(workspace.root))
 
 
 def _reaches_user_agents(
@@ -375,7 +349,7 @@ async def _prepared(
     *,
     runs: Path,
 ) -> ClaudeCodeWorkspace:
-    with unavailable_on_os_error("Claude Code could not prepare its directories"):
+    with unavailable_on_os_error(_PREPARATION_FAILED):
         return await asyncio.to_thread(partial(_prepare_session_directories, root, directory, runs))
 
 

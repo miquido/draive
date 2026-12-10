@@ -5,11 +5,11 @@ import os
 import signal
 import sys
 from collections.abc import AsyncGenerator, Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Final, NamedTuple, final
 
-from haiway import BasicValue
+from haiway import BasicValue, Subprocess, SubprocessException
 
 from draive.codex._callbacks import within
 from draive.codex._commit import Commit
@@ -26,7 +26,7 @@ from draive.codex.types import (
     CodexUnavailable,
 )
 from draive.utils._files import write_atomic
-from draive.utils._pipes import OutputPipe, StderrTail, output_pipe
+from draive.utils._pipes import OutputPipe, StderrTail, discarding, output_pipe
 from draive.utils._tasks import completed
 from draive.utils.processes import ProcessReaper, signal_group
 
@@ -51,6 +51,7 @@ def _toml(value: BasicValue) -> str:
 
 RUN_MARKER_VARIABLE: Final[str] = "DRAIVE_CODEX_RUN"
 _ENDED_WAIT: Final[float] = 0.5  # the exit and the end of the error output follow the output
+_CATALOG_GRACE: Final[float] = 0.5  # each step of stopping the catalog process
 
 
 def _overflow() -> CodexOutputTooLarge:
@@ -373,33 +374,48 @@ async def bundled_catalog(
     deadline: Deadline,
     max_output_bytes: int,
 ) -> Mapping[str, Any]:
-    process = await _spawn(
-        binary,
-        "debug",
-        "models",
-        "--bundled",
-        directory=directories.temporary,
-        directories=directories,
-        environment=environment,
-        marker=None,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    assert process.stdout is not None  # nosec: B101
-    try:
-        output = await within(
-            _read_bounded(process.stdout, max_output_bytes),
-            deadline=deadline,
-            what="Codex timed out reading its model catalog",
-        )
-        status = await within(
-            process.wait(), deadline=deadline, what="Codex timed out reading its model catalog"
-        )
-    finally:
-        if process.returncode is None:
-            signal_group(process, signal.SIGKILL)
-            await completed(asyncio.create_task(process.wait()))
+    with discarding(failure="Draining the Codex catalog output failed") as discard:
+        try:
+            async with AsyncExitStack() as stack:
+                try:
+                    process: Subprocess = await stack.enter_async_context(
+                        Subprocess.running(
+                            binary,
+                            "debug",
+                            "models",
+                            "--bundled",
+                            environment=_environment(environment, directories, None),
+                            directory=directories.temporary,
+                            grace=_CATALOG_GRACE,
+                        )
+                    )
+
+                except SubprocessException:
+                    raise CodexUnavailable("Unable to start Codex process") from None
+
+                # stopped with its process group by the scope, also when it hangs
+                process.stdin.close()
+                discard(process.stderr)
+                try:
+                    output = await within(
+                        _read_bounded(process.stdout, max_output_bytes),
+                        deadline=deadline,
+                        what="Codex timed out reading its model catalog",
+                    )
+
+                except BaseException:
+                    discard(process.stdout)  # the rest is read while it is stopped
+                    raise
+
+                status = await within(
+                    process.wait(),
+                    deadline=deadline,
+                    what="Codex timed out reading its model catalog",
+                )
+
+        except SubprocessException:
+            raise CodexUnavailable("Unable to stop the Codex model catalog process") from None
+
     if status != 0:
         raise CodexUnavailable("Unable to read the Codex model catalog")
     try:

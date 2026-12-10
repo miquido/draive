@@ -39,6 +39,8 @@ async def test_settings_never_reach_the_command_line_of_codex(
         return await original(binary, *arguments, **options)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", recording)
+    # the model catalog runs through the helper of haiway, which imported it by name
+    monkeypatch.setattr("haiway.helpers.processes.create_subprocess_exec", recording)
     config = CodexConfig(
         environment={"SCENARIO": "text", "EVENT_LOG": str(tmp_path / "events")},
         settings={"custom": {"nested": [f"{_SENTINEL}-settings"] * 500}},

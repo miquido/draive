@@ -340,7 +340,9 @@ settled jobs is up to the deployment.
 
 Install the schema first with `await migrate_postgres_jobs(pool)`. It enters and exits the pool
 itself, so the pool must not be entered already, and it needs no `Postgres` in the context. It does
-not use the `migrations` table of `Postgres.execute_migrations`.
+not use the `migrations` table of `Postgres.execute_migrations`. The schema of haiway 0.71 changed
+in place without a new schema version, so job tables created with an earlier draive (before haiway
+0.71) have to be dropped and created again - the migration does not detect the old schema.
 
 The store owns its pool. Give it a dedicated pool which nobody else enters and which job bodies do
 not share, and create one store per runtime. Create the pool with `connection_reset="minimal"`.
@@ -385,7 +387,8 @@ async with ctx.scope("jobs-demo"):
 ```
 
 `Jobs.spawn(...)` returns a `Job` right away. Its `result()` returns the stored result at the time
-of the call, or `Missing` while the job is pending, so poll it to wait.
+of the call, or `Missing` while the job is pending, so poll it to wait. It raises
+`JobMissingException` when the store no longer holds the job, for example after its row was deleted.
 
 Jobs are not retried by default (`retry_limit=0`). A job can still run more than once, so write job
 bodies to be idempotent.

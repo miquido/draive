@@ -9,9 +9,26 @@ from pathlib import Path
 if sys.argv[1:3] == ["debug", "models"]:
     if os.environ.get("CATALOG") == "fail":
         sys.exit(1)
-    if os.environ.get("CATALOG") in ("hang", "large"):
+    if os.environ.get("CATALOG") == "noisy":
+        sys.stderr.write("e" * 1000000)  # more than a pipe holds
+        sys.stderr.flush()
+    if os.environ.get("CATALOG") in ("hang", "large", "terminate"):
         with open(os.environ["CATALOG_PID"], "w") as f:
             f.write(str(os.getpid()))
+        if os.environ["CATALOG"] == "terminate":
+            import signal
+            marker = Path(os.environ["CATALOG_PID"] + ".terminated")
+            def stop(*_):
+                # more than a pipe holds on both streams while stopping, it is read meanwhile
+                sys.stdout.write("x" * 1000000)
+                sys.stdout.flush()
+                sys.stderr.write("e" * 1000000)
+                sys.stderr.flush()
+                marker.write_text("x")
+                sys.exit(0)
+            signal.signal(signal.SIGTERM, stop)
+            sys.stderr.write("e" * 1000000)  # more than a pipe holds, it is read meanwhile
+            sys.stderr.flush()
         if os.environ["CATALOG"] == "large":
             print("x" * 100000, flush=True)
         time.sleep(60)

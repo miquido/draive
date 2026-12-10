@@ -87,3 +87,36 @@ async def test_dispose_closes_every_prepared_client_once() -> None:
         await api._dispose_clients()  # pyright: ignore[reportPrivateUsage]
 
     assert [client.closed for client in clients] == [1, 1, 1, 1]
+
+
+class _FailingClient(_FakeClient):
+    def close(self) -> None:
+        super().close()
+        raise RuntimeError("close failed")
+
+
+@pytest.mark.asyncio
+async def test_dispose_returns_close_failures_and_closes_remaining_clients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failing_s3(self: _FakeSession, service_name: str) -> _FakeClient:
+        self.created.append(service_name)
+        if service_name == "s3":
+            return _FailingClient(service_name)
+
+        return _FakeClient(service_name)
+
+    monkeypatch.setattr(_FakeSession, "client", failing_s3)
+    api = AWSAPI()
+
+    async with ctx.scope("test"):
+        await api._prepare_s3_client()  # pyright: ignore[reportPrivateUsage]
+        await api._prepare_sqs_client()  # pyright: ignore[reportPrivateUsage]
+        s3: _FakeClient = api._s3_client  # pyright: ignore[reportPrivateUsage]
+        sqs: _FakeClient = api._sqs_client  # pyright: ignore[reportPrivateUsage]
+        failures = await api._dispose_clients()  # pyright: ignore[reportPrivateUsage]
+
+    assert [(attribute, str(error)) for attribute, error in failures] == [
+        ("_s3_client", "close failed")
+    ]
+    assert (s3.closed, sqs.closed) == (1, 1)

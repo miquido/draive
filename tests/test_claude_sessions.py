@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import os
 import stat
 import tempfile
@@ -6,6 +7,7 @@ import threading
 import time
 import typing
 from collections.abc import AsyncGenerator, Generator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -14,7 +16,6 @@ import pytest
 from haiway import Meta, Missing, ctx
 
 import draive.claude._storage as storage
-import draive.claude.workspace as workspace_module
 from draive import AgentIdentity, Template, TemplatesRepository
 from draive.claude import (
     ClaudeCodeConfig,
@@ -380,23 +381,20 @@ def test_removal_which_fails_does_not_raise(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_a_failed_removal_of_a_temporary_root_is_logged(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    def failing(root: Path) -> bool:
-        return False
-
-    monkeypatch.setattr("draive.utils._files.remove_tree", failing)
-
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("ERROR"):
         async with ctx.scope("test"):
             async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace:
                 root = Path(workspace.root)
+                root.parent.chmod(0o500)  # the root itself can not be unlinked
 
-    assert "could not remove its temporary directory" in caplog.text
-    assert root.exists()  # what the stub left
-    remove_tree(root)
+    try:
+        assert "Failed to remove temporary directory" in caplog.text
+        assert root.exists()  # emptied, what the parent kept
+
+    finally:
+        root.parent.chmod(0o700)
 
 
 def test_a_session_root_needs_a_uuid(tmp_path: Path) -> None:
@@ -485,10 +483,12 @@ async def test_the_failure_is_reported_after_the_run_released_everything(
 async def test_a_failure_of_the_cleanup_does_not_hide_the_failure_of_the_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def removing(root: Path) -> bool:
-        raise RuntimeError("removal broke")
+    @asynccontextmanager
+    async def serving(toolbox: Any, grace: float) -> AsyncGenerator[None]:
+        yield None
+        raise RuntimeError("cleanup broke")
 
-    monkeypatch.setattr("draive.utils._files.remove_tree", removing)
+    monkeypatch.setattr("draive.claude.agent._serving", serving)
 
     async def running(launch: Any) -> AsyncGenerator[Any]:
         yield ClaudeCodeResult(session_id="s", outcome=ClaudeCodeFailure(reason="no"), turns=1)
@@ -586,6 +586,22 @@ async def test_the_short_directory_is_removed_when_the_run_fails_or_is_cancelled
 
     assert not Path(seen[0]).exists()
     assert _short_directories() == before
+
+
+@pytest.mark.asyncio
+async def test_a_directory_put_in_place_of_the_short_one_is_not_removed() -> None:
+    async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(tools=("Bash",)), None) as workspace:
+        assert isinstance(workspace.sandbox_temporary, str)
+        short = Path(workspace.sandbox_temporary)
+        (short / "own").write_text("x")
+        moved = short.with_name(f"{short.name}-moved")
+        short.rename(moved)
+        short.mkdir()
+        (short / "kept").write_text("x")
+
+    assert (short / "kept").exists()  # not the one of the run, nothing is removed by its name
+    assert moved.is_dir()
+    assert not any(moved.iterdir())  # the one of the run is emptied where it is
 
 
 @pytest.mark.asyncio
@@ -730,7 +746,13 @@ async def _gone(parent: Path) -> bool:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("preparing", ["_create_run", "_short_temporary"])
+@pytest.mark.parametrize(
+    "preparing",
+    [
+        "draive.claude.workspace._prepare_run_directories",
+        "haiway.helpers.temporary.mkdtemp",  # making the directories of the run
+    ],
+)
 async def test_a_preparation_cancelled_in_its_thread_leaves_nothing_behind(
     monkeypatch: pytest.MonkeyPatch,
     preparing: str,
@@ -738,16 +760,17 @@ async def test_a_preparation_cancelled_in_its_thread_leaves_nothing_behind(
     started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
-    original = getattr(workspace_module, preparing)
+    module, name = preparing.rsplit(".", 1)
+    original = getattr(importlib.import_module(module), name)
 
-    def blocked(*arguments: Any) -> Any:
+    def blocked(*arguments: Any, **keywords: Any) -> Any:
         started.set()
         release.wait(10)
-        result = original(*arguments)  # the thread finishes what it started
+        result = original(*arguments, **keywords)  # the thread finishes what it started
         finished.set()
         return result
 
-    monkeypatch.setattr(f"draive.claude.workspace.{preparing}", blocked)
+    monkeypatch.setattr(preparing, blocked)
 
     async def prepare() -> None:
         async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(tools=("Bash",)), None):
@@ -756,6 +779,7 @@ async def test_a_preparation_cancelled_in_its_thread_leaves_nothing_behind(
     task = asyncio.create_task(prepare())
     assert await asyncio.to_thread(started.wait, 5)
     task.cancel()
+    await asyncio.sleep(0.2)  # whatever does not wait for the thread is removed by now
     release.set()
 
     with pytest.raises(asyncio.CancelledError):

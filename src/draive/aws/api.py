@@ -1,8 +1,8 @@
-from collections.abc import MutableMapping
+from collections.abc import MutableMapping, Sequence
 from typing import Any
 
 from boto3 import Session
-from haiway import asynchronous, ctx
+from haiway import asynchronous
 
 __all__ = ("AWSAPI",)
 
@@ -96,9 +96,17 @@ class AWSAPI:
         )
 
     @asynchronous
-    def _dispose_clients(self) -> None:
-        """Close every prepared client releasing its connection pool."""
+    def _dispose_clients(self) -> Sequence[tuple[str, Exception]]:
+        """Close every prepared client releasing its connection pool.
 
+        Returns
+        -------
+        Sequence[tuple[str, Exception]]
+            Attribute names of the clients which failed to close, with their errors -
+            the call runs outside of the context, its caller reports them.
+        """
+
+        failures: list[tuple[str, Exception]] = []
         for attribute in (
             "_cloudwatch_client",
             "_cloudwatch_logs_client",
@@ -116,10 +124,11 @@ class AWSAPI:
 
             except Exception as exc:
                 # every remaining client still has to be released
-                ctx.log_error(f"Failed to close AWS {attribute} client", exception=exc)
+                failures.append((attribute, exc))
 
         # cached queue urls are bound to the disposed client
         self._queue_cache.clear()
+        return failures
 
     @property
     def region(self) -> str | None:
