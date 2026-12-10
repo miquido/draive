@@ -2,11 +2,13 @@ import asyncio
 import os
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from typing import BinaryIO, Final, final
+from typing import BinaryIO, Final, Literal, final
 
 from draive.utils._tasks import supervised
 
 __all__ = (
+    "Lines",
+    "OutputOverLimit",
     "OutputPipe",
     "StderrTail",
     "discarding",
@@ -14,6 +16,7 @@ __all__ = (
 )
 
 _CHUNK: Final[int] = 4096
+_LINE_CHUNK: Final[int] = 64 * 1024
 _DISCARDED_CHUNK: Final[int] = 64 * 1024
 _REDACTED: Final[bytes] = b"***"
 
@@ -78,6 +81,102 @@ async def output_pipe(
             source.close()
 
         raise
+
+
+@final
+class OutputOverLimit(Exception):
+    """The lines read exceed the limit of the output."""
+
+
+@final
+class Lines:
+    """Lines of an output read in chunks, which is limited as a whole.
+
+    The reader is not owned: it is read only by a pending `next` and, once `end` is called,
+    not at all - another reader can take it over at once. One `next` at a time.
+    """
+
+    __slots__ = ("_buffer", "_limit", "_read", "_reader", "_reading", "_scanned")
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        /,
+        *,
+        limit: int,
+    ) -> None:
+        self._reader: asyncio.StreamReader = reader
+        self._limit: int = limit
+        self._read: int = 0  # bytes of the lines returned so far
+        self._buffer: bytearray = bytearray()
+        self._scanned: int = 0  # the beginning of the buffer known to hold no line end
+        # a read kept for the next call when a call is cancelled, a second one would be refused
+        self._reading: asyncio.Task[bytes] | Literal["ended"] | None = None
+
+    async def next(self) -> bytes:
+        """Read the next line.
+
+        Returns
+        -------
+        bytes
+            The line with its line end, the last line without one when the output ends
+            within it, and empty bytes at the end of the output or once ended.
+
+        Raises
+        ------
+        OutputOverLimit
+            When the lines read, together with the next one, exceed the limit; again on
+            every later call.
+        """
+        buffer: bytearray = self._buffer
+        while True:
+            if self._reading == "ended":
+                return b""
+
+            size: int = buffer.find(b"\n", self._scanned) + 1
+            if size:
+                if self._read + size > self._limit:
+                    raise OutputOverLimit()
+
+                with memoryview(buffer) as view:
+                    line: bytes = bytes(view[:size])
+
+                del buffer[:size]
+                self._scanned = 0
+                self._read += size
+                return line
+
+            # a line which can not fit is not buffered further
+            if self._read + len(buffer) > self._limit:
+                raise OutputOverLimit()
+
+            self._scanned = len(buffer)
+            reading: asyncio.Task[bytes] = self._reading or asyncio.create_task(
+                self._reader.read(_LINE_CHUNK)
+            )
+            self._reading = reading
+            await asyncio.wait((reading,))  # a cancelled read is the end, not a cancelled call
+            if self._reading is not reading:  # ended meanwhile
+                return b""
+
+            self._reading = None
+            chunk: bytes = reading.result()
+            if not chunk:  # the end of the output, within the last line or after it
+                line = bytes(buffer)
+                buffer.clear()
+                self._scanned = 0
+                self._read += len(line)
+                return line
+
+            buffer += chunk
+
+    def end(self) -> None:
+        """Stop reading: a pending and every later call return the end of the output."""
+        reading: asyncio.Task[bytes] | Literal["ended"] | None = self._reading
+        self._reading = "ended"
+        self._buffer.clear()
+        if isinstance(reading, asyncio.Task) and not reading.cancel() and not reading.cancelled():
+            reading.exception()  # finished before it could be cancelled, nobody reads it
 
 
 @final
