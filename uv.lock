@@ -661,14 +661,14 @@ requires-dist = [
     { name = "cohere", marker = "extra == 'cohere-bedrock'", specifier = "~=7.3" },
     { name = "fastapi", marker = "extra == 'fastapi'", specifier = "~=0.165" },
     { name = "google-genai", marker = "extra == 'gemini'", specifier = "~=3.7.0" },
-    { name = "haiway", editable = "../haiway" },
-    { name = "haiway", extras = ["fastapi"], marker = "extra == 'fastapi'", editable = "../haiway" },
-    { name = "haiway", extras = ["httpx"], marker = "extra == 'httpx'", editable = "../haiway" },
-    { name = "haiway", extras = ["httpx"], marker = "extra == 'systemone'", editable = "../haiway" },
-    { name = "haiway", extras = ["opentelemetry"], marker = "extra == 'opentelemetry'", editable = "../haiway" },
-    { name = "haiway", extras = ["postgres"], marker = "extra == 'postgres'", editable = "../haiway" },
-    { name = "haiway", extras = ["rabbitmq"], marker = "extra == 'rabbitmq'", editable = "../haiway" },
-    { name = "haiway", extras = ["starlette"], marker = "extra == 'starlette'", editable = "../haiway" },
+    { name = "haiway", git = "https://github.com/miquido/haiway?rev=961b3929dc403fcfc167187af9ecf9beb4d8d36e" },
+    { name = "haiway", extras = ["fastapi"], marker = "extra == 'fastapi'", git = "https://github.com/miquido/haiway?rev=961b3929dc403fcfc167187af9ecf9beb4d8d36e" },
+    { name = "haiway", extras = ["httpx"], marker = "extra == 'httpx'", git = "https://github.com/miquido/haiway?rev=961b3929dc403fcfc167187af9ecf9beb4d8d36e" },
+    { name = "haiway", extras = ["httpx"], marker = "extra == 'systemone'", git = "https://github.com/miquido/haiway?rev=961b3929dc403fcfc167187af9ecf9beb4d8d36e" },
+    { name = "haiway", extras = ["opentelemetry"], marker = "extra == 'opentelemetry'", git = "https://github.com/miquido/haiway?rev=961b3929dc403fcfc167187af9ecf9beb4d8d36e" },
+    { name = "haiway", extras = ["postgres"], marker = "extra == 'postgres'", git = "https://github.com/miquido/haiway?rev=961b3929dc403fcfc167187af9ecf9beb4d8d36e" },
+    { name = "haiway", extras = ["rabbitmq"], marker = "extra == 'rabbitmq'", git = "https://github.com/miquido/haiway?rev=961b3929dc403fcfc167187af9ecf9beb4d8d36e" },
+    { name = "haiway", extras = ["starlette"], marker = "extra == 'starlette'", git = "https://github.com/miquido/haiway?rev=961b3929dc403fcfc167187af9ecf9beb4d8d36e" },
     { name = "httpx2", marker = "extra == 'mcp'", specifier = "~=2.18" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = "~=2.3" },
     { name = "mistralai", marker = "extra == 'mistral'", specifier = "~=3.11" },
@@ -900,7 +900,7 @@ wheels = [
 [[package]]
 name = "haiway"
 version = "0.71.0"
-source = { editable = "../haiway" }
+source = { git = "https://github.com/miquido/haiway?rev=961b3929dc403fcfc167187af9ecf9beb4d8d36e#961b3929dc403fcfc167187af9ecf9beb4d8d36e" }
 
 [package.optional-dependencies]
 fastapi = [
@@ -923,42 +923,6 @@ rabbitmq = [
 ]
 starlette = [
     { name = "starlette" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "asyncpg", marker = "extra == 'postgres'", specifier = "~=0.32.0" },
-    { name = "fastapi", marker = "extra == 'fastapi'", specifier = "~=0.162" },
-    { name = "httpx2", marker = "extra == 'httpx'", specifier = "~=2.16" },
-    { name = "opentelemetry-api", marker = "extra == 'opentelemetry'", specifier = "~=1.45" },
-    { name = "opentelemetry-exporter-otlp-proto-grpc", marker = "extra == 'opentelemetry'", specifier = "~=1.45" },
-    { name = "opentelemetry-sdk", marker = "extra == 'opentelemetry'", specifier = "~=1.45" },
-    { name = "pika", marker = "extra == 'rabbitmq'", specifier = "~=1.4" },
-    { name = "starlette", marker = "extra == 'fastapi'", specifier = "~=1.10" },
-    { name = "starlette", marker = "extra == 'starlette'", specifier = "~=1.10" },
-]
-provides-extras = ["opentelemetry", "httpx", "postgres", "rabbitmq", "starlette", "fastapi"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "bandit", specifier = "~=1.9" },
-    { name = "haiway", extras = ["opentelemetry", "httpx", "postgres", "rabbitmq", "starlette", "fastapi"] },
-    { name = "jsonschema", specifier = "~=4.26" },
-    { name = "pyright", specifier = "~=1.1" },
-    { name = "pytest", specifier = "~=9.2" },
-    { name = "pytest-asyncio", specifier = "~=1.4" },
-    { name = "pytest-cov", specifier = "~=7.1" },
-    { name = "ruff", specifier = "~=0.17" },
-    { name = "typing-extensions", specifier = "~=4.16" },
-]
-docs = [
-    { name = "haiway", extras = ["opentelemetry", "httpx", "postgres", "rabbitmq", "starlette", "fastapi"] },
-    { name = "mdformat", specifier = "~=1.0" },
-    { name = "mdformat-gfm", specifier = "~=1.0" },
-    { name = "mkdocs", specifier = "~=1.6" },
-    { name = "mkdocs-material", specifier = "~=9.8" },
-    { name = "mkdocstrings", extras = ["python"], specifier = "~=1.0" },
-    { name = "pymarkdownlnt", specifier = "~=0.9" },
 ]
 
 [[package]]

@@ -90,8 +90,8 @@ required-version = "==0.13.12"
 default-groups = "all"
 
 [tool.uv.sources]
-# temporary: unreleased haiway Subprocess.snapshot, restored to the version pin before merging
-haiway = { path = "../haiway", editable = true }
+# temporary: unreleased haiway (Subprocess.snapshot, SubprocessMarker), restored to the version pin after release
+haiway = { git = "https://github.com/miquido/haiway", rev = "961b3929dc403fcfc167187af9ecf9beb4d8d36e" }
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
