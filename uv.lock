@@ -661,14 +661,14 @@ requires-dist = [
     { name = "cohere", marker = "extra == 'cohere-bedrock'", specifier = "~=7.3" },
     { name = "fastapi", marker = "extra == 'fastapi'", specifier = "~=0.165" },
     { name = "google-genai", marker = "extra == 'gemini'", specifier = "~=3.7.0" },
-    { name = "haiway", specifier = "~=0.71.0" },
-    { name = "haiway", extras = ["fastapi"], marker = "extra == 'fastapi'" },
-    { name = "haiway", extras = ["httpx"], marker = "extra == 'httpx'" },
-    { name = "haiway", extras = ["httpx"], marker = "extra == 'systemone'" },
-    { name = "haiway", extras = ["opentelemetry"], marker = "extra == 'opentelemetry'" },
-    { name = "haiway", extras = ["postgres"], marker = "extra == 'postgres'" },
-    { name = "haiway", extras = ["rabbitmq"], marker = "extra == 'rabbitmq'" },
-    { name = "haiway", extras = ["starlette"], marker = "extra == 'starlette'" },
+    { name = "haiway", editable = "../haiway" },
+    { name = "haiway", extras = ["fastapi"], marker = "extra == 'fastapi'", editable = "../haiway" },
+    { name = "haiway", extras = ["httpx"], marker = "extra == 'httpx'", editable = "../haiway" },
+    { name = "haiway", extras = ["httpx"], marker = "extra == 'systemone'", editable = "../haiway" },
+    { name = "haiway", extras = ["opentelemetry"], marker = "extra == 'opentelemetry'", editable = "../haiway" },
+    { name = "haiway", extras = ["postgres"], marker = "extra == 'postgres'", editable = "../haiway" },
+    { name = "haiway", extras = ["rabbitmq"], marker = "extra == 'rabbitmq'", editable = "../haiway" },
+    { name = "haiway", extras = ["starlette"], marker = "extra == 'starlette'", editable = "../haiway" },
     { name = "httpx2", marker = "extra == 'mcp'", specifier = "~=2.18" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = "~=2.3" },
     { name = "mistralai", marker = "extra == 'mistral'", specifier = "~=3.11" },
@@ -900,16 +900,7 @@ wheels = [
 [[package]]
 name = "haiway"
 version = "0.71.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/76/da/241c970cc565b5a5e2d494b844fcc0a24832a070352d509285bf7a8d2c20/haiway-0.71.0.tar.gz", hash = "sha256:891269fb76c2b05747ac6d651c759bf0dca3f9b1a0fd62537b5bdf26770b48b1", size = 410975, upload-time = "2026-12-10T10:30:05.208Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/79/9c/bf0cdc323f2313331c68e094c01c3bde00814e55a8af22f877cbef8eebac/haiway-0.71.0-cp315-cp315-macosx_11_0_arm64.whl", hash = "sha256:4994ccab20d26cc29fc609a4ace1221f32c007f812f1504979a2081c21675c25", size = 444822, upload-time = "2026-12-10T10:29:57.916Z" },
-    { url = "https://files.pythonhosted.org/packages/19/b2/a2da896f5d071c52ba6e3ea2ab9c0afa057e290a4537ead357cdef85aca6/haiway-0.71.0-cp315-cp315-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:edf3977f31c40ccca2d66c752865e62e4552e492487b3ab5ed72d62761a088cd", size = 680186, upload-time = "2026-12-10T10:29:59.564Z" },
-    { url = "https://files.pythonhosted.org/packages/d6/db/259425b60b73db67e4da23ae88e2d3d59dd3983de8a2acabc83b3249c485/haiway-0.71.0-cp315-cp315-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:16442d630c58b506189221e14789097c72497a587a6228f291362ba24397f29a", size = 677862, upload-time = "2026-12-10T10:30:00.736Z" },
-    { url = "https://files.pythonhosted.org/packages/1a/7a/f6e78188cba47c58862c8bd54cb246c439bd9700cb77941c890876d0d783/haiway-0.71.0-cp315-cp315-musllinux_1_2_aarch64.whl", hash = "sha256:5779b0c60126fee0733a1058fe401a259c05aea7ae8160cfa9814d4987c7fe9d", size = 675562, upload-time = "2026-12-10T10:30:01.89Z" },
-    { url = "https://files.pythonhosted.org/packages/0f/17/a40bb1d35a6d621e0351fc612cf2f3ddba8d4f471ed81f8d6d500a6cc64a/haiway-0.71.0-cp315-cp315-musllinux_1_2_x86_64.whl", hash = "sha256:e4b60b7108ae5dcdfd5d63a30b7d378cc7937328becd791b663e5858a0e9a8d3", size = 674252, upload-time = "2026-12-10T10:30:03.127Z" },
-    { url = "https://files.pythonhosted.org/packages/ab/84/137c04a50cba2c65335a6d6a21c0f8e8f67c08a7573d5cf8888fc6aecc03/haiway-0.71.0-cp315-cp315-win_amd64.whl", hash = "sha256:6d15016d5d83d0b4b521c2067588b5ed80bb4503dbdfcd46336c0addf13e0178", size = 446218, upload-time = "2026-12-10T10:30:04.167Z" },
-]
+source = { editable = "../haiway" }
 
 [package.optional-dependencies]
 fastapi = [
@@ -932,6 +923,42 @@ rabbitmq = [
 ]
 starlette = [
     { name = "starlette" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "asyncpg", marker = "extra == 'postgres'", specifier = "~=0.32.0" },
+    { name = "fastapi", marker = "extra == 'fastapi'", specifier = "~=0.162" },
+    { name = "httpx2", marker = "extra == 'httpx'", specifier = "~=2.16" },
+    { name = "opentelemetry-api", marker = "extra == 'opentelemetry'", specifier = "~=1.45" },
+    { name = "opentelemetry-exporter-otlp-proto-grpc", marker = "extra == 'opentelemetry'", specifier = "~=1.45" },
+    { name = "opentelemetry-sdk", marker = "extra == 'opentelemetry'", specifier = "~=1.45" },
+    { name = "pika", marker = "extra == 'rabbitmq'", specifier = "~=1.4" },
+    { name = "starlette", marker = "extra == 'fastapi'", specifier = "~=1.10" },
+    { name = "starlette", marker = "extra == 'starlette'", specifier = "~=1.10" },
+]
+provides-extras = ["opentelemetry", "httpx", "postgres", "rabbitmq", "starlette", "fastapi"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "bandit", specifier = "~=1.9" },
+    { name = "haiway", extras = ["opentelemetry", "httpx", "postgres", "rabbitmq", "starlette", "fastapi"] },
+    { name = "jsonschema", specifier = "~=4.26" },
+    { name = "pyright", specifier = "~=1.1" },
+    { name = "pytest", specifier = "~=9.2" },
+    { name = "pytest-asyncio", specifier = "~=1.4" },
+    { name = "pytest-cov", specifier = "~=7.1" },
+    { name = "ruff", specifier = "~=0.17" },
+    { name = "typing-extensions", specifier = "~=4.16" },
+]
+docs = [
+    { name = "haiway", extras = ["opentelemetry", "httpx", "postgres", "rabbitmq", "starlette", "fastapi"] },
+    { name = "mdformat", specifier = "~=1.0" },
+    { name = "mdformat-gfm", specifier = "~=1.0" },
+    { name = "mkdocs", specifier = "~=1.6" },
+    { name = "mkdocs-material", specifier = "~=9.8" },
+    { name = "mkdocstrings", extras = ["python"], specifier = "~=1.0" },
+    { name = "pymarkdownlnt", specifier = "~=0.9" },
 ]
 
 [[package]]

@@ -89,6 +89,10 @@ docs = [
 required-version = "==0.13.12"
 default-groups = "all"
 
+[tool.uv.sources]
+# temporary: unreleased haiway Subprocess.snapshot, restored to the version pin before merging
+haiway = { path = "../haiway", editable = true }
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 # Test isolation relies on a fresh event loop per test. Leaving this unset also makes
