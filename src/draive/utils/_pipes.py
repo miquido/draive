@@ -1,86 +1,21 @@
 import asyncio
-import os
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from typing import BinaryIO, Final, Literal, final
+from typing import Final, Literal, final
 
 from draive.utils._tasks import supervised
 
 __all__ = (
     "Lines",
     "OutputOverLimit",
-    "OutputPipe",
     "StderrTail",
     "discarding",
-    "output_pipe",
 )
 
 _CHUNK: Final[int] = 4096
 _LINE_CHUNK: Final[int] = 64 * 1024
 _DISCARDED_CHUNK: Final[int] = 64 * 1024
 _REDACTED: Final[bytes] = b"***"
-
-
-@final
-class OutputPipe:
-    """Read end of an output pipe of a process, closing it ends the reader."""
-
-    __slots__ = ("_transport", "reader")
-
-    def __init__(
-        self,
-        reader: asyncio.StreamReader,
-        transport: asyncio.ReadTransport,
-        /,
-    ) -> None:
-        self.reader: asyncio.StreamReader = reader
-        self._transport: asyncio.ReadTransport = transport
-
-    def close(self) -> None:
-        # whatever is written to the pipe later reaches nobody
-        self._transport.close()
-
-
-async def output_pipe(
-    limit: int,
-    /,
-) -> tuple[OutputPipe, int]:
-    """Create a pipe owned by the caller, for the output of a process.
-
-    The pipe is not owned by the process object, so it can be closed whoever else holds its
-    write end - the reader ends with its transport.
-
-    Parameters
-    ----------
-    limit
-        Limit of the size of a line the reader accepts.
-
-    Returns
-    -------
-    tuple[OutputPipe, int]
-        The read end and the descriptor of the write end, which the caller closes once the
-        process has its own copy or when starting it failed.
-    """
-    read_fd, write_fd = os.pipe()
-    source: BinaryIO | None = None
-    try:
-        source = os.fdopen(read_fd, "rb", 0)
-        reader: asyncio.StreamReader = asyncio.StreamReader(limit=limit)
-        transport, _ = await asyncio.get_running_loop().connect_read_pipe(
-            lambda: asyncio.StreamReaderProtocol(reader),
-            source,
-        )
-        return OutputPipe(reader, transport), write_fd
-
-    except BaseException:
-        os.close(write_fd)
-        if source is None:
-            os.close(read_fd)
-
-        else:
-            source.close()
-
-        raise
 
 
 @final

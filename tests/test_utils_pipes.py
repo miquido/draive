@@ -7,7 +7,7 @@ from contextlib import AbstractAsyncContextManager
 import pytest
 from haiway import Subprocess, ctx
 
-from draive.utils._pipes import Lines, OutputOverLimit, StderrTail, output_pipe
+from draive.utils._pipes import Lines, OutputOverLimit, StderrTail
 
 _MARK = "draive-lines-test"  # every test process carries it, to find survivors
 
@@ -44,47 +44,14 @@ async def _drained(
     tail: StderrTail,
     *chunks: bytes,
 ) -> None:
-    pipe, writer = await output_pipe(1024)
-    try:
-        task = asyncio.create_task(tail.drain(pipe.reader))
-        for chunk in chunks:
-            os.write(writer, chunk)
-            await asyncio.sleep(0.01)  # each chunk is read on its own
+    reader = asyncio.StreamReader()
+    task = asyncio.create_task(tail.drain(reader))
+    for chunk in chunks:
+        reader.feed_data(chunk)
+        await asyncio.sleep(0.01)  # each chunk is read on its own
 
-        os.close(writer)
-        writer = -1
-        await asyncio.wait_for(task, 5)
-
-    finally:
-        if writer >= 0:
-            os.close(writer)
-
-        pipe.close()
-
-
-@pytest.mark.asyncio
-async def test_pipe_ends_when_the_write_end_closes() -> None:
-    pipe, writer = await output_pipe(1024)
-    os.write(writer, b"line\n")
-    os.close(writer)
-
-    assert await pipe.reader.readline() == b"line\n"
-    assert await pipe.reader.readline() == b""
-    pipe.close()
-
-
-@pytest.mark.asyncio
-async def test_closing_the_pipe_ends_the_reader_while_the_write_end_is_open() -> None:
-    pipe, writer = await output_pipe(1024)
-    try:
-        reading = asyncio.create_task(pipe.reader.read(10))
-        await asyncio.sleep(0.01)
-        pipe.close()
-
-        assert await asyncio.wait_for(reading, 5) == b""
-
-    finally:
-        os.close(writer)
+    reader.feed_eof()
+    await asyncio.wait_for(task, 5)
 
 
 @pytest.mark.asyncio
