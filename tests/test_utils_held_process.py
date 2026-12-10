@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from haiway import Subprocess, SubprocessException, ctx
+from haiway import Subprocess, SubprocessException, SubprocessMarker, ctx
 from haiway.helpers import processes as haiway_processes
 
 from draive.utils._pipes import Lines
@@ -81,6 +81,24 @@ async def test_a_process_which_fails_to_start_raises_on_entry() -> None:
                 grace=0.5,
             ):
                 pytest.fail("entered")
+
+
+@pytest.mark.asyncio
+async def test_a_process_carries_the_environment_of_its_marker() -> None:
+    marker = SubprocessMarker.fresh()
+    async with ctx.scope("test"):
+        async with held_process(
+            sys.executable,
+            "-c",
+            "import os\nprint(os.environ.get('HAIWAY_SUBPROCESS'), flush=True)",
+            environment={},
+            directory=os.getcwd(),
+            grace=0.5,
+            marker=marker,
+        ) as hold:
+            line = await asyncio.wait_for(hold.process.stdout.readline(), 5)
+
+    assert line.decode().strip() == marker.environment.get("HAIWAY_SUBPROCESS", "None")
 
 
 @pytest.mark.asyncio

@@ -7,7 +7,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Final, NamedTuple, final
 
-from haiway import BasicValue, Subprocess, SubprocessException
+from haiway import BasicValue, Subprocess, SubprocessException, SubprocessMarker
 
 from draive.codex._callbacks import within
 from draive.codex._commit import Commit
@@ -422,6 +422,7 @@ async def connect(
     max_output_bytes: int,
     files: Mapping[str, str],
     secrets: Sequence[str] = (),
+    marker: SubprocessMarker | None = None,
 ) -> AsyncGenerator[CodexConnection]:
     content = "".join(f"{_toml(key)} = {_toml(value)}\n" for key, value in settings.items())
     staged = {**files, "config.toml": content}
@@ -442,6 +443,7 @@ async def connect(
                             environment=_environment(environment, directories),
                             directory=directories.workspace,
                             grace=stop_grace,
+                            marker=marker,
                         )
                     )
 

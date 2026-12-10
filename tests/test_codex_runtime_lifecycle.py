@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import stat
+import sys
 import time
 import tomllib
 from collections.abc import Iterable
@@ -10,7 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from haiway import ctx
+from haiway import SubprocessMarker, ctx
 
 from draive.codex import (
     Codex,
@@ -212,7 +213,12 @@ async def test_policy_sets_only_the_managed_variables(tmp_path: Path) -> None:
     entry = _events(tmp_path)[0]
     policy = tomllib.loads(entry["config"])["shell_environment_policy"]
     assert policy["inherit"] == "all"
-    assert set(policy["set"]) == {"TMPDIR", "HOME", "TMPPREFIX"}
+    assert set(policy["set"]) == {
+        "TMPDIR",
+        "HOME",
+        "TMPPREFIX",
+        *SubprocessMarker.fresh().environment,
+    }
 
 
 @pytest.mark.asyncio
@@ -231,6 +237,37 @@ async def test_managed_policy_variables_are_rejected(
     with pytest.raises(ValueError, match="managed by Draive"):
         await _run(tmp_path, _config(tmp_path).updating(settings=settings))
     assert not (tmp_path / "events").exists()
+
+
+@pytest.mark.asyncio
+async def test_policy_carries_the_marker_of_the_app_server(tmp_path: Path) -> None:
+    await _run(tmp_path, _config(tmp_path))
+    entry = _events(tmp_path)[0]
+    policy = tomllib.loads(entry["config"])["shell_environment_policy"]
+    assert policy["set"].get("HAIWAY_SUBPROCESS") == entry["marker"]
+    assert ("HAIWAY_SUBPROCESS" in policy["set"]) == (sys.platform == "linux")
+
+
+@pytest.mark.asyncio
+async def test_every_run_has_a_marker_of_its_own(tmp_path: Path) -> None:
+    await _run(tmp_path, _config(tmp_path))
+    await _run(tmp_path, _config(tmp_path))
+    first, second = (entry["marker"] for entry in _events(tmp_path) if "marker" in entry)
+    assert (first != second) == (sys.platform == "linux")
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="the marker is Linux only")
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"shell_environment_policy": {"set": {"HAIWAY_SUBPROCESS": "elsewhere"}}},
+        {"shell_environment_policy.set.HAIWAY_SUBPROCESS": "elsewhere"},
+    ],
+)
+async def test_marker_variables_are_rejected(tmp_path: Path, settings: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="managed by Draive"):
+        await _run(tmp_path, _config(tmp_path).updating(settings=settings))
 
 
 @pytest.mark.asyncio

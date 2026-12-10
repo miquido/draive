@@ -3,7 +3,7 @@ from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import final
 
-from haiway import Subprocess, SubprocessException, ctx
+from haiway import Subprocess, SubprocessException, SubprocessMarker, ctx
 
 from draive.utils._tasks import completed
 
@@ -80,11 +80,13 @@ async def held_process(
     directory: str,
     descriptors: Sequence[int] = (),
     grace: float,
+    marker: SubprocessMarker | None = None,
 ) -> AsyncGenerator[ProcessHold]:
     """Start a process held by a task of its own until released or until the hold is left.
 
     Leaving the hold releases the process and waits until it is stopped, also when the
-    caller is cancelled. See `Subprocess.running` for the start and the stop.
+    caller is cancelled. See `Subprocess.running` for the start and the stop, `marker` has the
+    same meaning there: `None` is a fresh private one, a marker is used by this process only.
 
     Raises
     ------
@@ -105,6 +107,7 @@ async def held_process(
                 directory=directory,
                 descriptors=descriptors,
                 grace=grace,
+                marker=marker,
             ),
             started,
             released,

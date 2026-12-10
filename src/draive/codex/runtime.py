@@ -10,7 +10,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Final, NamedTuple, final
 
-from haiway import BasicValue, FileException, State, TemporaryDirectory, ctx
+from haiway import BasicValue, FileException, State, SubprocessMarker, TemporaryDirectory, ctx
 
 from draive.codex._callbacks import CallbackExpired, callback_result, within
 from draive.codex._catalog import CATALOG_FILE, minimal_catalog
@@ -1005,7 +1005,9 @@ def _options(config: CodexConfig) -> CodexNativeOptions:
     )
 
 
-def _managed_policy(policy: BasicValue | None, directories: Directories) -> BasicValue:
+def _managed_policy(
+    policy: BasicValue | None, directories: Directories, marker: SubprocessMarker
+) -> BasicValue:
     # the temporary directory and the home reach every command through the policy, which
     # survives inherit "none" - the temporary directory of commands is not the one of the
     # app-server, which they must not write. Codex derives its automatic temporary root from the
@@ -1021,7 +1023,9 @@ def _managed_policy(policy: BasicValue | None, directories: Directories) -> Basi
     variables = policy.get("set", {})
     if not isinstance(variables, Mapping):
         raise ValueError("Codex shell_environment_policy.set must be a table")
-    for name in ("TMPDIR", "HOME"):
+    # the marker of the process of the run reaches the commands the same way, its entries are
+    # empty where the process is not marked by its environment
+    for name in ("TMPDIR", "HOME", *marker.environment):
         if name in variables:
             raise ValueError(f"Codex shell_environment_policy.set.{name} is managed by Draive")
     return {
@@ -1029,6 +1033,7 @@ def _managed_policy(policy: BasicValue | None, directories: Directories) -> Basi
         "set": {
             "TMPPREFIX": str(Path(directories.shell_temporary) / "zsh"),
             **variables,
+            **marker.environment,
             "TMPDIR": directories.shell_temporary,
             "HOME": directories.shell_home,
         },
@@ -1118,6 +1123,7 @@ class _Prepared(NamedTuple):
     settings: Mapping[str, BasicValue]
     files: Mapping[str, str]
     secrets: Mapping[str, str]
+    marker: SubprocessMarker
 
 
 async def _prepare(
@@ -1149,15 +1155,16 @@ async def _prepare(
         )
         session = _Session(mapping, record, tools_hash, instructions_hash, stamp)
     options, secrets = _options(request.config)
+    marker = SubprocessMarker.fresh()
     # the thread overrides carry the policy as well, the one which is staged must be the same
     native = {
         **options,
         "shell_environment_policy": _managed_policy(
-            options.get("shell_environment_policy"), directories
+            options.get("shell_environment_policy"), directories, marker
         ),
     }
     settings, files = await _staged(request, native, directories, deadline)
-    return _Prepared(directories, native, session, settings, files, secrets)
+    return _Prepared(directories, native, session, settings, files, secrets, marker)
 
 
 async def _converse(
@@ -1237,6 +1244,7 @@ async def run(request: CodexRequest, /) -> AsyncGenerator[MultimodalContentPart 
             deadline=deadline,
             files=prepared.files,
             secrets=(*_secrets(request), *prepared.secrets.values()),
+            marker=prepared.marker,
         ) as connection:
             conversation = _converse(request, connection, prepared, prompt)
             try:
