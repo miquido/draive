@@ -154,8 +154,11 @@ class ResourceTemplate[**Args](
             elif argument.name in uri_params:
                 raw_value = uri_params[argument.name]
 
-            else:
+            elif argument.default is not None:
                 raw_value = argument.default()
+
+            else:
+                continue
 
             if raw_value is Missing:
                 continue

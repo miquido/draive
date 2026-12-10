@@ -1,15 +1,20 @@
 import asyncio
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from typing import BinaryIO, Final, final
+
+from draive.utils._tasks import supervised
 
 __all__ = (
     "OutputPipe",
     "StderrTail",
+    "discarding",
     "output_pipe",
 )
 
 _CHUNK: Final[int] = 4096
+_DISCARDED_CHUNK: Final[int] = 64 * 1024
 _REDACTED: Final[bytes] = b"***"
 
 
@@ -151,3 +156,30 @@ class StderrTail:
             tail = tail[:-longest] + _REDACTED
 
         return tail[-self._limit :].decode(errors="replace").strip()
+
+
+async def _discarded(
+    stream: asyncio.StreamReader,
+    /,
+) -> None:
+    # read so that the process never blocks on a full pipe, its output is not used
+    while await stream.read(_DISCARDED_CHUNK):
+        pass
+
+
+@contextmanager
+def discarding(
+    *,
+    failure: str,
+) -> Generator[Callable[[asyncio.StreamReader], None]]:
+    # streams handed to the yielded function are read to their end in the background until
+    # this context exits - enclose the scope of their process with it, so that its output is
+    # still read while the process is being stopped
+    tasks: list[asyncio.Task[None]] = []
+    try:
+        yield lambda stream: tasks.append(asyncio.create_task(_discarded(stream)))
+
+    finally:
+        for task in tasks:
+            task.cancel()
+            supervised(task, failure=failure)

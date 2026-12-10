@@ -2,8 +2,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import pytest
-from haiway import ctx
-from haiway.context.types import ContextStateMissing
+from haiway import ContextStateMissing, ctx
 
 from draive import (
     DecisionAnswer,

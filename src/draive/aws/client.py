@@ -2,7 +2,7 @@ from collections.abc import Collection, Iterable
 from types import TracebackType
 from typing import final
 
-from haiway import State
+from haiway import State, ctx
 
 from draive.aws.api import AWSAPI
 from draive.aws.cloudwatch import AWSCloudwatchMixin
@@ -102,4 +102,5 @@ class AWS(
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        await self._dispose_clients()
+        for attribute, error in await self._dispose_clients():
+            ctx.log_error(f"Failed to close AWS {attribute} client", exception=error)

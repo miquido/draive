@@ -1,12 +1,12 @@
 from typing import Any
 
 import pytest
-from haiway import ctx
+from haiway import State, ctx
 
 from draive.bedrock.config import BedrockInputGuardraisConfig, BedrockOutputGuardraisConfig
 from draive.bedrock.guardrails import BedrockGuardrails
 from draive.guardrails import GuardrailsFailure, GuardrailsModerationException
-from draive.multimodal import MultimodalContent
+from draive.multimodal import ArtifactContent, MultimodalContent
 from draive.resources import ResourceContent
 
 _INPUT_CONFIG = BedrockInputGuardraisConfig(guardrail_identifier="gid", guardrail_version="1")
@@ -204,3 +204,28 @@ async def test_bedrock_guardrails_skip_empty_content_without_calling_service() -
         )
 
     assert client.calls == []
+
+
+class _Probe(State):
+    name: str
+
+
+@pytest.mark.asyncio
+async def test_bedrock_guardrails_warn_about_unsupported_content_within_the_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # verification runs in a thread without the context, the warning has to come before it
+    warned: list[str] = []
+
+    def log_warning(message: str, *args: Any, **kwargs: Any) -> None:
+        warned.append(ctx.state(_Probe).name)
+
+    monkeypatch.setattr(ctx, "log_warning", log_warning)
+    guardrails, client = _guardrails({"action": "NONE"})
+    content = MultimodalContent.of(ArtifactContent.of({"key": "value"}, category="note"))
+    async with ctx.scope("test", _Probe(name="scoped")):
+        await guardrails.content_input_verification(content, config=_INPUT_CONFIG)
+        await guardrails.content_output_verification(content, config=_OUTPUT_CONFIG)
+
+    assert warned == ["scoped", "scoped"]
+    assert len(client.calls) == 2

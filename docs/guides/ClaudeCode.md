@@ -130,8 +130,9 @@ waits for a refresh at most `refresh_timeout` (15 seconds, and never past the ex
 and then goes on with its current token - also when the refresh fails, i.e. the lock file can not be
 created or another process holds the lock longer than `lock_timeout` (30 seconds). A run whose token
 has expired waits for the refresh to end, and fails with `ClaudeCodeUnavailable` only when it did
-not help. `claude auth status` is killed only after `refresh_limit` (120 seconds), when the refresh
-hangs.
+not help. `claude auth status` is stopped only after `refresh_limit` (120 seconds), when the refresh
+hangs - its input is closed, then its process group is terminated and finally killed, allowing half
+a second for each step.
 
 Whether `claude auth status` refreshes at a margin as large as 30 minutes is not verified - Claude
 Code may refresh only near the expiry. A refresh which does not extend the token, or which fails, is

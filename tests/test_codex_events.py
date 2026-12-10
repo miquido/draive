@@ -322,11 +322,13 @@ async def test_notices_and_model_rerouting(tmp_path: Path, monkeypatch: pytest.M
     assert not any("Not ours" in str(meta) for _, meta in notices)
     # the notices caused by the settings of Draive itself are not warnings
     assert not any("multi_agent" in str(meta) for _, meta in notices)
-    assert [message.split(":")[0] for message in debugged] == [
+    # haiway logs its own process discovery at debug level on linux
+    codex_debugged = [message for message in debugged if message.startswith("Codex")]
+    assert [message.split(":")[0] for message in codex_debugged] == [
         "Codex configWarning",
         "Codex warning",
     ]
-    assert all("multi_agent" in message for message in debugged)
+    assert all("multi_agent" in message for message in codex_debugged)
     assert warnings == [
         "Codex warning: Be careful",
         "Codex configWarning: Bad config",

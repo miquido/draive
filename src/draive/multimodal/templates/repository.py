@@ -6,7 +6,7 @@ from typing import Any, NamedTuple, Self, cast, final, overload
 from uuid import uuid4
 
 from haiway import File, Files, Meta, Paginated, Pagination, State, ctx, statemethod
-from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
+from haiway.types import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 
 from draive.multimodal.content import Multimodal, MultimodalContent
 from draive.multimodal.templates.types import (

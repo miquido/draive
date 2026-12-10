@@ -75,8 +75,17 @@ class BedrockGuardrails(BedrockAPI):
             )
 
             content = MultimodalContent.of(content)
+            # converted within the scope - the verification runs outside of the context
+            moderated_content: list[dict[str, Any]] = self._convert_content(
+                content,
+                qualifier="query",
+            )
+            if not moderated_content:
+                return  # nothing to verify, the service rejects empty content
+
             await self._content_input_verification(
                 content,
+                moderated_content,
                 config=guardrails_config,
             )
 
@@ -84,18 +93,12 @@ class BedrockGuardrails(BedrockAPI):
     def _content_input_verification(
         self,
         content: MultimodalContent,
+        moderated_content: list[dict[str, Any]],
         /,
         *,
         config: BedrockInputGuardraisConfig,
         **extra: Any,
     ) -> None:
-        moderated_content: list[dict[str, Any]] = self._convert_content(
-            content,
-            qualifier="query",
-        )
-        if not moderated_content:
-            return  # nothing to verify, the service rejects empty content
-
         response: dict[str, Any] = self._client.apply_guardrail(
             guardrailIdentifier=config.guardrail_identifier,
             guardrailVersion=config.guardrail_version,
@@ -130,8 +133,17 @@ class BedrockGuardrails(BedrockAPI):
             )
 
             content = MultimodalContent.of(content)
+            # converted within the scope - the verification runs outside of the context
+            moderated_content: list[dict[str, Any]] = self._convert_content(
+                content,
+                qualifier="guard_content",
+            )
+            if not moderated_content:
+                return  # nothing to verify, the service rejects empty content
+
             await self._content_output_verification(
                 content,
+                moderated_content,
                 config=guardrails_config,
             )
 
@@ -139,18 +151,12 @@ class BedrockGuardrails(BedrockAPI):
     def _content_output_verification(
         self,
         content: MultimodalContent,
+        moderated_content: list[dict[str, Any]],
         /,
         *,
         config: BedrockOutputGuardraisConfig,
         **extra: Any,
     ) -> None:
-        moderated_content: list[dict[str, Any]] = self._convert_content(
-            content,
-            qualifier="guard_content",
-        )
-        if not moderated_content:
-            return  # nothing to verify, the service rejects empty content
-
         response: dict[str, Any] = self._client.apply_guardrail(
             guardrailIdentifier=config.guardrail_identifier,
             guardrailVersion=config.guardrail_version,

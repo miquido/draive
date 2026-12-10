@@ -4,7 +4,7 @@ from collections.abc import Callable, MutableSequence, Sequence
 from typing import Any, Final, final
 
 from haiway import ctx
-from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
+from haiway.types import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 
 from draive.guardrails.safety.types import GuardrailsSafetyException, GuardrailsSafetySanitization
 from draive.multimodal import MultimodalContent, MultimodalContentPart, TextContent

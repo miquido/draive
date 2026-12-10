@@ -205,7 +205,7 @@ async def test_the_directory_of_the_tools_is_within_the_private_parent(
                 args = bridge.mcp_server["args"]
                 assert isinstance(args, list)
                 directory = Path(str(args[-1])).parent
-                assert directory.parent == parent
+                assert directory.parent == parent.resolve()  # canonical
                 assert oct(parent.stat().st_mode & 0o777) == "0o700"
 
             assert not directory.exists()
@@ -338,7 +338,7 @@ async def test_an_idle_connection_does_not_hold_the_teardown() -> None:
             internals: Any = bridge  # the teardown is observed through its internals
             await asyncio.to_thread(client.connect, internals._socket)
             await asyncio.sleep(0.1)  # accepted, never sends nor reads anything
-            directory = internals._directory
+            directory = os.path.dirname(internals._socket)
             started = time.monotonic()
 
         assert time.monotonic() - started < 3.0
@@ -425,7 +425,7 @@ async def test_a_supervised_connection_reports_the_type_of_a_failure_only(
 @pytest.mark.asyncio
 async def test_the_directory_of_the_bridge_is_removed_with_unreadable_content() -> None:
     async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
-        directory = Path(bridge._directory)  # pyright: ignore[reportPrivateUsage]
+        directory = Path(bridge._socket).parent  # pyright: ignore[reportPrivateUsage]
         (directory / "left").mkdir()
         (directory / "left" / "file").write_text("x")
         (directory / "left").chmod(0o000)

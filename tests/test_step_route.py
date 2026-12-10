@@ -3,8 +3,7 @@ from collections.abc import AsyncGenerator, Sequence
 from typing import Any
 
 import pytest
-from haiway import State, ctx
-from haiway.context.types import ContextStateMissing
+from haiway import ContextStateMissing, State, ctx
 
 from draive import (
     DecisionAnswer,

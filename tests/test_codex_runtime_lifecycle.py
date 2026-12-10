@@ -438,6 +438,32 @@ async def test_bundled_catalog_is_bounded_and_killed(
 
 
 @pytest.mark.asyncio
+async def test_bundled_catalog_is_asked_to_terminate_before_it_is_killed(tmp_path: Path) -> None:
+    with pytest.raises(CodexTimedOut):
+        await _catalog(tmp_path, "terminate", timeout=1.0, limit=1000)
+    assert (tmp_path / "pid.terminated").exists()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "pid").read_text()), 0)
+
+
+@pytest.mark.asyncio
+async def test_bundled_catalog_error_output_does_not_block_the_process(tmp_path: Path) -> None:
+    await _catalog(tmp_path, "noisy", timeout=5.0, limit=100_000)
+
+
+@pytest.mark.asyncio
+async def test_bundled_catalog_which_can_not_be_started_is_unavailable(tmp_path: Path) -> None:
+    with pytest.raises(CodexUnavailable, match=r"^Unable to start Codex process$"):
+        await bundled_catalog(
+            binary=str(tmp_path / "missing" / "codex"),
+            directories=Directories(*[str(tmp_path)] * 6),
+            environment={},
+            deadline=Deadline.after(5.0),
+            max_output_bytes=1000,
+        )
+
+
+@pytest.mark.asyncio
 async def test_config_staging_error_emits_failure_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

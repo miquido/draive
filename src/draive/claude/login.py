@@ -2,7 +2,6 @@ import asyncio
 import contextvars
 import json
 import os
-import signal
 import sys
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -11,7 +10,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Final, cast, final
 
-from haiway import ValidationError, ctx
+from haiway import Subprocess, SubprocessException, ValidationError, ctx
 
 from draive.claude._validation import positive_number
 from draive.claude.credentials import (
@@ -26,7 +25,7 @@ from draive.claude.credentials import (
 from draive.claude.exceptions import ClaudeCodeLoginUnusable, ClaudeCodeUnavailable
 from draive.claude.launch import ClaudeCodeLaunch
 from draive.utils._files import locked
-from draive.utils.processes import signal_group
+from draive.utils._pipes import discarding
 
 __all__ = ("ClaudeCodeLogins",)
 
@@ -40,6 +39,8 @@ _KEYCHAIN_HINT: Final[str] = (
 )
 # a credentials file is a few hundred bytes, anything far larger is not one
 _MAX_CREDENTIALS_BYTES: Final[int] = 64 * 1024
+# each step of stopping a refresh which hangs - it holds the lock of the login meanwhile
+_REFRESH_GRACE: Final[float] = 0.5
 
 
 @final
@@ -69,8 +70,9 @@ class ClaudeCodeLogins:
     refresh_timeout
         Limit in seconds of waiting for a refresh by a run whose token is still valid.
     refresh_limit
-        Limit in seconds of a single ``claude auth status`` refresh, after which its process is
-        killed - only a refresh which hangs gets there.
+        Limit in seconds of a single ``claude auth status`` refresh, after which its input is
+        closed, then its process group is terminated and finally killed, allowing half a second
+        for each step - only a refresh which hangs gets there.
     cooldown
         Time in seconds after a refresh which did not extend the token or failed, in which no
         other refresh of the same login is attempted while its token is still valid - an expired
@@ -337,35 +339,43 @@ class ClaudeCodeLogins:
         binary: str,
     ) -> None:
         environment: dict[str, str] = await asyncio.to_thread(_refresh_environment, login)
-        try:
-            process: asyncio.subprocess.Process = await asyncio.create_subprocess_exec(
-                binary,
-                "auth",
-                "status",
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                env=environment,
-                start_new_session=True,  # own process group, stopped together with its children
-            )
+        # the token is used while it is valid, the expiry is what decides - neither a refresh
+        # which can not be started nor one which can not be stopped fails the run
+        with discarding(failure="Draining the login refresh output failed") as discard:
+            try:
+                async with AsyncExitStack() as stack:
+                    try:
+                        process: Subprocess = await stack.enter_async_context(
+                            Subprocess.running(
+                                binary,
+                                "auth",
+                                "status",
+                                environment=environment,
+                                directory=".",  # the one of this process, as it is inherited
+                                grace=_REFRESH_GRACE,
+                            )
+                        )
 
-        except OSError as exc:
-            # the token is used while it is valid, the expiry is what decides
-            ctx.log_warning(f"Claude Code can not be started to refresh the login: {exc.strerror}")
-            return
+                    except SubprocessException as exc:
+                        # carries neither the arguments nor the environment
+                        ctx.log_warning(
+                            f"Claude Code can not be started to refresh the login: {exc}"
+                        )
+                        return
 
-        try:
-            # the exit code is not a verdict, the file is - it is read again
-            await asyncio.wait_for(process.wait(), timeout=self._refresh_limit)
+                    # stopped with its process group by the scope, also when it hangs
+                    process.stdin.close()
+                    discard(process.stdout)
+                    discard(process.stderr)
+                    try:
+                        # the exit code is not a verdict, the file is - it is read again
+                        await asyncio.wait_for(process.wait(), timeout=self._refresh_limit)
 
-        except TimeoutError:
-            ctx.log_warning("Refreshing the Claude Code login hangs, it is stopped")
+                    except TimeoutError:
+                        ctx.log_warning("Refreshing the Claude Code login hangs, it is stopped")
 
-        finally:
-            # only a hung refresh, or one torn down with its event loop, is still running here
-            if process.returncode is None:
-                signal_group(process, signal.SIGKILL)
-                await process.wait()
+            except SubprocessException as exc:
+                ctx.log_warning(f"Refreshing the Claude Code login was not stopped: {exc}")
 
 
 def _keychain_platform() -> bool:

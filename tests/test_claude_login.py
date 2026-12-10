@@ -69,8 +69,13 @@ if mode in ("hang", "hang-child"):
             file.write(str(subprocess.Popen(["sleep", "30"]).pid))
         os.replace(os.path.join(directory, "child.tmp"), os.path.join(directory, "child"))
     time.sleep(30)
+if mode == "noisy":  # more than a pipe holds, on both outputs
+    sys.stdout.write("o" * 1000000)
+    sys.stdout.flush()
+    sys.stderr.write("e" * 1000000)
+    sys.stderr.flush()
 time.sleep(1.0 if mode == "slow" else 0.3)
-if mode in ("refresh", "slow"):
+if mode in ("refresh", "slow", "noisy"):
     with open(os.path.join(directory, ".credentials.json"), "w") as file:
         json.dump(
             {{
@@ -360,6 +365,80 @@ async def test_a_refresh_which_hangs_is_killed_with_its_children(
 
     assert not alive(int((directory / "pid").read_text()))
     await _until(lambda: not alive(child))
+
+
+@pytest.mark.asyncio
+async def test_the_output_of_a_refresh_does_not_block_it(tmp_path: Path) -> None:
+    directory = _login_directory(tmp_path, expires_in_ms=60_000)
+    (directory / "mode").write_text("noisy")
+
+    async with ctx.scope("test"):
+        token = await ClaudeCodeLogins(refresh_limit=5.0).resolve(
+            ClaudeCodeLocalLogin(config_directory=str(directory)),
+            binary=_fake_binary(tmp_path),
+        )
+
+    assert token.value == REFRESHED
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_which_hangs_is_asked_to_terminate_before_it_is_killed(
+    tmp_path: Path,
+) -> None:
+    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
+    binary = tmp_path / "claude-terminating"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, signal, sys, time\n"
+        f"marker = pathlib.Path({str(directory / 'terminated')!r})\n"
+        # more than a pipe holds, while running and while stopping - it is read meanwhile
+        "def stop(*_):\n"
+        "    print('x' * 1_000_000, flush=True)\n"
+        "    sys.stderr.write('e' * 1_000_000)\n"
+        "    sys.stderr.flush()\n"
+        "    marker.write_text('x')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "print('x' * 1_000_000, flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+    logins = ClaudeCodeLogins(refresh_timeout=0.2, refresh_limit=1.0)
+
+    async with ctx.scope("test"):
+        token = await logins.resolve(
+            ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200),
+            binary=str(binary),
+        )
+        await logins.drain()
+
+    assert token.value == TOKEN  # still valid
+    assert (directory / "terminated").exists()
+    assert _lock_is_free(directory)
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_which_can_not_be_started_keeps_the_valid_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
+    warnings = _captured_warnings(monkeypatch)
+    logins = ClaudeCodeLogins(refresh_timeout=5.0)
+
+    async with ctx.scope("test"):
+        token = await logins.resolve(
+            ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200),
+            binary=str(tmp_path / "missing" / "claude"),
+        )
+        await logins.drain()
+
+    assert token.value == TOKEN
+    assert any(
+        warning.startswith("Claude Code can not be started to refresh the login: ")
+        and "No such file or directory" in warning
+        for warning in warnings
+    )
 
 
 @pytest.mark.asyncio

@@ -2,12 +2,12 @@ import asyncio
 import os
 import stat
 from collections.abc import AsyncGenerator, Generator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Final, final
 from uuid import UUID
 
-from haiway import ctx
+from haiway import FileException, TemporaryDirectory, ctx
 
 from draive.claude.exceptions import ClaudeCodeUnavailable
 from draive.utils._files import locked
@@ -19,6 +19,7 @@ __all__ = (
     "prepare_session_root",
     "private_directory",
     "private_parent",
+    "private_temporary",
     "session_lock",
     "unavailable_on_os_error",
 )
@@ -37,6 +38,14 @@ def unavailable_on_os_error(
 
     except OSError as exc:
         raise ClaudeCodeUnavailable(f"{message}: {exc.strerror or type(exc).__name__}") from None
+
+    except FileException as exc:  # of the temporary directories, its message names the path
+        match exc.__cause__:
+            case OSError(strerror=str() as reason):
+                raise ClaudeCodeUnavailable(f"{message}: {reason}") from None
+
+            case _:
+                raise ClaudeCodeUnavailable(f"{message}: {type(exc).__name__}") from None
 
 
 @final
@@ -240,3 +249,21 @@ async def prepare_session_root(
                 " group or others, sessions of its runs are only isolated by their own"
                 " directories"
             )
+
+
+@asynccontextmanager
+async def private_temporary(
+    prefix: str,
+    failure: str,
+    /,
+) -> AsyncGenerator[Path]:
+    # a directory of its own within the one the sandbox hides, removed by its scope only - its
+    # path is canonical, which avoids hidden symlink traversal under the read denial of the parent
+    async with AsyncExitStack() as stack:
+        with unavailable_on_os_error(failure):
+            parent: Path = await asyncio.to_thread(private_parent)
+            directory: TemporaryDirectory = await stack.enter_async_context(
+                TemporaryDirectory.prepared(prefix=prefix, parent=parent)
+            )
+
+        yield directory.path

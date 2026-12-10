@@ -24,7 +24,9 @@ the docs before use.
 | `asyncio.gather` | `gather(*coros)` (cancels the rest on failure) |
 | semaphore + gather for N at a time | `concurrently(coros, concurrent_tasks=...)`, `execute_concurrently(handler, items, concurrent_tasks=...)`, `process_concurrently(source, handler, ...)` |
 | merging async generators | `stream_concurrently(*sources)`, `stream2/3/4_concurrently` (keeps types; by default the merge ends and cancels the rest as soon as any source is exhausted - pass `exhaustive=True` to drain all); close early-left generators with `ctx.closing(gen)` |
-| `run_in_executor`, `asyncio.to_thread` | `@asynchronous` (context is propagated; accepts `executor=`) |
+| `run_in_executor`, `asyncio.to_thread` | `@asynchronous` (runs without the caller's context - pass state as arguments, log in the caller; accepts `executor=`) |
+| `tempfile.mkdtemp`, `tempfile.TemporaryDirectory` | `TemporaryDirectory.prepared(...)` (owner-only, removed on scope exit; created in the working directory unless `parent=` is given) |
+| `asyncio.create_subprocess_exec` | `Subprocess.running(executable, *arguments, environment=..., directory=...)` (scope exit stops the process tree) |
 | `asyncio.wait_for` | `@timeout(seconds)` |
 | retry loops with sleep | `@retry(limit=..., delay=..., catching=...)` - `limit` is the number of retries |
 | rate limiting, `asyncio.sleep` spacing | `@throttle(limit=..., period=...)` |
