@@ -1,8 +1,6 @@
 import asyncio
 import json
 import os
-import signal
-import sys
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import suppress
 from functools import partial
@@ -10,7 +8,7 @@ from pathlib import Path
 from typing import Final, NamedTuple, final
 from uuid import uuid4
 
-from haiway import BasicValue, Missing, State, ctx
+from haiway import BasicValue, Missing, State, Subprocess, SubprocessException, ctx
 
 from draive.claude._settings import json_value
 from draive.claude._storage import private_directory
@@ -35,7 +33,6 @@ from draive.claude._wire import (
     WireUnsupportedControl,
     decode_message,
 )
-from draive.claude.config import RUN_MARKER_VARIABLE
 from draive.claude.events import (
     ClaudeCodeEvent,
     ClaudeCodeFailure,
@@ -64,9 +61,9 @@ from draive.claude.types import (
     ClaudeCodeUnfinished,
 )
 from draive.utils._files import remove_tree, removed
-from draive.utils._pipes import OutputPipe, StderrTail, output_pipe
-from draive.utils._tasks import abandon, completed, threaded
-from draive.utils.processes import ProcessReaper, signal_group
+from draive.utils._pipes import Lines, OutputOverLimit, StderrTail, discarding
+from draive.utils._processes import ProcessHold, held_process
+from draive.utils._tasks import abandon, completed, supervised, threaded
 
 __all__ = ("run_process",)
 
@@ -88,7 +85,7 @@ def _drained_within(
     /,
 ) -> float:
     # whoever waits for a process to exit or flush waits at least for its output to drain, also
-    # when there is no grace to stop it
+    # when the grace to stop it is shorter
     return max(grace, _OUTPUT_DRAIN)
 
 
@@ -142,82 +139,6 @@ def _credential_pipe(
     return read_fd
 
 
-async def _spawn(
-    launch: ClaudeCodeLaunch,
-    /,
-) -> _Spawned:
-    environment: dict[str, str] = {**launch.environment, RUN_MARKER_VARIABLE: launch.marker}
-    inherited: tuple[int, ...] = ()
-    pipes: list[int] = []
-    outputs: list[OutputPipe] = []
-    try:
-        if launch.credential is not Missing:
-            descriptor: int = _credential_pipe(launch.credential.value)
-            inherited = (descriptor,)
-            environment[launch.credential.descriptor] = str(descriptor)
-
-        for _ in range(2):  # the output and the error output
-            # tool results are reported within a single output line, `StreamReader` would refuse
-            # lines above its limit - 64 KiB by default
-            output, write_fd = await output_pipe(launch.max_output_bytes)
-            outputs.append(output)
-            pipes.append(write_fd)
-
-        stdout, stderr = outputs
-        process: asyncio.subprocess.Process = await asyncio.create_subprocess_exec(
-            launch.binary,
-            *launch.arguments,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=pipes[0],
-            stderr=pipes[1],
-            cwd=launch.workspace.directory,
-            env=environment,
-            start_new_session=True,  # own process group, stopped together with its children
-            pass_fds=inherited,
-        )
-        return _Spawned(process, stdout, stderr)
-
-    except OSError as exc:
-        _close_outputs(outputs)
-        raise ClaudeCodeUnavailable(
-            f"failed to start '{launch.binary}' - {type(exc).__name__}: {exc.strerror or exc}"
-        ) from exc
-
-    except BaseException:
-        _close_outputs(outputs)
-        raise
-
-    finally:
-        for descriptor in (*inherited, *pipes):
-            os.close(descriptor)
-
-
-@final
-class _Spawned:
-    """The process and the readers of its output, released together."""
-
-    __slots__ = ("process", "stderr", "stdout")
-
-    def __init__(
-        self,
-        process: asyncio.subprocess.Process,
-        stdout: OutputPipe,
-        stderr: OutputPipe,
-        /,
-    ) -> None:
-        self.process: asyncio.subprocess.Process = process
-        self.stdout: OutputPipe = stdout
-        self.stderr: OutputPipe = stderr
-
-
-def _close_outputs(
-    outputs: Sequence[OutputPipe],
-    /,
-) -> None:
-    for output in outputs:
-        output.close()
-
-
 def _write_files(
     launch: ClaudeCodeLaunch,
     /,
@@ -255,43 +176,20 @@ def _remove_files(
     remove_tree(Path(directory))
 
 
-@final
-class _Lines:
-    """Lines of the output of the run, which is limited as a whole."""
+async def _next_line(
+    lines: Lines,
+    observed: _Observed,
+    /,
+) -> bytes:
+    try:
+        return await lines.next()
 
-    __slots__ = ("_limit", "_read", "_stdout")
-
-    def __init__(
-        self,
-        stdout: OutputPipe,
-        /,
-        *,
-        limit: int,
-    ) -> None:
-        self._stdout: OutputPipe = stdout
-        self._limit: int = limit
-        self._read: int = 0
-
-    async def next(
-        self,
-        observed: _Observed,
-        /,
-    ) -> bytes:
-        try:
-            line: bytes = await self._stdout.reader.readline()
-
-        except ValueError as exc:  # a line above the limit
-            raise ClaudeCodeOutputTooLarge(session_id=observed.session_id) from exc
-
-        self._read += len(line)
-        if self._read > self._limit:
-            raise ClaudeCodeOutputTooLarge(session_id=observed.session_id)
-
-        return line
+    except OutputOverLimit:
+        raise ClaudeCodeOutputTooLarge(session_id=observed.session_id) from None
 
 
 async def _exit_code(
-    process: asyncio.subprocess.Process,
+    process: Subprocess,
     timeout: float,
     /,
 ) -> int | None:
@@ -304,19 +202,21 @@ async def _exit_code(
 
 @final
 class _Input:
-    """The only writer of the input of the process, one line at a time."""
+    """The only writer of the input of the process, one line at a time.
+
+    The input is never closed here, its end is the first step of the stop of the process.
+    """
 
     __slots__ = ("_closed", "_grace", "_lock", "_stdin")
 
     def __init__(
         self,
-        process: asyncio.subprocess.Process,
+        stdin: asyncio.StreamWriter,
         /,
         *,
         grace: float,
     ) -> None:
-        assert process.stdin is not None  # nosec: B101
-        self._stdin: asyncio.StreamWriter = process.stdin
+        self._stdin: asyncio.StreamWriter = stdin
         self._grace: float = _drained_within(grace)
         self._lock: asyncio.Lock = asyncio.Lock()
         self._closed: bool = False
@@ -349,7 +249,7 @@ class _Input:
                 pass
 
             except BrokenPipeError, ConnectionResetError:
-                self.close()  # the process ended already, its output tells why
+                self._closed = True  # the process ended already, its output tells why
 
     async def interrupt(self) -> None:
         await self.send(
@@ -378,13 +278,6 @@ class _Input:
             body["error"] = error
 
         await self.send({"type": "control_response", "response": body})
-
-    def close(self) -> None:
-        if self._closed:
-            return
-
-        self._closed = True  # idempotent, the end of the input is what lets the process exit
-        self._stdin.close()
 
 
 def _session_rules(
@@ -622,18 +515,21 @@ class _Handlers:
 class _Stopper:
     """Limit of the duration of a run and the way to stop it.
 
-    The turn is interrupted first - the session stays resumable - then the input is closed and
-    the process terminated and killed, each step after the grace period. A result arriving
-    ends the escalation, the run ends on its own then.
+    The turn is interrupted first - the session stays resumable - and the process released to
+    its hold after the grace period, which closes its input, terminates and kills it. A result
+    arriving ends the escalation, the run ends on its own then. The release does not wait for
+    whoever consumes the run, a paused consumer included.
     """
 
     __slots__ = (
+        "_discard",
         "_escalation",
         "_grace",
+        "_hold",
         "_input",
+        "_lines",
         "_on_stop",
-        "_process",
-        "_reaper",
+        "_reading",
         "_timer",
         "expired",
         "settled",
@@ -641,20 +537,23 @@ class _Stopper:
 
     def __init__(
         self,
-        process: asyncio.subprocess.Process,
+        hold: ProcessHold,
         input: _Input,  # noqa: A002
-        reaper: ProcessReaper,
+        lines: Lines,
+        discard: Callable[[asyncio.StreamReader], None],
         /,
         *,
         timeout: float,
         grace: float,
         on_stop: Callable[[], None],
     ) -> None:
-        self._process: asyncio.subprocess.Process = process
+        self._hold: ProcessHold = hold
         self._input: _Input = input
-        self._reaper: ProcessReaper = reaper
+        self._lines: Lines = lines
+        self._discard: Callable[[asyncio.StreamReader], None] = discard
         self._grace: float = grace
         self._on_stop: Callable[[], None] = on_stop
+        self._reading: bool = True
         self.expired: bool = False
         self.settled: bool = False
         self._escalation: asyncio.Task[None] | None = None
@@ -675,10 +574,16 @@ class _Stopper:
         self._escalation = asyncio.create_task(self._escalate())
 
     async def _escalate(self) -> None:
-        await self._reaper.snapshot()
-        await self._input.interrupt()
-        await asyncio.sleep(self._grace)
-        await _terminate(self._process, self._input, self._reaper, self._grace)
+        try:
+            # taken while the process is the parent of what its tools run - the interrupt stops
+            # them, which can leave what they detached without a parent
+            await self._hold.process.snapshot()
+            await self._input.interrupt()
+            await asyncio.sleep(self._grace)
+
+        finally:
+            if not self.settled:  # a result ended the escalation, the run ends on its own
+                self.release()
 
     def settle(self) -> None:
         """The result is there, nothing is to be stopped anymore."""
@@ -687,36 +592,26 @@ class _Stopper:
         if self._escalation is not None:
             self._escalation.cancel()
 
-    async def release(self) -> None:
-        """The cleanup takes over, a late signal could hit a group which was reused."""
+    def end_output(self) -> None:
+        """Stop reading the output, which is drained from now on until the process is stopped."""
+        if not self._reading:
+            return
+
+        self._reading = False
+        self._lines.end()
+        self._discard(self._hold.process.stdout)
+
+    def release(self) -> None:
+        """Let the hold stop the process now."""
+        self.end_output()
+        self._hold.release()
+
+    async def ended(self) -> None:
+        """The cleanup takes over, nothing is stopped by the deadline anymore."""
         self._timer.cancel()
         if self._escalation is not None:
             self._escalation.cancel()
             await asyncio.gather(self._escalation, return_exceptions=True)
-
-
-async def _terminate(
-    process: asyncio.subprocess.Process,
-    input: _Input,  # noqa: A002
-    reaper: ProcessReaper,
-    grace: float,
-    /,
-) -> None:
-    # the end of the input is the polite way, signals follow one grace period each - the
-    # descendants are taken before each of them, while the process still is their parent
-    await reaper.snapshot()
-    input.close()
-    if await _exit_code(process, grace) is not None:
-        return
-
-    await reaper.snapshot()
-    signal_group(process, signal.SIGTERM)
-    if await _exit_code(process, grace) is not None:
-        return
-
-    await reaper.snapshot()
-    signal_group(process, signal.SIGKILL)
-    await process.wait()
 
 
 async def _ended(
@@ -755,11 +650,11 @@ async def _ended(
 async def _begun(
     launch: ClaudeCodeLaunch,
     input: _Input,  # noqa: A002
-    lines: _Lines,
+    lines: Lines,
     observed: _Observed,
     stopper: _Stopper,
     handlers: _Handlers,
-    process: asyncio.subprocess.Process,
+    process: Subprocess,
     stderr_task: asyncio.Task[None],
     stderr_tail: StderrTail,
     /,
@@ -778,7 +673,7 @@ async def _begun(
 
 async def _next_message(
     pending: list[WireMessage],
-    lines: _Lines,
+    lines: Lines,
     observed: _Observed,
     /,
 ) -> WireMessage | Missing | None:
@@ -786,7 +681,7 @@ async def _next_message(
     if pending:
         return pending.pop()
 
-    if line := await lines.next(observed):
+    if line := await _next_line(lines, observed):
         return decode_message(line)
 
     return Missing
@@ -847,11 +742,11 @@ class _Initialized(NamedTuple):
 async def _initialized(
     launch: ClaudeCodeLaunch,
     input: _Input,  # noqa: A002
-    lines: _Lines,
+    lines: Lines,
     observed: _Observed,
     stopper: _Stopper,
     handlers: _Handlers,
-    process: asyncio.subprocess.Process,
+    process: Subprocess,
     stderr_task: asyncio.Task[None],
     stderr_tail: StderrTail,
     /,
@@ -869,7 +764,7 @@ async def _initialized(
             "request": launch.initialize_request(),
         }
     )
-    while line := await lines.next(observed):
+    while line := await _next_line(lines, observed):
         _check_initialization_timeout(launch, stopper, observed)
         message: WireMessage | None = decode_message(line)
         _check_initialization_message(message)
@@ -989,13 +884,11 @@ async def _control(
             await input.respond(message.request_id, error="Unsupported control request")
 
 
-async def _concluded(
+def _concluded(
     result: ClaudeCodeResult,
     launch: ClaudeCodeLaunch,
     stopper: _Stopper,
     handlers: _Handlers,
-    reaper: ProcessReaper,
-    input: _Input,  # noqa: A002
     /,
 ) -> None:
     stopper.settle()
@@ -1006,16 +899,17 @@ async def _concluded(
     if stopper.expired and _interrupted(result):
         raise ClaudeCodeTimedOut(timeout=launch.timeout, session_id=result.session_id)
 
-    # taken while the process is the parent of what its tools left behind
-    await reaper.snapshot()
-    input.close()  # nothing follows the turn, the process exits
+    # nothing follows the turn - its input ends and the process exits, also while the consumer
+    # holds the result, what its tools left behind is taken before
+    stopper.release()
 
 
 def _controls(
     launch: ClaudeCodeLaunch,
-    process: asyncio.subprocess.Process,
+    hold: ProcessHold,
     input: _Input,  # noqa: A002
-    reaper: ProcessReaper,
+    lines: Lines,
+    discard: Callable[[asyncio.StreamReader], None],
     /,
 ) -> tuple[_Stopper, _Handlers]:
     # a stopping run stops its handlers and a failing handler stops the run, each is given what
@@ -1024,9 +918,10 @@ def _controls(
         handlers.stop()
 
     stopper: _Stopper = _Stopper(
-        process,
+        hold,
         input,
-        reaper,
+        lines,
+        discard,
         timeout=launch.budget,
         grace=launch.grace,
         on_stop=stop_handlers,
@@ -1053,7 +948,9 @@ async def run_process(
     Stopping the run - closing the stream, cancellation, the deadline or a failing handler -
     interrupts the turn, which keeps the session resumable, and waits for its result for up to
     the grace period. Then the input is closed and the process terminated and killed, each step
-    after another grace period, and what its tools left running is killed.
+    after another grace period, and what its tools left running is killed - also what the
+    interrupt left without a parent, which is taken right before it. The deadline stops the
+    process also while the consumer does not resume the stream.
 
     Parameters
     ----------
@@ -1070,7 +967,9 @@ async def run_process(
     ClaudeCodeUnavailable
         When the process can not be started or its sandbox can not start, or it did not confirm
         that it applied the initialization settings (it answered otherwise, with an error, or
-        ended before answering) - the prompt is never sent then.
+        ended before answering) - the prompt is never sent then. Also when the run yielded its
+        result and the process or what it left running could not be stopped - a failure to stop
+        a run which failed or was stopped otherwise is logged only.
     ClaudeCodeTimedOut
         When the budget of the run expired, also while initialization was not confirmed yet.
     ClaudeCodeOutputTooLarge
@@ -1084,27 +983,76 @@ async def run_process(
     A process which ends the run before it reads the request of the denied tools, i.e. it refuses
     to start, reports a result - which is yielded as the result of the run, no prompt is sent.
     """
-    if sys.platform == "win32":
-        raise ClaudeCodeUnavailable("Claude Code runs require a POSIX platform")
-
     await threaded(partial(_write_files, launch), cleanup=_remove_files)
-    try:
-        spawned: _Spawned = await _spawn(launch)
-
-    except BaseException:
-        await removed(Path(launch.workspace.launch_directory))
-        raise
-
-    process: asyncio.subprocess.Process = spawned.process
+    environment: dict[str, str] = dict(launch.environment)
+    credential: int | None = None  # the descriptor until the process has its own copy
     stderr_tail: StderrTail = StderrTail(launch.redactions)
-    stderr_task: asyncio.Task[None] = asyncio.create_task(stderr_tail.drain(spawned.stderr.reader))
-    exit_task: asyncio.Task[None] = asyncio.create_task(_end_output_after_exit(spawned))
-    input: _Input = _Input(process, grace=launch.grace)  # noqa: A001
-    reaper: ProcessReaper = ProcessReaper(process.pid, marker=(RUN_MARKER_VARIABLE, launch.marker))
+    # read until the process is stopped, the tail is complete only then
+    stderr_task: asyncio.Task[None] | None = None
+    started: bool = False
+    try:
+        if launch.credential is not Missing:
+            credential = _credential_pipe(launch.credential.value)
+            environment[launch.credential.descriptor] = str(credential)
 
-    stopper, handlers = _controls(launch, process, input, reaper)
+        # encloses the hold, the output is drained until the process is stopped
+        with discarding(failure="Draining the output of Claude Code failed") as discard:
+            async with held_process(
+                launch.binary,
+                *launch.arguments,
+                environment=environment,
+                directory=launch.workspace.directory,
+                descriptors=() if credential is None else (credential,),
+                grace=launch.grace,
+            ) as hold:
+                started = True
+                if credential is not None:
+                    os.close(credential)
+                    credential = None
+
+                stderr_task = asyncio.create_task(stderr_tail.drain(hold.process.stderr))
+                events: AsyncGenerator[ClaudeCodeEvent] = _streamed(
+                    launch, hold, discard, stderr_task, stderr_tail
+                )
+                try:
+                    async for event in events:
+                        yield event
+
+                finally:
+                    await events.aclose()
+
+    except SubprocessException as exc:  # carries neither the arguments nor the environment
+        if not started:
+            raise ClaudeCodeUnavailable(f"failed to start '{launch.binary}' - {exc}") from exc
+
+        # the run succeeded, what is left of it is not stopped
+        raise ClaudeCodeUnavailable(f"'{launch.binary}' could not be stopped - {exc}") from exc
+
+    finally:
+        if credential is not None:
+            os.close(credential)
+
+        if stderr_task is not None:
+            stderr_task.cancel()
+            supervised(stderr_task, failure="Reading the error output of Claude Code failed")
+
+        await removed(Path(launch.workspace.launch_directory))
+
+
+async def _streamed(
+    launch: ClaudeCodeLaunch,
+    hold: ProcessHold,
+    discard: Callable[[asyncio.StreamReader], None],
+    stderr_task: asyncio.Task[None],
+    stderr_tail: StderrTail,
+    /,
+) -> AsyncGenerator[ClaudeCodeEvent]:
+    process: Subprocess = hold.process
+    lines: Lines = Lines(process.stdout, limit=launch.max_output_bytes)
+    input: _Input = _Input(process.stdin, grace=launch.grace)  # noqa: A001
+    stopper, handlers = _controls(launch, hold, input, lines, discard)
+    exit_task: asyncio.Task[None] = asyncio.create_task(_end_output_after_exit(process, stopper))
     observed: _Observed = _Observed()
-    lines: _Lines = _Lines(spawned.stdout, limit=launch.max_output_bytes)
     try:
         pending: list[WireMessage] = await _begun(
             launch, input, lines, observed, stopper, handlers, process, stderr_task, stderr_tail
@@ -1131,37 +1079,29 @@ async def run_process(
                 observed = observed.after(event)
                 _verify_sandbox(event, observed)
                 if isinstance(event, ClaudeCodeResult):
-                    await _concluded(event, launch, stopper, handlers, reaper, input)
+                    _concluded(event, launch, stopper, handlers)
 
                 yield event
 
             if observed.result is not None:
-                break  # nothing follows the result, children keeping the output open do not matter
+                return  # nothing follows the result, children keeping the output open do not matter
 
         # a process which closed its output exits right after, unless it is stuck - which is not
-        # to hold the run back until its deadline, also when there is no grace to stop it. The
-        # cleanup kills what did not exit
+        # to hold the run back until its deadline. The cleanup stops what did not exit
         exit_code: int | None = await _exit_code(process, _drained_within(launch.grace))
-        if observed.result is None:
-            raise await _ended(
-                launch,
-                stopper,
-                handlers,
-                observed,
-                exit_code,
-                stderr_task,
-                stderr_tail,
-            )
+        raise await _ended(
+            launch,
+            stopper,
+            handlers,
+            observed,
+            exit_code,
+            stderr_task,
+            stderr_tail,
+        )
 
     finally:
         # cleanup has to complete however the run ended, cancellation included
-        await completed(
-            asyncio.create_task(
-                _dispose(
-                    launch, spawned, (stderr_task, exit_task), input, reaper, stopper, handlers
-                )
-            )
-        )
+        await completed(asyncio.create_task(_dispose(process, lines, stopper, handlers, exit_task)))
 
 
 def _redacted(
@@ -1191,66 +1131,52 @@ def _redacted(
 
 
 async def _end_output_after_exit(
-    spawned: _Spawned,
+    process: Subprocess,
+    stopper: _Stopper,
     /,
 ) -> None:
     # a child of the process which inherited its output keeps the pipe open after the exit,
     # the reader would wait for it - and for the deadline of the run - without an end
-    await spawned.process.wait()
+    await process.wait()
     await asyncio.sleep(_OUTPUT_DRAIN)
-    spawned.stdout.close()
-    spawned.stderr.close()
+    stopper.end_output()
 
 
 async def _result_seen(
-    spawned: _Spawned,
+    lines: Lines,
     /,
-) -> None:
+) -> bool:
     # nobody reads the output anymore, the result of an interrupted turn is waited for here
-    while line := await spawned.stdout.reader.readline():
+    while line := await lines.next():
         match decode_message(line):
             case WireSuccessResult() | WireErrorResult() | WireMalformedResult():
-                return
+                return True
 
             case _:
                 pass
 
+    return False
+
 
 async def _dispose(
-    launch: ClaudeCodeLaunch,
-    spawned: _Spawned,
-    tasks: Sequence[asyncio.Task[None]],
-    input: _Input,  # noqa: A002
-    reaper: ProcessReaper,
+    process: Subprocess,
+    lines: Lines,
     stopper: _Stopper,
     handlers: _Handlers,
+    exit_task: asyncio.Task[None],
     /,
 ) -> None:
-    process: asyncio.subprocess.Process = spawned.process
-    await stopper.release()
     handlers.cancel()
     await handlers.abandon()
-    if process.returncode is None:
-        if not stopper.settled:
-            # the turn is still running, ended gracefully the session stays resumable
-            await reaper.snapshot()
-            await input.interrupt()
-            with suppress(TimeoutError, ValueError):
-                await asyncio.wait_for(_result_seen(spawned), launch.grace)
+    if not stopper.settled and process.returncode is None:
+        # the turn is still running, ended gracefully the session stays resumable - the stop
+        # releases the process after the grace, which ends the reading
+        stopper.stop()
+        with suppress(OutputOverLimit):
+            if await _result_seen(lines):
+                stopper.settle()
 
-        await _terminate(process, input, reaper, launch.grace)
-
-    # whatever the process left running, i.e. children of its tools - its group only while it
-    # is not reaped, its identifier could be someone else's afterwards, the reaper verifies
-    if process.returncode is None:
-        signal_group(process, signal.SIGKILL)
-
-    await reaper.kill()
-    input.close()
-    spawned.stdout.close()
-    spawned.stderr.close()
-    for task in tasks:
-        task.cancel()
-
-    await asyncio.gather(*tasks, return_exceptions=True)
-    await asyncio.to_thread(remove_tree, Path(launch.workspace.launch_directory))
+    await stopper.ended()
+    stopper.end_output()
+    exit_task.cancel()
+    await asyncio.gather(exit_task, return_exceptions=True)

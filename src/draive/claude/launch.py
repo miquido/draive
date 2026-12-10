@@ -7,9 +7,8 @@ from collections.abc import Mapping, Sequence
 from os.path import join
 from typing import Annotated, Any, Final, Literal, Self, final
 from urllib.parse import quote
-from uuid import uuid4
 
-from haiway import BasicValue, Missing, Sensitive, State, Verifier
+from haiway import BasicValue, Missing, Sensitive, State
 
 from draive.claude._settings import (
     BUILTIN_PLUGIN_PREFIX,
@@ -103,15 +102,6 @@ _INHERITED_ENV: Final[Sequence[str]] = (
 _SENSITIVE_ENV: Final[Sequence[str]] = ("OTEL_EXPORTER_OTLP_HEADERS",)
 
 
-def _marker(
-    value: str,
-) -> str:
-    if not value:
-        raise ValueError("A run needs a marker to be found by")
-
-    return value
-
-
 @final
 class ClaudeCodeLaunch(State):
     """Everything needed to run a Claude Code process.
@@ -132,8 +122,8 @@ class ClaudeCodeLaunch(State):
         Directories of the run - the working directory of the process and the launch directory
         of its files, which is private to the run and never readable by its sandbox.
     environment
-        Environment of the process without the credential descriptor and the marker, which the
-        run adds. Values such as telemetry headers can be sensitive, it is never a part of the
+        Environment of the process without the credential descriptor, which the run adds.
+        Values such as telemetry headers can be sensitive, it is never a part of the
         representation.
     prompt
         The ``user`` message sent to the process within a single ``stream-json`` line.
@@ -167,9 +157,6 @@ class ClaudeCodeLaunch(State):
         JSON Schema of the structured output, sent within the same message.
     credential
         The only credential of the run, handed over through a file descriptor.
-    marker
-        Value of ``DRAIVE_CLAUDE_RUN`` within the environment of the process and of everything it
-        starts - also of what detaches or outlives it, so a run can stop all of it.
     timeout
         Configured limit of the call in seconds, the one reported when it is exceeded.
     budget
@@ -201,7 +188,6 @@ class ClaudeCodeLaunch(State):
     plugin_directories: Sequence[str]
     output_schema: Mapping[str, BasicValue] | Missing
     credential: ClaudeCodeResolvedCredential | Missing
-    marker: Annotated[str, Verifier(_marker)]
     timeout: float
     budget: float
     grace: float
@@ -360,7 +346,6 @@ class ClaudeCodeLaunch(State):
             plugin_directories=tuple(config.plugin_directories),
             output_schema=config.output_schema,
             credential=credential,
-            marker=uuid4().hex,
             timeout=config.timeout,
             budget=config.timeout if budget is None else budget,
             grace=config.stop_grace,
@@ -608,7 +593,7 @@ class ClaudeCodeLaunch(State):
         Returns
         -------
         Mapping[str, str]
-            Environment of the process, without the credential descriptor and the marker.
+            Environment of the process, without the credential descriptor.
         """
         environment: dict[str, str] = dict(
             ClaudeCodeLaunch.inherited_environment(parent, extra=config.inherit_env),

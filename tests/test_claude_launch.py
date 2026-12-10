@@ -1277,6 +1277,7 @@ def test_telemetry_from_env_without_variables_leaves_defaults(
         lambda: ClaudeCodeConfig(max_budget_usd=float("nan")),
         lambda: ClaudeCodeConfig(max_budget_usd=float("inf")),
         lambda: ClaudeCodeConfig(stop_grace=-1),
+        lambda: ClaudeCodeConfig(stop_grace=0),
         lambda: ClaudeCodeConfig(max_turns=0),
         lambda: ClaudeCodeConfig(max_budget_usd=0),
         lambda: ClaudeCodeAutoCompaction(percent=0),
@@ -1300,7 +1301,6 @@ def test_telemetry_from_env_without_variables_leaves_defaults(
                 "HOME",
                 "TMPDIR",
                 "TRACEPARENT",
-                "DRAIVE_CLAUDE_RUN",
                 "MCP_CONNECTION_NONBLOCKING",
                 "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
             )
@@ -1388,17 +1388,11 @@ def test_what_is_redacted_is_derived_from_the_credential_and_the_environment() -
     assert _launch().redactions == ()
 
 
-def test_launch_carries_neither_the_marker_nor_the_descriptor_in_its_environment() -> None:
-    # added by the run from the launch, which is their only source
+def test_launch_does_not_carry_the_descriptor_in_its_environment() -> None:
+    # added by the run from the launch, which is its only source
     launch = _launch(credential=ClaudeCodeOAuthToken(value="sk-ant-oat-token"))
 
-    assert "DRAIVE_CLAUDE_RUN" not in launch.environment
     assert not [name for name in launch.environment if name.endswith("_FILE_DESCRIPTOR")]
-    assert launch.marker
-
-
-def test_every_launch_has_its_own_marker() -> None:
-    assert _launch().marker != _launch().marker
 
 
 def test_launch_without_credentials_has_none() -> None:

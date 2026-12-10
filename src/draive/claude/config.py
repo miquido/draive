@@ -17,14 +17,12 @@ from haiway import (
 
 from draive.claude._rules import scoped_tools
 from draive.claude._validation import (
-    not_negative_number,
     positive_integer,
     positive_number,
     unless_missing,
 )
 
 __all__ = (
-    "RUN_MARKER_VARIABLE",
     "ClaudeCodeAccountConnectors",
     "ClaudeCodeAdditionalClaudeMd",
     "ClaudeCodeAllConnectors",
@@ -47,12 +45,8 @@ __all__ = (
     "ClaudeCodeTelemetry",
 )
 
-# set within the environment of every run, and of everything it starts, to find it again
-RUN_MARKER_VARIABLE: Final[str] = "DRAIVE_CLAUDE_RUN"
-
 _RESERVED_ENV_PREFIXES: Final[tuple[str, ...]] = ("CLAUDE", "ANTHROPIC_", "DISABLE_", "OTEL_")
 _RESERVED_ENV_NAMES: Final[tuple[str, ...]] = (
-    RUN_MARKER_VARIABLE,
     "HOME",
     "TMPDIR",
     "TRACEPARENT",
@@ -670,7 +664,8 @@ class ClaudeCodeConfig(Configuration):
     stop_grace
         Time in seconds a stopping process has for each step of its stop - the end of an
         interrupted turn, the exit after its input closed, the exit after a termination - before
-        the next one, and a cancelled permission handler has to finish its cleanup.
+        the next one, and a cancelled permission handler has to finish its cleanup. It has to be
+        positive, it bounds each read of the process table while stopping too.
     max_output_bytes
         Limit of the standard output of the process in bytes, 64 MiB by default - of the whole
         output of a run and of each of its lines, tool results are reported within a single line.
@@ -767,7 +762,7 @@ class ClaudeCodeConfig(Configuration):
         DefaultFactory(lambda: Missing)
     )
     timeout: Annotated[float, Verifier(positive_number)] = 1800.0
-    stop_grace: Annotated[float, Verifier(not_negative_number)] = 10.0
+    stop_grace: Annotated[float, Verifier(positive_number)] = 10.0
     max_output_bytes: Annotated[int, Verifier(positive_integer)] = 67108864
     stream_deltas: bool = False
     system_prompt: Literal["append", "replace"] = "append"

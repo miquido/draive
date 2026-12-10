@@ -25,15 +25,19 @@ SECRET = "sk-ant-api03-secret-credential"
 
 # a fake `claude` executable speaking the stream-json protocol, the scenario is selected by
 # FAKE_CLAUDE_SCENARIO and whatever it received is written to FAKE_CLAUDE_RECORD, every line of
-# its input to FAKE_CLAUDE_RECEIVED. Like Claude Code it stays alive after the result until its
-# input ends, which FAKE_CLAUDE_EOF reports with a file; an interrupt of the turn is answered
-# by the scenarios which read their input (`message()`), the others ignore their input
+# its input to FAKE_CLAUDE_RECEIVED, its identifier to FAKE_CLAUDE_PIDS. Like Claude Code it
+# stays alive after the result until its input ends, which FAKE_CLAUDE_EOF reports with a file;
+# an interrupt of the turn is answered by the scenarios which read their input (`message()`),
+# the others ignore their input
 _SCRIPT = """\
 #!{python}
 import json, os, signal, subprocess, sys, time, uuid
 
 scenario = os.environ.get("FAKE_CLAUDE_SCENARIO", "echo")
 record = os.environ.get("FAKE_CLAUDE_RECORD")
+if os.environ.get("FAKE_CLAUDE_PIDS"):  # found again by a test, which leads its own group
+    with open(os.environ["FAKE_CLAUDE_PIDS"], "a") as file:
+        file.write(str(os.getpid()) + chr(10))
 line = sys.stdin.readline()
 variable = next(
     (name for name in os.environ if name.endswith("_FILE_DESCRIPTOR")),
@@ -279,6 +283,7 @@ def assistant(*blocks, **fields):
 
 pending = None
 received = os.environ.get("FAKE_CLAUDE_RECEIVED")
+commands = []  # what the tools of the turn run, an interrupt kills them
 
 
 def finish():
@@ -301,6 +306,9 @@ def message():
     payload = json.loads(incoming)
     request = payload.get("request") or {{}}
     if payload.get("type") == "control_request" and request.get("subtype") == "interrupt":
+        for command in commands:
+            command.kill()
+            command.wait()
         if pending:
             emit({{"type": "control_cancel_request", "request_id": pending}})
         emit(
@@ -364,6 +372,19 @@ def permission(name="Write"):
 if received:
     with open(received, "a") as file:
         file.write(line)
+
+# a command which detached a process of its own, left without a parent once the command is killed
+if scenario == "command":
+    detaching = (
+        "import subprocess, time; "
+        "child = subprocess.Popen(['sleep', '300'], start_new_session=True); "
+        "print(child.pid, flush=True); time.sleep(300)"
+    )
+    commands.append(
+        subprocess.Popen([sys.executable, "-c", detaching], stdout=subprocess.PIPE)
+    )
+    with open(os.environ["FAKE_CLAUDE_CHILD"], "w") as file:
+        file.write(commands[0].stdout.readline().decode().strip())
 
 # children of the process, to be stopped with it
 if scenario in ("hang", "orphans", "interruptible", "manylines_alive"):
@@ -523,7 +544,7 @@ elif scenario == "keep_alive":
     emit({{"type": "keep_alive"}})
     result(result="alive")
 
-elif scenario == "interruptible":
+elif scenario in ("interruptible", "command"):
     assistant({{"type": "text", "text": "working"}})
     while True:
         message()
@@ -734,6 +755,7 @@ def launch_for(
                 "FAKE_CLAUDE_SCENARIO": scenario,
                 "FAKE_CLAUDE_RECORD": str(directory / "record.json"),
                 "FAKE_CLAUDE_CHILD": str(directory / "child.pid"),
+                "FAKE_CLAUDE_PIDS": str(directory / "pids"),
                 **(env or {}),
             },
             **config,  # pyright: ignore[reportArgumentType]
