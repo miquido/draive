@@ -76,9 +76,12 @@ A `shell_environment_policy` table in `settings` replaces the whole default tabl
 `inherit = "none"` and the path. Draive adds the marker of the run (`HAIWAY_SUBPROCESS`, Linux
 only), `TMPDIR`, `HOME` and `TMPPREFIX` to `set` either way. Setting the marker (on Linux), `TMPDIR`
 or `HOME` in `settings["shell_environment_policy"]["set"]` raises `ValueError` when the run starts.
-Draive also always excludes the `DRAIVE_MCP_*` variables, which carry the secrets of
-[MCP servers](#mcp-servers), from the environment of commands - even with `inherit = "all"`. It adds
-the exclusion to the form the caller uses, `filters` or the legacy `exclude` array.
+With an include list (`include_only`, or `filters` with an include rule), Draive adds its managed
+variables (`HOME`, `TMPDIR`, `TMPPREFIX` and the process marker on Linux) to it, because Codex
+applies the list after `set`; an empty `include_only` is left empty. Draive also always excludes the
+`DRAIVE_MCP_*` variables, which carry the secrets of [MCP servers](#mcp-servers), from the
+environment of commands - even with `inherit = "all"`. It adds the exclusion to the form the caller
+uses, `filters` or the legacy `exclude` array.
 
 Commands get `HOME=<root>/shell-home` and `TMPDIR=<root>/shell-tmp`, both separate from the `home`
 and `tmp` of the app-server in the same root, which commands can not write. The app-server runs

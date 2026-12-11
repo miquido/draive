@@ -661,7 +661,9 @@ class CodexConfig(Configuration):
         default table; dotted keys override individual nested values. Stored in a
         private configuration file rather than process arguments. ``TMPDIR`` and ``HOME``
         in ``shell_environment_policy.set`` are managed by Draive, as is the process marker
-        of the run on Linux, setting them raises ``ValueError`` when the run starts.
+        of the run on Linux, setting them raises ``ValueError`` when the run starts. With an include
+        list (``include_only`` or ``filters`` with an include rule), Draive adds its managed names
+        to it, as Codex applies the list after ``set``.
     environment
         Explicit app-server environment variables. HOME, CODEX_HOME, TMPDIR,
         authentication names and the ``DRAIVE_MCP_`` prefix are reserved. Native shell
