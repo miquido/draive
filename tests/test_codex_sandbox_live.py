@@ -603,9 +603,22 @@ async def test_a_deadline_during_a_command_kills_its_detached_process(
                     sandbox=sandbox, shell=True, approval_policy="never", timeout=8
                 ),
             )
-            with pytest.raises(CodexTimedOut):
-                _ = [chunk async for chunk in agent.call(input="run the command")]
-            assert await _eventually(lambda: not _detached(token), 10), _detached(token)
+
+            async def consume() -> None:
+                async for _ in agent.call(input="run the command"):
+                    pass
+
+            task = asyncio.create_task(consume())
+            try:
+                # started before the deadline, which the preparation must not use up
+                assert await _eventually(lambda: bool(_detached(token)), 8), "did not start"
+                with pytest.raises(CodexTimedOut):
+                    await task
+                assert await _eventually(lambda: not _detached(token), 10), _detached(token)
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
     finally:
         for pid in _detached(token):  # whatever the run did not stop is not left behind
             try:

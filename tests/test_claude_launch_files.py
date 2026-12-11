@@ -4,6 +4,8 @@ import asyncio
 import json
 import shutil
 import subprocess
+import tempfile
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -68,6 +70,16 @@ def _launches() -> list[Path]:
     return list(private_parent().glob("launch-*"))
 
 
+@pytest.fixture
+def own_parent(monkeypatch: pytest.MonkeyPatch) -> Generator[Path]:
+    # never the real parent of the user, the runs of other processes come and go in it
+    base = Path(tempfile.mkdtemp(prefix="", dir="/tmp"))
+    parent = base / "p"  # short enough for the limit of Claude Code
+    monkeypatch.setattr("draive.claude._storage._parent_path", lambda: parent)
+    yield parent
+    shutil.rmtree(base)
+
+
 @pytest.mark.asyncio
 async def test_the_run_writes_the_prepared_files_before_the_process_starts_and_initializes_it(
     tmp_path: Path,
@@ -105,6 +117,7 @@ async def test_the_run_writes_the_prepared_files_before_the_process_starts_and_i
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("own_parent")
 @pytest.mark.parametrize("ending", ["success", "failure", "closed", "cancelled", "unstarted"])
 @pytest.mark.parametrize("with_session", [False, True], ids=("no_session", "session"))
 async def test_the_launch_directory_is_removed_with_the_workspace_however_the_run_ends(
