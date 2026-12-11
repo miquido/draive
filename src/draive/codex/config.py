@@ -806,7 +806,6 @@ class CodexConfig(Configuration):
                 "sleep_tool",
                 "goals",
                 "skill_mcp_dependency_install",
-                "skill_search",
                 "tool_suggest",
                 "code_mode",
                 "code_mode_host",
