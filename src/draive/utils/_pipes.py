@@ -3,7 +3,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from typing import Final, Literal, final
 
-from draive.utils._tasks import supervised
+from draive.utils._tasks import supervised, unwound
 
 __all__ = (
     "Lines",
@@ -136,7 +136,7 @@ class Lines:
                 reading.cancel()
                 self._ended = True
                 try:
-                    await _unwound(reading)
+                    await unwound(reading)
 
                 finally:
                     if self._reading is reading:
@@ -230,23 +230,6 @@ class Lines:
         finally:
             self._kept = "complete"
             kept.set_result(None)
-
-
-async def _unwound(
-    task: asyncio.Task[bytes],
-    /,
-) -> None:
-    # a cancellation of the caller is propagated once the task is done
-    cancelled: bool = False
-    while not task.done():
-        try:
-            await asyncio.wait((task,))
-
-        except asyncio.CancelledError:
-            cancelled = True
-
-    if cancelled:
-        raise asyncio.CancelledError
 
 
 @final
