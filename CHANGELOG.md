@@ -13,8 +13,8 @@
     group, kills what remains and kills the recorded and the discovered descendants, see the
     Shutdown section of the haiway documentation of processes. Each of these waits is bounded by
     `stop_grace`, the interrupt of Claude Code by at least one second, so the worst case of a stop
-    is longer than before: up to about 10 × `stop_grace` plus the greater of `stop_grace` and one
-    second for Claude Code and 10 × `stop_grace` for Codex on Linux, one `stop_grace` less on
+    is longer than before: up to about 10 × `stop_grace` plus twice the greater of `stop_grace` and
+    one second for Claude Code and 10 × `stop_grace` for Codex on Linux, one `stop_grace` less on
     macOS. The deadline still stops the process while the consumer is paused.
 - Processes a command detached are killed when they were recorded before the interrupt and, on
     Linux, when they carry the haiway marker `HAIWAY_SUBPROCESS`, which replaces `DRAIVE_CLAUDE_RUN`
