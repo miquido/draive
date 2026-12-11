@@ -177,7 +177,8 @@ async def test_the_credential_is_handed_over_through_a_descriptor_only(tmp_path:
     await _events(launch_for(write_fake_claude(tmp_path), tmp_path))
 
     await asyncio.sleep(0.1)  # the pipes of the process are closed by the loop
-    assert set(os.listdir("/dev/fd")) == descriptors  # nothing of the run is left open
+    # unrelated descriptors may close meanwhile (garbage of earlier tests), none may be added
+    assert set(os.listdir("/dev/fd")) <= descriptors  # nothing of the run is left open
     recorded = _recorded(tmp_path)
     assert recorded["key"] == SECRET
     assert recorded["variable"] == "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"
