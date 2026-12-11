@@ -11,12 +11,14 @@ import pytest
 from haiway import SubprocessException, SubprocessMarker, ctx
 from haiway.helpers import processes as haiway_processes
 
+from draive.utils._pipes import OutputOverLimit
 from draive.utils._processes import (
     ProcessHold,
     ProcessStartFailed,
     ProcessStopFailed,
     held_process,
 )
+from tests._claude_cli import alive
 
 _MARK = "draive-held-process-test"  # every test process carries it, to find survivors
 
@@ -57,9 +59,9 @@ def _alive(pid: int) -> bool:
 
 
 async def _gone(pid: int) -> bool:
-    # a reparented process is reaped by init a moment after it was killed
+    # a reparented process stops a moment after it was killed, nobody may reap it in a container
     for _ in range(200):
-        if not _alive(pid):
+        if not alive(pid):
             return True
 
         await asyncio.sleep(0.01)
@@ -89,6 +91,63 @@ async def test_a_process_which_fails_to_start_raises_on_entry() -> None:
                 secrets=(),
             ):
                 pytest.fail("entered")
+
+
+@pytest.mark.asyncio
+async def test_a_marker_used_before_fails_to_start_without_a_process(tmp_path: Path) -> None:
+    marker = SubprocessMarker.fresh()
+    started = tmp_path / "started"
+
+    def holding() -> AbstractAsyncContextManager[ProcessHold]:
+        return held_process(
+            sys.executable,
+            "-c",
+            f"# {_MARK}\nopen({str(started)!r}, 'a').write('started')",
+            environment={},
+            directory=os.getcwd(),
+            grace=0.5,
+            marker=marker,
+            output_limit=1024,
+            secrets=(),
+        )
+
+    async with ctx.scope("test"):
+        async with holding() as hold:
+            await hold.process.wait()
+
+        with pytest.raises(ProcessStartFailed, match="already used"):
+            async with holding():
+                pytest.fail("entered")
+
+    assert started.read_text() == "started"  # once
+
+
+@pytest.mark.asyncio
+async def test_a_secret_which_can_not_be_redacted_fails_before_the_start(tmp_path: Path) -> None:
+    started = tmp_path / "pid"
+    try:
+        async with ctx.scope("test"):
+            with pytest.raises(UnicodeEncodeError):
+                async with held_process(
+                    sys.executable,
+                    "-c",
+                    f"# {_MARK}\nimport os, time\n"
+                    f"open({str(started)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)",
+                    environment={},
+                    directory=os.getcwd(),
+                    grace=0.5,
+                    output_limit=1024,
+                    secrets=("\udcff",),  # an undecodable byte of the environment
+                ):
+                    pytest.fail("entered")
+
+            await asyncio.sleep(0.5)  # a process which started wrote its identifier by now
+            assert not started.exists()
+            assert asyncio.all_tasks() == {asyncio.current_task()}  # no holder left behind
+
+    finally:
+        if started.exists() and (written := started.read_text()):
+            _killed(int(written))
 
 
 @pytest.mark.asyncio
@@ -142,6 +201,23 @@ async def test_a_release_stops_the_process_while_its_holder_is_suspended() -> No
 
 
 @pytest.mark.asyncio
+async def test_a_release_keeps_the_output_not_read_yet_for_the_holder() -> None:
+    async with ctx.scope("test"):
+        async with _held(
+            "import sys\nprint('ready', flush=True)\nprint('result', flush=True)\n"
+            "sys.stdin.read()\nprint('stopped', flush=True)"
+        ) as hold:
+            await _ready(hold)
+            await asyncio.sleep(0.2)  # the holder pauses, the result is written meanwhile
+            hold.release()
+            assert await asyncio.wait_for(hold.process.wait(), 5) == 0
+
+            assert await asyncio.wait_for(hold.lines.next(), 5) == b"result\n"
+            assert await asyncio.wait_for(hold.lines.next(), 5) == b"stopped\n"
+            assert await asyncio.wait_for(hold.lines.next(), 5) == b""
+
+
+@pytest.mark.asyncio
 async def test_cancellation_during_the_stop_waits_for_its_end() -> None:
     entered = asyncio.Event()
     holds: list[ProcessHold] = []
@@ -167,33 +243,58 @@ async def test_cancellation_during_the_stop_waits_for_its_end() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delay", (0, 0.001, 0.005, 0.02))
-async def test_cancellation_while_starting_leaves_no_process(
-    tmp_path: Path,
-    delay: float,
-) -> None:
+async def test_cancellation_before_the_start_leaves_no_process(tmp_path: Path) -> None:
     started = tmp_path / "pid"
 
     async def holding() -> None:
-        async with _held(
-            f"import os, time\nopen({str(started)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)"
-        ):
+        async with _held(f"open({str(started)!r}, 'w').write('started')"):
             pytest.fail("entered")
 
     async with ctx.scope("test"):
         task = asyncio.create_task(holding())
-        await asyncio.sleep(delay)
-        task.cancel()
+        task.cancel()  # before it ran
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    await asyncio.sleep(0.2)  # a process which started wrote its identifier by now
-    if started.exists() and (written := started.read_text()):
-        assert await _gone(int(written))
+    await asyncio.sleep(0.2)  # a process which started wrote its file by now
+    assert not started.exists()
 
 
 @pytest.mark.asyncio
-async def test_ending_lines_frees_the_reader_held_open_by_a_grandchild() -> None:
+async def test_cancellation_while_starting_stops_the_started_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # held after the process was created, before the holder can enter
+    created: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+    gate = asyncio.Event()
+    start = haiway_processes._start
+
+    async def gated(launch: Any) -> Any:
+        running = await start(launch)
+        created.set_result(running.subprocess.pid)
+        await gate.wait()
+        return running
+
+    monkeypatch.setattr(haiway_processes, "_start", gated)
+
+    async def holding() -> None:
+        async with _held("import time\ntime.sleep(60)"):
+            pytest.fail("entered")
+
+    async with ctx.scope("test"):
+        task = asyncio.create_task(holding())
+        pid = await asyncio.wait_for(created, 5)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert not _alive(pid)  # a child of this process, reaped by its stop
+
+
+@pytest.mark.asyncio
+async def test_a_release_ends_the_output_held_open_by_a_grandchild() -> None:
     grandchild: int | None = None
     try:
         async with ctx.scope("test"):
@@ -210,10 +311,9 @@ async def test_ending_lines_frees_the_reader_held_open_by_a_grandchild() -> None
                 await asyncio.sleep(0.1)
                 assert not pending.done()
 
-                hold.lines.end()
+                hold.release()
 
-                assert await asyncio.wait_for(pending, 5) == b""
-                assert _alive(grandchild)
+                assert await asyncio.wait_for(pending, 5) == b""  # once the stop killed it
 
             assert await _gone(grandchild)
 
@@ -298,30 +398,45 @@ async def test_a_failure_of_the_body_is_neither_a_start_nor_a_stop_failure(
 
 
 @pytest.mark.asyncio
-async def test_a_released_process_writing_both_outputs_while_it_stops_is_not_blocked() -> None:
+@pytest.mark.parametrize("eager", [False, True], ids=("lazy", "eager"))
+async def test_a_released_process_writing_both_outputs_while_it_stops_is_not_blocked(
+    eager: bool,
+) -> None:
     # nobody but the hold reads the outputs once released - a process blocked on a full pipe
-    # would not end at the end of its input, it would be terminated
-    async with ctx.scope("test"):
-        async with held_process(
-            sys.executable,
-            "-c",
-            f"# {_MARK}\n"
-            "import sys\n"
-            "print('ready', flush=True)\n"
-            "sys.stdin.read()\n"
-            "sys.stdout.write('o' * (4 * 1024 * 1024))\n"
-            "sys.stderr.write('e' * (4 * 1024 * 1024) + 'SECRET end')\n",
-            environment={},
-            directory=os.getcwd(),
-            grace=5,
-            output_limit=1024,
-            secrets=("SECRET",),
-        ) as hold:
-            await _ready(hold)
-            pending = asyncio.create_task(hold.lines.next())
-            hold.release()
+    # would not end at the end of its input, it would be terminated. Eager tasks start reading
+    # at once, while a read of the lines may still be pending
+    loop = asyncio.get_running_loop()
+    if eager:
+        loop.set_task_factory(asyncio.eager_task_factory)
 
-            assert await asyncio.wait_for(pending, 5) == b""
-            assert await asyncio.wait_for(hold.process.wait(), 5) == 0
-            await hold.ended(5)
-            assert hold.stderr.text.endswith("*** end")
+    try:
+        async with ctx.scope("test"):
+            async with held_process(
+                sys.executable,
+                "-c",
+                f"# {_MARK}\n"
+                "import sys\n"
+                "print('ready', flush=True)\n"
+                "sys.stdin.read()\n"
+                "sys.stdout.write('o' * (4 * 1024 * 1024))\n"
+                "sys.stderr.write('e' * (4 * 1024 * 1024) + 'SECRET end')\n",
+                environment={},
+                directory=os.getcwd(),
+                grace=5,
+                output_limit=1024,
+                secrets=("SECRET",),
+            ) as hold:
+                await _ready(hold)
+                pending = asyncio.create_task(hold.lines.next())
+                await asyncio.sleep(0.05)  # reading
+                hold.release()
+
+                with pytest.raises(OutputOverLimit):  # kept up to the limit only
+                    await asyncio.wait_for(pending, 5)
+
+                assert await asyncio.wait_for(hold.process.wait(), 5) == 0
+                await hold.ended(5)
+                assert hold.stderr.text.endswith("*** end")
+
+    finally:
+        loop.set_task_factory(None)

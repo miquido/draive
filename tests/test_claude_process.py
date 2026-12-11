@@ -647,6 +647,27 @@ async def test_the_deadline_stops_the_process_while_the_consumer_is_paused(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["echo", "error401"])  # waits for its input, exits
+async def test_a_result_written_before_the_deadline_reaches_a_consumer_paused_past_it(
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    launch = launch_for(write_fake_claude(tmp_path), tmp_path, scenario, timeout=1.0, grace=0.1)
+    events: list[Any] = []
+    async with aclosing(run_process(launch)) as stream:
+        async for event in stream:
+            if not events:
+                # the result is written meanwhile, the deadline stops the process nonetheless
+                await asyncio.sleep(2.5)
+                (run,) = _runs(tmp_path)
+                assert not alive(run)
+
+            events.append(event)
+
+    assert isinstance(events[-1], ClaudeCodeResult)
+
+
+@pytest.mark.asyncio
 async def test_unrelated_processes_are_left_alone(tmp_path: Path) -> None:
     bystander = await asyncio.create_subprocess_exec("sleep", "300")
     try:

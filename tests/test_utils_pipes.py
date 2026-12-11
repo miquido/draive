@@ -167,10 +167,11 @@ async def test_lines_refuse_a_line_above_the_limit_before_its_end() -> None:
         with pytest.raises(OutputOverLimit):
             await lines.next()
 
-        lines.end()
-        discarding = asyncio.create_task(process.stdout.read())
+        keeping = asyncio.create_task(lines.keep())  # the writer is not blocked by the limit
 
-    assert len(await asyncio.wait_for(discarding, 5)) > 0
+    await asyncio.wait_for(keeping, 5)
+    with pytest.raises(OutputOverLimit):
+        await lines.next()
 
 
 @pytest.mark.asyncio
@@ -236,7 +237,8 @@ async def test_lines_keep_the_read_of_a_cancelled_call() -> None:
 
 
 @pytest.mark.asyncio
-async def test_lines_end_a_pending_call_and_hand_the_reader_over() -> None:
+@pytest.mark.parametrize("pending", [True, False], ids=("pending", "paused"))
+async def test_kept_lines_return_what_is_written_later(pending: bool) -> None:
     async with (
         ctx.scope("test"),
         _running(
@@ -246,48 +248,84 @@ async def test_lines_end_a_pending_call_and_hand_the_reader_over() -> None:
     ):
         lines = Lines(process.stdout, limit=1024)
         assert await asyncio.wait_for(lines.next(), 5) == b"first\n"
-        pending = asyncio.create_task(lines.next())
+        call = asyncio.create_task(lines.next()) if pending else None
         await asyncio.sleep(0.05)
-        assert not pending.done()  # the process holds its output open
-
-        lines.end()
-        lines.end()
-        # taken over at once, as by discarding: a second reader of the stream would be refused
-        taken_over = asyncio.create_task(process.stdout.read())
-
-        assert await asyncio.wait_for(pending, 5) == b""
-        assert await lines.next() == b""
+        keeping = asyncio.create_task(lines.keep())
         process.stdin.write(b"go\n")
         await process.stdin.drain()
+        await asyncio.sleep(0.2)  # written meanwhile, read in the background
 
-    assert await asyncio.wait_for(taken_over, 5) == b"second\n"
+        assert await asyncio.wait_for(call or lines.next(), 5) == b"second\n"
+
+    await asyncio.wait_for(keeping, 5)  # at the end of the output
+    assert await lines.next() == b""
 
 
 @pytest.mark.asyncio
-async def test_ending_lines_leaves_data_not_read_yet_to_the_next_reader() -> None:
+async def test_keeping_takes_over_the_woken_read_of_a_call_with_its_data() -> None:
     reader = asyncio.StreamReader()
     lines = Lines(reader, limit=1024)
     pending = asyncio.create_task(lines.next())
     await asyncio.sleep(0.01)
-    reader.feed_data(b"line\n")  # the read is woken, but ended before it takes the data
-    lines.end()
+    reader.feed_data(b"line\n")  # the read is woken, but kept before the call takes the data
+    keeping = asyncio.create_task(lines.keep())
+    reader.feed_data(b"more\n")
     reader.feed_eof()
 
-    assert await asyncio.wait_for(pending, 5) == b""
-    assert await reader.read() == b"line\n"
+    assert await asyncio.wait_for(pending, 5) == b"line\n"
+    await asyncio.wait_for(keeping, 5)
+    assert await _all(lines) == [b"more\n"]
 
 
 @pytest.mark.asyncio
-async def test_ending_lines_after_a_read_completed_returns_the_end() -> None:
+async def test_keeping_after_a_read_completed_keeps_its_chunk_once() -> None:
     reader = asyncio.StreamReader()
     lines = Lines(reader, limit=1024)
     pending = asyncio.create_task(lines.next())
     await asyncio.sleep(0.01)
     reader.feed_data(b"line\n")
     await asyncio.sleep(0)  # the read completes, the call is not resumed yet
-    lines.end()
+    keeping = asyncio.create_task(lines.keep())
+    reader.feed_data(b"more\n")
+    reader.feed_eof()
 
-    assert await asyncio.wait_for(pending, 5) == b""
+    assert await asyncio.wait_for(pending, 5) == b"line\n"
+    await asyncio.wait_for(keeping, 5)
+    assert await _all(lines) == [b"more\n"]
+
+
+@pytest.mark.asyncio
+async def test_kept_lines_drop_what_exceeds_the_limit() -> None:
+    reader = asyncio.StreamReader()
+    lines = Lines(reader, limit=10)
+    keeping = asyncio.create_task(lines.keep())
+    for chunk in (b"12345\n", b"x" * 100, b"\nlate\n"):
+        reader.feed_data(chunk)
+        await asyncio.sleep(0.01)  # each chunk is read on its own
+
+    reader.feed_eof()
+    await asyncio.wait_for(keeping, 5)  # read to the end, never blocked by the limit
+
+    assert await lines.next() == b"12345\n"
+    with pytest.raises(OutputOverLimit):
+        await lines.next()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_keeping_ends_the_lines_after_what_it_kept() -> None:
+    reader = asyncio.StreamReader()
+    lines = Lines(reader, limit=1024)
+    keeping = asyncio.create_task(lines.keep())
+    reader.feed_data(b"line\npartial")
+    await asyncio.sleep(0.01)
+    pending = asyncio.create_task(lines.next())
+    await asyncio.sleep(0.01)
+    keeping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await keeping
+
+    assert await asyncio.wait_for(pending, 5) == b"line\n"
+    assert await lines.next() == b"partial"
     assert await lines.next() == b""
 
 
@@ -357,17 +395,32 @@ async def test_lines_ending_after_waiting_return_what_arrives_within_the_time() 
 
 
 @pytest.mark.asyncio
-async def test_lines_ending_after_waiting_are_still_ended_at_once() -> None:
+async def test_lines_ending_after_waiting_leave_the_reader_free_when_they_return() -> None:
     reader = asyncio.StreamReader()
     lines = Lines(reader, limit=1024)
-    lines.end_after_waiting(60)
+    lines.end_after_waiting(0.05)
+
+    assert await asyncio.wait_for(lines.next(), 5) == b""
+    # read at once, a read of the lines which was still unwinding would refuse it
+    asyncio.get_running_loop().call_soon(reader.feed_data, b"x")
+    assert await asyncio.wait_for(reader.read(1), 5) == b"x"
+
+
+@pytest.mark.asyncio
+async def test_kept_lines_ending_after_waiting_still_read_the_output() -> None:
+    reader = asyncio.StreamReader()
+    lines = Lines(reader, limit=1024)
+    keeping = asyncio.create_task(lines.keep())
+    lines.end_after_waiting(0.1)
     pending = asyncio.create_task(lines.next())
-    await asyncio.sleep(0.05)
-    reader.feed_data(b"buffered")
+    reader.feed_data(b"partial")
 
-    lines.end()
-
-    assert await asyncio.wait_for(pending, 1) == b""
+    assert await asyncio.wait_for(pending, 5) == b"partial"
+    assert await lines.next() == b""
+    reader.feed_data(b"late\n")  # read, never returned
+    reader.feed_eof()
+    await asyncio.wait_for(keeping, 5)
+    assert await lines.next() == b""
 
 
 @pytest.mark.asyncio
