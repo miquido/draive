@@ -1,9 +1,9 @@
 """The command line of Codex is fixed, its settings reach it through the private configuration."""
 
-import asyncio
 import json
+import shlex
+import stat
 import tomllib
-from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -27,20 +27,14 @@ def _events(path: Path) -> list[dict[str, Any]]:
 
 
 @pytest.mark.asyncio
-async def test_settings_never_reach_the_command_line_of_codex(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    spawned: list[Sequence[str]] = []
-    original = asyncio.create_subprocess_exec
-
-    async def recording(binary: str, *arguments: str, **options: Any) -> Any:
-        spawned.append(arguments)
-        return await original(binary, *arguments, **options)
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", recording)
-    # the model catalog runs through the helper of haiway, which imported it by name
-    monkeypatch.setattr("haiway.helpers.processes.create_subprocess_exec", recording)
+async def test_settings_never_reach_the_command_line_of_codex(tmp_path: Path) -> None:
+    # every start of the executable records its command line
+    binary = tmp_path / "recording-codex"
+    binary.write_text(
+        f'#!/bin/sh\necho "$*" >> {shlex.quote(str(tmp_path / "spawned"))}\n'
+        f'exec {shlex.quote(write_fake_agent_codex(tmp_path))} "$@"\n'
+    )
+    binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
     config = CodexConfig(
         environment={"SCENARIO": "text", "EVENT_LOG": str(tmp_path / "events")},
         settings={"custom": {"nested": [f"{_SENTINEL}-settings"] * 500}},
@@ -55,16 +49,13 @@ async def test_settings_never_reach_the_command_line_of_codex(
 
     async with ctx.scope(
         "test",
-        disposables=(
-            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
-        ),
+        disposables=(Codex(binary=str(binary), credential=CodexApiKey(value="dummy")),),
     ):
         _ = [chunk async for chunk in codex_agent("fixed", config=config).call(input="hello")]
 
     # the model catalog and the server, nothing else, with nothing of the configuration
-    assert sorted(spawned) == sorted(
-        [("debug", "models", "--bundled"), ("app-server", "--listen", "stdio://")]
-    )
+    spawned = (tmp_path / "spawned").read_text().splitlines()
+    assert sorted(spawned) == sorted(["debug models --bundled", "app-server --listen stdio://"])
     assert _events(tmp_path)[0]["argv"] == ["app-server", "--listen", "stdio://"]
     # the settings are in the staged configuration the process read when it started
     staged = tomllib.loads(_events(tmp_path)[0]["config"])

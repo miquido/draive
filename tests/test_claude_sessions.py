@@ -669,9 +669,15 @@ async def test_runs_without_sessions_live_within_the_private_parent_of_the_user(
         # the sandbox hides the parent, which holds the roots of all runs
         assert workspace.runs == str(_parent())
         assert Path(workspace.directory) == root / "workspace"
-        assert workspace.launch_directory == str(root / "launch")
+        # a directory of its own beside the root, the root holds nothing handed to the process
+        launch = Path(workspace.launch_directory)
+        assert launch.parent == _parent().resolve()
+        assert launch.name.startswith("launch-")
+        assert stat.S_IMODE(launch.stat().st_mode) == 0o700
+        assert not (root / "launch").exists()
 
     assert not root.exists()
+    assert not launch.exists()
     assert _short_directories() == set()
 
 

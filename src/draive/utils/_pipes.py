@@ -1,83 +1,231 @@
 import asyncio
-import os
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from typing import BinaryIO, Final, final
+from typing import Final, Literal, final
 
 from draive.utils._tasks import supervised
 
 __all__ = (
-    "OutputPipe",
+    "Lines",
+    "OutputOverLimit",
     "StderrTail",
     "discarding",
-    "output_pipe",
 )
 
 _CHUNK: Final[int] = 4096
+_LINE_CHUNK: Final[int] = 64 * 1024
 _DISCARDED_CHUNK: Final[int] = 64 * 1024
 _REDACTED: Final[bytes] = b"***"
 
 
 @final
-class OutputPipe:
-    """Read end of an output pipe of a process, closing it ends the reader."""
+class OutputOverLimit(Exception):
+    """The lines read exceed the limit of the output."""
 
-    __slots__ = ("_transport", "reader")
+
+@final
+class Lines:
+    """Lines of an output read in chunks, which is limited as a whole.
+
+    The reader is read only by a pending `next` and, once kept, in the background until its end.
+    Ended after waiting and not kept, it is not read at all - another reader can take it over
+    then. One `next` at a time.
+    """
+
+    __slots__ = (
+        "_buffer",
+        "_ended",
+        "_kept",
+        "_limit",
+        "_read",
+        "_reader",
+        "_reading",
+        "_scanned",
+        "_waited",
+        "_waiting",
+    )
 
     def __init__(
         self,
         reader: asyncio.StreamReader,
-        transport: asyncio.ReadTransport,
+        /,
+        *,
+        limit: int,
+    ) -> None:
+        self._reader: asyncio.StreamReader = reader
+        self._limit: int = limit
+        self._read: int = 0  # bytes of the lines returned so far
+        self._buffer: bytearray = bytearray()
+        self._scanned: int = 0  # the beginning of the buffer known to hold no line end
+        # a read kept for the next call when a call is cancelled, a second one would be refused
+        self._reading: asyncio.Task[bytes] | None = None
+        self._ended: bool = False  # calls waited for too long, they return the end from now on
+        # once kept: resolved when the buffer grew and replaced then, complete at the end
+        self._kept: asyncio.Future[None] | Literal["complete"] | None = None
+        # the time calls may wait for more of the output in total once set, which also wakes a
+        # waiting call - and the time they waited since
+        self._waiting: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        self._waited: float = 0.0
+
+    async def next(self) -> bytes:
+        """Read the next line.
+
+        Returns
+        -------
+        bytes
+            The line with its line end, the last line without one when the output ends
+            within it, and empty bytes at the end of the output or once ended.
+
+        Raises
+        ------
+        OutputOverLimit
+            When the lines read, together with the next one, exceed the limit; again on
+            every later call.
+        """
+        buffer: bytearray = self._buffer
+        while True:
+            if self._ended:
+                return b""
+
+            size: int = buffer.find(b"\n", self._scanned) + 1
+            if size:
+                if self._read + size > self._limit:
+                    raise OutputOverLimit()
+
+                with memoryview(buffer) as view:
+                    line: bytes = bytes(view[:size])
+
+                del buffer[:size]
+                self._scanned = 0
+                self._read += size
+                return line
+
+            # a line which can not fit is not buffered further
+            if self._read + len(buffer) > self._limit:
+                raise OutputOverLimit()
+
+            self._scanned = len(buffer)
+            chunk: bytes | None = await self._chunk()
+            if chunk is None:  # kept meanwhile or grown, looked at again
+                continue
+
+            if not chunk:  # the end of the output, within the last line or after it
+                line = bytes(buffer)
+                buffer.clear()
+                self._scanned = 0
+                self._read += len(line)
+                return line
+
+            buffer += chunk
+
+    async def _chunk(self) -> bytes | None:
+        # the chunk read - empty at the end of the output or once waited for too long - and none
+        # when the output was kept meanwhile, which takes the chunk, or what it kept grew
+        match self._kept:
+            case None:
+                reading: asyncio.Task[bytes] = self._reading or asyncio.create_task(
+                    self._reader.read(_LINE_CHUNK)
+                )
+                self._reading = reading
+                if await self._within(reading):
+                    if self._reading is not reading:
+                        return None
+
+                    self._reading = None
+                    return reading.result()
+
+                # waited for too long, what the read did not take is left in the reader - free
+                # for another one once the read unwound
+                reading.cancel()
+                self._ended = True
+                await asyncio.wait((reading,))
+                if self._reading is reading:
+                    self._reading = None
+
+                return b""
+
+            case "complete":
+                return b""
+
+            case kept:
+                if await self._within(kept):
+                    return None
+
+                self._ended = True
+                return b""
+
+    async def _within(
+        self,
+        source: asyncio.Future[bytes] | asyncio.Future[None],
+        /,
+    ) -> bool:
+        # whether the source completed before calls waited for too long
+        waiting: asyncio.Future[float] = self._waiting
+        if not waiting.done():
+            await asyncio.wait((source, waiting), return_when=asyncio.FIRST_COMPLETED)
+
+        if waiting.done() and not source.done():
+            loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+            began: float = loop.time()
+            try:
+                await asyncio.wait((source,), timeout=max(waiting.result() - self._waited, 0.0))
+
+            finally:
+                self._waited += loop.time() - began
+
+        return source.done()
+
+    def end_after_waiting(
+        self,
+        total: float,
         /,
     ) -> None:
-        self.reader: asyncio.StreamReader = reader
-        self._transport: asyncio.ReadTransport = transport
+        """End once calls waited `total` seconds for more of the output from now on.
 
-    def close(self) -> None:
-        # whatever is written to the pipe later reaches nobody
-        self._transport.close()
+        For an output a writer can hold open forever. What was written so far is still
+        returned, also to a call made much later - reading it takes no waiting. The call which
+        would wait longer returns the end of the output instead, the last line without its
+        line end first; a pending call is bound by it at once.
+        """
+        if not self._waiting.done():
+            self._waiting.set_result(total)
 
+    async def keep(self) -> None:
+        """Read the rest of the output in the background, also while no call is pending.
 
-async def output_pipe(
-    limit: int,
-    /,
-) -> tuple[OutputPipe, int]:
-    """Create a pipe owned by the caller, for the output of a process.
+        What fits the limit is kept for the calls, the rest is dropped - the writer never blocks
+        on a full pipe. Returns at the end of the output, which calls return also once it was
+        cancelled. Once only.
+        """
+        loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+        # the read of a call is taken over, its chunk is kept here
+        reading: asyncio.Task[bytes] | None = self._reading
+        self._reading = None
+        kept: asyncio.Future[None] = loop.create_future()
+        self._kept = kept
+        try:
+            if reading is not None:
+                await asyncio.wait((reading,))
 
-    The pipe is not owned by the process object, so it can be closed whoever else holds its
-    write end - the reader ends with its transport.
+            # none when there was no read, or it was cancelled after waiting for too long
+            chunk: bytes | None = (
+                None if reading is None or reading.cancelled() else reading.result()
+            )
+            while chunk is None or chunk:
+                if chunk and not self._ended and self._read + len(self._buffer) <= self._limit:
+                    self._buffer += chunk
+                    kept.set_result(None)
+                    kept = loop.create_future()
+                    self._kept = kept
 
-    Parameters
-    ----------
-    limit
-        Limit of the size of a line the reader accepts.
+                chunk = await self._reader.read(_LINE_CHUNK)
 
-    Returns
-    -------
-    tuple[OutputPipe, int]
-        The read end and the descriptor of the write end, which the caller closes once the
-        process has its own copy or when starting it failed.
-    """
-    read_fd, write_fd = os.pipe()
-    source: BinaryIO | None = None
-    try:
-        source = os.fdopen(read_fd, "rb", 0)
-        reader: asyncio.StreamReader = asyncio.StreamReader(limit=limit)
-        transport, _ = await asyncio.get_running_loop().connect_read_pipe(
-            lambda: asyncio.StreamReaderProtocol(reader),
-            source,
-        )
-        return OutputPipe(reader, transport), write_fd
+        finally:
+            if reading is not None:
+                reading.cancel()  # still pending when this was cancelled
 
-    except BaseException:
-        os.close(write_fd)
-        if source is None:
-            os.close(read_fd)
-
-        else:
-            source.close()
-
-        raise
+            self._kept = "complete"
+            kept.set_result(None)
 
 
 @final

@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.126.0
+
+### Changed
+
+- `draive.claude` and `draive.codex` run their CLI process through haiway `Subprocess.running` and
+    their temporary directories as haiway `TemporaryDirectory` scopes. Requires haiway 0.72.0,
+    which provides `Subprocess.snapshot` and `SubprocessMarker`.
+- Stopping a run records the child processes of the CLI (Codex only while a turn runs), sends the
+    in-band interrupt (`interrupt` control request, `turn/interrupt`), waits up to `stop_grace` for
+    the turn to end and releases the process to haiway, which closes its input, terminates the
+    group, kills what remains and kills the recorded and the discovered descendants, see the
+    Shutdown section of the haiway documentation of processes. Each of these waits is bounded by
+    `stop_grace`, the interrupt of Claude Code by at least one second, so the worst case of a stop
+    is longer than before: up to about 10 × `stop_grace` plus the greater of `stop_grace` and one
+    second for Claude Code and 10 × `stop_grace` for Codex on Linux, one `stop_grace` less on
+    macOS. The deadline still stops the process while the consumer is paused.
+- Processes a command detached are killed when they were recorded before the interrupt and, on
+    Linux, when they carry the haiway marker `HAIWAY_SUBPROCESS`, which replaces `DRAIVE_CLAUDE_RUN`
+    and `DRAIVE_CODEX_RUN`. On macOS haiway sets no marker, so a command which leaves the tree
+    before a record can outlive the run, on Linux one which drops the marker. `HAIWAY_SUBPROCESS`
+    is reserved for Claude Code in `env`, `inherit_env` and `settings["env"]` on all platforms.
+    Codex copies the marker of the run into `shell_environment_policy.set`, where setting it
+    yourself is refused on Linux only, like `TMPDIR` and `HOME`.
+- When a run delivered a successful result and only stopping the process, or what it left running,
+    fails, the call raises `ClaudeCodeUnavailable` or `CodexUnavailable`. After a failed or
+    cancelled run, an error result of Claude Code (maximum of turns, API error) included, the
+    failure is only logged and recorded as the haiway event `subprocess.stop_failed`, and the
+    agent raises `ClaudeCodeErrored`.
+- Once Claude Code exited, reads waiting for more of its output get one second in total, a
+    consumer which resumes later still receives everything Claude Code wrote. The stderr tail of
+    Codex is read through the stop. Codex maps a missing system temporary directory to `CodexUnavailable`.
+- **Breaking:** `ClaudeCodeConfig.stop_grace` must be positive.
+- **Breaking:** `ClaudeCodeWorkspace` has a required `launch` field, a haiway `TemporaryDirectory`,
+    and `ClaudeCodeRunDirectories.launch` is removed. The launch directory is always a private
+    `launch-*` directory of its own next to the other private directories of a run, also without a
+    session. A prepared workspace is meant for one run: the launch files, written only when `Bash`
+    is among the tools, are written exclusively, so a second `run_process` on it which writes them
+    raises `ClaudeCodeUnavailable`.
+- **Breaking:** `ClaudeCodeLaunch.marker` and `draive.claude.config.RUN_MARKER_VARIABLE` are
+    removed, haiway owns the marker of the process.
+
+### Removed
+
+- **Breaking:** `draive.utils.processes`, the process reaper of draive, and its output pipes. The
+    markers `DRAIVE_CLAUDE_RUN` and `DRAIVE_CODEX_RUN` are gone.
+
 ## 0.125.0
 
 ### Fixed

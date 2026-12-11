@@ -1,15 +1,19 @@
 import asyncio
 import json
 import os
+import signal
+import subprocess
 import sys
 import time
-from contextlib import aclosing
+from collections.abc import AsyncGenerator, Generator
+from contextlib import aclosing, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
 import pytest
-from haiway import Missing, State, ctx
+from haiway import Missing, State, SubprocessException, ctx
 from haiway.attributes import ValidationError
+from haiway.helpers import processes as haiway_processes
 
 from draive.claude import (
     ClaudeCodeConfig,
@@ -39,6 +43,7 @@ from draive.claude import (
 from draive.claude import process as process_module
 from draive.claude.permissions import DENIED_WITHOUT_HANDLER
 from draive.claude.process import run_process
+from draive.claude.workspace import ClaudeCodeWorkspace
 from tests._claude_cli import (
     SECRET,
     alive,
@@ -67,6 +72,32 @@ async def _eventually(condition: Any, timeout: float = 5.0) -> bool:
         await asyncio.sleep(0.05)
 
     return condition()
+
+
+def _runs(tmp_path: Path) -> list[int]:
+    # the fakes started within the test, each leading its group
+    return [int(pid) for path in tmp_path.rglob("pids") for pid in path.read_text().split()]
+
+
+@pytest.fixture(autouse=True)
+def _no_run_outlives_its_test(tmp_path: Path) -> Generator[None]:
+    # whatever a test ends with, a process of a run left running is killed with its group and
+    # fails it - only one which is still the fake of this test, an identifier can be reused
+    yield
+    left = [
+        pid
+        for pid in _runs(tmp_path)
+        if alive(pid)
+        and str(tmp_path)
+        in subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, check=False
+        ).stdout
+    ]
+    for pid in left:
+        with suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
+
+    assert not left, "a process of a run outlived its test"
 
 
 @pytest.mark.asyncio
@@ -141,8 +172,13 @@ async def test_the_prompt_is_sent_through_the_input_and_not_the_arguments(tmp_pa
 
 @pytest.mark.asyncio
 async def test_the_credential_is_handed_over_through_a_descriptor_only(tmp_path: Path) -> None:
+    descriptors = set(os.listdir("/dev/fd"))
+
     await _events(launch_for(write_fake_claude(tmp_path), tmp_path))
 
+    await asyncio.sleep(0.1)  # the pipes of the process are closed by the loop
+    # unrelated descriptors may close meanwhile (garbage of earlier tests), none may be added
+    assert set(os.listdir("/dev/fd")) <= descriptors  # nothing of the run is left open
     recorded = _recorded(tmp_path)
     assert recorded["key"] == SECRET
     assert recorded["variable"] == "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"
@@ -322,6 +358,18 @@ async def test_a_failed_turn_is_reported_by_its_result(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_consumer_pausing_after_the_process_exited_receives_the_rest_of_its_output(
+    tmp_path: Path,
+) -> None:
+    events: list[Any] = []
+    async for event in run_process(launch_for(write_fake_claude(tmp_path), tmp_path, "error401")):
+        events.append(event)
+        await asyncio.sleep(2.5)  # the process wrote its result and exited meanwhile
+
+    assert [type(event) for event in events] == [ClaudeCodeStarted, ClaudeCodeResult]
+
+
+@pytest.mark.asyncio
 async def test_the_descriptions_of_load_errors_are_redacted(tmp_path: Path) -> None:
     errors = json.dumps(
         [{"name": "docs", "type": "auth", "message": f"rejected {SECRET} for the server"}]
@@ -356,12 +404,12 @@ async def test_a_process_ending_without_a_result_fails_with_redacted_error_outpu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("grace", [0.0, 0.5])
+@pytest.mark.parametrize("grace", [0.1, 0.5])
 async def test_a_process_closing_its_output_without_exiting_is_unfinished(
     tmp_path: Path,
     grace: float,
 ) -> None:
-    # also without a grace, which is not to make the run wait for its deadline
+    # also with a short grace, which is not to make the run wait for its deadline
     launch = launch_for(
         write_fake_claude(tmp_path), tmp_path, "closed_output", grace=grace, timeout=20.0
     )
@@ -407,22 +455,26 @@ async def test_the_deadline_stops_the_process_and_its_children(tmp_path: Path) -
 
 @pytest.mark.asyncio
 async def test_closing_the_stream_stops_the_process_and_its_children(tmp_path: Path) -> None:
-    stream = run_process(
-        launch_for(
-            write_fake_claude(tmp_path),
-            tmp_path,
-            "hang",
-            tools=("Bash",),
-            sandbox=ClaudeCodeNoSandbox(),
+    async with ClaudeCodeWorkspace.prepare(
+        ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox()), None
+    ) as workspace:
+        stream = run_process(
+            launch_for(
+                write_fake_claude(tmp_path),
+                tmp_path,
+                "hang",
+                tools=("Bash",),
+                sandbox=ClaudeCodeNoSandbox(),
+                workspace=workspace,
+            )
         )
-    )
-    try:
-        async for event in stream:
-            if isinstance(event, ClaudeCodeText):
-                break  # the consumer is done before the end of the run
+        try:
+            async for event in stream:
+                if isinstance(event, ClaudeCodeText):
+                    break  # the consumer is done before the end of the run
 
-    finally:
-        await stream.aclose()
+        finally:
+            await stream.aclose()
 
     child = int((tmp_path / "child.pid").read_text().split()[0])
     assert await _eventually(lambda: not alive(child))
@@ -543,6 +595,80 @@ async def test_children_detached_from_the_process_group_stop_when_the_stream_is_
 
 
 @pytest.mark.asyncio
+async def test_a_process_left_without_a_parent_by_the_interrupt_is_killed_after_a_cancelled_run(
+    tmp_path: Path,
+) -> None:
+    # the interrupt kills the command, what it detached is found only by what was taken before
+    reading = asyncio.Event()
+    launch = _permission_launch(tmp_path, scenario="command")
+
+    async def consume() -> None:
+        async for event in run_process(launch):
+            if isinstance(event, ClaudeCodeText):
+                reading.set()
+
+    task = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(reading.wait(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert [line["type"] for line in _received(tmp_path)] == ["user", "control_request"]
+        (orphan,) = _children(tmp_path)
+        assert await _eventually(lambda: not alive(orphan))
+
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        for child in _children(tmp_path):  # the orphan has no group of the run to be killed with
+            if alive(child):
+                os.kill(child, signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+async def test_the_deadline_stops_the_process_while_the_consumer_is_paused(
+    tmp_path: Path,
+) -> None:
+    launch = launch_for(write_fake_claude(tmp_path), tmp_path, "hang", timeout=1.0, grace=0.3)
+    stream = run_process(launch)
+    try:
+        async for event in stream:
+            if isinstance(event, ClaudeCodeText):
+                # the stream is not resumed until the process is gone, with its group
+                (run,) = _runs(tmp_path)
+                (child,) = _children(tmp_path)
+                assert await _eventually(
+                    lambda run=run, child=child: not alive(run) and not alive(child), timeout=8
+                )
+                break
+
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["echo", "error401"])  # waits for its input, exits
+async def test_a_result_written_before_the_deadline_reaches_a_consumer_paused_past_it(
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    launch = launch_for(write_fake_claude(tmp_path), tmp_path, scenario, timeout=1.0, grace=0.1)
+    events: list[Any] = []
+    async with aclosing(run_process(launch)) as stream:
+        async for event in stream:
+            if not events:
+                # the result is written meanwhile, the deadline stops the process nonetheless
+                await asyncio.sleep(2.5)
+                (run,) = _runs(tmp_path)
+                assert not alive(run)
+
+            events.append(event)
+
+    assert isinstance(events[-1], ClaudeCodeResult)
+
+
+@pytest.mark.asyncio
 async def test_unrelated_processes_are_left_alone(tmp_path: Path) -> None:
     bystander = await asyncio.create_subprocess_exec("sleep", "300")
     try:
@@ -561,18 +687,6 @@ async def test_unrelated_processes_are_left_alone(tmp_path: Path) -> None:
 
             except ProcessLookupError:
                 pass
-
-
-@pytest.mark.asyncio
-async def test_runs_are_marked_apart_from_each_other(tmp_path: Path) -> None:
-    binary = write_fake_claude(tmp_path)
-    first = launch_for(binary, tmp_path)
-    second = launch_for(binary, tmp_path)
-
-    await _events(first)
-
-    assert first.marker and first.marker != second.marker
-    assert _recorded(tmp_path)["environment"]["DRAIVE_CLAUDE_RUN"] == first.marker
 
 
 @pytest.mark.asyncio
@@ -629,36 +743,6 @@ async def test_a_consumer_holding_the_result_past_the_deadline_is_not_failed(
             await asyncio.sleep(1.5)  # the deadline passes while the consumer holds the result
 
     assert isinstance(events[-1], ClaudeCodeResult)
-
-
-@pytest.mark.asyncio
-async def test_the_kill_of_the_deadline_is_not_sent_after_the_process_is_gone(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    signals: list[int] = []
-    original = vars(process_module)["signal_group"]
-
-    def recording(process: Any, signum: int) -> None:
-        signals.append(signum)
-        original(process, signum)
-
-    monkeypatch.setattr(process_module, "signal_group", recording)
-    launch = launch_for(
-        write_fake_claude(tmp_path),
-        tmp_path,
-        "hang",
-        timeout=0.5,
-        grace=1.0,
-        env={"FAKE_CLAUDE_GRACEFUL": str(tmp_path / "terminated.flag")},
-    )
-
-    with pytest.raises(ClaudeCodeTimedOut, match="timed out"):
-        await _events(launch)
-
-    sent = len(signals)
-    await asyncio.sleep(1.5)  # the grace passes, a group identifier could be someone else's now
-    assert len(signals) == sent
 
 
 @pytest.mark.asyncio
@@ -741,17 +825,23 @@ async def test_output_written_after_the_run_reaches_nobody(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_the_files_of_the_launch_are_private_and_removed_with_the_run(tmp_path: Path) -> None:
-    launch = launch_for(
-        write_fake_claude(tmp_path),
-        tmp_path,
-        tools=("Bash",),
-        sandbox=ClaudeCodeNoSandbox(),
-        instructions="rules of very-secret",
-        mcp_servers={"docs": {"url": "https://docs", "headers": {"Authorization": "very-secret"}}},
-    )
+async def test_the_files_of_the_launch_are_private(tmp_path: Path) -> None:
+    async with ClaudeCodeWorkspace.prepare(
+        ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeNoSandbox()), None
+    ) as workspace:
+        launch = launch_for(
+            write_fake_claude(tmp_path),
+            tmp_path,
+            tools=("Bash",),
+            sandbox=ClaudeCodeNoSandbox(),
+            instructions="rules of very-secret",
+            mcp_servers={
+                "docs": {"url": "https://docs", "headers": {"Authorization": "very-secret"}}
+            },
+            workspace=workspace,
+        )
 
-    await _events(launch)
+        await _events(launch)
 
     recorded = _recorded(tmp_path)
     assert "very-secret" not in json.dumps(recorded["arguments"])
@@ -760,74 +850,6 @@ async def test_the_files_of_the_launch_are_private_and_removed_with_the_run(tmp_
     assert "enabledPlugins" in recorded["settings"]
     assert recorded["files"]["shell-environment.sh"]["mode"] == "0o600"
     assert recorded["directory_mode"] == "0o700"
-    assert not (tmp_path / "launch").exists()
-
-
-@pytest.mark.asyncio
-async def test_the_files_of_the_launch_are_removed_when_the_run_is_closed(tmp_path: Path) -> None:
-    stream = run_process(
-        launch_for(
-            write_fake_claude(tmp_path),
-            tmp_path,
-            "hang",
-            tools=("Bash",),
-            sandbox=ClaudeCodeNoSandbox(),
-        )
-    )
-    try:
-        async for event in stream:
-            if isinstance(event, ClaudeCodeText):
-                assert (tmp_path / "launch" / "shell-environment.sh").exists()
-                break
-
-    finally:
-        await stream.aclose()
-
-    assert not (tmp_path / "launch").exists()
-
-
-@pytest.mark.asyncio
-async def test_the_files_of_the_launch_are_removed_when_the_process_does_not_start(
-    tmp_path: Path,
-) -> None:
-    with pytest.raises(ClaudeCodeUnavailable, match="failed to start"):
-        await _events(launch_for(str(tmp_path / "missing"), tmp_path))
-
-    assert not (tmp_path / "launch").exists()
-
-
-@pytest.mark.asyncio
-async def test_a_file_left_by_an_earlier_run_is_replaced_and_not_followed(tmp_path: Path) -> None:
-    victim = tmp_path / "victim"
-    victim.write_text("untouched")
-    (tmp_path / "launch").mkdir()
-    (tmp_path / "launch" / "shell-environment.sh").symlink_to(victim)
-
-    await _events(
-        launch_for(
-            write_fake_claude(tmp_path), tmp_path, tools=("Bash",), sandbox=ClaudeCodeNoSandbox()
-        )
-    )
-
-    assert victim.read_text() == "untouched"
-    assert "unset" in _recorded(tmp_path)["files"]["shell-environment.sh"]["content"]
-
-
-@pytest.mark.asyncio
-async def test_files_which_can_not_be_written_make_the_run_unavailable(tmp_path: Path) -> None:
-    (tmp_path / "launch").write_text("a file where the directory should be")
-
-    with pytest.raises(ClaudeCodeUnavailable, match="files of its launch"):
-        await _events(
-            launch_for(
-                write_fake_claude(tmp_path),
-                tmp_path,
-                tools=("Bash",),
-                sandbox=ClaudeCodeNoSandbox(),
-            )
-        )
-
-    assert not (tmp_path / "record.json").exists()  # nothing was started
 
 
 class _Marker(State):
@@ -1242,6 +1264,173 @@ async def test_the_deadline_interrupts_the_turn_and_the_result_ends_the_run(
     assert await _eventually((tmp_path / "eof.txt").exists)
 
 
+class _RecordedProcess:
+    # the process of the run, its snapshots recorded with the lines the fake received by then
+    def __init__(self, process: Any, record: Any) -> None:
+        self._process = process
+        self._record = record
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._process, name)
+
+    async def snapshot(self) -> None:
+        await self._process.snapshot()
+        self._record("snapshot")  # once taken
+
+
+class _RecordedHold:
+    def __init__(self, hold: Any, record: Any) -> None:
+        self._hold = hold
+        self._record = record
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._hold, name)
+
+    @property
+    def process(self) -> _RecordedProcess:
+        return _RecordedProcess(self._hold.process, self._record)
+
+    def release(self) -> None:
+        self._record("release")
+        self._hold.release()
+
+
+def _record_stops(
+    monkeypatch: pytest.MonkeyPatch,
+    directory: Path,
+) -> list[tuple[str, list[str]]]:
+    steps: list[tuple[str, list[str]]] = []
+
+    def record(step: str) -> None:
+        steps.append((step, [line["type"] for line in _received(directory)]))
+
+    held = vars(process_module)["held_process"]
+    writer = vars(process_module)["_Input"]
+    interrupt = writer.interrupt
+
+    async def interrupting(self: Any) -> None:
+        record("interrupt")  # before it is sent
+        await interrupt(self)
+
+    @asynccontextmanager
+    async def recording(*arguments: Any, **options: Any) -> AsyncGenerator[_RecordedHold]:
+        async with held(*arguments, **options) as hold:
+            try:
+                yield _RecordedHold(hold, record)
+
+            finally:
+                record("release")  # leaving the hold releases the process
+
+    monkeypatch.setattr(process_module, "held_process", recording)
+    monkeypatch.setattr(writer, "interrupt", interrupting)
+    return steps
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["close", "cancel", "deadline"])
+async def test_a_stop_takes_the_descendants_then_interrupts_then_releases_the_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stop: str,
+) -> None:
+    steps = _record_stops(monkeypatch, tmp_path)
+    launch = _permission_launch(
+        tmp_path, scenario="interruptible", timeout=1.0 if stop == "deadline" else 30.0
+    )
+
+    async def consume() -> None:
+        async with aclosing(run_process(launch)) as stream:
+            async for event in stream:
+                if isinstance(event, ClaudeCodeText) and stop == "close":
+                    return
+
+    match stop:
+        case "cancel":
+            task = asyncio.create_task(consume())
+            await _eventually(lambda: bool(_received(tmp_path)))
+            await asyncio.sleep(0.2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        case "deadline":
+            with pytest.raises(ClaudeCodeTimedOut):
+                await consume()
+
+        case _:
+            await consume()
+
+    # taken before the interrupt reached the process, released after it was answered
+    assert steps == [
+        ("snapshot", ["user"]),
+        ("interrupt", ["user"]),
+        ("release", ["user", "control_request"]),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_process_was_not_stopped_fails_after_its_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fail_stops(monkeypatch)
+    events: list[Any] = []
+
+    with pytest.raises(ClaudeCodeUnavailable, match="could not be stopped") as raised:
+        async for event in run_process(launch_for(write_fake_claude(tmp_path), tmp_path)):
+            events.append(event)
+
+    assert isinstance(events[-1], ClaudeCodeResult)
+    assert "did not exit after SIGKILL" in str(raised.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["failed", "cancelled"])
+async def test_a_stop_which_failed_does_not_replace_how_the_run_ended(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+) -> None:
+    _fail_stops(monkeypatch)
+    match ending:
+        case "failed":
+            with pytest.raises(ClaudeCodeEnded):
+                await _events(launch_for(write_fake_claude(tmp_path), tmp_path, "noresult"))
+
+        case _:
+            task = asyncio.create_task(
+                _events(launch_for(write_fake_claude(tmp_path), tmp_path, "hang"))
+            )
+            await _eventually((tmp_path / "child.pid").exists)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+
+@pytest.mark.asyncio
+async def test_a_stop_which_failed_after_an_error_result_does_not_replace_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fail_stops(monkeypatch)
+
+    events = await _events(launch_for(write_fake_claude(tmp_path), tmp_path, "error401"))
+
+    assert [type(event) for event in events] == [ClaudeCodeStarted, ClaudeCodeResult]
+    assert events[-1].failed
+
+
+def _fail_stops(monkeypatch: pytest.MonkeyPatch) -> None:
+    # a stop of a real process does not fail - this one stops it, then reports a failure
+    stop = vars(haiway_processes)["_stop"]
+
+    async def failing(running: Any) -> None:
+        await stop(running)
+        raise SubprocessException("Subprocess did not exit after SIGKILL")
+
+    monkeypatch.setattr(haiway_processes, "_stop", failing)
+
+
 @pytest.mark.asyncio
 async def test_permission_requests_and_decisions_are_recorded_without_their_input(
     tmp_path: Path,
@@ -1297,13 +1486,15 @@ async def test_lines_waiting_for_a_slow_reader_are_delivered_in_order_and_not_dr
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-c", reader, stdin=asyncio.subprocess.PIPE
     )
-    writer = vars(process_module)["_Input"](process, grace=0.0)  # a flush is bounded to a second
+    assert process.stdin is not None
+    # a flush is bounded to a second
+    writer = vars(process_module)["_Input"](process.stdin, grace=0.0)
     try:
         # the first line does not fit the pipe, its flush times out while the process sleeps
         await asyncio.gather(
             writer.line("a" * 3_000_000), writer.line("second"), writer.line("third")
         )
-        writer.close()
+        process.stdin.close()
         await asyncio.wait_for(process.wait(), 15)
 
     finally:

@@ -79,7 +79,8 @@ def tool_call(base, call_id, name, arguments, ident):
 record({"argv": sys.argv[1:], "pid": os.getpid(), "home": os.environ["HOME"],
         "config": Path(os.environ["CODEX_HOME"], "config.toml").read_text(),
         "environment_names": sorted(os.environ), "codex_home": os.environ["CODEX_HOME"],
-        "tmpdir": os.environ["TMPDIR"], "directory": os.getcwd(),
+        "tmpdir": os.environ["TMPDIR"], "marker": os.environ.get("HAIWAY_SUBPROCESS"),
+        "directory": os.getcwd(),
         "catalog": (Path(os.environ["CODEX_HOME"]) / "draive-models.json").read_text()
         if (Path(os.environ["CODEX_HOME"]) / "draive-models.json").exists() else None,
         "mcp_environment": {k: v for k, v in os.environ.items() if k.startswith("DRAIVE_MCP_")}})

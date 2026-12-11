@@ -73,10 +73,10 @@ CodexConfig(
 ```
 
 A `shell_environment_policy` table in `settings` replaces the whole default table, including
-`inherit = "none"` and the path. Draive adds its run marker, `TMPDIR`, `HOME` and `TMPPREFIX` to
-`set` either way. Setting the marker, `TMPDIR` or `HOME` in
-`settings["shell_environment_policy"]["set"]` raises `ValueError` when the run starts. Draive also
-always excludes the `DRAIVE_MCP_*` variables, which carry the secrets of
+`inherit = "none"` and the path. Draive adds the marker of the run (`HAIWAY_SUBPROCESS`, Linux
+only), `TMPDIR`, `HOME` and `TMPPREFIX` to `set` either way. Setting the marker (on Linux), `TMPDIR`
+or `HOME` in `settings["shell_environment_policy"]["set"]` raises `ValueError` when the run starts.
+Draive also always excludes the `DRAIVE_MCP_*` variables, which carry the secrets of
 [MCP servers](#mcp-servers), from the environment of commands - even with `inherit = "all"`. It adds
 the exclusion to the form the caller uses, `filters` or the legacy `exclude` array.
 
@@ -762,26 +762,48 @@ Closing the execution stream stops the app-server and what it started. Cancellat
 its next chunk triggers the same cleanup. Use `ctx.closing` as in the first example to also close
 the stream when the consumer leaves iteration early or is cancelled elsewhere in its own code. The
 invocation deadline includes template resolution, session-lock setup and waiting, process
-preparation, and application callbacks. It runs even when a consumer pauses between chunks. Teardown
-takes the steps in order, giving each up to `stop_grace` to end:
+preparation, and application callbacks. It runs even when a consumer pauses between chunks. Stopping
+takes the steps in order:
 
-1. `turn/interrupt` of the active turn, waiting for the turn to complete (skipped when no turn is
-    active),
-1. the end of the app-server input (stdin EOF), waiting for it to exit,
-1. SIGTERM to the process group, waiting for it to exit,
-1. SIGKILL to the process group, then SIGKILL to the snapshotted descendants of the app-server and,
-    on Linux, to every process carrying the run marker, and the removal of ephemeral directories.
+1. recording the child processes of the app-server, then `turn/interrupt` of the active turn,
+    waiting up to `stop_grace` for the turn to complete (both skipped when no turn is active),
+1. releasing the process to haiway, which snapshots the descendants, closes the app-server input
+    (stdin EOF) and waits up to `stop_grace`, sends SIGTERM to the process group and waits up to
+    `stop_grace`, sends SIGKILL to what remains, and kills the recorded and the discovered
+    descendants, each verified by its start time. Every wait and read of the process table is
+    bounded by `stop_grace`, which is the `grace` of haiway. See the Shutdown section of the haiway
+    documentation of processes.
+
+The worst case of a stop is therefore longer than one `stop_grace`, and is the sum of the steps,
+each bounded by it:
+
+- draive records the children of the app-server (a read of the process table), then sends
+    `turn/interrupt` and waits for the turn to end, both within one bound: 2 steps,
+- haiway snapshots the descendants, waits for the process to exit after its input is closed,
+    snapshots again, waits for the process group after SIGTERM, snapshots once more when it
+    survived, on Linux finds the processes carrying the marker, kills the recorded and the
+    discovered descendants, and waits for the process to exit: 8 steps on Linux, 7 on macOS, which
+    has no marker.
+
+That is up to about 10 × `stop_grace` on Linux and 9 on macOS, as a ceiling: each wait ends as soon
+as what it waits for happens. The ephemeral directories are removed afterwards.
 
 Codex runs its commands in sessions or process groups of their own, which a signal to the group of
-the app-server never reaches. Draive snapshots the descendants of the app-server before each step,
-while it is still their parent, and kills them once it is gone. The marker reaches every command
-through the shell environment policy. On macOS platform binaries hide their environment, so only the
-snapshots are used there: a command which detaches after the last snapshot, or whose spawner exits
-before any snapshot, can outlive the invocation. Use an external container when the whole workload
-must be disposable.
+the app-server never reaches. Draive records the descendants of the app-server before the interrupt,
+while it is still their parent, and they are killed once it is gone. On Linux the commands also
+carry the marker `HAIWAY_SUBPROCESS` of the run, which draive copies into the shell environment
+policy (`inherit = "none"` would drop it), so a command which was detached and orphaned before the
+record is found by it. The marker is visible to the app-server and its commands and is not a secret.
+On macOS haiway sets no marker, so only the records are used there: a command which detaches after
+the last snapshot, or whose spawner exits before any, can outlive the invocation, as one which drops
+the marker on Linux can. Use an external container when the whole workload must be disposable.
 
-`stop_grace` (2 seconds by default) is the time each teardown step above is given, and also the time
-cancelled application callbacks have to finish their cleanup.
+When the invocation delivered its result and only stopping the process, or what it left running,
+fails, it raises `CodexUnavailable`. When it failed or was cancelled already, the failure of the
+stop is only logged and recorded as the haiway event `subprocess.stop_failed`.
+
+`stop_grace` (2 seconds by default, positive) is the time each teardown wait above is given, and
+also the time cancelled application callbacks have to finish their cleanup.
 
 On timeout or cancellation, application callbacks are cancelled in their own context scope, and the
 invocation waits up to `stop_grace` for their cleanup. Cleanup finishing within that period

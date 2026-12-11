@@ -23,6 +23,7 @@ from draive.claude._settings import read_scopes
 from draive.claude._storage import session_lock
 from draive.claude.sessions import record_session
 from draive.claude.workspace import ClaudeCodeWorkspace
+from tests._claude_cli import launch_at
 from tests.test_claude_agent import _call, _Setup  # pyright: ignore[reportPrivateUsage]
 
 AGENT = "agent://claude/one"
@@ -432,7 +433,10 @@ def test_the_sandbox_hides_records_and_locks_of_the_sessions(tmp_path: Path) -> 
     # the records and locks live beside the roots, within the directory the sandbox denies
     root = ClaudeCodeSessions(state_directory=str(tmp_path / "state")).root(AGENT, uuid4())
     workspace = ClaudeCodeWorkspace(
-        root=str(root.directory), directory=str(root.directory / "workspace"), runs=str(root.runs)
+        root=str(root.directory),
+        directory=str(root.directory / "workspace"),
+        runs=str(root.runs),
+        launch=launch_at(str(root.directory / "launch")),
     )
     denied, allowed = read_scopes(ClaudeCodeConfig(), ClaudeCodeSandbox(), workspace)
     for hidden in (root.record, root.lock):

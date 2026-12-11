@@ -30,7 +30,8 @@ class ClaudeCodeException(AgentException):
 class ClaudeCodeUnavailable(ClaudeCodeException):
     """Raised when Claude Code can not be started - missing binary or credentials, bad setup.
 
-    ``ClaudeCodeLoginUnusable`` is the only variant of it.
+    Also raised after a run delivered its result when its process, or what it left running,
+    could not be stopped. ``ClaudeCodeLoginUnusable`` is the only variant of it.
 
     Parameters
     ----------

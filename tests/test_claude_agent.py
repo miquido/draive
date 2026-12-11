@@ -9,7 +9,8 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from haiway import Missing, ValidationError, ctx
+from haiway import Missing, SubprocessException, ValidationError, ctx
+from haiway.helpers import processes as haiway_processes
 
 from draive import (
     Agent,
@@ -57,7 +58,7 @@ from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.workspace import ClaudeCodeWorkspace
 from draive.multimodal import ArtifactContent, MultimodalContent
 from draive.utils import ProcessingEvent
-from tests._claude_cli import alive, write_fake_claude, write_fake_sandbox_tools
+from tests._claude_cli import alive, launch_at, write_fake_claude, write_fake_sandbox_tools
 
 SECRET = "sk-ant-api03-secret-credential"
 
@@ -385,6 +386,26 @@ async def test_failed_runs_raise_with_the_reason_reported_by_the_run(tmp_path: P
     assert raised.value.api_error_status == 401
     assert raised.value.terminal_reason == "api_error"
     assert raised.value.session_id
+
+
+@pytest.mark.asyncio
+async def test_a_failed_stop_does_not_replace_the_failure_of_the_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a stop of a real process does not fail - this one stops it, then reports a failure
+    stop = vars(haiway_processes)["_stop"]
+
+    async def failing(running: Any) -> None:
+        await stop(running)
+        raise SubprocessException("Subprocess did not exit after SIGKILL")
+
+    monkeypatch.setattr(haiway_processes, "_stop", failing)
+    setup = _Setup(tmp_path, scenario="error401")
+
+    async with setup.scope():
+        with pytest.raises(ClaudeCodeErrored, match="Invalid API key"):
+            await _call(claude_code_agent("coder"))
 
 
 @pytest.mark.asyncio
@@ -1301,9 +1322,17 @@ async def test_stored_sessions_are_found_by_their_transcript(tmp_path: Path) -> 
     transcript.parent.mkdir(parents=True)
     transcript.write_text("{}")
 
-    workspace = ClaudeCodeWorkspace(runs="/runs", root=str(tmp_path), directory=str(tmp_path))
+    workspace = ClaudeCodeWorkspace(
+        runs="/runs",
+        root=str(tmp_path),
+        directory=str(tmp_path),
+        launch=launch_at(str(tmp_path / "launch")),
+    )
     missing = ClaudeCodeWorkspace(
-        runs="/runs", root=str(tmp_path / "missing"), directory=str(tmp_path)
+        runs="/runs",
+        root=str(tmp_path / "missing"),
+        directory=str(tmp_path),
+        launch=launch_at(str(tmp_path / "missing" / "launch")),
     )
 
     assert await workspace.has_session("abc-123")

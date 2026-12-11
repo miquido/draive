@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from uuid import uuid4
 
@@ -28,6 +28,7 @@ from draive.codex import (
     CodexReadOnlySandbox,
     CodexSessions,
     CodexStdioMCPServer,
+    CodexTimedOut,
     CodexTrustedProject,
     CodexWorkspaceSandbox,
     codex_agent,
@@ -514,6 +515,116 @@ async def test_killed_app_server_leaves_no_command_behind(sandbox_root: Path) ->
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+def _detached_command(token: str) -> str:
+    # the detached process leads its own session and survives the hangup, so it would outlive
+    # its parent, while the command itself blocks in the foreground
+    detached = f"import os, time; os.setsid(); time.sleep(300)  # {token}"
+    return (
+        f"nohup python3 -c {shlex.quote(detached)} </dev/null >/dev/null 2>&1 & "
+        'python3 -c "import time; time.sleep(60)"'
+    )
+
+
+def _detached(token: str) -> list[int]:
+    return [pid for pid, (_, text) in _processes().items() if text.endswith(token)]
+
+
+async def _eventually(condition: Callable[[], bool], seconds: float) -> bool:
+    for _ in range(int(seconds * 10)):
+        if condition():
+            return True
+        await asyncio.sleep(0.1)
+    return condition()
+
+
+@pytest.mark.parametrize("sandbox", [CodexWorkspaceSandbox(), CodexNoSandbox()])
+async def test_a_detached_command_of_a_cancelled_run_is_killed_with_it(
+    sandbox_root: Path, sandbox: CodexWorkspaceSandbox | CodexNoSandbox
+) -> None:
+    work = sandbox_root / "work"
+    work.mkdir()
+    token = f"detached-{uuid4().hex}"
+    async with (
+        live_provider() as provider,
+        ctx.scope("smoke", disposables=(Codex(credential=CodexApiKey(value="smoke-not-real")),)),
+    ):
+        provider.responses.append(_exec_call(_detached_command(token)))
+        agent = codex_agent(
+            "cancel",
+            config=codex_config(work, provider).updating(
+                sandbox=sandbox, shell=True, approval_policy="never"
+            ),
+        )
+
+        async def consume() -> None:
+            async for _ in agent.call(input="run the command"):
+                pass
+
+        task = asyncio.create_task(consume())
+        try:
+            started = await _eventually(lambda: bool(_detached(token)), 20)
+            assert started, "the command did not start"
+            await asyncio.sleep(1)  # the command is running within the turn
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert await _eventually(lambda: not _detached(token), 10), _detached(token)
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            for pid in _detached(token):  # whatever the run did not stop is not left behind
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+@pytest.mark.parametrize("sandbox", [CodexWorkspaceSandbox(), CodexNoSandbox()])
+async def test_a_deadline_during_a_command_kills_its_detached_process(
+    sandbox_root: Path, sandbox: CodexWorkspaceSandbox | CodexNoSandbox
+) -> None:
+    work = sandbox_root / "work"
+    work.mkdir()
+    token = f"deadline-{uuid4().hex}"
+    try:
+        async with (
+            live_provider() as provider,
+            ctx.scope(
+                "smoke", disposables=(Codex(credential=CodexApiKey(value="smoke-not-real")),)
+            ),
+        ):
+            provider.responses.append(_exec_call(_detached_command(token)))
+            agent = codex_agent(
+                "deadline",
+                config=codex_config(work, provider).updating(
+                    sandbox=sandbox, shell=True, approval_policy="never", timeout=8
+                ),
+            )
+
+            async def consume() -> None:
+                async for _ in agent.call(input="run the command"):
+                    pass
+
+            task = asyncio.create_task(consume())
+            try:
+                # started before the deadline, which the preparation must not use up
+                assert await _eventually(lambda: bool(_detached(token)), 8), "did not start"
+                with pytest.raises(CodexTimedOut):
+                    await task
+                assert await _eventually(lambda: not _detached(token), 10), _detached(token)
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    finally:
+        for pid in _detached(token):  # whatever the run did not stop is not left behind
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 @pytest.mark.parametrize("settings", [{}, {"project_root_markers": [".git"]}])

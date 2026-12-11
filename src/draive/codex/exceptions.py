@@ -19,7 +19,8 @@ class CodexUnavailable(CodexException):
     """Codex could not start or accept the requested configuration.
 
     Raised for missing executables or credentials, rejected app-server login or thread
-    configuration, unavailable native thread state, and unreadable project guidance.
+    configuration, unavailable native thread state, unreadable project guidance, and an
+    app-server which could not be stopped after a successful run.
     Messages omit credentials and raw provider payloads.
     """
 

@@ -159,7 +159,7 @@ async def test_concurrent_runs_do_not_see_each_other(
                 lambda run: (
                     f"ls {run.other.root if run.other else ''} 2>&1; echo status=$?;"
                     f" ls {os.path.dirname(run.root)} 2>&1; echo status=$?;"
-                    f" cat {run.root}/launch/shell-environment.sh 2>&1; echo status=$?;"
+                    f" cat {run.launch}/shell-environment.sh 2>&1; echo status=$?;"
                     " ls 2>&1; echo status=$?"
                 ),
             ),
@@ -222,11 +222,11 @@ async def test_commands_get_a_home_of_their_own_and_can_not_write_the_one_of_the
                     f"mkdir {shlex.quote(run.root)}/home/d 2>&1; echo status=$?"
                 ),
                 lambda run: (
-                    f"cat {shlex.quote(run.root)}/launch/shell-environment.sh 2>&1; "
+                    f"cat {shlex.quote(run.launch)}/shell-environment.sh 2>&1; "
                     "echo status=$?; "
-                    f"echo x >> {shlex.quote(run.root)}/launch/shell-environment.sh 2>&1; "
+                    f"echo x >> {shlex.quote(run.launch)}/shell-environment.sh 2>&1; "
                     "echo status=$?; "
-                    f"rm {shlex.quote(run.root)}/launch/shell-environment.sh 2>&1; echo status=$?"
+                    f"rm {shlex.quote(run.launch)}/shell-environment.sh 2>&1; echo status=$?"
                 ),
             ),
         )
@@ -362,7 +362,8 @@ async def test_commands_get_no_credentials_of_the_process(
     # the variables of `env` are meant for the commands
     assert "configured-value" in environment
     assert "env-secret-value" in environment
-    assert "DRAIVE_CLAUDE_RUN=" in environment  # what finds the leftovers of a run
+    # what finds the leftovers of a run, Linux only
+    assert ("HAIWAY_SUBPROCESS=" in environment) == (sys.platform == "linux")
 
 
 @pytest.mark.asyncio
@@ -801,9 +802,13 @@ async def test_file_tools_are_refused_what_the_sandbox_hides_from_commands(
             assert run.other is not None
             return run.other.root
 
+        def launch_of_other(run: Run) -> str:
+            assert run.other is not None
+            return run.other.launch
+
         return (
             lambda _: "pwd; echo own-content > own.txt",
-            lambda run: ("Read", {"file_path": f"{other(run)}/launch/shell-environment.sh"}),
+            lambda run: ("Read", {"file_path": f"{launch_of_other(run)}/shell-environment.sh"}),
             lambda run: ("Read", {"file_path": f"{other(run)}/workspace/own.txt"}),
             lambda _: ("Read", {"file_path": str(canary_path)}),
             lambda _: ("Grep", {"pattern": token, "path": str(canary_path.parent)}),

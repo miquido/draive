@@ -256,7 +256,7 @@ async def private_temporary(
     prefix: str,
     failure: str,
     /,
-) -> AsyncGenerator[Path]:
+) -> AsyncGenerator[TemporaryDirectory]:
     # a directory of its own within the one the sandbox hides, removed by its scope only - its
     # path is canonical, which avoids hidden symlink traversal under the read denial of the parent
     async with AsyncExitStack() as stack:
@@ -266,4 +266,4 @@ async def private_temporary(
                 TemporaryDirectory.prepared(prefix=prefix, parent=parent)
             )
 
-        yield directory.path
+        yield directory

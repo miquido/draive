@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import stat
+import sys
 import time
 import tomllib
 from collections.abc import Iterable
@@ -10,7 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from haiway import ctx
+from haiway import SubprocessMarker, ctx
 
 from draive.codex import (
     Codex,
@@ -23,6 +24,7 @@ from draive.codex import (
     CodexNoSandbox,
     CodexProtocolError,
     CodexReadOnlySandbox,
+    CodexRequest,
     CodexSessions,
     CodexTimedOut,
     CodexUnavailable,
@@ -31,9 +33,10 @@ from draive.codex import (
 )
 from draive.codex._deadline import Deadline
 from draive.codex._directories import Directories
-from draive.codex.process import RUN_MARKER_VARIABLE, bundled_catalog
+from draive.codex.process import bundled_catalog
+from draive.codex.runtime import _workspace  # pyright: ignore[reportPrivateUsage]
 from draive.codex.types import CodexOutputTooLarge
-from draive.multimodal import MultimodalContentPart, TextContent
+from draive.multimodal import MultimodalContent, MultimodalContentPart, TextContent
 from draive.tools import Tool, Toolbox, tool
 from draive.utils import ProcessingEvent
 from tests._codex_agent_cli import write_fake_agent_codex
@@ -202,17 +205,20 @@ async def test_configured_directory_keeps_the_project_root_markers(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_run_marker_reaches_server_and_commands(tmp_path: Path) -> None:
+async def test_policy_sets_only_the_managed_variables(tmp_path: Path) -> None:
     await _run(
         tmp_path,
         _config(tmp_path).updating(settings={"shell_environment_policy": {"inherit": "all"}}),
     )
     entry = _events(tmp_path)[0]
-    assert RUN_MARKER_VARIABLE in entry["environment_names"]
     policy = tomllib.loads(entry["config"])["shell_environment_policy"]
     assert policy["inherit"] == "all"
-    assert set(policy["set"]) == {RUN_MARKER_VARIABLE, "TMPDIR", "HOME", "TMPPREFIX"}
-    assert len(policy["set"][RUN_MARKER_VARIABLE]) == 32
+    assert set(policy["set"]) == {
+        "TMPDIR",
+        "HOME",
+        "TMPPREFIX",
+        *SubprocessMarker.fresh().environment,
+    }
 
 
 @pytest.mark.asyncio
@@ -223,7 +229,6 @@ async def test_run_marker_reaches_server_and_commands(tmp_path: Path) -> None:
         {"shell_environment_policy.set.TMPDIR": "/elsewhere"},
         {"shell_environment_policy": {"set": {"HOME": "/elsewhere"}}},
         {"shell_environment_policy.set.HOME": "/elsewhere"},
-        {"shell_environment_policy": {"set": {RUN_MARKER_VARIABLE: "forged"}}},
     ],
 )
 async def test_managed_policy_variables_are_rejected(
@@ -235,13 +240,43 @@ async def test_managed_policy_variables_are_rejected(
 
 
 @pytest.mark.asyncio
-async def test_default_policy_sets_path_and_marker(tmp_path: Path) -> None:
+async def test_policy_carries_the_marker_of_the_app_server(tmp_path: Path) -> None:
+    await _run(tmp_path, _config(tmp_path))
+    entry = _events(tmp_path)[0]
+    policy = tomllib.loads(entry["config"])["shell_environment_policy"]
+    assert policy["set"].get("HAIWAY_SUBPROCESS") == entry["marker"]
+    assert ("HAIWAY_SUBPROCESS" in policy["set"]) == (sys.platform == "linux")
+
+
+@pytest.mark.asyncio
+async def test_every_run_has_a_marker_of_its_own(tmp_path: Path) -> None:
+    await _run(tmp_path, _config(tmp_path))
+    await _run(tmp_path, _config(tmp_path))
+    first, second = (entry["marker"] for entry in _events(tmp_path) if "marker" in entry)
+    assert (first != second) == (sys.platform == "linux")
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="the marker is Linux only")
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"shell_environment_policy": {"set": {"HAIWAY_SUBPROCESS": "elsewhere"}}},
+        {"shell_environment_policy.set.HAIWAY_SUBPROCESS": "elsewhere"},
+    ],
+)
+async def test_marker_variables_are_rejected(tmp_path: Path, settings: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="managed by Draive"):
+        await _run(tmp_path, _config(tmp_path).updating(settings=settings))
+
+
+@pytest.mark.asyncio
+async def test_default_policy_sets_path(tmp_path: Path) -> None:
     await _run(tmp_path, _config(tmp_path))
     entry = _events(tmp_path)[0]
     policy = tomllib.loads(entry["config"])["shell_environment_policy"]
     assert policy["inherit"] == "none"
     assert policy["set"]["PATH"] == "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-    assert RUN_MARKER_VARIABLE in policy["set"]
     assert policy["set"]["TMPDIR"] != entry["tmpdir"]  # apart from the app-server
 
 
@@ -567,3 +602,65 @@ async def test_reused_session_directories_are_cleared_and_private(tmp_path: Path
     assert (run / "shell-home" / "cache").read_text() == "previous run"  # persists with the session
     for name in ("home", "codex", "tmp", "shell-home", "shell-tmp"):
         assert stat.S_IMODE((run / name).stat().st_mode) == 0o700
+
+
+def _request() -> CodexRequest:
+    return CodexRequest(
+        binary="codex",
+        credential=CodexApiKey(value="dummy"),
+        config=CodexConfig(),
+        instructions="",
+        content=MultimodalContent.of("hi"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancellation"])
+async def test_ephemeral_workspace_exists_during_the_run_and_is_gone_after(outcome: str) -> None:
+    raised: type[BaseException] | None = {
+        "success": None,
+        "failure": RuntimeError,
+        "cancellation": asyncio.CancelledError,
+    }[outcome]
+    root: Path | None = None
+    try:
+        async with _workspace(_request(), Deadline.after(5)) as (workspace, mapping):
+            root = workspace
+            assert mapping is None
+            assert root.is_dir()
+            assert root.name.startswith("draive-codex-")
+            (root / "file").write_text("content")
+            if raised is not None:
+                raise raised()
+    except BaseException as exc:
+        assert raised is not None
+        assert isinstance(exc, raised)
+    else:
+        assert raised is None
+    assert root is not None
+    assert not root.exists()
+
+
+@pytest.mark.asyncio
+async def test_ephemeral_workspace_creation_failure_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    occupied = tmp_path / "occupied"
+    occupied.write_text("")
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(occupied))
+    with pytest.raises(CodexUnavailable, match="Unable to prepare Codex workspace"):
+        async with _workspace(_request(), Deadline.after(5)):
+            pytest.fail("the workspace must not be entered")
+
+
+@pytest.mark.asyncio
+async def test_a_missing_system_temporary_directory_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing() -> str:
+        raise FileNotFoundError("No usable temporary directory found")
+
+    monkeypatch.setattr("tempfile.gettempdir", missing)
+    with pytest.raises(CodexUnavailable, match="Unable to prepare Codex workspace"):
+        async with _workspace(_request(), Deadline.after(5)):
+            pytest.fail("the workspace must not be entered")

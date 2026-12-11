@@ -625,14 +625,17 @@ class CodexConfig(Configuration):
         callbacks; defaults to 600.
     stop_grace
         Seconds granted to each teardown step, and to cancelled application callbacks
-        to finish cleanup; defaults to 2. Teardown interrupts an active turn and waits
-        for it to end, closes the app-server input and waits for it to exit, sends
-        SIGTERM and waits again, then kills the process group and every command
-        found as a descendant of the app-server or, on Linux, carrying the run marker.
-        A command which detaches after the last descendant snapshot, or which was
-        orphaned by an app-server crash Draive never signalled, can survive on macOS,
-        where platform binaries hide their environment. Cleanup can extend beyond the
-        invocation deadline.
+        to finish cleanup; defaults to 2. Teardown of an active turn records the
+        descendants of the app-server and interrupts the turn, waiting for it to end.
+        Teardown then closes the app-server input and waits for it to exit, sends SIGTERM
+        to its process group and waits again, then kills the group and every recorded
+        descendant, also one orphaned since, with the descendants recorded again before
+        each step. On Linux the commands carrying the marker of the run are killed as well.
+        A command can survive on macOS, which has no marker, when it detaches and loses its
+        parent between two records, or was orphaned by an app-server crash; on Linux when it
+        also drops the marker (``HAIWAY_SUBPROCESS``). Cleanup can extend beyond
+        the invocation deadline. When the run succeeded but its process could not be
+        stopped, it raises ``CodexUnavailable``.
     max_output_bytes
         Maximum cumulative app-server stdout bytes, including protocol messages;
         defaults to 16 MiB. Stderr is drained; its redacted tail is attached to ``CodexEnded``
@@ -656,9 +659,9 @@ class CodexConfig(Configuration):
     settings
         Raw Codex settings applied last. Nested tables replace the corresponding
         default table; dotted keys override individual nested values. Stored in a
-        private configuration file rather than process arguments. The run marker and
-        ``TMPDIR`` and ``HOME`` in ``shell_environment_policy.set`` are managed by Draive,
-        setting them raises ``ValueError`` when the run starts.
+        private configuration file rather than process arguments. ``TMPDIR`` and ``HOME``
+        in ``shell_environment_policy.set`` are managed by Draive, as is the process marker
+        of the run on Linux, setting them raises ``ValueError`` when the run starts.
     environment
         Explicit app-server environment variables. HOME, CODEX_HOME, TMPDIR,
         authentication names and the ``DRAIVE_MCP_`` prefix are reserved. Native shell

@@ -5,10 +5,9 @@ import re
 import sys
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from pathlib import Path
 from typing import TYPE_CHECKING, Final, Self, final
 
-from haiway import BasicValue, ctx
+from haiway import BasicValue, TemporaryDirectory, ctx
 
 from draive.claude._storage import private_temporary
 from draive.claude.exceptions import ClaudeCodeUnavailable
@@ -138,13 +137,13 @@ class ClaudeCodeToolsBridge:
         # removed by its scope once the bridge is torn down
         async with AsyncExitStack() as stack:
             # within the directory of the user which the sandbox of the runs hides
-            directory: Path = await stack.enter_async_context(
+            directory: TemporaryDirectory = await stack.enter_async_context(
                 private_temporary(
                     "mcp-",
                     "Claude Code could not prepare the directory of its tools",
                 )
             )
-            bridge: Self = cls(str(directory), grace=grace)
+            bridge: Self = cls(str(directory.path), grace=grace)
             listening: asyncio.Server | None = None
             try:
                 if len(os.fsencode(bridge._socket)) > _SOCKET_LIMIT:

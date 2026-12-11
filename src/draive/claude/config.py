@@ -17,14 +17,12 @@ from haiway import (
 
 from draive.claude._rules import scoped_tools
 from draive.claude._validation import (
-    not_negative_number,
     positive_integer,
     positive_number,
     unless_missing,
 )
 
 __all__ = (
-    "RUN_MARKER_VARIABLE",
     "ClaudeCodeAccountConnectors",
     "ClaudeCodeAdditionalClaudeMd",
     "ClaudeCodeAllConnectors",
@@ -47,12 +45,8 @@ __all__ = (
     "ClaudeCodeTelemetry",
 )
 
-# set within the environment of every run, and of everything it starts, to find it again
-RUN_MARKER_VARIABLE: Final[str] = "DRAIVE_CLAUDE_RUN"
-
 _RESERVED_ENV_PREFIXES: Final[tuple[str, ...]] = ("CLAUDE", "ANTHROPIC_", "DISABLE_", "OTEL_")
 _RESERVED_ENV_NAMES: Final[tuple[str, ...]] = (
-    RUN_MARKER_VARIABLE,
     "HOME",
     "TMPDIR",
     "TRACEPARENT",
@@ -60,6 +54,9 @@ _RESERVED_ENV_NAMES: Final[tuple[str, ...]] = (
     "DO_NOT_TRACK",
     "NODE_OPTIONS",
     "MCP_CONNECTION_NONBLOCKING",
+    # haiway finds what a run left running by this marker on Linux, where alone its marker names
+    # it - a configured value would replace it in the commands, an inherited name removes it
+    "HAIWAY_SUBPROCESS",
 )
 # settings which run commands of the host or take the credentials over, the credential of draive
 # is the only one of a run
@@ -670,7 +667,8 @@ class ClaudeCodeConfig(Configuration):
     stop_grace
         Time in seconds a stopping process has for each step of its stop - the end of an
         interrupted turn, the exit after its input closed, the exit after a termination - before
-        the next one, and a cancelled permission handler has to finish its cleanup.
+        the next one, and a cancelled permission handler has to finish its cleanup. It has to be
+        positive, it bounds each read of the process table while stopping too.
     max_output_bytes
         Limit of the standard output of the process in bytes, 64 MiB by default - of the whole
         output of a run and of each of its lines, tool results are reported within a single line.
@@ -723,16 +721,16 @@ class ClaudeCodeConfig(Configuration):
         Absolute directories Claude Code can access besides the working one.
     env
         Environment variables of the process, ``CLAUDE*``, ``ANTHROPIC_*``, ``OTEL_*`` and
-        similar are reserved - also within ``env`` of ``settings``, which has to be a mapping
-        of names to strings. These variables also reach the commands of the sandboxed ``Bash``,
-        intact, whatever their names.
+        similar are reserved, ``HAIWAY_SUBPROCESS`` on every platform - also within ``env`` of
+        ``settings``, which has to be a mapping of names to strings. These variables also
+        reach the commands of the sandboxed ``Bash``, intact, whatever their names.
     inherit_env
         Names of environment variables taken from the parent process, besides ``PATH``,
         locale, proxy and certificate ones which are always inherited. They are for the Claude Code
         process: the sandbox hides them from the commands of ``Bash``, unless ``env`` gives the
         same name to them. The shell environment file removes them from excluded and unsandboxed
         commands too. Names in ``env``, ``inherit_env`` and the settings environment must be
-        shell identifiers.
+        shell identifiers, and ``HAIWAY_SUBPROCESS`` is reserved in all of them.
     compaction
         Whether Claude Code compacts the context of a session when it grows, and when.
     sandbox
@@ -767,7 +765,7 @@ class ClaudeCodeConfig(Configuration):
         DefaultFactory(lambda: Missing)
     )
     timeout: Annotated[float, Verifier(positive_number)] = 1800.0
-    stop_grace: Annotated[float, Verifier(not_negative_number)] = 10.0
+    stop_grace: Annotated[float, Verifier(positive_number)] = 10.0
     max_output_bytes: Annotated[int, Verifier(positive_integer)] = 67108864
     stream_deltas: bool = False
     system_prompt: Literal["append", "replace"] = "append"
