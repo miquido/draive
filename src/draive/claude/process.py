@@ -2,7 +2,6 @@ import asyncio
 import json
 import os
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
-from contextlib import suppress
 from functools import partial
 from typing import Final, NamedTuple, final
 from uuid import uuid4
@@ -555,6 +554,11 @@ class _Stopper:
         """Let the hold stop the process now."""
         self._hold.release()
 
+    async def released(self) -> None:
+        """Wait until the turn was interrupted and the process released after the grace."""
+        if self._escalation is not None:
+            await asyncio.wait((self._escalation,))
+
     async def ended(self) -> None:
         """The cleanup takes over, nothing is stopped by the deadline anymore."""
         self._timer.cancel()
@@ -1099,9 +1103,12 @@ async def _dispose(
         # the turn is still running, ended gracefully the session stays resumable - the stop
         # releases the process after the grace, which ends the reading
         stopper.stop()
-        with suppress(OutputOverLimit):
+        try:
             if await _result_seen(lines):
                 stopper.settle()
+
+        except OutputOverLimit:  # the result can not be read, the turn is given the whole grace
+            await stopper.released()
 
     await stopper.ended()
     exit_task.cancel()

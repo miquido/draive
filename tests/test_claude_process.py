@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 import os
 import signal
@@ -170,15 +171,32 @@ async def test_the_prompt_is_sent_through_the_input_and_not_the_arguments(tmp_pa
     assert recorded["directory"].endswith("work")
 
 
+def _open_descriptors() -> dict[int, tuple[int, int]]:
+    # what each open descriptor refers to, a number alone can be reused
+    identities: dict[int, tuple[int, int]] = {}
+    for name in os.listdir("/dev/fd"):
+        try:
+            status = os.fstat(int(name))
+
+        except OSError:  # the descriptor of the listing itself, closed by now
+            continue
+
+        identities[int(name)] = (status.st_dev, status.st_ino)
+
+    return identities
+
+
 @pytest.mark.asyncio
 async def test_the_credential_is_handed_over_through_a_descriptor_only(tmp_path: Path) -> None:
-    descriptors = set(os.listdir("/dev/fd"))
+    gc.collect()  # the garbage of earlier tests closes its descriptors now, not during the run
+    descriptors = _open_descriptors()
 
     await _events(launch_for(write_fake_claude(tmp_path), tmp_path))
 
     await asyncio.sleep(0.1)  # the pipes of the process are closed by the loop
-    # unrelated descriptors may close meanwhile (garbage of earlier tests), none may be added
-    assert set(os.listdir("/dev/fd")) <= descriptors  # nothing of the run is left open
+    # unrelated descriptors may close meanwhile (garbage of earlier tests), none may be added -
+    # also not under the number of one which closed
+    assert _open_descriptors().items() <= descriptors.items()  # nothing of the run is left open
     recorded = _recorded(tmp_path)
     assert recorded["key"] == SECRET
     assert recorded["variable"] == "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"
@@ -1364,6 +1382,29 @@ async def test_a_stop_takes_the_descendants_then_interrupts_then_releases_the_pr
     assert steps == [
         ("snapshot", ["user"]),
         ("interrupt", ["user"]),
+        ("release", ["user", "control_request"]),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_output_over_its_limit_interrupts_the_turn_before_releasing_the_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    steps = _record_stops(monkeypatch, tmp_path)
+    # the initialization fits the limit, the first text of the turn does not
+    launch = _permission_launch(tmp_path, scenario="interruptible", max_output_bytes=600)
+
+    with pytest.raises(ClaudeCodeOutputTooLarge) as raised:
+        await _events(launch)
+
+    assert raised.value.session_id is not None
+    # the result of the interrupt can not be read, the process is released after the grace -
+    # then the hold is left
+    assert steps == [
+        ("snapshot", ["user"]),
+        ("interrupt", ["user"]),
+        ("release", ["user", "control_request"]),
         ("release", ["user", "control_request"]),
     ]
 

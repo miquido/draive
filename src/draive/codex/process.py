@@ -52,7 +52,9 @@ def _toml(value: BasicValue) -> str:
     raise ValueError("Unsupported Codex setting value")
 
 
-_ENDED_WAIT: Final[float] = 0.5  # the exit and the end of the error output follow the output
+# the exit and the end of the error output follow the output, the output follows the exit - also
+# while a command which inherited it holds it open
+_ENDED_WAIT: Final[float] = 0.5
 _CATALOG_GRACE: Final[float] = 0.5  # each step of stopping the catalog process
 
 
@@ -95,6 +97,7 @@ class CodexConnection:
         )
         self._stopping: asyncio.Task[None] | None = None
         self._pump = asyncio.create_task(self._pumping())
+        self._exit = asyncio.create_task(self._end_output_after_exit())
         self._timer = asyncio.get_running_loop().call_at(deadline.at, self._expire)
 
     @property
@@ -170,6 +173,12 @@ class CodexConnection:
             self._output_ended = True
             self._turn_ended.set()  # nothing else will arrive
 
+    async def _end_output_after_exit(self) -> None:
+        # a command which inherited the output keeps it open after the app-server exited, the
+        # pump would wait for it - and for the deadline - without an end
+        await self._hold.process.wait()
+        self._hold.lines.end_after_waiting(_ENDED_WAIT)
+
     async def _ended(self, reason: str) -> CodexEnded:
         await self._hold.ended(_ENDED_WAIT)
         return CodexEnded(
@@ -243,7 +252,8 @@ class CodexConnection:
         self._timer.cancel()
         await completed(self._start_stopping())
         self._pump.cancel()
-        await asyncio.gather(self._pump, return_exceptions=True)
+        self._exit.cancel()
+        await asyncio.gather(self._pump, self._exit, return_exceptions=True)
 
 
 def _write_config(directory: str, files: Mapping[str, str], commit: Commit) -> None:
