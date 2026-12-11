@@ -148,7 +148,8 @@ config, tools: Toolbox | Iterable[Tool] = Toolbox.empty, meta)`.
   binary/credential is `ClaudeCodeUnavailable` (`ClaudeCodeLoginUnusable` when a `ClaudeCodeLocalLogin`
   gives no valid token - log in again). Limits: `max_turns`,
   `max_budget_usd`, `timeout` (the turn is interrupted so Claude Code stops its own commands, then the
-  process is released to haiway: stdin closed, SIGTERM, SIGKILL, each wait bounded by `stop_grace`;
+  process is released to haiway: stdin closed, SIGTERM, SIGKILL, each wait bounded by `stop_grace`,
+  the flush of the interrupt by at least one second;
   descendants recorded before the interrupt are killed, on Linux also detached commands carrying
   the `HAIWAY_SUBPROCESS` marker, on macOS a command which leaves the tree before a snapshot can
   outlive the run), `stop_grace`.

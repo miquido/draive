@@ -809,11 +809,11 @@ tools with longer ones.
 `timeout` limits the whole call, not only the process: it starts with the call and covers resolving
 the instructions template, waiting for the session of the thread, preparing the directories, serving
 the draive tools and resolving the credential. The process gets what is left, so the call takes
-`timeout`, plus the time of stopping the process - up to about 11 × `stop_grace` on Linux and 10 on
-macOS in the worst case, derived below -, up to `stop_grace` for the cleanup of the tool calls in
-flight and a brief local cleanup. A step which does not finish in time raises `ClaudeCodeTimedOut`
-before the process is started. A loader or a resolution which blocks the event loop can not be
-interrupted.
+`timeout`, plus the time of stopping the process - up to about 10 × `stop_grace` plus the greater of
+`stop_grace` and one second on Linux, one `stop_grace` less on macOS, in the worst case derived
+below -, up to `stop_grace` for the cleanup of the tool calls in flight and a brief local cleanup. A
+step which does not finish in time raises `ClaudeCodeTimedOut` before the process is started. A
+loader or a resolution which blocks the event loop can not be interrupted.
 
 A run ends with its result. Everything else - the deadline, abandoning the call, cancelling the
 task, a failure of the consumer, a failing permission handler - stops the process. The deadline does
@@ -827,7 +827,7 @@ its start time before the signal. See the Shutdown section of the haiway documen
 for the details; the `grace` of haiway is `stop_grace`.
 
 A stop therefore takes longer than one `stop_grace` in the worst case. Each of these steps is
-bounded by it, and the worst case is their sum:
+bounded by it, the flush of the interrupt by at least one second, and the worst case is their sum:
 
 - draive records the children of the process (a read of the process table), writes the interrupt (a
     flush of its input, bounded by the greater of `stop_grace` and one second) and waits for the
@@ -838,8 +838,9 @@ bounded by it, and the worst case is their sum:
     discovered descendants, and waits for the process to exit: 8 steps on Linux, 7 on macOS, which
     has no marker.
 
-That is up to about 11 × `stop_grace` on Linux and 10 on macOS. It is a ceiling: each wait ends as
-soon as what it waits for happens.
+That is up to about 10 × `stop_grace` plus the greater of `stop_grace` and one second on Linux, and
+one `stop_grace` less on macOS. It is a ceiling: each wait ends as soon as what it waits for
+happens.
 
 The result of the turn, when it arrives, ends the stopping. An interrupted or timed out run leaves
 its session resumable, the next call of the thread continues it. The output is read until the

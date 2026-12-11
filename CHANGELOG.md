@@ -12,9 +12,10 @@
     the turn to end and releases the process to haiway, which closes its input, terminates the
     group, kills what remains and kills the recorded and the discovered descendants, see the
     Shutdown section of the haiway documentation of processes. Each of these waits is bounded by
-    `stop_grace`, so the worst case of a stop is longer than before: up to about 11 × `stop_grace`
-    for Claude Code and 10 for Codex on Linux, one less on macOS. The deadline still stops the
-    process while the consumer is paused.
+    `stop_grace`, the interrupt of Claude Code by at least one second, so the worst case of a stop
+    is longer than before: up to about 10 × `stop_grace` plus the greater of `stop_grace` and one
+    second for Claude Code and 10 × `stop_grace` for Codex on Linux, one `stop_grace` less on
+    macOS. The deadline still stops the process while the consumer is paused.
 - Processes a command detached are killed when they were recorded before the interrupt and, on
     Linux, when they carry the haiway marker `HAIWAY_SUBPROCESS`, which replaces `DRAIVE_CLAUDE_RUN`
     and `DRAIVE_CODEX_RUN`. On macOS haiway sets no marker, so a command which leaves the tree
@@ -27,9 +28,9 @@
     cancelled run, an error result of Claude Code (maximum of turns, API error) included, the
     failure is only logged and recorded as the haiway event `subprocess.stop_failed`, and the
     agent raises `ClaudeCodeErrored`.
-- Once the CLI exited, reads waiting for more of its output get one second in total, a consumer
-    which resumes later still receives everything the CLI wrote. The stderr tail of Codex is read
-    through the stop. Codex maps a missing system temporary directory to `CodexUnavailable`.
+- Once Claude Code exited, reads waiting for more of its output get one second in total, a
+    consumer which resumes later still receives everything Claude Code wrote. The stderr tail of
+    Codex is read through the stop. Codex maps a missing system temporary directory to `CodexUnavailable`.
 - **Breaking:** `ClaudeCodeConfig.stop_grace` must be positive.
 - **Breaking:** `ClaudeCodeWorkspace` has a required `launch` field, a haiway `TemporaryDirectory`,
     and `ClaudeCodeRunDirectories.launch` is removed. The launch directory is always a private
