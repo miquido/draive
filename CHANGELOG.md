@@ -5,7 +5,7 @@
 ### Changed
 
 - `draive.claude` and `draive.codex` run their CLI process through haiway `Subprocess.running` and
-    their temporary directories as haiway `TemporaryDirectory` scopes. Requires the haiway release
+    their temporary directories as haiway `TemporaryDirectory` scopes. Requires haiway 0.72.0,
     which provides `Subprocess.snapshot` and `SubprocessMarker`.
 - Stopping a run records the child processes of the CLI (Codex only while a turn runs), sends the
     in-band interrupt (`interrupt` control request, `turn/interrupt`), waits up to `stop_grace` for

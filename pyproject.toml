@@ -24,7 +24,7 @@ classifiers = [
 ]
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["numpy~=2.5", "haiway~=0.71.0", "pyyaml~=6.0"]
+dependencies = ["numpy~=2.5", "haiway~=0.72.0", "pyyaml~=6.0"]
 
 [project.urls]
 Homepage = "https://miquido.com"
@@ -88,10 +88,6 @@ docs = [
 [tool.uv]
 required-version = "==0.13.12"
 default-groups = "all"
-
-[tool.uv.sources]
-# temporary: unreleased haiway (Subprocess.snapshot, SubprocessMarker), restored to the version pin after release
-haiway = { git = "https://github.com/miquido/haiway", rev = "961b3929dc403fcfc167187af9ecf9beb4d8d36e" }
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
