@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.127.0
+
+### Added
+
+- Logins kept in the macOS keychain are supported by `ClaudeCodeLocalLogin`.
+
+### Changed
+
+- **Breaking:** `ClaudeCodeLocalLogin` of `draive.claude` no longer lets draive renew the login. Each
+    run reads the login from where Claude Code stores it - the keychain on
+    macOS, `<config directory>/.credentials.json` elsewhere - and writes the access token, its
+    expiry and its scopes, never the refresh token, to a credentials file (mode `0600`) in its
+    private launch directory, linked as `.credentials.json` of the run's configuration directory. While
+    the run lasts the stored login is read again every 15 seconds, and at once when the API rejects
+    the token (a retry with HTTP 401), and the file is rewritten atomically when the token changed.
+    Claude Code (verified with 2.1.346) reads it before every request, so a login renewed meanwhile by the user's own
+    Claude Code (`claude /login`, or on its own when it is used) is picked up without restarting the run.
+- **Breaking:** a `ClaudeCodeLocalLogin` whose token has expired fails with
+    `ClaudeCodeLoginUnusable` when entering the `ClaudeCode` scope and when a run starts, and a run
+    whose token expires and is not renewed in time fails with `ClaudeCodeAuthenticationFailed`.
+- **Breaking:** `ClaudeCodeLocalLogin.config_directory` is `str | None = None`, where `None` is the
+    directory the Claude Code of the user uses by default (`CLAUDE_CONFIG_DIR` of the environment,
+    else `~/.claude`). On macOS it selects the keychain item the way Claude Code names it:
+    `Claude Code-credentials` without a directory and without `CLAUDE_CONFIG_DIR`, otherwise
+    `Claude Code-credentials-<first 8 hex digits of the SHA-256 of the directory string>` -
+    `config_directory` after `~` expansion, `CLAUDE_CONFIG_DIR` as it is set - so an explicit
+    `"~/.claude"` does not select the default item. An empty `config_directory` is refused. The directory of
+    the login is never readable by the run.
+- The file tools `Read` and `Edit` are denied on the `.credentials.json` of the run's configuration
+    directory, and forked sessions never copy its link, which is removed when the run ends.
+
+### Removed
+
+- **Breaking:** `ClaudeCodeResolving` and `ClaudeCodeRunner.resolving` of `draive.claude`. Only runs
+    of `claude_code_agent` support a `ClaudeCodeLocalLogin`, a launch of your own
+    (`ClaudeCodeLaunch` with `runner.running`) takes a key or a token only.
+- **Breaking:** the refresh of a local login - `refresh_margin`, its cooldown and lock, the use of
+    `claude auth status`, `DEFAULT_LOGIN_DIRECTORY`, the `CLAUDE_CODE_OAUTH_SCOPES` variable of the
+    process and `ClaudeCodeAccessToken.descriptor`. Leaving the `ClaudeCode` scope no longer waits
+    for refreshes.
+
 ## 0.126.1
 
 ### Fixed
