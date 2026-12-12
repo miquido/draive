@@ -297,25 +297,25 @@ host or take the credentials over: `hooks`, `statusLine`, `fileSuggestion`, `api
 `forceLoginMethod` and `forceLoginOrgUUID`. `settings["env"]` reaches the process like `env` does,
 so it has to be a mapping of names to strings and is validated like `env`:
 
-| Field                                                        | Default                    |                                                                                                                                                                                                          |
-| ------------------------------------------------------------ | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`, `effort`                                            | `sonnet`, model default    | model alias or name, reasoning effort                                                                                                                                                                    |
-| `permission_mode`                                            | `dontAsk`                  | `default`, `dontAsk`, `acceptEdits`, `plan`, `bypassPermissions`, `auto` (a model classifier decides what the rules do not)                                                                              |
-| `tools`, `allowed_tools`, `disallowed_tools`                 | none                       | available tools, allowed ones (the available when not set, file tools within the directories of the run only), denied rules (settings, see above)                                                        |
-| `max_turns`, `max_budget_usd`                                | none                       | limits of a run                                                                                                                                                                                          |
-| `fallback_model`                                             | none                       | model Claude Code falls back to when the main one is busy or unavailable                                                                                                                                 |
-| `output_schema`                                              | none                       | JSON Schema of the structured output of a run, see [Structured output](#structured-output)                                                                                                               |
-| `timeout`, `stop_grace`                                      | 30 min, 10 s               | the call is stopped after the deadline, preparation included, the stop of a process takes several steps, each bounded by the grace, which must be positive                                               |
-| `directory`, `additional_directories`                        | temporary directory        | working directory (removed after the run when temporary) and more accessible directories                                                                                                                 |
-| `mcp_servers`, `subagents`, `plugin_directories`, `settings` | none                       | what Claude Code is given, nothing else is loaded (unless account connectors are on)                                                                                                                     |
-| `connectors`                                                 | `ClaudeCodeNoConnectors()` | account connectors, see [Account connectors and local login](#account-connectors-and-local-login)                                                                                                        |
-| `setting_sources`                                            | none                       | `project` loads the `CLAUDE.md` and `.claude` settings of the working directory                                                                                                                          |
-| `claude_md`                                                  | `ClaudeCodeNoClaudeMd`     | `ClaudeCodeProjectClaudeMd` loads the `CLAUDE.md` of the working directory without its settings                                                                                                          |
-| `env`, `inherit_env`                                         | none                       | extra variables, `CLAUDE*`, `ANTHROPIC_*`, `OTEL_*`, `HAIWAY_SUBPROCESS` and similar are reserved, also within `settings["env"]`                                                                         |
-| `sandbox`                                                    | `ClaudeCodeSandbox()`      | `ClaudeCodeSandbox(...)` tunes it, `ClaudeCodeNoSandbox()` runs `Bash` unsandboxed, see [Sandboxing](#sandboxing)                                                                                        |
-| `max_output_bytes`                                           | 64 MiB                     | limit of the standard output of a run as a whole and of each of its lines (tool results come as one line), `ClaudeCodeOutputTooLarge` beyond it - the error output is not counted, only its tail is kept |
-| `stream_deltas`                                              | `False`                    | stream the text and the reasoning while they are generated                                                                                                                                               |
-| `system_prompt`                                              | `append`                   | whether instructions append to the system prompt (it keeps the tool guidance) or replace it                                                                                                              |
+| Field                                                        | Default                    |                                                                                                                                                                                                                                 |
+| ------------------------------------------------------------ | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`, `effort`                                            | `sonnet`, model default    | model alias or name, reasoning effort                                                                                                                                                                                           |
+| `permission_mode`                                            | `dontAsk`                  | `default`, `dontAsk`, `acceptEdits`, `plan`, `bypassPermissions`, `auto` (a model classifier decides what the rules do not)                                                                                                     |
+| `tools`, `allowed_tools`, `disallowed_tools`                 | none                       | available tools, allowed ones (the available when not set, file tools within the directories of the run only), denied rules (settings, see above)                                                                               |
+| `max_turns`, `max_budget_usd`                                | none                       | limits of a run                                                                                                                                                                                                                 |
+| `fallback_model`                                             | none                       | model Claude Code falls back to when the main one is busy or unavailable                                                                                                                                                        |
+| `output_schema`                                              | none                       | JSON Schema of the structured output of a run, see [Structured output](#structured-output)                                                                                                                                      |
+| `timeout`, `stop_grace`                                      | 30 min, 10 s               | the call is stopped after the deadline, preparation included, the stop of a process takes several steps, each bounded by the grace - the flush of its input by the greater of the grace and one second - which must be positive |
+| `directory`, `additional_directories`                        | temporary directory        | working directory (removed after the run when temporary) and more accessible directories                                                                                                                                        |
+| `mcp_servers`, `subagents`, `plugin_directories`, `settings` | none                       | what Claude Code is given, nothing else is loaded (unless account connectors are on)                                                                                                                                            |
+| `connectors`                                                 | `ClaudeCodeNoConnectors()` | account connectors, see [Account connectors and local login](#account-connectors-and-local-login)                                                                                                                               |
+| `setting_sources`                                            | none                       | `project` loads the `CLAUDE.md` and `.claude` settings of the working directory                                                                                                                                                 |
+| `claude_md`                                                  | `ClaudeCodeNoClaudeMd`     | `ClaudeCodeProjectClaudeMd` loads the `CLAUDE.md` of the working directory without its settings                                                                                                                                 |
+| `env`, `inherit_env`                                         | none                       | extra variables, `CLAUDE*`, `ANTHROPIC_*`, `OTEL_*`, `HAIWAY_SUBPROCESS` and similar are reserved, also within `settings["env"]`                                                                                                |
+| `sandbox`                                                    | `ClaudeCodeSandbox()`      | `ClaudeCodeSandbox(...)` tunes it, `ClaudeCodeNoSandbox()` runs `Bash` unsandboxed, see [Sandboxing](#sandboxing)                                                                                                               |
+| `max_output_bytes`                                           | 64 MiB                     | limit of the standard output of a run as a whole and of each of its lines (tool results come as one line), `ClaudeCodeOutputTooLarge` beyond it - the error output is not counted, only its tail is kept                        |
+| `stream_deltas`                                              | `False`                    | stream the text and the reasoning while they are generated                                                                                                                                                                      |
+| `system_prompt`                                              | `append`                   | whether instructions append to the system prompt (it keeps the tool guidance) or replace it                                                                                                                                     |
 
 With `setting_sources=("project",)` Claude Code loads the `CLAUDE.md` and the `.claude/rules` of the
 working directory and of each of its parents, like it does for a monorepo - the ones of the user
@@ -809,11 +809,11 @@ tools with longer ones.
 `timeout` limits the whole call, not only the process: it starts with the call and covers resolving
 the instructions template, waiting for the session of the thread, preparing the directories, serving
 the draive tools and resolving the credential. The process gets what is left, so the call takes
-`timeout`, plus the time of stopping the process - up to about 10 × `stop_grace` plus the greater of
-`stop_grace` and one second on Linux, one `stop_grace` less on macOS, in the worst case derived
-below -, up to `stop_grace` for the cleanup of the tool calls in flight and a brief local cleanup. A
-step which does not finish in time raises `ClaudeCodeTimedOut` before the process is started. A
-loader or a resolution which blocks the event loop can not be interrupted.
+`timeout`, plus the time of stopping the process - up to about 10 × `stop_grace` plus twice the
+greater of `stop_grace` and one second on Linux, one `stop_grace` less on macOS, in the worst case
+derived below -, up to `stop_grace` for the cleanup of the tool calls in flight and a brief local
+cleanup. A step which does not finish in time raises `ClaudeCodeTimedOut` before the process is
+started. A loader or a resolution which blocks the event loop can not be interrupted.
 
 A run ends with its result. Everything else - the deadline, abandoning the call, cancelling the
 task, a failure of the consumer, a failing permission handler - stops the process. The deadline does
@@ -827,27 +827,33 @@ its start time before the signal. See the Shutdown section of the haiway documen
 for the details; the `grace` of haiway is `stop_grace`.
 
 A stop therefore takes longer than one `stop_grace` in the worst case. Each of these steps is
-bounded by it, the flush of the interrupt by at least one second, and the worst case is their sum:
+bounded by it, a flush of the input by at least one second, and the worst case is their sum:
 
 - draive records the children of the process (a read of the process table), writes the interrupt (a
     flush of its input, bounded by the greater of `stop_grace` and one second) and waits for the
-    result of the turn: 3 steps,
+    result of the turn: 3 steps. The interrupt first waits for the input to be free: a reply to a
+    control request which draive does not know, or to a malformed permission request, is written by
+    the stream itself and is not cancelled by the stop, so its own flush, bounded the same way, can
+    come first,
 - haiway snapshots the descendants, waits for the process to exit after its input is closed,
     snapshots again, waits for the process group after `SIGTERM`, snapshots once more when it
     survived, on Linux finds the processes carrying the marker, kills the recorded and the
     discovered descendants, and waits for the process to exit: 8 steps on Linux, 7 on macOS, which
     has no marker.
 
-That is up to about 10 × `stop_grace` plus the greater of `stop_grace` and one second on Linux, and
-one `stop_grace` less on macOS. It is a ceiling: each wait ends as soon as what it waits for
-happens.
+That is up to about 10 × `stop_grace` plus twice the greater of `stop_grace` and one second on
+Linux, and one `stop_grace` less on macOS. It is a ceiling: each wait ends as soon as what it waits
+for happens. Permission handlers which still return a decision after the stop cancelled them send
+their replies before the interrupt, each with a flush bounded the same way, so every such reply can
+add the greater of `stop_grace` and one second while the process does not read its input.
 
 The result of the turn, when it arrives, ends the stopping. An interrupted or timed out run leaves
 its session resumable, the next call of the thread continues it. The output is read until the
 result: children of the process which keep its output open do not hold the call back, and the output
 of a process which exited is complete a second later: once the process exited, reads which wait for
 more output get one second in total, and a consumer which resumes later still receives everything
-the process wrote.
+the process wrote, as long as it is within `max_output_bytes` - beyond it the consumer gets
+`ClaudeCodeOutputTooLarge` instead.
 
 The call is an async generator, and the run is released when it is closed. Leaving the loop early,
 or failing within it, does not close it - the generator, and with it the run, stays open until it is

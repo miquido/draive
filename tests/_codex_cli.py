@@ -73,6 +73,13 @@ if scenario == "stderr":
     sys.stderr.write("x" * 9000 + " SECRET-VALUE tail-marker\\n")
     sys.stderr.flush()
     sys.exit(3)
+if scenario == "inherited":
+    # a command which inherited the output keeps it open after the app-server exited
+    command = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
+                               start_new_session=True)
+    with open(os.environ["CHILD"] + ".pid", "w") as file:
+        file.write(str(command.pid))
+    sys.exit(3)
 if scenario == "crash":
     sys.stderr.write("secret stderr")
     sys.exit(3)

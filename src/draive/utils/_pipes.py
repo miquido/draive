@@ -3,7 +3,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from typing import Final, Literal, final
 
-from draive.utils._tasks import supervised
+from draive.utils._tasks import supervised, unwound
 
 __all__ = (
     "Lines",
@@ -84,9 +84,6 @@ class Lines:
         """
         buffer: bytearray = self._buffer
         while True:
-            if self._ended:
-                return b""
-
             size: int = buffer.find(b"\n", self._scanned) + 1
             if size:
                 if self._read + size > self._limit:
@@ -105,7 +102,7 @@ class Lines:
                 raise OutputOverLimit()
 
             self._scanned = len(buffer)
-            chunk: bytes | None = await self._chunk()
+            chunk: bytes | None = b"" if self._ended else await self._chunk()
             if chunk is None:  # kept meanwhile or grown, looked at again
                 continue
 
@@ -135,12 +132,15 @@ class Lines:
                     return reading.result()
 
                 # waited for too long, what the read did not take is left in the reader - free
-                # for another one once the read unwound
+                # for another one once the read unwound, also when this call is cancelled meanwhile
                 reading.cancel()
                 self._ended = True
-                await asyncio.wait((reading,))
-                if self._reading is reading:
-                    self._reading = None
+                try:
+                    await unwound(reading)
+
+                finally:
+                    if self._reading is reading:
+                        self._reading = None
 
                 return b""
 
@@ -205,7 +205,14 @@ class Lines:
         self._kept = kept
         try:
             if reading is not None:
-                await asyncio.wait((reading,))
+                try:
+                    await asyncio.wait((reading,))
+
+                except BaseException:
+                    # still pending, or done meanwhile with a failure nobody would retrieve
+                    reading.cancel()
+                    supervised(reading, failure="Reading the output failed")
+                    raise
 
             # none when there was no read, or it was cancelled after waiting for too long
             chunk: bytes | None = (
@@ -221,9 +228,6 @@ class Lines:
                 chunk = await self._reader.read(_LINE_CHUNK)
 
         finally:
-            if reading is not None:
-                reading.cancel()  # still pending when this was cancelled
-
             self._kept = "complete"
             kept.set_result(None)
 
@@ -242,7 +246,10 @@ class StderrTail:
         limit: int = 8 * 1024,
     ) -> None:
         self._limit: int = limit
-        self._secrets: list[bytes] = [secret.encode() for secret in secrets if secret]
+        # as the process sees them, an undecodable byte of the environment included
+        self._secrets: list[bytes] = [
+            secret.encode("utf-8", "surrogateescape") for secret in secrets if secret
+        ]
         self._tail: bytearray = bytearray()
 
     def hide(
@@ -252,7 +259,7 @@ class StderrTail:
     ) -> None:
         """Redact a secret which appeared while the process runs from now on."""
         if secret:
-            self._secrets.append(secret.encode())
+            self._secrets.append(secret.encode("utf-8", "surrogateescape"))
             self._redact(self._tail)
 
     def _redact(

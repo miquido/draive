@@ -132,6 +132,17 @@ async def test_process_exit_carries_exit_code_and_stderr_tail(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_process_exit_ends_the_output_a_command_holds_open(tmp_path: Path) -> None:
+    try:
+        async with _connection(tmp_path, scenario="inherited", timeout=5) as connection:
+            with pytest.raises(CodexEnded) as raised:
+                await asyncio.wait_for(connection.receive(), 2)
+        assert raised.value.exit_code == 3
+    finally:
+        _kill(tmp_path / "child.pid")
+
+
+@pytest.mark.asyncio
 async def test_stderr_tail_is_bounded_and_redacted(tmp_path: Path) -> None:
     async with _connection(tmp_path, scenario="stderr") as connection:
         connection.hide("SECRET-VALUE")

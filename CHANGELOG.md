@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.126.1
+
+### Fixed
+
+- `draive.codex` raises `CodexEnded` when the app-server exits while a command it started keeps its
+    output open, instead of waiting for the deadline and raising `CodexTimedOut`. Reads waiting for
+    more of its output get half a second after the exit.
+- `draive.codex` adds its managed variables (`HOME`, `TMPDIR`, `TMPPREFIX` and, on Linux, the
+    process marker `HAIWAY_SUBPROCESS`) to a non-empty `include_only` or to `filters` with an include
+    rule of `shell_environment_policy`. Codex applies these lists after `set`, so they used to strip
+    the private home and temporary directory of commands and let detached commands outlive the run
+    on Linux. An `include_only` which is not an array raises `ValueError`.
+- `draive.claude` interrupts the turn before stopping the process also when its output exceeds
+    `max_output_bytes`, as every other stop does, which keeps the session resumable.
+- The resumed-output guarantee of `draive.claude` holds for output within `max_output_bytes` only:
+    a consumer which resumes after the output exceeded it gets `ClaudeCodeOutputTooLarge`. The
+    guide states this and the exception of the input flush, bounded by the greater of `stop_grace`
+    and one second; the worst case of a stop counts one more such flush, of a reply written by the
+    stream itself before the interrupt, and one for each permission reply still sent after the
+    stop cancelled its handler.
+- A read of the Claude Code or Codex output cancelled while it ends after waiting keeps the last
+    line it buffered and leaves the output free for the reader which takes over.
+- A run cancelled while its process starts reads both outputs while the process is stopped, so a
+    process blocked on a full pipe can exit when its input closes.
+- A secret holding an undecodable byte of the environment is redacted from the error output as the
+    process writes it, instead of failing the start with `UnicodeEncodeError`.
+- Failures of reading the output after a run was released, and unexpected failures of stopping
+    its process, are logged through `ctx` instead of being dropped or replacing the failure of the
+    run.
+
+### Changed
+
+- `draive.codex` no longer disables the `skill_search` feature, which Codex 0.174 and newer
+    report as removed.
+
 ## 0.126.0
 
 ### Changed
@@ -13,8 +48,8 @@
     group, kills what remains and kills the recorded and the discovered descendants, see the
     Shutdown section of the haiway documentation of processes. Each of these waits is bounded by
     `stop_grace`, the interrupt of Claude Code by at least one second, so the worst case of a stop
-    is longer than before: up to about 10 × `stop_grace` plus the greater of `stop_grace` and one
-    second for Claude Code and 10 × `stop_grace` for Codex on Linux, one `stop_grace` less on
+    is longer than before: up to about 10 × `stop_grace` plus twice the greater of `stop_grace` and
+    one second for Claude Code and 10 × `stop_grace` for Codex on Linux, one `stop_grace` less on
     macOS. The deadline still stops the process while the consumer is paused.
 - Processes a command detached are killed when they were recorded before the interrupt and, on
     Linux, when they carry the haiway marker `HAIWAY_SUBPROCESS`, which replaces `DRAIVE_CLAUDE_RUN`
