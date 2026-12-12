@@ -843,7 +843,9 @@ bounded by it, a flush of the input by at least one second, and the worst case i
 
 That is up to about 10 × `stop_grace` plus twice the greater of `stop_grace` and one second on
 Linux, and one `stop_grace` less on macOS. It is a ceiling: each wait ends as soon as what it waits
-for happens.
+for happens. Permission handlers which still return a decision after the stop cancelled them send
+their replies before the interrupt, each with a flush bounded the same way, so every such reply can
+add the greater of `stop_grace` and one second while the process does not read its input.
 
 The result of the turn, when it arrives, ends the stopping. An interrupted or timed out run leaves
 its session resumable, the next call of the thread continues it. The output is read until the

@@ -18,7 +18,8 @@
     a consumer which resumes after the output exceeded it gets `ClaudeCodeOutputTooLarge`. The
     guide states this and the exception of the input flush, bounded by the greater of `stop_grace`
     and one second; the worst case of a stop counts one more such flush, of a reply written by the
-    stream itself before the interrupt.
+    stream itself before the interrupt, and one for each permission reply still sent after the
+    stop cancelled its handler.
 - A read of the Claude Code or Codex output cancelled while it ends after waiting keeps the last
     line it buffered and leaves the output free for the reader which takes over.
 - A run cancelled while its process starts reads both outputs while the process is stopped, so a
