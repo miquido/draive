@@ -31,11 +31,8 @@ def _access_token(*scopes: str) -> ClaudeCodeAccessToken:
 
 def _environment(
     config: ClaudeCodeConfig,
-    credential: Any = Missing,
 ) -> Any:
-    return ClaudeCodeLaunch.prepare_environment(
-        config, workspace=WORKSPACE, parent={}, credential=credential
-    )
+    return ClaudeCodeLaunch.prepare_environment(config, workspace=WORKSPACE, parent={})
 
 
 def test_connectors_are_off_by_default() -> None:
@@ -71,7 +68,7 @@ def test_account_connectors_keep_the_configured_servers() -> None:
     assert "docs" in mcp_servers_of(config, credential=_access_token("user:mcp_servers"))
 
 
-def test_access_tokens_declare_their_scopes_and_never_leak() -> None:
+def test_access_tokens_have_no_descriptor_nor_scopes_variable_and_never_leak() -> None:
     token = _access_token("user:inference", "user:mcp_servers")
     config = ClaudeCodeConfig(connectors=ClaudeCodeAccountConnectors())
 
@@ -83,13 +80,15 @@ def test_access_tokens_declare_their_scopes_and_never_leak() -> None:
         credential=token,
     )
 
-    assert launch.environment["CLAUDE_CODE_OAUTH_SCOPES"] == "user:inference user:mcp_servers"
+    # read by the process from the credentials file of the run, which declares the scopes
+    assert "CLAUDE_CODE_OAUTH_SCOPES" not in launch.environment
+    assert not any(name.endswith("_FILE_DESCRIPTOR") for name in launch.environment)
     assert launch.credential == token
     assert TOKEN not in " ".join(launch.arguments)
     assert TOKEN not in " ".join(launch.environment.values())
     assert TOKEN not in repr(token) + repr(launch)
     assert token.reported_source == "none"
-    assert token.descriptor == "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"
+    assert not hasattr(token, "descriptor")
     assert TOKEN in launch.redactions
 
 

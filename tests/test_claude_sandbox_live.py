@@ -370,7 +370,10 @@ async def test_commands_get_no_credentials_of_the_process(
 async def test_the_directory_of_a_login_is_not_readable(
     stub: Stub,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # the login of the test directory - on macOS it would be looked up in the keychain
+    monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: False)
     login = tmp_path / "login"
     login.mkdir()
     (login / ".credentials.json").write_text(
@@ -445,7 +448,10 @@ async def test_the_directories_the_sandbox_shares_between_runs_are_not_writable(
 async def test_sessions_resume_with_file_instructions_and_file_tools_never_read_a_login(
     stub: Stub,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # the login of the test directory - on macOS it would be looked up in the keychain
+    monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: False)
     login = tmp_path / "login"
     login.mkdir()
     (login / ".credentials.json").write_text(

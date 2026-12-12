@@ -1,466 +1,450 @@
 import asyncio
-import contextvars
+import errno
+import getpass
+import hashlib
 import json
 import os
 import sys
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import UTC, datetime
-from functools import partial
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, cast, final
+from uuid import uuid4
 
-from haiway import Subprocess, SubprocessException, ValidationError, ctx
-
-from draive.claude._validation import positive_number
-from draive.claude.credentials import (
-    DEFAULT_LOGIN_DIRECTORY,
-    ClaudeCodeAccessToken,
-    ClaudeCodeApiKey,
-    ClaudeCodeCredential,
-    ClaudeCodeLocalLogin,
-    ClaudeCodeOAuthToken,
-    ClaudeCodeResolvedCredential,
+from haiway import (
+    Subprocess,
+    SubprocessException,
+    ValidationError,
+    ctx,
 )
+
+from draive.claude.credentials import ClaudeCodeAccessToken, ClaudeCodeLocalLogin
 from draive.claude.exceptions import ClaudeCodeLoginUnusable, ClaudeCodeUnavailable
-from draive.claude.launch import ClaudeCodeLaunch
-from draive.utils._files import locked
+from draive.claude.workspace import CREDENTIALS_FILE, ClaudeCodeWorkspace
+from draive.utils._files import write_atomic
 from draive.utils._pipes import discarding
+from draive.utils._tasks import completed, unwound
 
-__all__ = ("ClaudeCodeLogins",)
+__all__ = ("ClaudeCodeLoginFile",)
 
-_CREDENTIALS_FILE: Final[str] = ".credentials.json"
-_LOCK_FILE: Final[str] = ".login-refresh.lock"
-# on macOS Claude Code keeps its login in the keychain, a credentials file there is a leftover which
-# a refresh never updates
-_KEYCHAIN_HINT: Final[str] = (
-    " - on macOS Claude Code keeps its login in the keychain and does not update this file,"
-    " logins kept in the keychain are not supported"
-)
+_DEFAULT_DIRECTORY: Final[str] = "~/.claude"
 # a credentials file is a few hundred bytes, anything far larger is not one
 _MAX_CREDENTIALS_BYTES: Final[int] = 64 * 1024
-# each step of stopping a refresh which hangs - it holds the lock of the login meanwhile
-_REFRESH_GRACE: Final[float] = 0.5
+# how often a run reads the stored login again on its own, an API rejecting the token wakes it
+_POLL_INTERVAL: Final[float] = 15.0
+_SECURITY: Final[str] = "/usr/bin/security"
+# the item of the default configuration directory, others get a suffix derived from theirs
+_KEYCHAIN_SERVICE: Final[str] = "Claude Code-credentials"
+_KEYCHAIN_ITEM_MISSING: Final[int] = 44  # exit status of `security` for an item not found
+# reading takes milliseconds, a keychain which waits for an approval of the user hangs
+_KEYCHAIN_TIMEOUT: Final[float] = 5.0
+_KEYCHAIN_GRACE: Final[float] = 0.5  # each step of stopping `security`
+_EPOCH: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
+_MILLISECOND: Final[timedelta] = timedelta(milliseconds=1)
+_EXPIRED: Final[str] = (
+    "the access token of the login has expired, log in again with `claude /login` or open"
+    " Claude Code so it renews the login, as the user of the login"
+)
 
 
 @final
-class ClaudeCodeLogins:
-    """Resolves local Claude Code logins into access tokens and owns their refreshes.
+class ClaudeCodeLoginFile:
+    """Credentials file of a single run with a ``ClaudeCodeLocalLogin``.
 
-    Prepared by ``ClaudeCode`` for each scope entering it, which waits for the refreshes still in
-    flight when it exits. A login has at most one refresh in flight, shared by every run which
-    needs it meanwhile, and a refresh which did not help or failed is not attempted again during
-    a cooldown while the token is still valid. Refreshes run within the context the instance was
-    made in, so what they report reaches that scope also after the run which started them has
-    ended. Across instances and processes refreshes are serialized with a file lock
-    (``.login-refresh.lock`` in the configuration directory of the login, which has to be
-    writable), which coordinates draive processes only - not an interactive Claude Code of the
-    user.
-
-    A refresh runs on its own task: a run which is cancelled, or which stops waiting for it, does
-    not stop it, so a rotated refresh token is still written. A run whose token is still valid
-    waits for a refresh at most ``refresh_timeout`` (and never past the expiry of the token) and
-    then goes on with that token, also when the refresh failed; a run whose token has expired
-    waits for the refresh to end.
-
-    Parameters
-    ----------
-    lock_timeout
-        Limit in seconds of waiting for the lock of another process, a finite positive number.
-    refresh_timeout
-        Limit in seconds of waiting for a refresh by a run whose token is still valid.
-    refresh_limit
-        Limit in seconds of a single ``claude auth status`` refresh, after which its input is
-        closed, then its process group is terminated and finally killed, allowing half a second
-        for each step - only a refresh which hangs gets there.
-    cooldown
-        Time in seconds after a refresh which did not extend the token or failed, in which no
-        other refresh of the same login is attempted while its token is still valid - an expired
-        token is always refreshed.
-
-    Raises
-    ------
-    ValueError
-        When ``lock_timeout`` is not a finite positive number.
+    Entered with ``held`` only, it owns the file in the launch directory of the run, the link to
+    it within the configuration directory of the run and the task which rewrites the file when
+    the stored login changes.
     """
 
-    __slots__ = (
-        "__weakref__",
-        "_attempts",
-        "_context",
-        "_cooldown",
-        "_lock_timeout",
-        "_refresh_limit",
-        "_refresh_timeout",
-        "_refreshes",
-    )
+    __slots__ = ("_token", "_wake")
 
     def __init__(
         self,
-        *,
-        lock_timeout: float = 30.0,
-        refresh_timeout: float = 15.0,
-        refresh_limit: float = 120.0,
-        cooldown: float = 60.0,
+        token: ClaudeCodeAccessToken,
+        wake: asyncio.Event,
+        /,
     ) -> None:
-        self._lock_timeout: float = positive_number(lock_timeout)
-        self._refresh_timeout: float = refresh_timeout
-        self._refresh_limit: float = refresh_limit
-        self._cooldown: float = cooldown
-        # refreshes outlive the runs which start them, they report to the scope of the instance
-        self._context: contextvars.Context = contextvars.copy_context()
-        self._attempts: dict[str, float] = {}
-        self._refreshes: dict[str, asyncio.Task[ClaudeCodeAccessToken]] = {}
+        self._token: ClaudeCodeAccessToken = token
+        self._wake: asyncio.Event = wake
 
-    def __copy__(self) -> ClaudeCodeLogins:
-        return self  # a service owning tasks and locks, copies of a state share it
+    @property
+    def token(self) -> ClaudeCodeAccessToken:
+        """The access token as read when the run started - the file may hold a newer one."""
+        return self._token
 
-    def __deepcopy__(
-        self,
-        memo: dict[int, object],
-    ) -> ClaudeCodeLogins:
-        return self
+    def wake(self) -> None:
+        """Read the stored login again at once, i.e. when the API rejected the token."""
+        self._wake.set()
 
     @staticmethod
-    async def verify(
-        credential: ClaudeCodeCredential,
+    def directory(
+        login: ClaudeCodeLocalLogin,
         /,
-    ) -> None:
-        """Verify the credentials file of a login is there and readable, nothing is cached.
+    ) -> str:
+        """Configuration directory of a login, as the Claude Code of the user resolves it.
 
         Parameters
         ----------
-        credential
-            Credential to verify, only a local login has anything to verify.
-
-        Raises
-        ------
-        ClaudeCodeLoginUnusable
-            When the file of a login is missing or malformed, or on macOS already expired - there
-            it is a leftover of a login which lives in the keychain.
-        """
-        match credential:
-            case ClaudeCodeLocalLogin() as login:
-                path: str = _credentials_path(login)
-                token: ClaudeCodeAccessToken = await asyncio.to_thread(_read_login, path)
-                if _keychain_platform() and _remaining(token) <= 0:
-                    raise ClaudeCodeLoginUnusable(
-                        f"the credentials file of the login ({path}) has expired{_KEYCHAIN_HINT}"
-                    )
-
-            case ClaudeCodeApiKey() | ClaudeCodeOAuthToken():
-                pass
-
-    async def drain(self) -> None:
-        """Wait for the refreshes still in flight, so none is cut off when the scope ends.
-
-        Bounded by ``lock_timeout`` and ``refresh_limit`` of each refresh. Their failures were
-        reported to the runs which waited for them and are not raised again.
-        """
-        while self._refreshes:
-            # not gather - a cancelled drain must not cancel the refreshes it waits for
-            await asyncio.wait(tuple(self._refreshes.values()))
-
-    async def resolve(
-        self,
-        credential: ClaudeCodeCredential,
-        /,
-        *,
-        binary: str,
-    ) -> ClaudeCodeResolvedCredential:
-        """Resolve the credential for a single run - a login becomes its current access token.
-
-        Parameters
-        ----------
-        credential
-            Credential given to the client.
-        binary
-            Claude Code executable, used to refresh a login about to expire.
+        login
+            The login.
 
         Returns
         -------
-        ClaudeCodeResolvedCredential
-            The credential the run carries.
+        str
+            ``config_directory`` of the login with ``~`` expanded, ``CLAUDE_CONFIG_DIR`` of the
+            environment or ``~/.claude`` when it has none.
+        """
+        return _configured(login) or os.path.expanduser(_DEFAULT_DIRECTORY)
+
+    @staticmethod
+    async def verify(
+        login: ClaudeCodeLocalLogin,
+        /,
+    ) -> None:
+        """Verify the stored login is readable and its access token has not expired.
+
+        Parameters
+        ----------
+        login
+            The login to verify, nothing of it is kept.
 
         Raises
         ------
         ClaudeCodeLoginUnusable
-            When the login has no usable credentials, or its token has expired and could not be
-            refreshed.
+            When the login is missing, unreadable, malformed or expired.
         """
-        match credential:
-            case ClaudeCodeLocalLogin() as login:
-                return await self._resolve(login, binary=binary)
+        await _usable(login)
 
-            case ClaudeCodeApiKey() | ClaudeCodeOAuthToken() as value:
-                return value
-
-    async def _resolve(
-        self,
+    @staticmethod
+    @asynccontextmanager
+    async def held(
         login: ClaudeCodeLocalLogin,
+        workspace: ClaudeCodeWorkspace,
         /,
-        *,
-        binary: str,
-    ) -> ClaudeCodeAccessToken:
-        path: str = _credentials_path(login)
-        token: ClaudeCodeAccessToken = await asyncio.to_thread(_read_login, path)
-        if _remaining(token) < login.refresh_margin:
-            try:
-                token = await self._refreshing(login, token, path=path, binary=binary)
+    ) -> AsyncGenerator[ClaudeCodeLoginFile]:
+        """Hand the login to a run through a credentials file, rewritten while the run lasts.
 
-            except ClaudeCodeLoginUnusable:
-                raise
+        The access token, its expiry and its scopes - never the refresh token - are written to
+        the launch directory of the workspace (mode ``0600``, replaced atomically) and linked as
+        ``.credentials.json`` of its configuration directory, replacing whatever is there. The
+        stored login is read again every 15 seconds and when woken, the file is rewritten when
+        the token or its expiry changed - failures meanwhile are logged and keep the file as it
+        is. Exiting stops the watching and removes the link while it still leads to the file,
+        which goes with the launch directory.
 
-            # only a run whose token has expired gets the failure of the refresh, i.e. the lock
-            except ClaudeCodeUnavailable as exc:
-                raise ClaudeCodeLoginUnusable(_expired(exc.reason)) from exc
+        Parameters
+        ----------
+        login
+            The login of the run.
+        workspace
+            Directories of the run, exited after this context.
 
-        remaining: float = _remaining(token)
-        if remaining <= 0:
-            raise ClaudeCodeLoginUnusable(_expired(None))
+        Yields
+        ------
+        ClaudeCodeLoginFile
+            The file of the run.
 
-        if remaining < login.refresh_margin:
-            ctx.log_warning(
-                f"The access token of the Claude Code login expires in {remaining:.0f} seconds,"
-                " a run which outlives it fails"
-            )
-
-        return token
-
-    async def _refreshing(
-        self,
-        login: ClaudeCodeLocalLogin,
-        token: ClaudeCodeAccessToken,
-        /,
-        *,
-        path: str,
-        binary: str,
-    ) -> ClaudeCodeAccessToken:
-        key: str = await asyncio.to_thread(os.path.realpath, os.path.dirname(path))
-        loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
-        task: asyncio.Task[ClaudeCodeAccessToken] | None = self._refreshes.get(key)
-        if task is None:
-            if (
-                (attempt := self._attempts.get(key)) is not None
-                and loop.time() - attempt < self._cooldown
-                and _remaining(token) > 0
-            ):
-                return token  # tried a moment ago, the token is used while it is valid
-
-            # refreshing rotates the refresh token, it is not left half done when the caller is
-            # cancelled or stops waiting - the file would not get the new one - so it runs on its
-            # own task, which the scope waits for when it exits
-            task = loop.create_task(
-                self._refreshed(login, key=key, binary=binary),
-                context=self._context.copy(),
-            )
-            self._refreshes[key] = task
-            task.add_done_callback(partial(self._finished, key))
-
-        if (remaining := _remaining(token)) > 0:
-            try:
-                return await asyncio.wait_for(
-                    asyncio.shield(task),
-                    timeout=min(self._refresh_timeout, remaining),
-                )
-
-            except TimeoutError:
-                if _remaining(token) > 0:
-                    ctx.log_warning(
-                        "Refreshing the Claude Code login takes too long, its current token is used"
-                    )
-                    return token
-
-            except ClaudeCodeUnavailable as exc:
-                if _remaining(token) <= 0:
-                    raise
-
-                ctx.log_warning(
-                    f"Refreshing the Claude Code login failed, its current token is used: {exc}"
-                )
-                return token
-
-        # nothing to go on with, the refresh decides
-        return await asyncio.shield(task)
-
-    def _finished(
-        self,
-        key: str,
-        task: asyncio.Task[ClaudeCodeAccessToken],
-        /,
-    ) -> None:
-        if self._refreshes.get(key) is task:
-            del self._refreshes[key]
-
-        if not task.cancelled():
-            task.exception()  # retrieved, a caller which went away does not report it
-
-    async def _refreshed(
-        self,
-        login: ClaudeCodeLocalLogin,
-        /,
-        *,
-        key: str,
-        binary: str,
-    ) -> ClaudeCodeAccessToken:
-        directory: str = os.path.expanduser(login.config_directory)
-        path: str = _credentials_path(login)
-        loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+        Raises
+        ------
+        ClaudeCodeLoginUnusable
+            When the login is missing, unreadable, malformed or expired.
+        ClaudeCodeUnavailable
+            When the file or the link can not be written.
+        """
+        token: ClaudeCodeAccessToken = await _usable(login)
+        file: Path = workspace.launch.path / CREDENTIALS_FILE
+        link: Path = Path(workspace.config_directory) / CREDENTIALS_FILE
         try:
-            async with _refresh_lock(os.path.join(directory, _LOCK_FILE), self._lock_timeout):
-                # another process might have refreshed it while this was waiting
-                token: ClaudeCodeAccessToken = await asyncio.to_thread(_read_login, path)
-                if _remaining(token) >= login.refresh_margin:
-                    self._attempts.pop(key, None)
-                    return token
+            if (failure := await _written(file, token)) is not None:
+                raise ClaudeCodeUnavailable(
+                    f"the credentials file of the run could not be written: {failure}"
+                )
 
-                await self._refresh(login, binary=binary)
-                token = await asyncio.to_thread(_read_login, path)
+            if (failure := await _in_thread(lambda: _linked(link, file))) is not None:
+                raise ClaudeCodeUnavailable(
+                    f"the credentials file of the run could not be linked: {failure}"
+                )
 
-        except ClaudeCodeUnavailable as exc:
-            self._attempts[key] = loop.time()
-            ctx.log_warning(f"Refreshing the Claude Code login failed: {exc}")
-            raise
-
-        if _remaining(token) < login.refresh_margin:
-            self._attempts[key] = loop.time()
-            ctx.log_warning("Refreshing the Claude Code login did not extend its token")
-
-        else:
-            self._attempts.pop(key, None)
-
-        return token
-
-    async def _refresh(
-        self,
-        login: ClaudeCodeLocalLogin,
-        /,
-        *,
-        binary: str,
-    ) -> None:
-        environment: dict[str, str] = await asyncio.to_thread(_refresh_environment, login)
-        # the token is used while it is valid, the expiry is what decides - neither a refresh
-        # which can not be started nor one which can not be stopped fails the run
-        with discarding(failure="Draining the login refresh output failed") as discard:
+            wake: asyncio.Event = asyncio.Event()
+            watcher: asyncio.Task[None] = asyncio.create_task(_watching(login, file, token, wake))
             try:
-                async with AsyncExitStack() as stack:
-                    try:
-                        process: Subprocess = await stack.enter_async_context(
-                            Subprocess.running(
-                                binary,
-                                "auth",
-                                "status",
-                                environment=environment,
-                                directory=".",  # the one of this process, as it is inherited
-                                grace=_REFRESH_GRACE,
-                            )
-                        )
+                yield ClaudeCodeLoginFile(token, wake)
 
-                    except SubprocessException as exc:
-                        # carries neither the arguments nor the environment
-                        ctx.log_warning(
-                            f"Claude Code can not be started to refresh the login: {exc}"
-                        )
-                        return
+            finally:
+                watcher.cancel()
+                await unwound(watcher)
+                if not watcher.cancelled():
+                    watcher.result()  # a failure of the watching is not hidden
 
-                    # stopped with its process group by the scope, also when it hangs
-                    process.stdin.close()
-                    discard(process.stdout)
-                    discard(process.stderr)
-                    try:
-                        # the exit code is not a verdict, the file is - it is read again
-                        await asyncio.wait_for(process.wait(), timeout=self._refresh_limit)
+        finally:
+            # a session root outlives the run, it keeps no link to a file which is gone
+            if (failure := await _in_thread(lambda: _unlinked(link, file))) is not None:
+                ctx.log_warning(
+                    f"The credentials file link of the Claude Code run could not be removed:"
+                    f" {failure}"
+                )
 
-                    except TimeoutError:
-                        ctx.log_warning("Refreshing the Claude Code login hangs, it is stopped")
 
-            except SubprocessException as exc:
-                ctx.log_warning(f"Refreshing the Claude Code login was not stopped: {exc}")
+async def _usable(
+    login: ClaudeCodeLocalLogin,
+    /,
+) -> ClaudeCodeAccessToken:
+    outcome: ClaudeCodeAccessToken | str = await _stored(login)
+    # raised outside of everything which held the stored content - neither an exception it was
+    # read with nor the frames parsing it are a part of this one
+    if isinstance(outcome, str):
+        raise ClaudeCodeLoginUnusable(outcome)
+
+    if outcome.expires_at <= datetime.now(UTC):
+        raise ClaudeCodeLoginUnusable(_EXPIRED)
+
+    return outcome
+
+
+async def _watching(
+    login: ClaudeCodeLocalLogin,
+    file: Path,
+    token: ClaudeCodeAccessToken,
+    wake: asyncio.Event,
+    /,
+) -> None:
+    written: ClaudeCodeAccessToken = token
+    reported: str | None = None  # logged once until it changes, the file is read every interval
+    while True:
+        try:
+            await asyncio.wait_for(wake.wait(), timeout=_POLL_INTERVAL)
+
+        except TimeoutError:
+            pass
+
+        wake.clear()  # before reading, a wake meanwhile reads again
+        outcome: ClaudeCodeAccessToken | str = await _stored(login)
+        problem: str | None = None
+        if isinstance(outcome, str):
+            problem = (
+                f"The Claude Code login could not be read, the run keeps its credentials: {outcome}"
+            )
+
+        elif outcome.value != written.value or outcome.expires_at != written.expires_at:
+            if (failure := await _written(file, outcome)) is None:
+                written = outcome
+                ctx.log_info("The credentials file of the Claude Code run got the renewed login")
+
+            else:
+                problem = (
+                    "The credentials file of the Claude Code run could not be rewritten, it keeps"
+                    f" the previous login: {failure}"
+                )
+
+        if problem != reported:
+            if problem is None:
+                ctx.log_info("The Claude Code login reaches the run again")
+
+            else:
+                ctx.log_warning(problem)
+
+            reported = problem
+
+
+async def _written(
+    file: Path,
+    token: ClaudeCodeAccessToken,
+    /,
+) -> str | None:
+    # never the refresh token, Claude Code without one never refreshes nor writes the file
+    content: str = json.dumps(
+        {
+            "claudeAiOauth": {
+                "accessToken": token.value,
+                "expiresAt": (token.expires_at - _EPOCH) // _MILLISECOND,
+                "scopes": list(token.scopes),
+            }
+        }
+    )
+    # a new file of the user only, renamed over the one read - a reader gets either the old file
+    # or the new one
+    return await _in_thread(
+        lambda: write_atomic(file, content, prefix=".credentials-", durable=False)
+    )
+
+
+async def _in_thread(
+    call: Callable[[], object],
+    /,
+) -> str | None:
+    # waited for also when cancelled - nothing is left changing the directories of the run once
+    # its scope removes them
+    try:
+        await completed(asyncio.create_task(asyncio.to_thread(call)))
+
+    except OSError as exc:
+        return exc.strerror or type(exc).__name__
+
+    return None
+
+
+def _linked(
+    link: Path,
+    target: Path,
+    /,
+) -> None:
+    temporary: Path = link.with_name(f".credentials-{uuid4().hex}.json")
+    os.symlink(target, temporary)
+    try:
+        os.replace(temporary, link)  # the link itself, whatever was there - never followed
+
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _unlinked(
+    link: Path,
+    target: Path,
+    /,
+) -> None:
+    try:
+        if os.readlink(link) != str(target):
+            return  # not the link of this run
+
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.EINVAL):  # missing, or not a link
+            return
+
+        raise
+
+    link.unlink()
+
+
+async def _stored(
+    login: ClaudeCodeLocalLogin,
+    /,
+) -> ClaudeCodeAccessToken | str:
+    if _keychain_platform():
+        try:
+            # the account of the item is the user of Claude Code, the login name when USER is unset
+            account: str = os.environ.get("USER") or getpass.getuser()
+
+        except OSError:
+            return "the user of the login is unknown, set USER to the account of its keychain item"
+
+        return await _keychain(_service(login), account)
+
+    return await asyncio.to_thread(
+        _load, os.path.join(ClaudeCodeLoginFile.directory(login), CREDENTIALS_FILE)
+    )
+
+
+def _configured(
+    login: ClaudeCodeLocalLogin,
+    /,
+) -> str | None:
+    if login.config_directory is not None:  # never empty, verified
+        return os.path.expanduser(login.config_directory)
+
+    # Claude Code treats an empty variable as unset, as verified with 2.1.346
+    return os.environ.get("CLAUDE_CONFIG_DIR") or None
 
 
 def _keychain_platform() -> bool:
     return sys.platform == "darwin"
 
 
-def _credentials_path(
+def _service(
     login: ClaudeCodeLocalLogin,
     /,
 ) -> str:
-    return os.path.join(os.path.expanduser(login.config_directory), _CREDENTIALS_FILE)
+    # Claude Code names the item after the string of its configuration directory exactly as it
+    # gets it, the default one has no suffix
+    directory: str | None = _configured(login)
+    if directory is None:
+        return _KEYCHAIN_SERVICE
+
+    return f"{_KEYCHAIN_SERVICE}-{hashlib.sha256(directory.encode()).hexdigest()[:8]}"
 
 
-def _remaining(
-    token: ClaudeCodeAccessToken,
+async def _keychain(
+    service: str,
+    account: str,
     /,
-) -> float:
-    return (token.expires_at - datetime.now(UTC)).total_seconds()
-
-
-def _refresh_environment(
-    login: ClaudeCodeLocalLogin,
-    /,
-) -> dict[str, str]:
-    # as the user of the login with its real home - the refresh needs the login, not an isolated
-    # one, and the token it writes never reaches anything but the credentials file
-    environment: dict[str, str] = dict(ClaudeCodeLaunch.inherited_environment())
-    environment["HOME"] = os.path.expanduser("~")
-    directory: str = os.path.expanduser(login.config_directory)
-    if os.path.realpath(directory) != os.path.realpath(os.path.expanduser(DEFAULT_LOGIN_DIRECTORY)):
-        environment["CLAUDE_CONFIG_DIR"] = directory
-
-    return environment
-
-
-@asynccontextmanager
-async def _refresh_lock(
-    path: str,
-    timeout: float,
-    /,
-) -> AsyncGenerator[None]:
-    # a failure of the body is not translated, only of the entering of the lock
-    async with AsyncExitStack() as stack:
+) -> ClaudeCodeAccessToken | str:
+    # the item holds the refresh token too - its content is parsed right away and never reaches
+    # an exception or a log, only what the parsing returns does
+    outcome: ClaudeCodeAccessToken | str
+    status: int
+    with discarding(failure="Draining the keychain output failed") as discard:
         try:
-            await stack.enter_async_context(
-                locked(
-                    Path(path),
-                    unavailable=lambda exc: ClaudeCodeUnavailable(
-                        f"the lock of the login refresh can not be used: {exc.strerror}"
-                    ),
-                    timeout=timeout,
-                )
-            )
+            async with AsyncExitStack() as stack:
+                try:
+                    process: Subprocess = await stack.enter_async_context(
+                        Subprocess.running(
+                            _SECURITY,
+                            "find-generic-password",
+                            "-s",
+                            service,
+                            "-a",
+                            account,
+                            "-w",
+                            environment=os.environ,  # as the user runs it, its keychains
+                            directory="/",
+                            grace=_KEYCHAIN_GRACE,
+                        )
+                    )
 
-        except TimeoutError:
-            raise ClaudeCodeUnavailable(
-                "another process is refreshing the login for too long"
-            ) from None
+                except SubprocessException as exc:  # carries neither arguments nor environment
+                    return f"the keychain can not be read: {exc}"
 
-        yield
+                # stopped with its process group by the scope, also when it hangs
+                process.stdin.close()
+                discard(process.stderr)
+                try:
+                    async with asyncio.timeout(_KEYCHAIN_TIMEOUT):
+                        outcome = _parsed(
+                            await _bounded(process.stdout, discard),
+                            source=f"the keychain item of the login ('{service}')",
+                        )
+                        status = await process.wait()
 
+                except TimeoutError:
+                    discard(process.stdout)  # the rest is read while it is stopped
+                    return (
+                        f"reading the keychain took longer than {_KEYCHAIN_TIMEOUT:.0f} seconds,"
+                        " it may be waiting for an approval"
+                    )
 
-def _read_login(
-    path: str,
-    /,
-) -> ClaudeCodeAccessToken:
-    outcome: ClaudeCodeAccessToken | str = _load(path)
-    if isinstance(outcome, str):
-        # raised outside of everything which holds the content of the file - neither the
-        # exception it was loaded with nor the frames parsing it are a part of this one
-        raise ClaudeCodeLoginUnusable(outcome)
+        except SubprocessException as exc:
+            return f"reading the keychain could not be stopped: {exc}"
+
+    if status == _KEYCHAIN_ITEM_MISSING:
+        return (
+            f"the login is not in the keychain (item '{service}' of '{account}'), log in with"
+            " `claude /login` as the user of the login - its config_directory has to be the"
+            " CLAUDE_CONFIG_DIR its Claude Code gets"
+        )
+
+    if status != 0:
+        return f"the keychain could not be read, `security` exited with {status}"
 
     return outcome
 
 
-def _expired(
-    cause: str | None,
+async def _bounded(
+    stream: asyncio.StreamReader,
+    discard: Callable[[asyncio.StreamReader], None],
     /,
-) -> str:
-    return (
-        "the access token of the login has expired and could not be refreshed"
-        + (f" ({cause})" if cause else "")
-        + ", log in again with `claude /login` as the user of the login"
-        + (_KEYCHAIN_HINT if _keychain_platform() else "")
-    )
+) -> bytes | None:
+    chunks: list[bytes] = []
+    size: int = 0
+    while chunk := await stream.read(_MAX_CREDENTIALS_BYTES):
+        size += len(chunk)
+        if size > _MAX_CREDENTIALS_BYTES:
+            discard(stream)  # the rest is read while it is stopped
+            return None
+
+        chunks.append(chunk)
+
+    return b"".join(chunks)
 
 
 def _load(
@@ -471,47 +455,60 @@ def _load(
         with open(path, "rb") as file:
             data: bytes = file.read(_MAX_CREDENTIALS_BYTES + 1)
 
-        if len(data) > _MAX_CREDENTIALS_BYTES:
-            return _malformed(path)
-
-        content: Any = json.loads(data.decode("utf-8"))
-
     except FileNotFoundError:
         return (
             f"the login has no credentials file ({path}), log in with `claude /login` as the"
-            " user of the login - logins kept in the keychain (macOS) are not supported"
+            " user of the login"
         )
 
     except OSError as exc:
         return f"the credentials file of the login ({path}) can not be read: {exc.strerror}"
 
+    return _parsed(
+        data if len(data) <= _MAX_CREDENTIALS_BYTES else None,
+        source=f"the credentials file of the login ({path})",
+    )
+
+
+def _parsed(
+    data: bytes | None,
+    /,
+    *,
+    source: str,
+) -> ClaudeCodeAccessToken | str:
+    if data is None:  # larger than any credentials
+        return _malformed(source)
+
+    try:
+        content: Any = json.loads(data.decode("utf-8"))
+
     # malformed JSON or encoding, or nesting deeper than the parser goes - the exceptions and the
     # frames of the parser carry the content
     except ValueError, RecursionError:
-        return _malformed(path)
+        return _malformed(source)
 
-    return _access_token(content, path=path)
+    return _access_token(content, source=source)
 
 
 def _malformed(
-    path: str,
+    source: str,
     /,
 ) -> str:
-    return f"the credentials file of the login ({path}) is malformed"
+    return f"{source} is malformed"
 
 
 def _access_token(
     content: Any,
     /,
     *,
-    path: str,
+    source: str,
 ) -> ClaudeCodeAccessToken | str:
     if not isinstance(content, Mapping):
-        return _malformed(path)
+        return _malformed(source)
 
     login: Any = cast(Mapping[str, Any], content).get("claudeAiOauth")
     if not isinstance(login, Mapping):
-        return _malformed(path)
+        return _malformed(source)
 
     fields: Mapping[str, Any] = cast(Mapping[str, Any], login)
     value: Any = fields.get("accessToken")
@@ -524,14 +521,15 @@ def _access_token(
         or isinstance(expires, bool)
         or not isinstance(expires, int | float)
     ):
-        return _malformed(path)
+        return _malformed(source)
 
     try:
         return ClaudeCodeAccessToken(
             value=value,
             scopes=tuple(cast(list[str], scopes)),
-            expires_at=datetime.fromtimestamp(expires / 1000, UTC),
+            # whole milliseconds, exact - written back as they were read
+            expires_at=_EPOCH + int(expires) * _MILLISECOND,
         )
 
-    except ValidationError, ValueError, OverflowError, OSError:
-        return _malformed(path)
+    except ValidationError, ValueError, OverflowError:
+        return _malformed(source)

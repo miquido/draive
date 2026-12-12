@@ -26,7 +26,7 @@ from draive.claude.config import (
     ClaudeCodeSkipAdditionalClaudeMd,
 )
 from draive.claude.tools import TOOLS_SERVER_KEY, TOOLS_SERVER_RULE
-from draive.claude.workspace import ClaudeCodeWorkspace
+from draive.claude.workspace import CREDENTIALS_FILE, LAUNCH_PREFIX, ClaudeCodeWorkspace
 
 __all__ = (
     "BUILTIN_PLUGIN_PREFIX",
@@ -645,13 +645,21 @@ def file_tool_denials(
     # Code turns into the denied paths of the sandbox of ``Bash`` too, nor as arguments
     denied: Sequence[str]
     allowed: Sequence[str]
+    launches: Sequence[str]  # patterns of launch directories which are not within ``denied``
     match config.sandbox:
         case ClaudeCodeSandbox() as sandbox:
             denied, allowed = read_scopes(config, sandbox, workspace)
+            launches = ()  # within the private directory of the user, which is denied
 
         case ClaudeCodeNoSandbox():  # only what is never for the run
             denied = all_spellings(workspace.protected)
             allowed = ()
+            # the launch directories of every run, which hold the credentials files of local
+            # logins - the private directory of the user holds the readable roots of the runs too
+            launches = tuple(
+                f"{file_pattern(spelling)}/{LAUNCH_PREFIX}*"
+                for spelling in all_spellings((str(parent_path()),))
+            )
 
     return (
         *(
@@ -663,8 +671,22 @@ def file_tool_denials(
             for tool in _FILE_TOOL_RULES
         ),
         *(
+            f"{tool}({pattern}{suffix})"
+            for pattern in launches
+            for suffix in ("", "/**")
+            for tool in _FILE_TOOL_RULES
+        ),
+        *(
             f"Edit({file_pattern(spelling)})"
             for spelling in all_spellings(project_settings(config, workspace))
+        ),
+        # the credentials of the run within its own configuration directory, which is readable -
+        # a link to its launch directory with a local login, which is denied already
+        *(
+            f"{tool}({file_pattern(join(spelling, CREDENTIALS_FILE))})"
+            # of the directory, the link itself is never followed
+            for spelling in spellings(workspace.config_directory)
+            for tool in _FILE_TOOL_RULES
         ),
     )
 

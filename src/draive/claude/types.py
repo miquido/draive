@@ -1,15 +1,9 @@
 from collections.abc import AsyncGenerator
 from typing import Protocol, final, runtime_checkable
 
-from haiway import Default, Missing, State
+from haiway import Missing, State
 
-from draive.claude.credentials import (
-    ClaudeCodeApiKey,
-    ClaudeCodeCredential,
-    ClaudeCodeLocalLogin,
-    ClaudeCodeOAuthToken,
-    ClaudeCodeResolvedCredential,
-)
+from draive.claude.credentials import ClaudeCodeCredential
 from draive.claude.events import ClaudeCodeEvent
 from draive.claude.exceptions import (
     ClaudeCodeAuthenticationFailed,
@@ -40,7 +34,6 @@ __all__ = (
     "ClaudeCodeHandlerFailed",
     "ClaudeCodeLoginUnusable",
     "ClaudeCodeOutputTooLarge",
-    "ClaudeCodeResolving",
     "ClaudeCodeRunner",
     "ClaudeCodeRunning",
     "ClaudeCodeSessionBusy",
@@ -77,38 +70,6 @@ class ClaudeCodeRunning(Protocol):
     ) -> AsyncGenerator[ClaudeCodeEvent]: ...
 
 
-@runtime_checkable
-class ClaudeCodeResolving(Protocol):
-    """Protocol of resolving the credential of a single run, a local login becomes its current
-    access token."""
-
-    async def __call__(
-        self,
-        credential: ClaudeCodeCredential,
-        /,
-        *,
-        binary: str,
-    ) -> ClaudeCodeResolvedCredential: ...
-
-
-async def _resolving_values(
-    credential: ClaudeCodeCredential,
-    /,
-    *,
-    binary: str,
-) -> ClaudeCodeResolvedCredential:
-    match credential:
-        case ClaudeCodeApiKey() | ClaudeCodeOAuthToken() as value:
-            return value
-
-        case ClaudeCodeLocalLogin():
-            # refreshing a login rotates its refresh token, which the scope owning the refresh
-            # has to wait for - only ``ClaudeCode`` does
-            raise ClaudeCodeUnavailable(
-                "a local login is resolved by ClaudeCode, which waits for its refreshes"
-            )
-
-
 @final
 class ClaudeCodeRunner(State):
     """Installed capability of running Claude Code, prepared by ``ClaudeCode``.
@@ -120,11 +81,8 @@ class ClaudeCodeRunner(State):
     running
         Implementation of the run, replace it to fake the process in tests.
     credential
-        The only credential of the runs, never part of the representation of the state.
-    resolving
-        Resolution of the credential for each run, prepared by ``ClaudeCode`` which waits for
-        the refreshes of a local login when its scope exits; a runner made without it resolves
-        keys and tokens only and refuses a local login.
+        The only credential of the runs, never part of the representation of the state. A local
+        login is read for each run, which gets a credentials file of its own.
     base_url
         Custom API endpoint, i.e. a gateway.
     handling
@@ -134,6 +92,5 @@ class ClaudeCodeRunner(State):
     binary: str
     running: ClaudeCodeRunning
     credential: ClaudeCodeCredential | Missing = Missing
-    resolving: ClaudeCodeResolving = Default(_resolving_values)
     base_url: str | Missing = Missing
     handling: ClaudeCodePermissionHandling | Missing = Missing

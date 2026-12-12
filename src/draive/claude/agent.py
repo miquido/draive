@@ -16,7 +16,12 @@ from draive.claude.config import (
     ClaudeCodeConnectors,
     ClaudeCodeNoConnectors,
 )
-from draive.claude.credentials import ClaudeCodeLocalLogin, ClaudeCodeResolvedCredential
+from draive.claude.credentials import (
+    ClaudeCodeApiKey,
+    ClaudeCodeLocalLogin,
+    ClaudeCodeOAuthToken,
+    ClaudeCodeResolvedCredential,
+)
 from draive.claude.events import (
     ClaudeCodeCompacted,
     ClaudeCodeDelta,
@@ -34,6 +39,7 @@ from draive.claude.events import (
     ClaudeCodeToolUse,
 )
 from draive.claude.launch import ClaudeCodeLaunch
+from draive.claude.login import ClaudeCodeLoginFile
 from draive.claude.prompt import prompt_blocks
 from draive.claude.sessions import (
     ClaudeCodeNewSession,
@@ -68,6 +74,7 @@ from draive.utils import ProcessingEvent
 __all__ = ("claude_code_agent",)
 
 _PROVIDER: Final[str] = "claude_code"
+_UNAUTHORIZED: Final[int] = 401  # HTTP status of a rejected credential
 # connectors named by the record and the warning, the rest is counted
 _REPORTED_CONNECTORS: Final[int] = 10
 
@@ -267,6 +274,8 @@ async def _executing(
                     _report_started(resolved, event, tools_server=tools_server)
                     await _record(budget, prepared.root, identity, thread)
 
+                _wake_on_rejection(event, prepared.login)
+
                 chunks, streamed = _step(event, streamed)
                 for chunk in chunks:
                     yield chunk
@@ -300,6 +309,21 @@ async def _executing(
                 },
             )
             raise raised
+
+
+def _wake_on_rejection(
+    event: ClaudeCodeEvent,
+    login: ClaudeCodeLoginFile | None,
+    /,
+) -> None:
+    # the run retries within a second or two, a renewed login has to be in its credentials file
+    # by then - the stored one is read at once instead of at the next interval
+    if (
+        login is not None
+        and isinstance(event, ClaudeCodeRetrying)
+        and event.error_status == _UNAUTHORIZED
+    ):
+        login.wake()
 
 
 def _kind_of(
@@ -366,6 +390,7 @@ class _Prepared(State):
     launch: ClaudeCodeLaunch
     tools_server: bool
     root: ClaudeCodeSessionRoot | None
+    login: ClaudeCodeLoginFile | None
 
 
 async def _prepare(
@@ -399,6 +424,20 @@ async def _prepare(
             ClaudeCodeWorkspace.prepare(config, root, protected=_protected_directories(runner))
         )
     )
+    # every run gets a token which is valid now, a login is exited before its workspace
+    login: ClaudeCodeLoginFile | None = None
+    credential: ClaudeCodeResolvedCredential | Missing = Missing
+    if runner.credential is not Missing:
+        match runner.credential:
+            case ClaudeCodeLocalLogin() as local:
+                login = await budget.within(
+                    stack.enter_async_context(ClaudeCodeLoginFile.held(local, workspace))
+                )
+                credential = login.token
+
+            case ClaudeCodeApiKey() | ClaudeCodeOAuthToken() as value:
+                credential = value
+
     tools_server: Mapping[str, BasicValue] | None = await budget.within(
         stack.enter_async_context(_serving(toolbox, config.stop_grace))
     )
@@ -410,12 +449,6 @@ async def _prepare(
         )
 
     session: ClaudeCodeSession = await budget.within(_session(root, workspace=workspace))
-    # every run gets a token which is valid now
-    credential: ClaudeCodeResolvedCredential | Missing = (
-        Missing
-        if runner.credential is Missing
-        else await budget.within(runner.resolving(runner.credential, binary=runner.binary))
-    )
     return _Prepared(
         launch=ClaudeCodeLaunch.of(
             config,
@@ -438,6 +471,7 @@ async def _prepare(
         ).updating(handling=runner.handling),
         tools_server=tools_server is not None,
         root=root,
+        login=login,
     )
 
 
@@ -519,9 +553,9 @@ def _protected_directories(
     runner: ClaudeCodeRunner,
     /,
 ) -> Sequence[str]:
-    # the refresh token of a login is never to be read by the run, whatever it can execute
+    # the login of the user is never to be read by the run, whatever it can execute
     if isinstance(runner.credential, ClaudeCodeLocalLogin):
-        return (os.path.abspath(os.path.expanduser(runner.credential.config_directory)),)
+        return (os.path.abspath(ClaudeCodeLoginFile.directory(runner.credential)),)
 
     return ()
 

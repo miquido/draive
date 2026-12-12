@@ -31,6 +31,7 @@ from draive.claude._wire import (
     WireUnsupportedControl,
     decode_message,
 )
+from draive.claude.credentials import ClaudeCodeApiKey, ClaudeCodeOAuthToken
 from draive.claude.events import (
     ClaudeCodeEvent,
     ClaudeCodeFailure,
@@ -879,8 +880,9 @@ async def run_process(
 ) -> AsyncGenerator[ClaudeCodeEvent]:
     """Run the Claude Code process and stream the events of its output.
 
-    The process runs in its own session with the credential handed over through a file
-    descriptor only. The prompt is sent as a message of the ``stream-json`` input, which stays
+    The process runs in its own session with a key or a token handed over through a file
+    descriptor only, the access token of a login through the credentials file the agent
+    prepared. The prompt is sent as a message of the ``stream-json`` input, which stays
     open for the single turn and carries the control channel: approvals of tool uses are decided
     by the permission handler of the launch - denied without one - and requests the integration
     does not know are answered with an error. The output is read line by line and the error
@@ -937,7 +939,8 @@ async def run_process(
     credential: int | None = None  # the descriptor until the process has its own copy
     result: ClaudeCodeResult | None = None  # once yielded, the last event of the run
     try:
-        if launch.credential is not Missing:
+        # the access token of a login is in the credentials file of the run, it has no descriptor
+        if isinstance(launch.credential, ClaudeCodeApiKey | ClaudeCodeOAuthToken):
             credential = _credential_pipe(launch.credential.value)
             environment[launch.credential.descriptor] = str(credential)
 

@@ -1,17 +1,17 @@
 import asyncio
+import fnmatch
+import hashlib
 import json
 import os
 import stat
-import subprocess
 import sys
-import threading
 import time
 import traceback
-from collections.abc import AsyncGenerator
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import AsyncGenerator, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from haiway import ValidationError, ctx
@@ -27,636 +27,856 @@ from draive.claude import (
     ClaudeCodeLaunch,
     ClaudeCodeLocalLogin,
     ClaudeCodeLoginUnusable,
-    ClaudeCodeResolving,
+    ClaudeCodeNoSandbox,
+    ClaudeCodeOAuthToken,
+    ClaudeCodeResult,
+    ClaudeCodeRetrying,
     ClaudeCodeRunner,
+    ClaudeCodeSessions,
+    ClaudeCodeStarted,
+    ClaudeCodeSuccess,
     ClaudeCodeUnavailable,
     claude_code_agent,
 )
-from draive.claude.login import ClaudeCodeLogins
+from draive.claude._settings import file_tool_denials
+from draive.claude.login import (
+    ClaudeCodeLoginFile,
+    _service,  # pyright: ignore[reportPrivateUsage]
+)
+from draive.claude.workspace import ClaudeCodeWorkspace
 from tests._claude_cli import alive, write_fake_claude
 
 TOKEN = "sk-ant-oat01-login-access-token"
-REFRESHED = "sk-ant-oat01-login-refreshed-token"
+RENEWED = "sk-ant-oat01-login-renewed-token"
 REFRESH_TOKEN = "sk-ant-ort01-never-in-a-run"
 HOUR_MS = 3_600_000
+SCOPES = ("user:inference", "user:mcp_servers")
 
-# fake `claude auth status` - records its invocations and rewrites the credentials file the way a
-# refresh does, the `mode` file of the login directory selects the outcome (the environment of
-# the refresh is not inherited)
-_FAKE_BINARY = """\
+# a fake `/usr/bin/security` - records its invocations, prints the item of FAKE_SECURITY_ITEM the
+# way `find-generic-password -w` does, FAKE_SECURITY_MODE selects another outcome
+_FAKE_SECURITY = """\
 #!{python}
 import json, os, sys, time
 
-directory = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.environ["HOME"], ".claude")
-with open(os.path.join(directory, "invocations"), "a") as file:
-    file.write(
-        " ".join(sys.argv[1:])
-        + "|" + os.environ["HOME"]
-        + "|" + os.environ.get("CLAUDE_CONFIG_DIR", "-")
-        + "\\n"
-    )
-mode_file = os.path.join(directory, "mode")
-mode = open(mode_file).read() if os.path.exists(mode_file) else "refresh"
-if mode in ("hang", "hang-child"):
-    # written atomically, a file which exists is complete
-    with open(os.path.join(directory, "pid.tmp"), "w") as file:
-        file.write(str(os.getpid()))
-    os.replace(os.path.join(directory, "pid.tmp"), os.path.join(directory, "pid"))
-    if mode == "hang-child":
-        import subprocess
-
-        with open(os.path.join(directory, "child.tmp"), "w") as file:
-            file.write(str(subprocess.Popen(["sleep", "30"]).pid))
-        os.replace(os.path.join(directory, "child.tmp"), os.path.join(directory, "child"))
-    time.sleep(30)
-if mode == "noisy":  # more than a pipe holds, on both outputs
-    sys.stdout.write("o" * 1000000)
-    sys.stdout.flush()
-    sys.stderr.write("e" * 1000000)
-    sys.stderr.flush()
-time.sleep(1.0 if mode == "slow" else 0.3)
-if mode in ("refresh", "slow", "noisy"):
-    with open(os.path.join(directory, ".credentials.json"), "w") as file:
-        json.dump(
-            {{
-                "claudeAiOauth": {{
-                    "accessToken": "{refreshed}",
-                    "refreshToken": "{refresh}",
-                    "expiresAt": int(time.time() * 1000) + 3 * {hour},
-                    "scopes": ["user:inference", "user:mcp_servers"],
-                }}
-            }},
-            file,
-        )
-"""
-
-# holds the lock of a login refresh for `seconds`, optionally replacing the credentials like a
-# refresh of another process does
-_HOLDER = """\
-import fcntl, json, os, sys, time
-
-directory, seconds, refreshed = sys.argv[1], float(sys.argv[2]), sys.argv[3]
-descriptor = os.open(os.path.join(directory, ".login-refresh.lock"), os.O_RDWR | os.O_CREAT, 0o600)
-fcntl.flock(descriptor, fcntl.LOCK_EX)
-print("held", flush=True)
-time.sleep(seconds)
-if refreshed:
-    with open(os.path.join(directory, ".credentials.json"), "w") as file:
-        json.dump(
-            {{
-                "claudeAiOauth": {{
-                    "accessToken": refreshed,
-                    "refreshToken": "{refresh}",
-                    "expiresAt": int(time.time() * 1000) + 3 * {hour},
-                    "scopes": ["user:inference", "user:mcp_servers"],
-                }}
-            }},
-            file,
-        )
-"""
-
-_PROBE = """\
-import fcntl, os, sys
-
-descriptor = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
-try:
-    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError:
-    sys.exit(1)
+with open(os.environ["FAKE_SECURITY_CALLS"], "a") as file:
+    file.write(json.dumps({{"arguments": sys.argv[1:], "pid": os.getpid()}}) + "\\n")
+mode = os.environ.get("FAKE_SECURITY_MODE", "found")
+if mode == "missing":
+    sys.stderr.write("security: The specified item could not be found in the keychain.\\n")
+    sys.exit(44)
+if mode == "failing":
+    sys.exit(51)
+if mode == "hang":
+    time.sleep(60)
+with open(os.environ["FAKE_SECURITY_ITEM"], "rb") as file:
+    sys.stdout.buffer.write(file.read() + b"\\n")
 """
 
 
-async def _never_running(launch: ClaudeCodeLaunch, /) -> AsyncGenerator[ClaudeCodeEvent]:
-    raise AssertionError("not expected to run")
-    yield  # pragma: no cover
+@pytest.fixture(autouse=True)
+def _isolated_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # never the login of the user - the file store of a test directory, no keychain, nothing of
+    # the configuration of the environment
+    monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: False)
+    monkeypatch.setattr("draive.claude.login._SECURITY", str(tmp_path / "no-security"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
 
-def _login_directory(
-    root: Path,
+def _content(
     *,
-    name: str = "login",
+    token: str = TOKEN,
     expires_in_ms: int = 3 * HOUR_MS,
-    scopes: Any = ("user:inference", "user:mcp_servers"),
-) -> Path:
+    scopes: Any = SCOPES,
+) -> dict[str, Any]:
+    return {
+        "claudeAiOauth": {
+            "accessToken": token,
+            "refreshToken": REFRESH_TOKEN,
+            "expiresAt": int(time.time() * 1000) + expires_in_ms,
+            "scopes": list(scopes),
+            "subscriptionType": "max",
+        }
+    }
+
+
+def _store(path: Path, content: dict[str, Any] | bytes) -> None:
+    # replaced at once, as Claude Code does - a reader never sees a part of it
+    temporary = path.with_name(f".{uuid4().hex}")
+    temporary.write_bytes(content if isinstance(content, bytes) else json.dumps(content).encode())
+    temporary.replace(path)
+
+
+def _login_directory(root: Path, *, name: str = "login", **content: Any) -> Path:
     directory = root / name
-    directory.mkdir()
-    (directory / ".credentials.json").write_text(
-        json.dumps(
-            {
-                "claudeAiOauth": {
-                    "accessToken": TOKEN,
-                    "refreshToken": REFRESH_TOKEN,
-                    "expiresAt": int(time.time() * 1000) + expires_in_ms,
-                    "scopes": list(scopes),
-                }
-            }
-        )
-    )
+    directory.mkdir(parents=True)
+    _store(directory / ".credentials.json", _content(**content))
     return directory
 
 
-def _fake_binary(root: Path) -> str:
-    path = root / "claude-refresh"
-    path.write_text(
-        _FAKE_BINARY.format(
-            python=sys.executable,
-            refreshed=REFRESHED,
-            refresh=REFRESH_TOKEN,
-            hour=HOUR_MS,
-        )
-    )
-    path.chmod(path.stat().st_mode | stat.S_IXUSR)
-    return str(path)
+def _login(directory: Path) -> ClaudeCodeLocalLogin:
+    return ClaudeCodeLocalLogin(config_directory=str(directory))
 
 
-def _invocations(directory: Path) -> list[str]:
-    file = directory / "invocations"
-    return file.read_text().splitlines() if file.exists() else []
+def _link(workspace: ClaudeCodeWorkspace) -> Path:
+    return Path(workspace.config_directory) / ".credentials.json"
 
 
-def _hold_lock(
-    directory: Path,
-    seconds: float,
-    refreshed: str = "",
-) -> subprocess.Popen[str]:
-    holder = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            _HOLDER.format(refresh=REFRESH_TOKEN, hour=HOUR_MS),
-            str(directory),
-            str(seconds),
-            refreshed,
-        ],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    assert holder.stdout is not None
-    assert holder.stdout.readline().strip() == "held"
-    return holder
+def _target(workspace: ClaudeCodeWorkspace) -> Path:
+    return workspace.launch.path / ".credentials.json"
 
 
-def _lock_is_free(directory: Path) -> bool:
-    return (
-        subprocess.run(
-            [sys.executable, "-c", _PROBE, str(directory / ".login-refresh.lock")],
-            check=False,
-        ).returncode
-        == 0
-    )
+def _written(workspace: ClaudeCodeWorkspace) -> dict[str, Any]:
+    return json.loads(_link(workspace).read_text())["claudeAiOauth"]
 
 
-async def _until(condition: Any, seconds: float = 10) -> None:
+async def _until(condition: Callable[[], bool], seconds: float = 10) -> None:
     deadline = time.monotonic() + seconds
     while not condition():
         assert time.monotonic() < deadline, "condition not met"
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.02)
+
+
+def _captured(monkeypatch: pytest.MonkeyPatch, level: str) -> list[str]:
+    messages: list[str] = []
+
+    def log(message: str, *_: Any, **__: Any) -> None:
+        messages.append(message)
+
+    monkeypatch.setattr(ctx, f"log_{level}", log)
+    return messages
+
+
+def _counted_reads(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    import draive.claude.login as login_module
+
+    reads: list[float] = []
+    original = login_module._stored  # pyright: ignore[reportPrivateUsage]
+
+    async def counting(login: ClaudeCodeLocalLogin, /) -> ClaudeCodeAccessToken | str:
+        reads.append(time.monotonic())
+        return await original(login)
+
+    monkeypatch.setattr(login_module, "_stored", counting)
+    return reads
 
 
 @pytest.mark.asyncio
-async def test_a_fresh_token_is_read_as_it_is(tmp_path: Path) -> None:
+async def test_the_run_gets_a_private_file_with_the_access_token_only(tmp_path: Path) -> None:
+    directory = _login_directory(tmp_path)
+    stored = json.loads((directory / ".credentials.json").read_text())["claudeAiOauth"]
+
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+        ClaudeCodeLoginFile.held(_login(directory), workspace) as login,
+    ):
+        link = _link(workspace)
+        assert link.is_symlink()
+        assert os.readlink(link) == str(_target(workspace))
+        assert stat.S_IMODE(_target(workspace).stat().st_mode) == 0o600
+        # exactly these fields, the expiry to the millisecond - never the refresh token
+        assert _written(workspace) == {
+            "accessToken": TOKEN,
+            "expiresAt": stored["expiresAt"],
+            "scopes": list(SCOPES),
+        }
+        assert REFRESH_TOKEN not in link.read_text()
+        assert login.token.value == TOKEN
+        assert tuple(login.token.scopes) == SCOPES
+        # nothing temporary is left of the writing
+        assert os.listdir(workspace.launch.path) == [".credentials.json"]
+        assert [
+            name for name in os.listdir(workspace.config_directory) if name.startswith(".cred")
+        ] == [".credentials.json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leftover", ["file", "dangling link", "link elsewhere"])
+async def test_a_leftover_in_the_configuration_directory_is_replaced(
+    tmp_path: Path,
+    leftover: str,
+) -> None:
+    directory = _login_directory(tmp_path)
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text("untouched")
+
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+    ):
+        link = _link(workspace)
+        match leftover:
+            case "file":
+                link.write_text("left by an earlier run")
+
+            case "dangling link":
+                link.symlink_to(tmp_path / "gone" / ".credentials.json")
+
+            case _:
+                link.symlink_to(elsewhere)
+
+        async with ClaudeCodeLoginFile.held(_login(directory), workspace):
+            assert os.readlink(link) == str(_target(workspace))
+            assert _written(workspace)["accessToken"] == TOKEN
+
+    assert elsewhere.read_text() == "untouched"
+
+
+@pytest.mark.asyncio
+async def test_a_renewed_login_is_rewritten_atomically_behind_the_same_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("draive.claude.login._POLL_INTERVAL", 0.01)
+    directory = _login_directory(tmp_path)
+    renewals = [f"{RENEWED}-{index}" for index in range(20)]
+    seen: list[str] = []
+
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+        ClaudeCodeLoginFile.held(_login(directory), workspace),
+    ):
+        link = _link(workspace)
+        stop = asyncio.Event()
+
+        async def reading() -> None:
+            # a reader of the link always gets a whole file, the old one or the new one
+            while not stop.is_set():
+                seen.append(_written(workspace)["accessToken"])
+                await asyncio.sleep(0)
+
+        reader = asyncio.create_task(reading())
+        for renewal in renewals:
+            _store(directory / ".credentials.json", _content(token=renewal))
+            await _until(lambda renewal=renewal: _written(workspace)["accessToken"] == renewal)
+
+        stop.set()
+        await reader
+        assert os.readlink(link) == str(_target(workspace))
+        assert stat.S_IMODE(_target(workspace).stat().st_mode) == 0o600
+        assert set(_written(workspace)) == {"accessToken", "expiresAt", "scopes"}
+        assert os.listdir(workspace.launch.path) == [".credentials.json"]
+
+    assert set(seen) <= {TOKEN, *renewals}
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_login_is_not_rewritten(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("draive.claude.login._POLL_INTERVAL", 0.01)
+    reads = _counted_reads(monkeypatch)
     directory = _login_directory(tmp_path)
 
-    token = await ClaudeCodeLogins().resolve(
-        ClaudeCodeLocalLogin(config_directory=str(directory)),
-        binary=_fake_binary(tmp_path),
-    )
-
-    assert isinstance(token, ClaudeCodeAccessToken)
-    assert token.value == TOKEN
-    assert tuple(token.scopes) == ("user:inference", "user:mcp_servers")
-    assert TOKEN not in repr(token)
-    assert _invocations(directory) == []
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+        ClaudeCodeLoginFile.held(_login(directory), workspace),
+    ):
+        written = _target(workspace).stat()
+        await _until(lambda: len(reads) > 5)
+        assert _target(workspace).stat().st_ino == written.st_ino
 
 
 @pytest.mark.asyncio
-async def test_a_token_about_to_expire_is_refreshed_through_claude_code(tmp_path: Path) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=60_000)
-
-    async with ctx.scope("test"):
-        token = await ClaudeCodeLogins().resolve(
-            ClaudeCodeLocalLogin(config_directory=str(directory)),
-            binary=_fake_binary(tmp_path),
-        )
-
-    assert isinstance(token, ClaudeCodeAccessToken)
-    assert token.value == REFRESHED
-    assert REFRESH_TOKEN not in repr(token)
-    arguments, home, config = _invocations(directory)[0].split("|")
-    assert arguments == "auth status"
-    assert home == str(Path.home())
-    assert config == str(directory)  # not the default directory, so it is passed
-
-
-@pytest.mark.asyncio
-async def test_the_default_directory_is_not_passed_to_the_refresh(
+async def test_waking_reads_the_login_at_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    home = tmp_path / "home"
-    home.mkdir()
-    directory = _login_directory(home, name=".claude", expires_in_ms=60_000)
-    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr("draive.claude.login._POLL_INTERVAL", 600.0)
+    directory = _login_directory(tmp_path)
 
-    async with ctx.scope("test"):
-        token = await ClaudeCodeLogins().resolve(
-            ClaudeCodeLocalLogin(), binary=_fake_binary(tmp_path)
-        )
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+        ClaudeCodeLoginFile.held(_login(directory), workspace) as login,
+    ):
+        _store(directory / ".credentials.json", _content(token=RENEWED))
+        await asyncio.sleep(0.2)
+        assert _written(workspace)["accessToken"] == TOKEN  # not before it is woken
 
-    assert isinstance(token, ClaudeCodeAccessToken)
-    assert token.value == REFRESHED
-    _, seen_home, config = _invocations(directory)[0].split("|")
-    assert seen_home == str(home)
-    assert config == "-"
+        login.wake()
+        await _until(lambda: _written(workspace)["accessToken"] == RENEWED, seconds=2)
 
 
 @pytest.mark.asyncio
-async def test_a_refresh_which_does_not_help_fails_when_expired(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("status", "woken"), [(401, True), (529, False), (None, False)])
+async def test_a_rejected_token_wakes_the_login_of_the_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int | None,
+    woken: bool,
+) -> None:
+    monkeypatch.setattr("draive.claude.login._POLL_INTERVAL", 600.0)
+    directory = _login_directory(tmp_path)
+    seen: list[str] = []
+
+    async def running(launch: ClaudeCodeLaunch) -> AsyncGenerator[ClaudeCodeEvent]:
+        credentials = Path(launch.workspace.config_directory) / ".credentials.json"
+        yield ClaudeCodeStarted(session_id="s", api_key_source="none")
+        _store(directory / ".credentials.json", _content(token=RENEWED))
+        yield ClaudeCodeRetrying(
+            attempt=1, max_retries=10, delay_ms=500, error_status=status, error="failed"
+        )
+        # Claude Code reads its credentials again after the delay of the retry
+        deadline = time.monotonic() + (2 if woken else 0.3)
+        while RENEWED not in credentials.read_text() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+
+        seen.append(json.loads(credentials.read_text())["claudeAiOauth"]["accessToken"])
+        yield ClaudeCodeResult(session_id="s", outcome=ClaudeCodeSuccess(text="ok"), turns=1)
+
+    async with ctx.scope(
+        "test",
+        ClaudeCodeConfig(),
+        ClaudeCodeRunner(binary="/fake", running=running, credential=_login(directory)),
+    ):
+        _ = [chunk async for chunk in claude_code_agent("coder").call(input="hello")]
+
+    assert seen == [RENEWED if woken else TOKEN]
+
+
+@pytest.mark.asyncio
+async def test_an_expired_login_is_refused_with_how_to_renew_it(tmp_path: Path) -> None:
     directory = _login_directory(tmp_path, expires_in_ms=-60_000)
-    (directory / "mode").write_text("nothing")
 
-    async with ctx.scope("test"):
-        with pytest.raises(ClaudeCodeUnavailable, match="expired"):
-            await ClaudeCodeLogins().resolve(
-                ClaudeCodeLocalLogin(config_directory=str(directory)),
-                binary=_fake_binary(tmp_path),
-            )
+    with pytest.raises(ClaudeCodeLoginUnusable) as verified:
+        await ClaudeCodeLoginFile.verify(_login(directory))
 
-    assert len(_invocations(directory)) == 1
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+    ):
+        with pytest.raises(ClaudeCodeLoginUnusable) as held:
+            async with ClaudeCodeLoginFile.held(_login(directory), workspace):
+                pass
 
+        assert not os.path.lexists(_link(workspace))
+        assert os.listdir(workspace.launch.path) == []
 
-@pytest.mark.asyncio
-async def test_a_valid_token_shorter_than_the_margin_is_used_without_another_attempt(
-    tmp_path: Path,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
-    (directory / "mode").write_text("nothing")
-    login = ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200)
-    logins = ClaudeCodeLogins()
-    binary = _fake_binary(tmp_path)
-
-    async with ctx.scope("test"):
-        tokens = [await logins.resolve(login, binary=binary) for _ in range(3)]
-
-    assert [token.value for token in tokens if isinstance(token, ClaudeCodeAccessToken)] == [
-        TOKEN
-    ] * 3
-    assert len(_invocations(directory)) == 1  # the cooldown
+    for failure in (verified.value, held.value):
+        assert "has expired" in failure.reason
+        assert "claude /login" in failure.reason
+        assert "open Claude Code" in failure.reason
+        assert not _holds(failure, TOKEN)
+        assert not _holds(failure, REFRESH_TOKEN)
 
 
 @pytest.mark.asyncio
-async def test_a_refresh_is_attempted_again_after_the_cooldown(tmp_path: Path) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
-    (directory / "mode").write_text("nothing")
-    login = ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200)
-    logins = ClaudeCodeLogins(cooldown=0)
-    binary = _fake_binary(tmp_path)
+async def test_a_login_expired_since_the_scope_was_entered_fails_the_run(tmp_path: Path) -> None:
+    directory = _login_directory(tmp_path)
 
-    async with ctx.scope("test"):
-        for _ in range(2):
-            await logins.resolve(login, binary=binary)
+    async def running(launch: ClaudeCodeLaunch) -> AsyncGenerator[ClaudeCodeEvent]:
+        raise AssertionError("not expected to run")
+        yield  # pragma: no cover
 
-    assert len(_invocations(directory)) == 2
-
-
-@pytest.mark.asyncio
-async def test_a_refresh_which_hangs_is_not_waited_for_and_killed_at_its_limit(
-    tmp_path: Path,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
-    (directory / "mode").write_text("hang")
-    logins = ClaudeCodeLogins(refresh_timeout=0.2, refresh_limit=1.5)
-
-    async with ctx.scope("test"):
-        token = await logins.resolve(
-            ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200),
-            binary=_fake_binary(tmp_path),
-        )
-        await _until((directory / "pid").exists)
-        pid = int((directory / "pid").read_text())
-        assert alive(pid)  # the run went on, the refresh was left running
-
-        await logins.drain()
-
-    assert isinstance(token, ClaudeCodeAccessToken)
-    assert token.value == TOKEN  # still valid
-    assert not alive(pid)
-    assert _lock_is_free(directory)
+    async with ctx.scope(
+        "test",
+        ClaudeCodeConfig(),
+        disposables=(ClaudeCode(binary=write_fake_claude(tmp_path), credential=_login(directory)),),
+    ):
+        _store(directory / ".credentials.json", _content(expires_in_ms=-1))
+        runner = ctx.state(ClaudeCodeRunner)
+        async with ctx.scope("fake", runner.updating(running=running)):
+            with pytest.raises(ClaudeCodeLoginUnusable, match="claude /login"):
+                _ = [chunk async for chunk in claude_code_agent("coder").call(input="hello")]
 
 
 @pytest.mark.asyncio
-async def test_a_refresh_which_hangs_is_killed_with_its_children(
-    tmp_path: Path,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
-    (directory / "mode").write_text("hang-child")
-    logins = ClaudeCodeLogins(refresh_timeout=0.2, refresh_limit=1.5)
-
-    async with ctx.scope("test"):
-        await logins.resolve(
-            ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200),
-            binary=_fake_binary(tmp_path),
-        )
-        await _until((directory / "child").exists)
-        child = int((directory / "child").read_text())
-        assert alive(child)
-
-        await logins.drain()
-
-    assert not alive(int((directory / "pid").read_text()))
-    await _until(lambda: not alive(child))
-
-
-@pytest.mark.asyncio
-async def test_the_output_of_a_refresh_does_not_block_it(tmp_path: Path) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=60_000)
-    (directory / "mode").write_text("noisy")
-
-    async with ctx.scope("test"):
-        token = await ClaudeCodeLogins(refresh_limit=5.0).resolve(
-            ClaudeCodeLocalLogin(config_directory=str(directory)),
-            binary=_fake_binary(tmp_path),
-        )
-
-    assert token.value == REFRESHED
-
-
-@pytest.mark.asyncio
-async def test_a_refresh_which_hangs_is_asked_to_terminate_before_it_is_killed(
-    tmp_path: Path,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
-    binary = tmp_path / "claude-terminating"
-    binary.write_text(
-        f"#!{sys.executable}\n"
-        "import pathlib, signal, sys, time\n"
-        f"marker = pathlib.Path({str(directory / 'terminated')!r})\n"
-        # more than a pipe holds, while running and while stopping - it is read meanwhile
-        "def stop(*_):\n"
-        "    print('x' * 1_000_000, flush=True)\n"
-        "    sys.stderr.write('e' * 1_000_000)\n"
-        "    sys.stderr.flush()\n"
-        "    marker.write_text('x')\n"
-        "    sys.exit(0)\n"
-        "signal.signal(signal.SIGTERM, stop)\n"
-        "print('x' * 1_000_000, flush=True)\n"
-        "time.sleep(30)\n"
-    )
-    binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
-    logins = ClaudeCodeLogins(refresh_timeout=0.2, refresh_limit=1.0)
-
-    async with ctx.scope("test"):
-        token = await logins.resolve(
-            ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200),
-            binary=str(binary),
-        )
-        await logins.drain()
-
-    assert token.value == TOKEN  # still valid
-    assert (directory / "terminated").exists()
-    assert _lock_is_free(directory)
-
-
-@pytest.mark.asyncio
-async def test_a_refresh_which_can_not_be_started_keeps_the_valid_token(
+async def test_a_failed_read_while_watching_keeps_the_file_and_is_warned_about_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
-    warnings = _captured_warnings(monkeypatch)
-    logins = ClaudeCodeLogins(refresh_timeout=5.0)
+    monkeypatch.setattr("draive.claude.login._POLL_INTERVAL", 0.01)
+    warnings = _captured(monkeypatch, "warning")
+    reads = _counted_reads(monkeypatch)
+    directory = _login_directory(tmp_path)
 
-    async with ctx.scope("test"):
-        token = await logins.resolve(
-            ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200),
-            binary=str(tmp_path / "missing" / "claude"),
-        )
-        await logins.drain()
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+        ClaudeCodeLoginFile.held(_login(directory), workspace),
+    ):
+        _store(directory / ".credentials.json", b"not json " + REFRESH_TOKEN.encode())
+        count = len(reads)
+        await _until(lambda: len(reads) > count + 10)
+        assert _written(workspace)["accessToken"] == TOKEN
+        (warning,) = warnings
+        assert "could not be read" in warning
+        assert "malformed" in warning
+        assert REFRESH_TOKEN not in warning
 
-    assert token.value == TOKEN
-    assert any(
-        warning.startswith("Claude Code can not be started to refresh the login: ")
-        and "No such file or directory" in warning
-        for warning in warnings
-    )
-
-
-@pytest.mark.asyncio
-async def test_a_refresh_not_waited_for_still_completes_before_the_drain_returns(
-    tmp_path: Path,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
-    logins = ClaudeCodeLogins(refresh_timeout=0.01)
-    login = ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200)
-
-    async with ctx.scope("test"):
-        token = await logins.resolve(login, binary=_fake_binary(tmp_path))
-        await logins.drain()
-
-    assert isinstance(token, ClaudeCodeAccessToken)
-    assert token.value == TOKEN  # did not wait for the refresh
-    assert REFRESHED in (directory / ".credentials.json").read_text()
-    assert len(_invocations(directory)) == 1
-
-
-@pytest.mark.asyncio
-async def test_a_refresh_which_can_not_start_is_survived_while_the_token_is_valid(
-    tmp_path: Path,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
-
-    async with ctx.scope("test"):
-        token = await ClaudeCodeLogins().resolve(
-            ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200),
-            binary=str(tmp_path / "missing"),
-        )
-
-    assert isinstance(token, ClaudeCodeAccessToken)
-
-
-@pytest.mark.asyncio
-async def test_concurrent_resolutions_refresh_once(tmp_path: Path) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=60_000)
-    binary = _fake_binary(tmp_path)
-    login = ClaudeCodeLocalLogin(config_directory=str(directory))
-    logins = ClaudeCodeLogins()
-
-    async with ctx.scope("test"):
-        tokens = await asyncio.gather(*(logins.resolve(login, binary=binary) for _ in range(5)))
-
-    assert {token.value for token in tokens if isinstance(token, ClaudeCodeAccessToken)} == {
-        REFRESHED
-    }
-    assert len(_invocations(directory)) == 1
-
-
-def test_concurrent_resolutions_within_different_event_loops_refresh_once(
-    tmp_path: Path,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=60_000)
-    binary = _fake_binary(tmp_path)
-    login = ClaudeCodeLocalLogin(config_directory=str(directory))
-    start = threading.Barrier(3)
-
-    async def resolving() -> str:
-        async with ctx.scope("test"):
-            token = await ClaudeCodeLogins().resolve(login, binary=binary)
-
-        assert isinstance(token, ClaudeCodeAccessToken)
-        return token.value
-
-    def in_own_loop() -> str:
-        start.wait()  # both loops see the token about to expire, only the file lock serializes
-        return asyncio.run(resolving())
-
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        values = [future.result() for future in [executor.submit(in_own_loop) for _ in range(3)]]
-
-    assert values == [REFRESHED] * 3
-    assert len(_invocations(directory)) == 1
-
-
-@pytest.mark.asyncio
-async def test_a_lock_of_another_process_is_waited_for_and_its_refresh_used(
-    tmp_path: Path,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=60_000)
-    holder = _hold_lock(directory, 0.5, refreshed=REFRESHED)
-
-    async with ctx.scope("test"):
-        token = await ClaudeCodeLogins().resolve(
-            ClaudeCodeLocalLogin(config_directory=str(directory)),
-            binary=_fake_binary(tmp_path),
-        )
-
-    holder.wait()
-    assert isinstance(token, ClaudeCodeAccessToken)
-    assert token.value == REFRESHED
-    assert _invocations(directory) == []  # read again under the lock, nothing left to refresh
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("expires_in_ms", "valid"), [(60_000, True), (-60_000, False)])
-async def test_a_lock_held_for_too_long_fails_only_an_expired_token(
-    tmp_path: Path,
-    expires_in_ms: int,
-    valid: bool,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=expires_in_ms)
-    holder = _hold_lock(directory, 3)
-    logins = ClaudeCodeLogins(lock_timeout=0.3)
-    login = ClaudeCodeLocalLogin(config_directory=str(directory))
-
-    try:
-        async with ctx.scope("test"):
-            if valid:
-                token = await logins.resolve(login, binary=_fake_binary(tmp_path))
-                assert isinstance(token, ClaudeCodeAccessToken)
-                assert token.value == TOKEN
-
-            else:
-                with pytest.raises(ClaudeCodeUnavailable, match="for too long"):
-                    await logins.resolve(login, binary=_fake_binary(tmp_path))
-
-            await logins.drain()
-
-    finally:
-        holder.kill()
-        holder.wait()
-
-    assert _invocations(directory) == []
+        # readable again, the renewed login is written and a later failure is reported again
+        _store(directory / ".credentials.json", _content(token=RENEWED))
+        await _until(lambda: _written(workspace)["accessToken"] == RENEWED)
+        (directory / ".credentials.json").unlink()
+        await _until(lambda: len(warnings) == 2)
+        assert "no credentials file" in warnings[1]
+        assert _written(workspace)["accessToken"] == RENEWED
 
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes to read-only directories")
-async def test_an_unusable_lock_fails_only_an_expired_token(tmp_path: Path) -> None:
-    valid = _login_directory(tmp_path, name="valid", expires_in_ms=60_000)
-    expired = _login_directory(tmp_path, name="expired", expires_in_ms=-60_000)
-    logins = ClaudeCodeLogins()
-    for directory in (valid, expired):
-        directory.chmod(0o500)  # the lock file can not be created
+async def test_a_failed_rewrite_keeps_the_file_and_is_retried(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("draive.claude.login._POLL_INTERVAL", 0.01)
+    warnings = _captured(monkeypatch, "warning")
+    directory = _login_directory(tmp_path)
 
-    try:
-        async with ctx.scope("test"):
-            token = await logins.resolve(
-                ClaudeCodeLocalLogin(config_directory=str(valid)),
-                binary=_fake_binary(tmp_path),
-            )
-            assert isinstance(token, ClaudeCodeAccessToken)
-            assert token.value == TOKEN
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+        ClaudeCodeLoginFile.held(_login(directory), workspace),
+    ):
+        workspace.launch.path.chmod(0o500)
+        try:
+            _store(directory / ".credentials.json", _content(token=RENEWED))
+            await _until(lambda: bool(warnings))
+            await asyncio.sleep(0.1)
+            (warning,) = warnings
+            assert "could not be rewritten" in warning
+            assert "Permission denied" in warning
+            assert _written(workspace)["accessToken"] == TOKEN
 
-            with pytest.raises(ClaudeCodeUnavailable, match="lock of the login refresh"):
-                await logins.resolve(
-                    ClaudeCodeLocalLogin(config_directory=str(expired)),
-                    binary=_fake_binary(tmp_path),
-                )
+        finally:
+            workspace.launch.path.chmod(0o700)
 
-    finally:
-        for directory in (valid, expired):
-            directory.chmod(0o700)
+        await _until(lambda: _written(workspace)["accessToken"] == RENEWED)
 
 
 @pytest.mark.asyncio
-async def test_a_cancelled_refresh_is_completed_and_releases_everything(tmp_path: Path) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=60_000)
-    binary = _fake_binary(tmp_path)
-    login = ClaudeCodeLocalLogin(config_directory=str(directory))
-    logins = ClaudeCodeLogins()
-    descriptors = len(os.listdir("/dev/fd"))
+async def test_exiting_removes_the_link_and_stops_watching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("draive.claude.login._POLL_INTERVAL", 0.01)
+    reads = _counted_reads(monkeypatch)
+    directory = _login_directory(tmp_path)
 
-    async with ctx.scope("test"):
-        task = asyncio.ensure_future(logins.resolve(login, binary=binary))
-        await _until(lambda: bool(_invocations(directory)))  # the refresh is running
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+    ):
+        async with ClaudeCodeLoginFile.held(_login(directory), workspace):
+            await _until(lambda: len(reads) > 3)
+
+        assert not os.path.lexists(_link(workspace))
+        count = len(reads)
+        await asyncio.sleep(0.2)
+        assert len(reads) == count
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_run_removes_the_link_and_stops_watching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("draive.claude.login._POLL_INTERVAL", 0.01)
+    reads = _counted_reads(monkeypatch)
+    directory = _login_directory(tmp_path)
+    entered = asyncio.Event()
+
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+    ):
+
+        async def holding() -> None:
+            async with ClaudeCodeLoginFile.held(_login(directory), workspace):
+                entered.set()
+                await asyncio.sleep(60)
+
+        task = asyncio.create_task(holding())
+        await entered.wait()
+        await _until(lambda: len(reads) > 3)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        # not left half done - the new token is written
-        await _until(lambda: REFRESHED in (directory / ".credentials.json").read_text())
-        await _until(lambda: _lock_is_free(directory))
-        token = await logins.resolve(login, binary=binary)
-
-    assert isinstance(token, ClaudeCodeAccessToken)
-    assert token.value == REFRESHED
-    assert len(_invocations(directory)) == 1
-    assert len(os.listdir("/dev/fd")) <= descriptors
+        assert not os.path.lexists(_link(workspace))
+        count = len(reads)
+        await asyncio.sleep(0.2)
+        assert len(reads) == count
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delay", [0.001, 0.05, 0.2])
-async def test_a_cancelled_wait_for_the_lock_never_leaks_it(tmp_path: Path, delay: float) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=60_000)
-    binary = _fake_binary(tmp_path)
-    login = ClaudeCodeLocalLogin(config_directory=str(directory))
-    logins = ClaudeCodeLogins()
-    holder = _hold_lock(directory, 0.4)
-    descriptors = len(os.listdir("/dev/fd"))
+async def test_exiting_leaves_a_link_which_is_not_its_own(tmp_path: Path) -> None:
+    directory = _login_directory(tmp_path)
+    other = tmp_path / "other.json"
+
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+    ):
+        async with ClaudeCodeLoginFile.held(_login(directory), workspace):
+            _link(workspace).unlink()
+            _link(workspace).symlink_to(other)
+
+        assert os.readlink(_link(workspace)) == str(other)
+
+
+@pytest.mark.asyncio
+async def test_a_session_root_keeps_no_link_after_the_run(tmp_path: Path) -> None:
+    directory = _login_directory(tmp_path)
+    record = tmp_path / "record.json"
+    sessions = ClaudeCodeSessions(state_directory=str(tmp_path / "state"))
+    thread = uuid4()
+
+    async with ctx.scope(
+        "test",
+        ClaudeCodeConfig(timeout=30, stop_grace=2, env={"FAKE_CLAUDE_RECORD": str(record)}),
+        disposables=(ClaudeCode(binary=write_fake_claude(tmp_path), credential=_login(directory)),),
+    ):
+        agent = claude_code_agent("coder", sessions=sessions)
+        _ = [chunk async for chunk in agent.call(input="hello", thread=thread)]
+
+    configuration = sessions.root(agent.identity.uri, thread).directory / "claude"
+    assert json.loads(record.read_text())["credentials_link"] is not None
+    assert configuration.is_dir()
+    assert not os.path.lexists(configuration / ".credentials.json")
+
+
+@pytest.mark.asyncio
+async def test_a_run_reads_the_credentials_file_and_gets_no_descriptor(tmp_path: Path) -> None:
+    directory = _login_directory(tmp_path)
+    record = tmp_path / "record.json"
+    config = ClaudeCodeConfig(
+        timeout=30,
+        stop_grace=2,
+        connectors=ClaudeCodeAccountConnectors(),
+        env={"FAKE_CLAUDE_RECORD": str(record)},
+    )
+
+    async with ctx.scope(
+        "test",
+        config,
+        disposables=(ClaudeCode(binary=write_fake_claude(tmp_path), credential=_login(directory)),),
+    ):
+        _ = [chunk async for chunk in claude_code_agent("coder").call(input="hello")]
+
+    recorded = json.loads(record.read_text())
+    assert recorded["variable"] is None
+    assert recorded["key"] is None
+    assert Path(recorded["credentials_link"]).name == ".credentials.json"
+    assert recorded["credentials_link"] != recorded["environment"]["CLAUDE_CONFIG_DIR"]
+    credentials = json.loads(recorded["credentials"])["claudeAiOauth"]
+    assert credentials["accessToken"] == TOKEN
+    assert set(credentials) == {"accessToken", "expiresAt", "scopes"}
+    assert "CLAUDE_CODE_OAUTH_SCOPES" not in recorded["environment"]
+    assert recorded["environment"]["MCP_CONNECTION_NONBLOCKING"] == "0"
+    assert recorded["environment"]["CLAUDE_CONFIG_DIR"] != str(directory)
+    assert "--strict-mcp-config" not in recorded["arguments"]
+    assert TOKEN not in json.dumps(recorded["arguments"])
+    assert REFRESH_TOKEN not in json.dumps(recorded)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("credential", "variable"),
+    [
+        (ClaudeCodeApiKey(value="sk-ant-api03-key"), "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"),
+        (
+            ClaudeCodeOAuthToken(value="sk-ant-oat01-token"),
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        ),
+    ],
+)
+async def test_static_credentials_keep_their_descriptor_and_get_no_file(
+    tmp_path: Path,
+    credential: ClaudeCodeApiKey | ClaudeCodeOAuthToken,
+    variable: str,
+) -> None:
+    record = tmp_path / "record.json"
+
+    async with ctx.scope(
+        "test",
+        ClaudeCodeConfig(timeout=30, stop_grace=2, env={"FAKE_CLAUDE_RECORD": str(record)}),
+        disposables=(ClaudeCode(binary=write_fake_claude(tmp_path), credential=credential),),
+    ):
+        _ = [chunk async for chunk in claude_code_agent("coder").call(input="hello")]
+
+    recorded = json.loads(record.read_text())
+    assert recorded["variable"] == variable
+    assert recorded["key"] == credential.value
+    assert recorded["credentials"] is None
+    assert "CLAUDE_CODE_OAUTH_SCOPES" not in recorded["environment"]
+
+
+@pytest.mark.asyncio
+async def test_the_file_tools_never_reach_the_credentials_file_of_the_run() -> None:
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+    ):
+        denied = file_tool_denials(ClaudeCodeConfig(), workspace)
+
+    path = f"//{Path(workspace.config_directory).as_posix().lstrip('/')}/.credentials.json"
+    assert f"Read({path})" in denied
+    assert f"Edit({path})" in denied
+
+
+@pytest.mark.asyncio
+async def test_the_file_tools_never_reach_a_launch_directory_without_a_sandbox() -> None:
+    config = ClaudeCodeConfig(sandbox=ClaudeCodeNoSandbox())
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(config, None) as workspace,
+        ClaudeCodeWorkspace.prepare(config, None) as other,
+    ):
+        denied = file_tool_denials(config, workspace)
+
+    # the credentials file of a local login is within it - of this run and of any other one
+    for launch in (workspace.launch_directory, other.launch_directory):
+        for spelling in {launch, os.path.realpath(launch)}:
+            for tool in ("Read", "Edit"):
+                assert any(
+                    rule.startswith(f"{tool}(//")
+                    and fnmatch.fnmatchcase(
+                        f"//{spelling.lstrip('/')}/.credentials.json", rule[len(tool) + 1 : -1]
+                    )
+                    for rule in denied
+                ), (tool, spelling, denied)
+
+    # the root of the run stays readable
+    assert not any(
+        fnmatch.fnmatchcase(f"//{workspace.directory.lstrip('/')}/file", rule[5:-1])
+        for rule in denied
+        if rule.startswith("Read(")
+    )
+
+
+def test_the_directory_of_a_login_is_the_one_claude_code_uses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert ClaudeCodeLoginFile.directory(ClaudeCodeLocalLogin()) == str(
+        tmp_path / "home" / ".claude"
+    )
+    assert ClaudeCodeLoginFile.directory(_login(Path("~/work"))) == str(tmp_path / "home" / "work")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "configured"))
+    assert ClaudeCodeLoginFile.directory(ClaudeCodeLocalLogin()) == str(tmp_path / "configured")
+    # an explicit directory wins over the environment
+    assert ClaudeCodeLoginFile.directory(_login(tmp_path / "explicit")) == str(
+        tmp_path / "explicit"
+    )
+    # an empty variable is unset for Claude Code, as verified with 2.1.346
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "")
+    assert ClaudeCodeLoginFile.directory(ClaudeCodeLocalLogin()) == str(
+        tmp_path / "home" / ".claude"
+    )
+    assert _service(ClaudeCodeLocalLogin()) == "Claude Code-credentials"
+    # never empty - None is the default directory
+    with pytest.raises(ValidationError):
+        ClaudeCodeLocalLogin(config_directory="")
+
+
+@pytest.mark.asyncio
+async def test_the_file_store_is_found_with_and_without_the_configured_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ClaudeCodeLoginUnusable, match="no credentials file"):
+        await ClaudeCodeLoginFile.verify(ClaudeCodeLocalLogin())
+
+    _login_directory(tmp_path / "home", name=".claude")
+    await ClaudeCodeLoginFile.verify(ClaudeCodeLocalLogin())
+
+    configured = tmp_path / "configured"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(configured))
+    with pytest.raises(ClaudeCodeLoginUnusable, match=str(configured)):
+        await ClaudeCodeLoginFile.verify(ClaudeCodeLocalLogin())
+
+    _login_directory(tmp_path, name="configured")
+    await ClaudeCodeLoginFile.verify(ClaudeCodeLocalLogin())
+
+
+def _hashed(directory: str) -> str:
+    return f"Claude Code-credentials-{hashlib.sha256(directory.encode()).hexdigest()[:8]}"
+
+
+def test_the_keychain_item_is_named_after_the_configuration_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the default login of Claude Code, no directory of its own
+    assert _service(ClaudeCodeLocalLogin()) == "Claude Code-credentials"
+    # pinned by a value of Claude Code - the first 8 hex digits of the sha256 of the string
+    assert _service(_login(Path("/Users/tester/.claude-work"))) == (
+        "Claude Code-credentials-c4394a73"
+    )
+    # the string as it is given, after `~` expansion only - no normalization
+    assert _service(ClaudeCodeLocalLogin(config_directory="~/.claude")) == _hashed(
+        str(tmp_path / "home" / ".claude")
+    )
+    assert _service(ClaudeCodeLocalLogin(config_directory="/x/y/")) == _hashed("/x/y/")
+    assert _service(ClaudeCodeLocalLogin(config_directory="/x/y/")) != _service(
+        ClaudeCodeLocalLogin(config_directory="/x/y")
+    )
+    # the directory of the environment, the one the Claude Code of the user gets
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "~/raw")
+    assert _service(ClaudeCodeLocalLogin()) == _hashed("~/raw")
+
+
+def _fake_keychain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    mode: str = "found",
+    content: dict[str, Any] | bytes | None = None,
+) -> Path:
+    security = tmp_path / "security"
+    security.write_text(_FAKE_SECURITY.format(python=sys.executable))
+    security.chmod(0o700)
+    item = tmp_path / "keychain-item"
+    _store(item, _content() if content is None else content)
+    calls = tmp_path / "security-calls"
+    monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: True)
+    monkeypatch.setattr("draive.claude.login._SECURITY", str(security))
+    monkeypatch.setenv("FAKE_SECURITY_CALLS", str(calls))
+    monkeypatch.setenv("FAKE_SECURITY_ITEM", str(item))
+    monkeypatch.setenv("FAKE_SECURITY_MODE", mode)
+    monkeypatch.setenv("USER", "tester")
+    return calls
+
+
+def _calls(calls: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+
+
+@pytest.mark.asyncio
+async def test_the_keychain_item_is_read_and_written_without_the_refresh_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _fake_keychain(tmp_path, monkeypatch)
+    # never a file of a directory on macOS
+    _login_directory(tmp_path / "home", name=".claude", token="sk-ant-oat01-a-file-leftover")
+
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+        ClaudeCodeLoginFile.held(ClaudeCodeLocalLogin(), workspace) as login,
+    ):
+        assert login.token.value == TOKEN
+        assert _written(workspace)["accessToken"] == TOKEN
+        assert REFRESH_TOKEN not in _link(workspace).read_text()
+        assert "subscriptionType" not in _link(workspace).read_text()
+
+    (call,) = _calls(calls)
+    assert call["arguments"] == [
+        "find-generic-password",
+        "-s",
+        "Claude Code-credentials",
+        "-a",
+        "tester",
+        "-w",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_login_missing_from_the_keychain_is_unusable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_keychain(tmp_path, monkeypatch, mode="missing")
+
+    with pytest.raises(ClaudeCodeLoginUnusable) as failure:
+        await ClaudeCodeLoginFile.verify(_login(Path("/Users/tester/.claude-work")))
+
+    assert "not in the keychain" in failure.value.reason
+    assert "Claude Code-credentials-c4394a73" in failure.value.reason
+    assert "claude /login" in failure.value.reason
+
+
+@pytest.mark.asyncio
+async def test_a_failing_keychain_is_unusable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_keychain(tmp_path, monkeypatch, mode="failing")
+
+    with pytest.raises(ClaudeCodeLoginUnusable, match="exited with 51"):
+        await ClaudeCodeLoginFile.verify(ClaudeCodeLocalLogin())
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_user_of_the_keychain_is_unusable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _fake_keychain(tmp_path, monkeypatch)
+    monkeypatch.delenv("USER")
+
+    def unknown() -> str:
+        raise OSError("No username set in the environment")
+
+    monkeypatch.setattr("draive.claude.login.getpass.getuser", unknown)
+
+    with pytest.raises(ClaudeCodeLoginUnusable, match="set USER"):
+        await ClaudeCodeLoginFile.verify(ClaudeCodeLocalLogin())
+
+    assert not _calls(calls)
+
+
+@pytest.mark.asyncio
+async def test_a_keychain_which_can_not_be_started_is_unusable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_keychain(tmp_path, monkeypatch)
+    monkeypatch.setattr("draive.claude.login._SECURITY", str(tmp_path / "missing"))
 
     async with ctx.scope("test"):
-        task = asyncio.ensure_future(logins.resolve(login, binary=binary))
-        await asyncio.sleep(delay)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-        holder.wait()
-        # whatever the cancelled resolution left running finishes and lets go of the lock
-        await _until(lambda: _lock_is_free(directory))
-        token = await ClaudeCodeLogins(lock_timeout=1).resolve(login, binary=binary)
-        await logins.drain()  # the refresh of the cancelled resolution, it may still run
-
-    assert isinstance(token, ClaudeCodeAccessToken)
-    assert token.value == REFRESHED
-    assert len(os.listdir("/dev/fd")) <= descriptors
+        with pytest.raises(ClaudeCodeLoginUnusable, match="keychain can not be read"):
+            await ClaudeCodeLoginFile.verify(ClaudeCodeLocalLogin())
 
 
 @pytest.mark.asyncio
-async def test_a_missing_credentials_file_is_reported(tmp_path: Path) -> None:
-    (tmp_path / "empty").mkdir()
-    login = ClaudeCodeLocalLogin(config_directory=str(tmp_path / "empty"))
+async def test_a_keychain_which_hangs_is_stopped_at_the_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _fake_keychain(tmp_path, monkeypatch, mode="hang")
+    monkeypatch.setattr("draive.claude.login._KEYCHAIN_TIMEOUT", 0.3)
+    started = time.monotonic()
 
-    with pytest.raises(ClaudeCodeUnavailable, match=r"claude /login"):
-        await ClaudeCodeLogins().resolve(login, binary="/bin/claude")
+    async with ctx.scope("test"):
+        with pytest.raises(ClaudeCodeLoginUnusable, match="took longer"):
+            await ClaudeCodeLoginFile.verify(ClaudeCodeLocalLogin())
+
+    assert time.monotonic() - started < 5
+    (call,) = _calls(calls)
+    assert not alive(call["pid"])
+
+
+@pytest.mark.asyncio
+async def test_a_keychain_read_failing_while_watching_keeps_the_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _fake_keychain(tmp_path, monkeypatch)
+    monkeypatch.setattr("draive.claude.login._POLL_INTERVAL", 0.01)
+    warnings = _captured(monkeypatch, "warning")
+
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+        ClaudeCodeLoginFile.held(ClaudeCodeLocalLogin(), workspace),
+    ):
+        monkeypatch.setenv("FAKE_SECURITY_MODE", "missing")
+        await _until(lambda: len(_calls(calls)) > 5)
+        assert _written(workspace)["accessToken"] == TOKEN
+        (warning,) = warnings
+        assert "not in the keychain" in warning
+
+        monkeypatch.setenv("FAKE_SECURITY_MODE", "found")
+        _store(tmp_path / "keychain-item", _content(token=RENEWED))
+        await _until(lambda: _written(workspace)["accessToken"] == RENEWED)
 
 
 def _chain(exception: BaseException | None) -> list[BaseException]:
@@ -753,10 +973,29 @@ async def test_a_malformed_credentials_file_does_not_leak(tmp_path: Path, varian
     directory = tmp_path / "broken"
     directory.mkdir()
     (directory / ".credentials.json").write_bytes(_MALFORMED[variant])
-    login = ClaudeCodeLocalLogin(config_directory=str(directory))
 
-    with pytest.raises(ClaudeCodeUnavailable, match="malformed") as exc_info:
-        await ClaudeCodeLogins().resolve(login, binary="/bin/claude")
+    with pytest.raises(ClaudeCodeLoginUnusable, match="malformed") as exc_info:
+        await ClaudeCodeLoginFile.verify(_login(directory))
+
+    exception = exc_info.value
+    assert exception.__cause__ is None
+    assert exception.__context__ is None
+    for codeword in (REFRESH_TOKEN, TOKEN):
+        assert not _holds(exception, codeword)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", list(_MALFORMED))
+async def test_a_malformed_keychain_item_does_not_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+) -> None:
+    _fake_keychain(tmp_path, monkeypatch, content=_MALFORMED[variant])
+
+    async with ctx.scope("test"):
+        with pytest.raises(ClaudeCodeLoginUnusable, match=r"keychain item.*malformed") as exc_info:
+            await ClaudeCodeLoginFile.verify(ClaudeCodeLocalLogin())
 
     exception = exc_info.value
     assert exception.__cause__ is None
@@ -770,374 +1009,6 @@ def test_an_access_token_needs_a_timezone() -> None:
         ClaudeCodeAccessToken(value=TOKEN, scopes=(), expires_at=datetime.now())
 
     assert ClaudeCodeAccessToken(value=TOKEN, scopes=(), expires_at=datetime.now(UTC))
-
-
-@pytest.mark.asyncio
-async def test_a_runner_made_without_resolving_resolves_keys_and_refuses_a_login() -> None:
-    runner = ClaudeCodeRunner(binary="/bin/claude", running=_never_running)
-    key = ClaudeCodeApiKey(value="key")
-
-    assert isinstance(runner.resolving, ClaudeCodeResolving)
-    assert runner.updating(binary="/bin/other").resolving is runner.resolving
-    assert await runner.resolving(key, binary="/bin/claude") is key
-    # refreshes of a login are waited for by `ClaudeCode` only, nothing here would drain them
-    with pytest.raises(ClaudeCodeUnavailable, match="resolved by ClaudeCode"):
-        await runner.resolving(ClaudeCodeLocalLogin(), binary="/bin/claude")
-
-
-@pytest.mark.asyncio
-async def test_the_lock_of_the_refresh_is_never_a_link(tmp_path: Path) -> None:
-    target = tmp_path / "target"
-    target.write_text("untouched")
-    directory = _login_directory(tmp_path, expires_in_ms=-60_000)
-    (directory / ".login-refresh.lock").symlink_to(target)
-
-    async with ctx.scope("test"):
-        with pytest.raises(ClaudeCodeLoginUnusable, match="lock of the login refresh"):
-            await ClaudeCodeLogins().resolve(
-                ClaudeCodeLocalLogin(config_directory=str(directory)),
-                binary=_fake_binary(tmp_path),
-            )
-
-    assert target.read_text() == "untouched"
-
-
-def _combined_binary(root: Path) -> str:
-    # `claude auth status` refreshes, anything else is a run
-    refresh = _fake_binary(root)
-    run = write_fake_claude(root)
-    path = root / "claude-combined"
-    path.write_text(
-        f'#!/bin/sh\nif [ "$1" = auth ]; then exec {refresh} "$@"; fi\nexec {run} "$@"\n'
-    )
-    path.chmod(path.stat().st_mode | stat.S_IXUSR)
-    return str(path)
-
-
-@pytest.mark.asyncio
-async def test_the_scope_waits_for_a_refresh_its_cancelled_run_left(tmp_path: Path) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=60_000)
-    binary = _combined_binary(tmp_path)
-
-    async with ctx.scope(
-        "test",
-        ClaudeCodeConfig(timeout=30, stop_grace=2),
-        disposables=(
-            ClaudeCode(
-                binary=binary,
-                credential=ClaudeCodeLocalLogin(config_directory=str(directory)),
-            ),
-        ),
-    ):
-
-        async def running() -> None:
-            _ = [chunk async for chunk in claude_code_agent("coder").call(input="hello")]
-
-        run = asyncio.ensure_future(running())
-        await _until(lambda: bool(_invocations(directory)))  # the refresh is running
-        run.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await run
-
-        assert REFRESHED not in (directory / ".credentials.json").read_text()
-
-    # the refresh takes a while, it is written only because the exit waited for it
-    assert REFRESHED in (directory / ".credentials.json").read_text()
-    assert _lock_is_free(directory)
-
-
-@pytest.mark.asyncio
-async def test_each_entry_gets_its_own_logins_and_every_exit_drains_the_live_ones(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    directory = _login_directory(tmp_path)
-    drained: list[ClaudeCodeLogins] = []
-    original = ClaudeCodeLogins.drain
-
-    async def recording(self: ClaudeCodeLogins) -> None:
-        drained.append(self)
-        await original(self)
-
-    monkeypatch.setattr(ClaudeCodeLogins, "drain", recording)
-    client = ClaudeCode(
-        binary=write_fake_claude(tmp_path),
-        credential=ClaudeCodeLocalLogin(config_directory=str(directory)),
-    )
-
-    async with ctx.scope("outer", disposables=(client,)):
-        outer = ctx.state(ClaudeCodeRunner).resolving
-        async with ctx.scope("inner", disposables=(client,)):
-            inner = ctx.state(ClaudeCodeRunner).resolving
-            assert inner != outer
-
-        # exits can not be told apart, the inner one waits for the outer refreshes too
-        assert {logins.resolve for logins in drained} == {outer, inner}
-
-
-@pytest.mark.asyncio
-async def test_refreshes_report_to_their_entry_after_an_earlier_entry_exited(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
-    (directory / "mode").write_text("nothing")
-    login = ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200)
-    binary = _fake_binary(tmp_path)
-    client = ClaudeCode(binary=binary, credential=login)
-    first_entered = asyncio.Event()
-    second_entered = asyncio.Event()
-    first_exited = asyncio.Event()
-
-    async def first() -> None:
-        async with ctx.scope("first", disposables=(client,)):
-            first_entered.set()
-            await second_entered.wait()
-
-        first_exited.set()
-
-    async def second() -> None:
-        await first_entered.wait()
-        async with ctx.scope("second", disposables=(client,)):
-            second_entered.set()
-            await first_exited.wait()
-            token = await ctx.state(ClaudeCodeRunner).resolving(login, binary=binary)
-            assert isinstance(token, ClaudeCodeAccessToken)
-            assert token.value == TOKEN
-
-    async with ctx.scope("test"):
-        await asyncio.gather(first(), second())
-
-    assert len(_invocations(directory)) == 1
-    assert "Refreshing the Claude Code login did not extend its token" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_a_failed_entry_leaves_nothing_to_later_entries(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
-    (directory / "mode").write_text("nothing")
-    login = ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200)
-    binary = tmp_path / "claude-refresh"  # missing until the second entry
-    client = ClaudeCode(binary=str(binary), credential=login)
-
-    with pytest.raises(ClaudeCodeUnavailable, match="executable was not found"):
-        async with ctx.scope("failed", disposables=(client,)):
-            pass
-
-    assert _fake_binary(tmp_path) == str(binary)
-    async with ctx.scope("entered", disposables=(client,)):
-        await ctx.state(ClaudeCodeRunner).resolving(login, binary=str(binary))
-
-    assert len(_invocations(directory)) == 1
-    assert "Refreshing the Claude Code login did not extend its token" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_an_expired_token_is_refreshed_again_during_the_cooldown(tmp_path: Path) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=-60_000)
-    (directory / "mode").write_text("nothing")
-    login = ClaudeCodeLocalLogin(config_directory=str(directory))
-    logins = ClaudeCodeLogins()
-    binary = _fake_binary(tmp_path)
-
-    async with ctx.scope("test"):
-        for _ in range(2):
-            with pytest.raises(ClaudeCodeUnavailable, match="has expired"):
-                await logins.resolve(login, binary=binary)
-
-        (directory / "mode").write_text("refresh")
-        token = await logins.resolve(login, binary=binary)
-
-    assert isinstance(token, ClaudeCodeAccessToken)
-    assert token.value == REFRESHED
-    assert len(_invocations(directory)) == 3
-
-
-@pytest.mark.asyncio
-async def test_a_token_expiring_while_waiting_gets_the_refresh(tmp_path: Path) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=500)
-    (directory / "mode").write_text("slow")  # longer than the token lives
-
-    async with ctx.scope("test"):
-        token = await ClaudeCodeLogins(refresh_timeout=0.7).resolve(
-            ClaudeCodeLocalLogin(config_directory=str(directory)),
-            binary=_fake_binary(tmp_path),
-        )
-
-    assert isinstance(token, ClaudeCodeAccessToken)
-    assert token.value == REFRESHED
-
-
-@pytest.mark.asyncio
-async def test_concurrent_runs_share_one_refresh_attempt(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
-    login = ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200)
-    logins = ClaudeCodeLogins(lock_timeout=0.2, refresh_timeout=1, cooldown=0)
-    holder = _hold_lock(directory, 2)
-
-    try:
-        async with ctx.scope("test"):
-            tokens = await asyncio.gather(
-                *(logins.resolve(login, binary=_fake_binary(tmp_path)) for _ in range(5))
-            )
-            await logins.drain()
-
-    finally:
-        holder.kill()
-        holder.wait()
-
-    assert {token.value for token in tokens if isinstance(token, ClaudeCodeAccessToken)} == {TOKEN}
-    # one attempt waited for the lock and failed, every run shared it
-    assert caplog.text.count("Refreshing the Claude Code login failed: ") == 1
-    assert caplog.text.count("its current token is used") == 5
-
-
-@pytest.mark.asyncio
-async def test_a_failed_refresh_is_not_attempted_again_during_the_cooldown(
-    tmp_path: Path,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
-    login = ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200)
-    logins = ClaudeCodeLogins(lock_timeout=0.2)
-    binary = _fake_binary(tmp_path)
-    holder = _hold_lock(directory, 3)
-
-    try:
-        async with ctx.scope("test"):
-            first = await logins.resolve(login, binary=binary)
-            started = time.monotonic()
-            second = await logins.resolve(login, binary=binary)
-            elapsed = time.monotonic() - started
-
-    finally:
-        holder.kill()
-        holder.wait()
-
-    assert isinstance(first, ClaudeCodeAccessToken)
-    assert isinstance(second, ClaudeCodeAccessToken)
-    assert second.value == TOKEN
-    assert elapsed < 0.15  # no second wait for the lock
-    assert _invocations(directory) == []
-
-
-@pytest.mark.asyncio
-async def test_a_refresh_reports_to_its_scope_after_the_run_ended(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
-    (directory / "mode").write_text("nothing")
-    login = ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200)
-
-    async with ctx.scope("owner"):
-        logins = ClaudeCodeLogins(refresh_timeout=0.05)
-        async with ctx.scope("run"):
-            await logins.resolve(login, binary=_fake_binary(tmp_path))
-
-        caplog.clear()
-        await logins.drain()  # the refresh ends after the run
-
-    assert "did not extend its token" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_a_parser_running_out_of_stack_does_not_leak(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    directory = _login_directory(tmp_path)
-
-    def exhausted(content: str) -> Any:
-        held = content  # like the frames of the parser, holding the whole file
-        raise RecursionError(f"maximum recursion depth exceeded {len(held)}")
-
-    monkeypatch.setattr("draive.claude.login.json.loads", exhausted)
-
-    with pytest.raises(ClaudeCodeUnavailable, match="malformed") as exc_info:
-        await ClaudeCodeLogins().resolve(
-            ClaudeCodeLocalLogin(config_directory=str(directory)), binary="/bin/claude"
-        )
-
-    assert exc_info.value.__cause__ is None
-    assert exc_info.value.__context__ is None
-    for codeword in (REFRESH_TOKEN, TOKEN):
-        assert not _holds(exc_info.value, codeword)
-
-
-@pytest.mark.asyncio
-async def test_a_cancelled_drain_does_not_cancel_the_refresh(tmp_path: Path) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=HOUR_MS)
-    logins = ClaudeCodeLogins(refresh_timeout=0.01)
-    login = ClaudeCodeLocalLogin(config_directory=str(directory), refresh_margin=7200)
-
-    async with ctx.scope("test"):
-        await logins.resolve(login, binary=_fake_binary(tmp_path))
-        drain = asyncio.ensure_future(logins.drain())
-        await asyncio.sleep(0.05)
-        drain.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await drain
-
-        await logins.drain()
-
-    assert REFRESHED in (directory / ".credentials.json").read_text()
-
-
-@pytest.mark.asyncio
-async def test_static_credentials_are_resolved_to_themselves() -> None:
-    key = ClaudeCodeApiKey(value="sk-ant-api03-key")
-
-    assert await ClaudeCodeLogins().resolve(key, binary="/bin/claude") is key
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("keychain", [True, False])
-async def test_an_expired_file_is_refused_at_startup_only_where_logins_are_in_the_keychain(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    keychain: bool,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=-HOUR_MS)
-    monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: keychain)
-    login = ClaudeCodeLocalLogin(config_directory=str(directory))
-
-    if keychain:
-        with pytest.raises(ClaudeCodeUnavailable, match="keychain") as exc_info:
-            await ClaudeCodeLogins.verify(login)
-
-        assert "has expired" in str(exc_info.value)
-        assert not _holds(exc_info.value, TOKEN)
-        assert not _holds(exc_info.value, REFRESH_TOKEN)
-
-    else:
-        await ClaudeCodeLogins.verify(login)  # refreshed when a run needs it
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("keychain", [True, False])
-async def test_an_expired_login_mentions_the_keychain_only_where_it_is_used(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    keychain: bool,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=-60_000)
-    (directory / "mode").write_text("nothing")
-    monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: keychain)
-
-    async with ctx.scope("test"):
-        with pytest.raises(ClaudeCodeUnavailable, match="expired") as exc_info:
-            await ClaudeCodeLogins().resolve(
-                ClaudeCodeLocalLogin(config_directory=str(directory)),
-                binary=_fake_binary(tmp_path),
-            )
-
-    assert ("keychain" in str(exc_info.value)) == keychain
 
 
 @pytest.mark.asyncio
@@ -1168,41 +1039,6 @@ async def test_entering_the_scope_verifies_the_login_file(tmp_path: Path) -> Non
         ),
     ):
         pass
-
-
-@pytest.mark.asyncio
-async def test_a_run_gets_the_access_token_and_its_scopes_only(tmp_path: Path) -> None:
-    directory = _login_directory(tmp_path)
-    binary = write_fake_claude(tmp_path)
-    record = tmp_path / "record.json"
-    config = ClaudeCodeConfig(
-        timeout=30,
-        stop_grace=2,
-        connectors=ClaudeCodeAccountConnectors(),
-        env={"FAKE_CLAUDE_RECORD": str(record)},
-    )
-
-    async with ctx.scope(
-        "test",
-        config,
-        disposables=(
-            ClaudeCode(
-                binary=binary,
-                credential=ClaudeCodeLocalLogin(config_directory=str(directory)),
-            ),
-        ),
-    ):
-        _ = [chunk async for chunk in claude_code_agent("coder").call(input="hello")]
-
-    recorded = json.loads(record.read_text())
-    assert recorded["key"] == TOKEN
-    assert recorded["variable"] == "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"
-    assert recorded["environment"]["CLAUDE_CODE_OAUTH_SCOPES"] == "user:inference user:mcp_servers"
-    assert recorded["environment"]["MCP_CONNECTION_NONBLOCKING"] == "0"
-    assert recorded["environment"]["CLAUDE_CONFIG_DIR"] != str(directory)
-    assert "--strict-mcp-config" not in recorded["arguments"]
-    assert TOKEN not in json.dumps(recorded["arguments"])
-    assert REFRESH_TOKEN not in json.dumps(recorded)
 
 
 @pytest.mark.asyncio
@@ -1251,6 +1087,20 @@ async def test_access_tokens_are_verified_by_the_none_source(
         else:
             with pytest.raises(ClaudeCodeUnavailable, match="access token of a login"):
                 _ = [chunk async for chunk in claude_code_agent("coder").call(input="hello")]
+
+
+@pytest.mark.asyncio
+async def test_a_missing_binary_is_not_an_unusable_login(tmp_path: Path) -> None:
+    client = ClaudeCode(
+        binary=str(tmp_path / "missing"),
+        credential=ClaudeCodeLocalLogin(config_directory=str(_login_directory(tmp_path))),
+    )
+
+    with pytest.raises(ClaudeCodeUnavailable) as failure:
+        async with ctx.scope("test", disposables=(client,)):
+            pass
+
+    assert not isinstance(failure.value, ClaudeCodeLoginUnusable)
 
 
 _CONNECTORS = json.dumps(
@@ -1446,82 +1296,3 @@ async def test_the_filters_of_connectors_reach_the_run_with_the_configured_serve
         {"serverName": "docs"},
     ]
     assert "docs" in recorded["mcp_servers"]
-
-
-@pytest.mark.asyncio
-async def test_a_missing_credentials_file_makes_the_login_unusable(tmp_path: Path) -> None:
-    async with ctx.scope("test"):
-        with pytest.raises(ClaudeCodeLoginUnusable, match="has no credentials file"):
-            await ClaudeCodeLogins.verify(ClaudeCodeLocalLogin(config_directory=str(tmp_path)))
-
-
-@pytest.mark.asyncio
-async def test_a_malformed_credentials_file_makes_the_login_unusable(tmp_path: Path) -> None:
-    directory = _login_directory(tmp_path)
-    (directory / ".credentials.json").write_text("{")
-
-    async with ctx.scope("test"):
-        with pytest.raises(ClaudeCodeLoginUnusable, match="malformed"):
-            await ClaudeCodeLogins().resolve(
-                ClaudeCodeLocalLogin(config_directory=str(directory)),
-                binary=_fake_binary(tmp_path),
-            )
-
-
-@pytest.mark.asyncio
-async def test_an_expired_token_whose_refresh_fails_makes_the_login_unusable(
-    tmp_path: Path,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=-60_000)
-    holder = _hold_lock(directory, 3)
-
-    try:
-        async with ctx.scope("test"):
-            with pytest.raises(ClaudeCodeLoginUnusable) as failure:
-                await ClaudeCodeLogins(lock_timeout=0.2).resolve(
-                    ClaudeCodeLocalLogin(config_directory=str(directory)),
-                    binary=_fake_binary(tmp_path),
-                )
-
-    finally:
-        holder.kill()
-        holder.wait()
-
-    assert "has expired and could not be refreshed" in failure.value.reason
-    assert "another process is refreshing the login for too long" in failure.value.reason
-    assert not _invocations(directory)
-
-
-@pytest.mark.asyncio
-async def test_an_expired_token_the_refresh_did_not_extend_makes_the_login_unusable(
-    tmp_path: Path,
-) -> None:
-    directory = _login_directory(tmp_path, expires_in_ms=-60_000)
-    (directory / "mode").write_text("nothing")
-
-    async with ctx.scope("test"):
-        with pytest.raises(ClaudeCodeLoginUnusable, match="has expired and could not be refreshed"):
-            await ClaudeCodeLogins().resolve(
-                ClaudeCodeLocalLogin(config_directory=str(directory)),
-                binary=_fake_binary(tmp_path),
-            )
-
-
-@pytest.mark.asyncio
-async def test_a_missing_binary_is_not_an_unusable_login(tmp_path: Path) -> None:
-    client = ClaudeCode(
-        binary=str(tmp_path / "missing"),
-        credential=ClaudeCodeLocalLogin(config_directory=str(_login_directory(tmp_path))),
-    )
-
-    with pytest.raises(ClaudeCodeUnavailable) as failure:
-        async with ctx.scope("test", disposables=(client,)):
-            pass
-
-    assert not isinstance(failure.value, ClaudeCodeLoginUnusable)
-
-
-@pytest.mark.parametrize("timeout", [0, -1.0, float("inf"), float("nan")])
-def test_lock_timeout_has_to_be_a_finite_positive_number(timeout: float) -> None:
-    with pytest.raises(ValueError, match="finite positive"):
-        ClaudeCodeLogins(lock_timeout=timeout)
