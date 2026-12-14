@@ -1,5 +1,4 @@
 import asyncio
-import fnmatch
 import hashlib
 import json
 import os
@@ -8,7 +7,7 @@ import stat
 import sys
 import time
 import traceback
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -651,23 +650,30 @@ async def test_the_file_tools_never_reach_a_launch_directory_without_a_sandbox()
     ):
         denied = file_tool_denials(config, workspace)
 
-    # the credentials file of a local login is within it - of this run and of any other one
-    for launch in (workspace.launch_directory, other.launch_directory):
-        for spelling in {launch, os.path.realpath(launch)}:
-            for tool in ("Read", "Edit"):
-                assert any(
-                    rule.startswith(f"{tool}(//")
-                    and fnmatch.fnmatchcase(
-                        f"//{spelling.lstrip('/')}/.credentials.json", rule[len(tool) + 1 : -1]
-                    )
-                    for rule in denied
-                ), (tool, spelling, denied)
+    # the credentials file of a local login is within it - of this run and of any other one.
+    # Rules are gitignore patterns, whose `*` stays within one name
+    for tool in ("Read", "Edit"):
+        rules = _rule_patterns(denied, tool)
+        for launch in (workspace.launch_directory, other.launch_directory):
+            for spelling in {launch, os.path.realpath(launch)}:
+                assert rules.match_file(f"{spelling.lstrip('/')}/.credentials.json"), (
+                    tool,
+                    spelling,
+                    denied,
+                )
 
-    # the root of the run stays readable
-    assert not any(
-        fnmatch.fnmatchcase(f"//{workspace.directory.lstrip('/')}/file", rule[5:-1])
-        for rule in denied
-        if rule.startswith("Read(")
+        # the root of the run stays readable
+        assert not rules.match_file(f"{workspace.directory.lstrip('/')}/file"), denied
+
+
+def _rule_patterns(
+    rules: Sequence[str],
+    tool: str,
+) -> Any:
+    pathspec = pytest.importorskip("pathspec")
+    # absolute paths of rules are written with a double slash, of gitignore patterns with one
+    return pathspec.GitIgnoreSpec.from_lines(
+        [rule[len(tool) + 2 : -1] for rule in rules if rule.startswith(f"{tool}(//")]
     )
 
 
