@@ -174,6 +174,10 @@ ClaudeCodeConfig(
 )
 ```
 
+`mcp_servers` accepts HTTP entries only (`type` of `http` or `sse` with a `url`): an entry with
+`command`, without `type` or of the type `stdio` is refused with a validation error naming the
+server.
+
 An allowlist keeps only the connectors matching it and the servers of `mcp_servers`. It drops every
 other MCP server - including the ones brought by plugins or subagents, which draive does not look
 for. A connector can not be allowed by its name: an `allowedMcpServers` entry by `serverName` makes
@@ -1259,6 +1263,7 @@ from draive.claude import ClaudeCodeResult, ClaudeCodeRunner, ClaudeCodeSuccess,
 async def running(launch):  # a ClaudeCodeLaunch, its `workspace` is a ClaudeCodeWorkspace
     yield ClaudeCodeText(text="fixed")
     yield ClaudeCodeResult(session_id="s", outcome=ClaudeCodeSuccess(text="fixed"))
+
 
 async with ctx.scope("test", ClaudeCodeRunner(binary="/fake", running=running)):
     ...

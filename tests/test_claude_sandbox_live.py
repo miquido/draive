@@ -836,13 +836,13 @@ async def test_file_tools_are_refused_what_the_sandbox_hides_from_commands(
         "native": ("Bash", "Read", "Grep", "Glob", "Write"),
         "allowed_tools": ("Bash", "Read", "Grep", "Glob", "Write"),
         "permission_mode": "bypassPermissions",
-        "mcp_servers": {"live": {"command": "true"}},
+        "mcp_servers": {"live": {"type": "http", "url": "https://live.invalid/mcp"}},
     }
     await asyncio.gather(call(stub, "RUN-FT-ONE", **config), call(stub, "RUN-FT-TWO", **config))
 
     for run in (first, second):
         launch_file, other_workspace, home, grep, glob, write, own = run.results[1:8]
-        assert '"command"' not in launch_file, run.results  # the files handed to the other run
+        assert "live.invalid" not in launch_file, run.results  # the files handed to the other run
         assert "own-content" not in other_workspace, run.results  # nor its workspace
         assert token not in home and token not in grep, run.results
         assert canary_path.name not in glob, run.results

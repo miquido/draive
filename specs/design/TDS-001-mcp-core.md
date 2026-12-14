@@ -2761,17 +2761,19 @@ tests check (names, timeouts, staged configuration, secrets in errors) remain fo
 
 ### FR-127 — Claude Code MCP servers over HTTP only
 
-**Statement:** Constructing a `ClaudeCodeConfig` MUST raise `ValueError` naming the server when an
-entry of `mcp_servers` has a `command` key, has no `type`, or has `type` `"stdio"`; the check
-applies to the user's entries only, before the tools bridge's entry is added.
+**Statement:** Constructing a `ClaudeCodeConfig` MUST raise haiway's `ValidationError` naming the
+server when an entry of `mcp_servers` has a `command` key, has no `type`, or has `type` `"stdio"`;
+the check applies to the user's entries only, before the tools bridge's entry is added.
 
 **Rationale:** D-27 removes the stdio (command) entries; Claude Code reads an entry without `type`
-as stdio; the bridge's own entry is HTTP after FR-116 and is not the user's.
+as stdio; the bridge's own entry is HTTP after FR-116 and is not the user's. The error type follows
+the other `ClaudeCodeConfig` field checks, which raise haiway's `ValidationError` from their field
+verifiers, with the `ValueError` chained as its cause.
 
 **Acceptance:**
 
 1. `ClaudeCodeConfig(mcp_servers={"x": {"command": "npx"}})` and
-    `ClaudeCodeConfig(mcp_servers={"x": {"url": "https://a.example/mcp"}})` raise `ValueError`
+    `ClaudeCodeConfig(mcp_servers={"x": {"url": "https://a.example/mcp"}})` raise `ValidationError`
     naming `x`.
 1. `ClaudeCodeConfig(mcp_servers={"x": {"type": "http", "url": "https://a.example/mcp"}})` is
     accepted.
@@ -4042,7 +4044,7 @@ bridge is the one place draive binds a socket (FR-82).
 | `MCPServer(disposables=...)` (`src/draive/mcp/server.py:90-93`)                                           | moved to `asgi(disposables=...)`, entered by its `ServerContext` (FR-133, D-93)                                                                                                                                                                                                                                                                                                                                                                                                                                                       | FR-133                                                             |
 | `claude_code_agent(tools=...)` bridge over the relay and a Unix socket                                    | bridge over loopback HTTP with a per-run token, for runs with draive tools or skills; served by uvicorn (D-28, D-64)                                                                                                                                                                                                                                                                                                                                                                                                                  | FR-82, FR-115 to FR-120                                            |
 | `CodexStdioMCPServer`, `CodexMCPServer`                                                                   | removed; `CodexConfig.mcp_servers` takes `CodexHTTPMCPServer` values                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | FR-125                                                             |
-| `ClaudeCodeConfig.mcp_servers` with `command` entries                                                     | rejected with `ValueError`; HTTP entries only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | FR-127                                                             |
+| `ClaudeCodeConfig.mcp_servers` with `command` entries                                                     | rejected with `ValidationError`; HTTP entries only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | FR-127                                                             |
 
 There are no deprecation aliases (D-4). Applications that connect to stdio MCP servers through
 `draive.mcp` lose that ability without replacement, and those that reach an MCP server through a

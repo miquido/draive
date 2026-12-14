@@ -124,6 +124,19 @@ def _settings(
     return value
 
 
+def _http_servers(
+    value: Mapping[str, Mapping[str, BasicValue]],
+) -> Mapping[str, Mapping[str, BasicValue]]:
+    for name, server in value.items():
+        if "command" in server or server.get("type", "stdio") == "stdio":
+            raise ValueError(
+                f"MCP server '{name}' is not supported, only HTTP entries "
+                '({"type": "http", "url": ...}) are'
+            )
+
+    return value
+
+
 def _verified_sandbox(
     value: Mapping[str, BasicValue],
 ) -> None:
@@ -681,8 +694,9 @@ class ClaudeCodeConfig(Configuration):
         Whether the instructions ``append`` to the system prompt of Claude Code, which keeps
         its tool guidance, or ``replace`` it.
     mcp_servers
-        MCP servers by name, i.e. ``{"command": "npx", "args": [...]}`` or
-        ``{"type": "http", "url": ...}``, nothing else is loaded unless ``connectors`` are used.
+        MCP servers by name, i.e. ``{"type": "http", "url": ..., "headers": {...}}``, only HTTP
+        entries are supported - an entry with ``command``, without ``type`` or with ``type``
+        ``stdio`` is refused. Nothing else is loaded unless ``connectors`` are used.
     connectors
         Whether runs use the connectors of the claude.ai account, none by default.
     claude_md
@@ -770,8 +784,8 @@ class ClaudeCodeConfig(Configuration):
     max_output_bytes: Annotated[int, Verifier(positive_integer)] = 67108864
     stream_deltas: bool = False
     system_prompt: Literal["append", "replace"] = "append"
-    mcp_servers: Mapping[str, Mapping[str, BasicValue]] = Default(
-        factory=dict[str, Mapping[str, BasicValue]]
+    mcp_servers: Annotated[Mapping[str, Mapping[str, BasicValue]], Verifier(_http_servers)] = (
+        Default(factory=dict[str, Mapping[str, BasicValue]])
     )
     connectors: ClaudeCodeConnectors = ClaudeCodeNoConnectors()
     claude_md: ClaudeCodeClaudeMd = ClaudeCodeNoClaudeMd()

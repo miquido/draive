@@ -198,7 +198,7 @@ def test_configured_options_become_arguments() -> None:
         max_turns=7,
         max_budget_usd=1.5,
         stream_deltas=True,
-        mcp_servers={"docs": {"command": "docs-server", "args": ["--fast"]}},
+        mcp_servers={"docs": {"type": "http", "url": "https://docs", "headers": {"X-Fast": "1"}}},
         subagents={"explorer": {"description": "explores", "prompt": "explore"}},
         additional_directories=("/data/a", "/data/b"),
         plugin_directories=("/plugins/p",),
@@ -220,7 +220,9 @@ def test_configured_options_become_arguments() -> None:
     launch = _launch_of(config, instructions="be careful")
     request = launch.initialize_request()
     sent = json.loads(json.dumps(request))
-    assert sent["mcpServers"] == {"docs": {"command": "docs-server", "args": ["--fast"]}}
+    assert sent["mcpServers"] == {
+        "docs": {"type": "http", "url": "https://docs", "headers": {"X-Fast": "1"}}
+    }
     assert sent["agents"] == {"explorer": {"description": "explores", "prompt": "explore"}}
     assert "--add-dir" not in arguments
     assert "--plugin-dir" not in arguments  # the plugins are sent with the initialization
@@ -273,7 +275,13 @@ def test_instructions_replace_the_system_prompt_on_request() -> None:
 
 def test_settings_servers_and_instructions_are_sent_within_the_initialize_request() -> None:
     config = ClaudeCodeConfig(
-        mcp_servers={"docs": {"url": "https://docs", "headers": {"Authorization": "very-secret"}}},
+        mcp_servers={
+            "docs": {
+                "type": "http",
+                "url": "https://docs",
+                "headers": {"Authorization": "very-secret"},
+            }
+        },
         subagents={"helper": {"description": "helps", "prompt": "very-secret prompt"}},
         settings={"customNote": "very-secret"},
     )
@@ -303,7 +311,7 @@ def test_settings_servers_and_instructions_are_sent_within_the_initialize_reques
 )
 def test_what_has_another_form_is_never_an_argument(flag: str) -> None:
     config = ClaudeCodeConfig(
-        mcp_servers={"docs": {"command": "docs"}},
+        mcp_servers={"docs": {"type": "http", "url": "https://docs"}},
         subagents={"a": {"description": "d", "prompt": "p"}},
         system_prompt="replace",
     )
@@ -375,7 +383,7 @@ def test_the_model_and_the_mode_of_the_settings_are_refused(
 
 
 @pytest.mark.parametrize("instructions", ["", "rules"])
-@pytest.mark.parametrize("servers", [{}, {"docs": {"command": "docs"}}])
+@pytest.mark.parametrize("servers", [{}, {"docs": {"type": "http", "url": "https://docs"}}])
 @pytest.mark.parametrize("subagents", [{}, {"a": {"description": "d", "prompt": "p"}}])
 @pytest.mark.parametrize("replace", [False, True])
 def test_the_initialize_request_carries_only_what_is_given(
@@ -405,7 +413,7 @@ def test_the_shell_environment_is_the_only_file_of_a_launch() -> None:
     assert set(launch_files(ClaudeCodeConfig(tools=("Bash",)))) == {"shell-environment.sh"}
     config = ClaudeCodeConfig(
         tools=("Bash",),
-        mcp_servers={"docs": {"command": "docs"}},
+        mcp_servers={"docs": {"type": "http", "url": "https://docs"}},
         subagents={"a": {"description": "d", "prompt": "p"}},
     )
     assert set(_launch_of(config, instructions="rules").files) == {"shell-environment.sh"}
@@ -1449,11 +1457,11 @@ _TOOLS_SERVER = {"command": "/usr/bin/python", "args": ["-I", "/relay.py", "/tmp
 
 
 def test_tools_server_is_added_to_the_mcp_config_and_allowed() -> None:
-    config = ClaudeCodeConfig(mcp_servers={"docs": {"command": "docs-server"}})
+    config = ClaudeCodeConfig(mcp_servers={"docs": {"type": "http", "url": "https://docs"}})
     arguments = prepare_arguments(config)
 
     assert mcp_servers_of(config, tools_server=_TOOLS_SERVER) == {
-        "docs": {"command": "docs-server"},
+        "docs": {"type": "http", "url": "https://docs"},
         "draive": _TOOLS_SERVER,
     }
     assert "--allowedTools" not in arguments
@@ -1511,16 +1519,16 @@ def test_tools_server_is_added_to_a_configured_allowlist() -> None:
 def test_tools_server_name_is_reserved() -> None:
     with pytest.raises(ValueError, match="reserved"):
         _launch_of(
-            ClaudeCodeConfig(mcp_servers={"draive": {"command": "other"}}),
+            ClaudeCodeConfig(mcp_servers={"draive": {"type": "http", "url": "https://other"}}),
             tools_server=_TOOLS_SERVER,
         )
 
 
 def test_configured_draive_server_is_kept_without_tools_server() -> None:
-    config = ClaudeCodeConfig(mcp_servers={"draive": {"command": "other"}})
+    config = ClaudeCodeConfig(mcp_servers={"draive": {"type": "http", "url": "https://other"}})
     arguments = prepare_arguments(config)
 
-    assert mcp_servers_of(config) == {"draive": {"command": "other"}}
+    assert mcp_servers_of(config) == {"draive": {"type": "http", "url": "https://other"}}
     assert "--allowedTools" not in arguments
     assert rules_of(config, "allow") == []
 

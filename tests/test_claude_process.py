@@ -935,7 +935,11 @@ async def test_the_files_of_the_launch_are_private(tmp_path: Path) -> None:
             sandbox=ClaudeCodeNoSandbox(),
             instructions="rules of very-secret",
             mcp_servers={
-                "docs": {"url": "https://docs", "headers": {"Authorization": "very-secret"}}
+                "docs": {
+                    "type": "http",
+                    "url": "https://docs",
+                    "headers": {"Authorization": "very-secret"},
+                }
             },
             workspace=workspace,
         )

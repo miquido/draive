@@ -417,9 +417,7 @@ class SkillResource(State, serializable=True):
 class Skill(State):
     name: str
     description: str
-    resources: (
-        Mapping[str, SkillResource] | Literal["dynamic"]
-    )  # by path, always holding "SKILL.md"; "dynamic" only for remote dynamic skills, FR-28, FR-37
+    resources: Mapping[str, SkillResource] | Literal["dynamic"]  # by path, always holding "SKILL.md"; "dynamic" only for remote dynamic skills, FR-28, FR-37
     meta: Meta
     _loading: SkillLoading  # private; set by the constructors below
 ```
