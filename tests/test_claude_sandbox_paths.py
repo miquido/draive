@@ -24,9 +24,16 @@ from draive.claude._settings import (
 )
 from draive.claude._storage import parent_path
 from draive.claude.workspace import CREDENTIALS_FILE, LAUNCH_PREFIX
-from tests._claude_cli import WORKSPACE, settings_of
+from tests._claude_cli import WORKSPACE, settings_of, write_fake_sandbox_tools
 
 DARWIN = pytest.mark.skipif(sys.platform != "darwin", reason="paths of macOS")
+
+
+@pytest.fixture
+def sandbox_tools(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # Linux refuses a sandboxed `Bash` without them, whatever the host has installed
+    tools: str = write_fake_sandbox_tools(tmp_path)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ.get('PATH', os.defpath)}")
 
 
 @pytest.fixture
@@ -191,6 +198,12 @@ _PARENT = str(parent_path())
         pytest.param(
             f"/private/TMP/drv-{os.getuid()}/{LAUNCH_PREFIX}abc", id="real-case", marks=DARWIN
         ),
+        pytest.param(f"/System/Volumes/Data/private{_PARENT}", id="data-volume", marks=DARWIN),
+        pytest.param(
+            f"/system/volumes/DATA/private{_PARENT}/{LAUNCH_PREFIX}abc",
+            id="data-volume-case",
+            marks=DARWIN,
+        ),
     ],
 )
 def test_allowing_the_private_directory_of_the_runs_is_refused(
@@ -212,9 +225,16 @@ def test_allowing_a_link_to_the_private_directory_of_the_runs_is_refused(tmp_pat
 
 @pytest.mark.parametrize(
     "ancestor",
-    ["/tmp", pytest.param("/private/tmp", marks=DARWIN)],
+    [
+        "/",
+        "/tmp",
+        os.path.dirname(os.path.expanduser("~")),
+        pytest.param("/private/tmp", marks=DARWIN),
+        pytest.param("/System/Volumes/Data", marks=DARWIN),
+    ],
 )
-def test_allowing_an_ancestor_keeps_the_private_directory_of_the_runs_hidden(
+def test_allowing_an_ancestor_keeps_the_private_directory_and_the_home_denied(
+    sandbox_tools: None,
     ancestor: str,
 ) -> None:
     config = ClaudeCodeConfig(
@@ -224,11 +244,39 @@ def test_allowing_an_ancestor_keeps_the_private_directory_of_the_runs_hidden(
     )
 
     launch = ClaudeCodeLaunch.of(config, binary="/bin/claude", prompt=[], workspace=WORKSPACE)
+    filesystem = settings_of(config)["sandbox"]["filesystem"]
 
-    for spelling in spellings(_PARENT):
-        for tool in ("Read", "Edit"):
-            assert f"{tool}({file_pattern(spelling)}/**)" in launch.denied_tools
-            assert f"{tool}({file_pattern(spelling)})" in launch.denied_tools
+    # the sandbox keeps a denial within an allowed ancestor, verified live with 2.1.346 on macOS
+    # (Seatbelt) and Linux (bubblewrap)
+    assert ancestor in filesystem["allowRead"]
+    for hidden in (_PARENT, os.path.expanduser("~")):
+        for spelling in spellings(hidden):
+            assert spelling in filesystem["denyRead"]
+            assert spelling not in filesystem["allowRead"]
+            for tool in ("Read", "Edit"):
+                assert f"{tool}({file_pattern(spelling)})" in launch.denied_tools
+
+
+@pytest.mark.parametrize(
+    "allowing",
+    [
+        pytest.param(
+            lambda path: ClaudeCodeConfig(additional_directories=(path,)), id="additional"
+        ),
+        pytest.param(
+            lambda path: ClaudeCodeConfig(sandbox=ClaudeCodeSandbox(allowed_reads=(path,))),
+            id="allowed-reads",
+        ),
+        pytest.param(lambda path: ClaudeCodeConfig(directory=path), id="directory"),
+    ],
+)
+def test_a_configured_path_with_a_nul_byte_is_unavailable(
+    allowing: Callable[[str], ClaudeCodeConfig],
+) -> None:
+    with pytest.raises(ClaudeCodeUnavailable, match="not a valid path"):
+        ClaudeCodeLaunch.of(
+            allowing("/srv/a\0b"), binary="/bin/claude", prompt=[], workspace=WORKSPACE
+        )
 
 
 def test_allowing_the_private_directory_without_a_sandbox_keeps_launches_hidden() -> None:

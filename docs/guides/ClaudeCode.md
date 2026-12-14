@@ -458,12 +458,17 @@ directories, plugin directories, `allowed_reads` and `allowed_writes`. Absolute 
 allowed. None of them, nor the configured working directory, may be the private directory of the
 runs (`/tmp/drv-<uid>`) or lie within it, in any spelling: it holds the launch directories with the
 credentials files of local logins, and such a configuration fails with `ClaudeCodeUnavailable`
-before Claude Code starts. Other host files are not readable by default. On macOS commands may also
-read the time zone database and the developer tools - `/usr/bin/git`, `python3`, `make` and similar
-are `xcrun` shims reading the selected developer directory through `/var/select`, so the selected
-Xcode or Command Line Tools are readable (`xcrun` still warns it can not write its cache within the
-temporary directory of the user, the commands run). The links of the root (`/etc`, `/var`, `/tmp`)
-are readable as links only, `/var` does not make `/private/var` readable, and every allowed path is
+before Claude Code starts - the spelling through the data volume of macOS
+(`/System/Volumes/Data/private/tmp/drv-<uid>`) included, and so does a path with a NUL byte. An
+allowed ancestor such as `/`, `/tmp` or the parent of the home keeps the private directory and the
+home hidden within it, from the commands and from the file tools, which refuse the
+`/System/Volumes/Data` spelling of a denied path as well (verified with Claude Code 2.1.346 on macOS
+and Linux). Other host files are not readable by default. On macOS commands may also read the time
+zone database and the developer tools - `/usr/bin/git`, `python3`, `make` and similar are `xcrun`
+shims reading the selected developer directory through `/var/select`, so the selected Xcode or
+Command Line Tools are readable (`xcrun` still warns it can not write its cache within the temporary
+directory of the user, the commands run). The links of the root (`/etc`, `/var`, `/tmp`) are
+readable as links only, `/var` does not make `/private/var` readable, and every allowed path is
 spelled through them as well. Toolchains outside the runtime roots, such as `/opt/homebrew`, need an
 explicit `allowed_reads` entry. The default rules of `Read`, `Grep` and `Glob` cover plugin
 directories and `allowed_reads` as well; editing tools stay scoped to the working and additional

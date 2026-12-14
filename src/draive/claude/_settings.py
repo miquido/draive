@@ -86,6 +86,8 @@ _BUILTIN_PLUGINS: Final[Sequence[str]] = (
 # the rules of the file tools hiding what the sandbox hides from commands, the ones of ``Edit``
 # apply to every tool which changes files
 _FILE_TOOL_RULES: Final[tuple[str, ...]] = ("Read", "Edit")
+# the root of the firmlinks of macOS, case folded
+_DATA_VOLUME: Final[str] = "/system/volumes/data"
 
 
 def builtin_key(
@@ -232,7 +234,12 @@ def spellings(
     # path within the target of a link of the root is spelled through that link as well, Claude
     # Code checks the paths of commands, i.e. their redirections, as `/tmp/...` and not as
     # `/private/tmp/...`
-    real: str = realpath(path)
+    try:
+        real: str = realpath(path)
+
+    except ValueError as exc:  # a NUL byte or a character the file system can not encode
+        raise ClaudeCodeUnavailable(f"path {path!r} is not a valid path") from exc
+
     aliases: list[str] = []
     for link, target in _root_links():
         for spelling in (path, real):
@@ -439,6 +446,11 @@ def read_scopes(
     ):
         for spelling in spellings(path):
             folded: str = normpath(spelling).casefold()
+            # the data volume of macOS spells the system a second way, no link resolves it -
+            # `/System/Volumes/Data/private/tmp` is `/private/tmp`
+            if not is_linux() and folded.startswith(_DATA_VOLUME + os.sep):
+                folded = folded[len(_DATA_VOLUME) :]
+
             if any(folded == root or folded.startswith(root + os.sep) for root in private):
                 raise ClaudeCodeUnavailable(
                     f"allowed path '{path}' is within the private directory of the runs, which"
