@@ -264,6 +264,7 @@ async def test_an_access_token_without_the_credentials_link_of_the_run_never_sta
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
 async def test_an_unreadable_credentials_link_never_starts(tmp_path: Path) -> None:
     token = ClaudeCodeAccessToken(
         value="sk-ant-oat01-access",
