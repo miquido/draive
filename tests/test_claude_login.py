@@ -3,6 +3,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import shlex
 import stat
 import sys
 import time
@@ -55,11 +56,10 @@ SCOPES = ("user:inference", "user:mcp_servers")
 # a fake `/usr/bin/security` - records its invocations, prints the item of FAKE_SECURITY_ITEM the
 # way `find-generic-password -w` does, FAKE_SECURITY_MODE selects another outcome
 _FAKE_SECURITY = """\
-#!{python}
 import json, os, sys, time
 
 with open(os.environ["FAKE_SECURITY_CALLS"], "a") as file:
-    file.write(json.dumps({{"arguments": sys.argv[1:], "pid": os.getpid()}}) + "\\n")
+    file.write(json.dumps({"arguments": sys.argv[1:], "pid": os.getpid()}) + "\\n")
 mode = os.environ.get("FAKE_SECURITY_MODE", "found")
 if mode == "missing":
     sys.stderr.write("security: The specified item could not be found in the keychain.\\n")
@@ -279,6 +279,27 @@ async def test_an_unchanged_login_is_not_rewritten(
         written = _target(workspace).stat()
         await _until(lambda: len(reads) > 5)
         assert _target(workspace).stat().st_ino == written.st_ino
+
+
+@pytest.mark.asyncio
+async def test_a_login_with_other_scopes_only_is_rewritten(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("draive.claude.login._POLL_INTERVAL", 0.01)
+    directory = _login_directory(tmp_path)
+    stored = json.loads((directory / ".credentials.json").read_text())
+    stored["claudeAiOauth"]["scopes"] = ["user:inference"]  # the same token and expiry
+
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+        ClaudeCodeLoginFile.held(_login(directory), workspace),
+    ):
+        assert _written(workspace)["scopes"] == list(SCOPES)
+        _store(directory / ".credentials.json", stored)
+        await _until(lambda: _written(workspace)["scopes"] == ["user:inference"], seconds=2)
+        assert _written(workspace)["accessToken"] == TOKEN
 
 
 @pytest.mark.asyncio
@@ -729,8 +750,13 @@ def _fake_keychain(
     mode: str = "found",
     content: dict[str, Any] | bytes | None = None,
 ) -> Path:
+    script = tmp_path / "security.py"
+    script.write_text(_FAKE_SECURITY)
+    # a shebang can not take an interpreter path containing spaces, the launcher can
     security = tmp_path / "security"
-    security.write_text(_FAKE_SECURITY.format(python=sys.executable))
+    security.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n'
+    )
     security.chmod(0o700)
     item = tmp_path / "keychain-item"
     _store(item, _content() if content is None else content)

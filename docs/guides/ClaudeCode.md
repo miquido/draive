@@ -116,18 +116,21 @@ from where Claude Code stores it - the keychain on macOS (through `/usr/bin/secu
 hours), the expiry and the scopes of it, never the refresh token. It writes them to a credentials
 file in its private launch directory (mode `0600`). The configuration directory of the run links
 that file as its `.credentials.json`, so the run still has its private home and configuration and
-never gets the directory of the login, which the run can not read. The file tools `Read` and `Edit`
-are denied on the `.credentials.json` of the run, forked sessions never copy the link, and the link
-is removed when the run ends.
+never gets the directory of the login, which the file tools and the sandboxed `Bash` can not read -
+`Bash` under `ClaudeCodeNoSandbox` runs unconfined and can reach the stored login, the keychain on
+macOS too, wherever the permissions of the user allow it. The file tools `Read` and `Edit` are
+denied on the `.credentials.json` of the run, forked sessions never copy the link, and the link is
+removed when the run ends.
 
 While the run lasts, the stored login is read again every 15 seconds, and at once when the API
-rejects the token (a retry with HTTP 401). The file is rewritten atomically when the token changed,
-and Claude Code reads it before every request (as verified with Claude Code 2.1.346), so a login
-renewed meanwhile is picked up without restarting the run. Claude Code gives up about 1.5 seconds
-after the first 401, and the immediate read happens when the stream of the run reaches its retry
-event - a consumer which stops reading the stream for longer than that relies on the 15 second read,
-so a login renewed within the last 15 seconds before the rejection may not reach the run in time. A
-failure of reading or rewriting is logged and the run keeps the file as it is.
+rejects the token (a retry with HTTP 401). The file is rewritten atomically when the token, its
+expiry or its scopes changed, and Claude Code reads it before every request (as verified with Claude
+Code 2.1.346), so a login renewed meanwhile is picked up without restarting the run. Claude Code
+gives up about 1.5 seconds after the first 401, and the immediate read happens when the stream of
+the run reaches its retry event - a consumer which stops reading the stream for longer than that
+relies on the 15 second read, so a login renewed within the last 15 seconds before the rejection may
+not reach the run in time. A failure of reading or rewriting is logged and the run keeps the file as
+it is.
 
 `config_directory` is `None` by default, the directory the Claude Code of the user uses -
 `CLAUDE_CONFIG_DIR` of the environment, `~/.claude` otherwise. On macOS it also selects the keychain
@@ -148,7 +151,8 @@ starts. A run whose token expires and is not renewed in time fails with
 (`timeout` of the configuration is its upper bound, and a run may take longer while it is being
 stopped, see [Stopping runs](#stopping-runs)). Only runs of `claude_code_agent` prepare the
 credentials file, a launch of your own (`ClaudeCodeLaunch` with `runner.running`) takes a key or a
-token only.
+token only: it fails with `ClaudeCodeUnavailable` before the process starts when given the access
+token of a login, unless the configuration directory of the run links its own credentials file.
 
 ### Filtering connectors
 
@@ -451,12 +455,15 @@ Reads are confined as well: the default sandbox denies `/` and allows explicit r
 library and device roots and exact public OS configuration paths, as well as the run's own
 directories, plugin directories, `allowed_reads` and `allowed_writes`. Absolute paths in configured
 `sandbox.filesystem.allowRead`, `allowWrite` and `permissions.additionalDirectories` are also
-allowed. Other host files are not readable by default. On macOS commands may also read the time zone
-database and the developer tools - `/usr/bin/git`, `python3`, `make` and similar are `xcrun` shims
-reading the selected developer directory through `/var/select`, so the selected Xcode or Command
-Line Tools are readable (`xcrun` still warns it can not write its cache within the temporary
-directory of the user, the commands run). The links of the root (`/etc`, `/var`, `/tmp`) are
-readable as links only, `/var` does not make `/private/var` readable, and every allowed path is
+allowed. None of them, nor the configured working directory, may be the private directory of the
+runs (`/tmp/drv-<uid>`) or lie within it, in any spelling: it holds the launch directories with the
+credentials files of local logins, and such a configuration fails with `ClaudeCodeUnavailable`
+before Claude Code starts. Other host files are not readable by default. On macOS commands may also
+read the time zone database and the developer tools - `/usr/bin/git`, `python3`, `make` and similar
+are `xcrun` shims reading the selected developer directory through `/var/select`, so the selected
+Xcode or Command Line Tools are readable (`xcrun` still warns it can not write its cache within the
+temporary directory of the user, the commands run). The links of the root (`/etc`, `/var`, `/tmp`)
+are readable as links only, `/var` does not make `/private/var` readable, and every allowed path is
 spelled through them as well. Toolchains outside the runtime roots, such as `/opt/homebrew`, need an
 explicit `allowed_reads` entry. The default rules of `Read`, `Grep` and `Glob` cover plugin
 directories and `allowed_reads` as well; editing tools stay scoped to the working and additional

@@ -129,9 +129,9 @@ class ClaudeCodeLoginFile:
         the launch directory of the workspace (mode ``0600``, replaced atomically) and linked as
         ``.credentials.json`` of its configuration directory, replacing whatever is there. The
         stored login is read again every 15 seconds and when woken, the file is rewritten when
-        the token or its expiry changed - failures meanwhile are logged and keep the file as it
-        is. Exiting stops the watching and removes the link while it still leads to the file,
-        which goes with the launch directory.
+        the token, its expiry or its scopes changed - failures meanwhile are logged and keep the
+        file as it is. Exiting stops the watching and removes the link while it still leads to
+        the file, which goes with the launch directory.
 
         Parameters
         ----------
@@ -226,7 +226,7 @@ async def _watching(
                 f"The Claude Code login could not be read, the run keeps its credentials: {outcome}"
             )
 
-        elif outcome.value != written.value or outcome.expires_at != written.expires_at:
+        elif outcome != written:  # the token, its expiry or its scopes - all the file holds
             if (failure := await _written(file, outcome)) is None:
                 written = outcome
                 ctx.log_info("The credentials file of the Claude Code run got the renewed login")
