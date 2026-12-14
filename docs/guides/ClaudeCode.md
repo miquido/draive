@@ -456,12 +456,13 @@ library and device roots and exact public OS configuration paths, as well as the
 directories, plugin directories, `allowed_reads` and `allowed_writes`. Absolute paths in configured
 `sandbox.filesystem.allowRead`, `allowWrite` and `permissions.additionalDirectories` are also
 allowed. None of them, nor the configured working directory, may be the private directory of the
-runs (`/tmp/drv-<uid>`) or lie within it, in any spelling: it holds the launch directories with the
-credentials files of local logins, and such a configuration fails with `ClaudeCodeUnavailable`
-before Claude Code starts - the spelling through the data volume of macOS
-(`/System/Volumes/Data/private/tmp/drv-<uid>`) included, and so does a path with a NUL byte. An
-allowed ancestor such as `/`, `/tmp` or the parent of the home keeps the private directory and the
-home hidden within it, from the commands and from the file tools, which refuse the
+runs (`/tmp/drv-<uid>`) or lie within it, in any spelling, nor be a glob pattern which may match a
+path there (such as `/tmp/drv-*` or `/tmp/**`, any glob syntax but `*` and `?` is taken to match):
+it holds the launch directories with the credentials files of local logins, and such a configuration
+fails with `ClaudeCodeUnavailable` before Claude Code starts - the spelling through the data volume
+of macOS (`/System/Volumes/Data/private/tmp/drv-<uid>`) included, and so does a path with a NUL
+byte. An allowed ancestor such as `/`, `/tmp` or the parent of the home keeps the private directory
+and the home hidden within it, from the commands and from the file tools, which refuse the
 `/System/Volumes/Data` spelling of a denied path as well (verified with Claude Code 2.1.346 on macOS
 and Linux). Other host files are not readable by default. On macOS commands may also read the time
 zone database and the developer tools - `/usr/bin/git`, `python3`, `make` and similar are `xcrun`

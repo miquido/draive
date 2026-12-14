@@ -3,6 +3,7 @@ import os
 import pwd
 import sys
 from collections.abc import Iterable, Mapping, Sequence
+from fnmatch import fnmatchcase
 from functools import cache
 from os.path import join, normpath, realpath
 from typing import Any, Final, NamedTuple, cast
@@ -88,6 +89,8 @@ _BUILTIN_PLUGINS: Final[Sequence[str]] = (
 _FILE_TOOL_RULES: Final[tuple[str, ...]] = ("Read", "Edit")
 # the root of the firmlinks of macOS, case folded
 _DATA_VOLUME: Final[str] = "/system/volumes/data"
+# characters of glob syntax besides `*` and `?`, of any glob engine of the sandbox
+_OTHER_GLOB_SYNTAX: Final[str] = "[]\\(){}"
 
 
 def builtin_key(
@@ -439,6 +442,11 @@ def read_scopes(
     private: tuple[str, ...] = tuple(
         normpath(spelling).casefold() for spelling in spellings(str(parent_path()))
     )
+    if not is_linux():
+        # the data volume of macOS spells the system a second way, no link resolves it -
+        # `/System/Volumes/Data/private/tmp` is `/private/tmp`
+        private = (*private, *(_DATA_VOLUME + root for root in private))
+
     for path in (
         *configured,
         *sandbox.allowed_reads,
@@ -446,15 +454,10 @@ def read_scopes(
     ):
         for spelling in spellings(path):
             folded: str = normpath(spelling).casefold()
-            # the data volume of macOS spells the system a second way, no link resolves it -
-            # `/System/Volumes/Data/private/tmp` is `/private/tmp`
-            if not is_linux() and folded.startswith(_DATA_VOLUME + os.sep):
-                folded = folded[len(_DATA_VOLUME) :]
-
-            if any(folded == root or folded.startswith(root + os.sep) for root in private):
+            if any(_reaches(folded, root) for root in private):
                 raise ClaudeCodeUnavailable(
-                    f"allowed path '{path}' is within the private directory of the runs, which"
-                    " holds their credentials and is never readable by a run"
+                    f"allowed path '{path}' is or may match a path within the private directory"
+                    " of the runs, which holds their credentials and is never readable by a run"
                 )
 
     own: list[str] = [
@@ -491,6 +494,30 @@ def read_scopes(
             )
         ),
     )
+
+
+def _reaches(
+    pattern: str,
+    root: str,
+    /,
+) -> bool:
+    # whether a path the pattern matches can be the root or lie within it - the sandbox expands
+    # glob patterns of allowed paths, and a match is allowed within a denied root. Only `*` and
+    # `?` are matched here, any other syntax - `**`, classes, escapes, braces, extended globs -
+    # may match anything, a class even a separator
+    segments: list[str] = pattern.split(os.sep)
+    for index, name in enumerate(root.split(os.sep)):
+        if index == len(segments):
+            return False  # an ancestor of the root
+
+        segment: str = segments[index]
+        if "**" in segment or any(char in segment for char in _OTHER_GLOB_SYNTAX):
+            return True
+
+        if not fnmatchcase(name, segment):
+            return False
+
+    return True
 
 
 def credential_variables(

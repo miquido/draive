@@ -38,9 +38,10 @@
     directories, `allowed_reads`, `allowed_writes`, `permissions.additionalDirectories` and
     `sandbox.filesystem.allowRead`/`allowWrite` of the settings) is the private directory of the runs
     (`/tmp/drv-<uid>`, in any spelling, the `/System/Volumes/Data` one of macOS included) or lies
-    within it - it holds the launch directories with the credentials files. Ancestors such as `/tmp`
-    stay allowed, the private directory and the home stay hidden within them. A configured path with
-    a NUL byte fails with `ClaudeCodeUnavailable` instead of `ValueError`.
+    within it, or is a glob pattern which may match a path there (`/tmp/drv-*`, `/tmp/**`; any
+    syntax but `*` and `?` is taken to match) - it holds the launch directories with the credentials
+    files. Ancestors such as `/tmp` stay allowed, the private directory and the home stay hidden
+    within them. A configured path with a NUL byte fails with `ClaudeCodeUnavailable` instead of `ValueError`.
 - Development uses uv 0.13.15.
 - Dependencies updated: draive requires haiway 0.73.0, the `openai`, `openai_realtime` and `vllm`
     extras require OpenAI 3.68, `anthropic` and `anthropic_bedrock` Anthropic 2.20, `gemini`

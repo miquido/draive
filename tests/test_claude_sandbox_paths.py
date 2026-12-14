@@ -198,6 +198,23 @@ _PARENT = str(parent_path())
         pytest.param(
             f"/private/TMP/drv-{os.getuid()}/{LAUNCH_PREFIX}abc", id="real-case", marks=DARWIN
         ),
+        pytest.param("/tmp/drv-*", id="glob-parent"),
+        pytest.param(f"/tmp/drv-*/{LAUNCH_PREFIX}*/**", id="glob-launches"),
+        pytest.param("/t?p/*/x", id="glob-segments"),
+        pytest.param("/tmp/**", id="glob-any-depth"),
+        pytest.param("/tmp/{drv-*,other}", id="glob-braces"),
+        pytest.param("/tmp/[d]rv-*", id="glob-class"),
+        pytest.param("/tmp/[!d]*/**", id="glob-negated-class"),
+        pytest.param("/tmp/[^x]rv-*", id="glob-caret-class"),
+        pytest.param("/tmp[/]drv-*/**", id="glob-class-separator"),
+        pytest.param("/tmp/@(drv-*)/**", id="glob-extended"),
+        pytest.param("/tmp/dr\\v-*/**", id="glob-escape"),
+        pytest.param("/private/tmp/drv-*", id="glob-real", marks=DARWIN),
+        pytest.param(
+            f"/System/Volumes/D*/private/tmp/drv-*/{LAUNCH_PREFIX}*/**",
+            id="glob-data-volume",
+            marks=DARWIN,
+        ),
         pytest.param(f"/System/Volumes/Data/private{_PARENT}", id="data-volume", marks=DARWIN),
         pytest.param(
             f"/system/volumes/DATA/private{_PARENT}/{LAUNCH_PREFIX}abc",
@@ -213,6 +230,23 @@ def test_allowing_the_private_directory_of_the_runs_is_refused(
     # it holds the launch directories and the credentials files of local logins within them
     with pytest.raises(ClaudeCodeUnavailable, match="private directory"):
         ClaudeCodeLaunch.of(allowing(path), binary="/bin/claude", prompt=[], workspace=WORKSPACE)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["/*", "/t*", "/tmp/other-*", "/tmp/?ther/**", "/srv/**", "/srv/[a]*", "/srv/{a,b}"],
+)
+def test_allowing_a_pattern_which_can_not_match_within_the_private_directory_is_kept(
+    sandbox_tools: None,
+    pattern: str,
+) -> None:
+    config = ClaudeCodeConfig(
+        tools=("Read", "Bash"), sandbox=ClaudeCodeSandbox(allowed_reads=(pattern,))
+    )
+
+    ClaudeCodeLaunch.of(config, binary="/bin/claude", prompt=[], workspace=WORKSPACE)
+
+    assert pattern in settings_of(config)["sandbox"]["filesystem"]["allowRead"]
 
 
 def test_allowing_a_link_to_the_private_directory_of_the_runs_is_refused(tmp_path: Path) -> None:
