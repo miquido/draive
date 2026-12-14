@@ -1,8 +1,10 @@
 import asyncio
+import errno
 import json
 import os
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from functools import partial
+from pathlib import Path
 from typing import Final, NamedTuple, final
 from uuid import uuid4
 
@@ -31,7 +33,11 @@ from draive.claude._wire import (
     WireUnsupportedControl,
     decode_message,
 )
-from draive.claude.credentials import ClaudeCodeApiKey, ClaudeCodeOAuthToken
+from draive.claude.credentials import (
+    ClaudeCodeAccessToken,
+    ClaudeCodeApiKey,
+    ClaudeCodeOAuthToken,
+)
 from draive.claude.events import (
     ClaudeCodeEvent,
     ClaudeCodeFailure,
@@ -59,6 +65,7 @@ from draive.claude.types import (
     ClaudeCodeUnavailable,
     ClaudeCodeUnfinished,
 )
+from draive.claude.workspace import CREDENTIALS_FILE, ClaudeCodeWorkspace
 from draive.utils._pipes import Lines, OutputOverLimit
 from draive.utils._processes import (
     ProcessHold,
@@ -915,7 +922,10 @@ async def run_process(
         failure to stop a run which failed, also by its result, or was stopped otherwise is
         logged only. Also when its files can not be
         written to the launch directory of the workspace - a workspace is meant for one run, the
-        launch files are written exclusively and those of an earlier run refuse the next.
+        launch files are written exclusively and those of an earlier run refuse the next. Also,
+        before anything is written or started, when the credential is the access token of a login
+        and the configuration directory does not link the credentials file of this run - only
+        runs of ``claude_code_agent`` prepare it, a launch of its own takes a key or a token.
     ClaudeCodeTimedOut
         When the budget of the run expired, also while initialization was not confirmed yet.
     ClaudeCodeOutputTooLarge
@@ -929,6 +939,7 @@ async def run_process(
     A process which ends the run before it reads the request of the denied tools, i.e. it refuses
     to start, reports a result - which is yielded as the result of the run, no prompt is sent.
     """
+    await _verify_login_linked(launch)
     with unavailable_on_os_error("Claude Code could not prepare the files of its launch"):
         for name, content in launch.files.items():
             # exclusively, readable by the user only and never through a link - the directory
@@ -983,6 +994,43 @@ async def run_process(
     finally:
         if credential is not None:
             os.close(credential)
+
+
+async def _verify_login_linked(
+    launch: ClaudeCodeLaunch,
+    /,
+) -> None:
+    if not isinstance(launch.credential, ClaudeCodeAccessToken):
+        return  # a key or a token goes through a descriptor, a run without one needs nothing
+
+    # policy: the access token of a login is never handed over by the run, only the credentials
+    # file ``claude_code_agent`` links for it delivers the token - without that link, also with
+    # one an earlier run left behind, the process would start with no credential at all
+    with unavailable_on_os_error("Claude Code could not read the credentials link of its run"):
+        linked: bool = await asyncio.to_thread(_login_linked, launch.workspace)
+
+    if not linked:
+        raise ClaudeCodeUnavailable(
+            "the access token of a login reaches Claude Code only through the credentials file"
+            " a run of claude_code_agent prepares, a launch of its own takes an API key or an"
+            " OAuth token"
+        )
+
+
+def _login_linked(
+    workspace: ClaudeCodeWorkspace,
+    /,
+) -> bool:
+    try:
+        return os.readlink(Path(workspace.config_directory) / CREDENTIALS_FILE) == str(
+            workspace.launch.path / CREDENTIALS_FILE
+        )
+
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.EINVAL):  # missing, or not a link
+            return False
+
+        raise
 
 
 async def _streamed(
