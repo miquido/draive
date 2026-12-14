@@ -266,14 +266,32 @@ def result(**fields):
             "result": fields.pop("result", "ok"),
             "num_turns": 1,
             "duration_ms": 12,
-            "total_cost_usd": 0.5,
+            "ttft_ms": 7,
+            "terminal_reason": "completed",
+            # of the whole session, as Claude Code restores them for a resumed one
+            "total_cost_usd": 1.5,
+            "duration_api_ms": 900,
             "modelUsage": {{
+                "fake-model": {{
+                    "inputTokens": 30,
+                    "outputTokens": 15,
+                    "cacheReadInputTokens": 6,
+                    "cacheCreationInputTokens": 3,
+                    "costUSD": 1.5,
+                }}
+            }},
+            # of this process only
+            "model_usage_since_last_result": {{
                 "fake-model": {{
                     "inputTokens": 10,
                     "outputTokens": 5,
                     "cacheReadInputTokens": 2,
                     "cacheCreationInputTokens": 1,
+                    "thinkingTokens": 3,
+                    "webSearchRequests": 0,
                     "costUSD": 0.5,
+                    "contextWindow": 200000,
+                    "maxOutputTokens": 32000,
                 }}
             }},
             "permission_denials": [],
@@ -556,6 +574,28 @@ elif scenario in ("interruptible", "command"):
         message()
 
 elif scenario == "deltas":
+    # the usage of an API request of the main agent, a subagent streams none of its own
+    emit(
+        {{
+            "type": "stream_event",
+            "event": {{
+                "type": "message_start",
+                "message": {{
+                    "id": "msg_1",
+                    "model": "fake-model",
+                    "usage": {{
+                        "input_tokens": 10,
+                        "cache_read_input_tokens": 2,
+                        "cache_creation_input_tokens": 1,
+                        "output_tokens": 1,
+                    }},
+                }},
+            }},
+            "parent_tool_use_id": None,
+            "ttft_ms": 7,
+            "api_message_id": "msg_1",
+        }}
+    )
     for part in ("hel", "lo"):
         emit(
             {{
@@ -566,6 +606,18 @@ elif scenario == "deltas":
                 }},
             }}
         )
+    emit(
+        {{
+            "type": "stream_event",
+            "event": {{
+                "type": "message_delta",
+                "delta": {{"stop_reason": "end_turn"}},
+                "usage": {{"output_tokens": 5}},
+            }},
+            "parent_tool_use_id": None,
+            "api_message_id": "msg_1",
+        }}
+    )
     assistant({{"type": "text", "text": "hello"}})
     result(result="hello")
 

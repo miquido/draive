@@ -9,9 +9,12 @@ from draive.claude import (
     ClaudeCodeFailure,
     ClaudeCodeLoadError,
     ClaudeCodeMCPServer,
+    ClaudeCodePermissionDenial,
     ClaudeCodeRateLimit,
     ClaudeCodeReasoning,
     ClaudeCodeReasoningDelta,
+    ClaudeCodeRequestFinished,
+    ClaudeCodeRequestStarted,
     ClaudeCodeResult,
     ClaudeCodeRetrying,
     ClaudeCodeStarted,
@@ -19,6 +22,7 @@ from draive.claude import (
     ClaudeCodeText,
     ClaudeCodeToolResult,
     ClaudeCodeToolUse,
+    ClaudeCodeUsage,
 )
 from draive.claude.events import parse_events
 
@@ -198,6 +202,104 @@ def test_text_deltas_of_the_main_agent_are_previews() -> None:
     assert parse_events(_line({"type": "stream_event", "event": {"type": "message_start"}})) == ()
 
 
+_MESSAGE_START: dict[str, Any] = {
+    "type": "stream_event",
+    "parent_tool_use_id": None,
+    "ttft_ms": 3,
+    "api_message_id": "msg_1",
+    "event": {
+        "type": "message_start",
+        "message": {
+            "id": "msg_1",
+            "model": "claude-sonnet-5-5",
+            "usage": {
+                "input_tokens": 1000,
+                "cache_creation_input_tokens": 300,
+                "cache_read_input_tokens": 2000,
+                "cache_creation": {"ephemeral_5m_input_tokens": 300},
+                "output_tokens": 1,
+                "service_tier": "standard",
+            },
+        },
+    },
+}
+
+_MESSAGE_DELTA: dict[str, Any] = {
+    "type": "stream_event",
+    "parent_tool_use_id": None,
+    "api_message_id": "msg_1",
+    "event": {
+        "type": "message_delta",
+        "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+        "usage": {"output_tokens": 100, "input_tokens": 1000, "server_tool_use": {}},
+    },
+}
+
+
+def test_requests_of_the_main_agent_report_their_usage() -> None:
+    assert parse_events(_line(_MESSAGE_START)) == (
+        ClaudeCodeRequestStarted(
+            message_id="msg_1",
+            model="claude-sonnet-5-5",
+            input_tokens=1000,
+            cache_read_tokens=2000,
+            cache_creation_tokens=300,
+            ttft_ms=3,
+        ),
+    )
+    assert parse_events(_line(_MESSAGE_DELTA)) == (
+        ClaudeCodeRequestFinished(message_id="msg_1", output_tokens=100),
+    )
+    # the API reports no cache counts as null, the stream does not always report the time
+    without = {key: value for key, value in _MESSAGE_START.items() if key != "ttft_ms"}
+    without["event"] = {
+        "type": "message_start",
+        "message": {
+            "id": "msg_2",
+            "model": "m",
+            "usage": {"input_tokens": 5, "cache_read_input_tokens": None},
+        },
+    }
+    assert parse_events(_line(without)) == (
+        ClaudeCodeRequestStarted(message_id="msg_2", model="m", input_tokens=5),
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {**_MESSAGE_START, "parent_tool_use_id": "toolu_1"},  # a subagent
+        {**_MESSAGE_DELTA, "parent_tool_use_id": "toolu_1"},
+        {**_MESSAGE_START, "event": {"type": "message_start", "message": {"id": "msg_1"}}},
+        {
+            **_MESSAGE_START,
+            "event": {
+                "type": "message_start",
+                "message": {"id": 1, "model": "m", "usage": {"input_tokens": 1}},
+            },
+        },
+        {
+            **_MESSAGE_START,
+            "event": {
+                "type": "message_start",
+                "message": {"id": "m", "model": "m", "usage": {"input_tokens": "x"}},
+            },
+        },
+        {
+            **_MESSAGE_START,
+            "event": {"type": "message_start", "message": {"id": "m", "model": "m", "usage": {}}},
+        },
+        {**_MESSAGE_DELTA, "event": {"type": "message_delta", "usage": {}}},
+        {**_MESSAGE_DELTA, "event": {"type": "message_delta", "usage": {"output_tokens": "x"}}},
+        {key: value for key, value in _MESSAGE_DELTA.items() if key != "api_message_id"},
+        {**_MESSAGE_START, "ttft_ms": "fast"},
+        {**_MESSAGE_DELTA, "api_message_id": 5},
+    ],
+)
+def test_malformed_or_subagent_request_usage_is_ignored(payload: dict[str, Any]) -> None:
+    assert parse_events(_line(payload)) == ()
+
+
 def test_result_carries_cost_and_usage() -> None:
     (event,) = parse_events(
         _line(
@@ -209,28 +311,97 @@ def test_result_carries_cost_and_usage() -> None:
                 "result": "done",
                 "num_turns": 3,
                 "duration_ms": 1200,
-                "total_cost_usd": 0.25,
-                "permission_denials": [{"tool": "Bash"}],
-                "modelUsage": {
+                "ttft_ms": 80,
+                "terminal_reason": "completed",
+                # of the whole session, the earlier processes of a resumed one included
+                "total_cost_usd": 0.75,
+                "duration_api_ms": 3000,
+                "modelUsage": {"claude-sonnet-5-5": {"inputTokens": 30, "costUSD": 0.75}},
+                "model_usage_since_last_result": {
                     "claude-sonnet-5-5": {
                         "inputTokens": 10,
                         "outputTokens": 5,
                         "cacheReadInputTokens": 2,
                         "cacheCreationInputTokens": 1,
+                        "thinkingTokens": 3,
+                        "webSearchRequests": 1,
                         "costUSD": 0.25,
-                    }
+                        "contextWindow": 200000,
+                        "maxOutputTokens": 32000,
+                    },
+                    "claude-haiku-5-5": {"inputTokens": 4, "outputTokens": 1},
                 },
             }
         )
     )
 
     assert isinstance(event, ClaudeCodeResult)
-    assert event.outcome == ClaudeCodeSuccess(text="done")
+    assert event.outcome == ClaudeCodeSuccess(text="done", terminal_reason="completed")
     assert not event.failed
-    assert (event.turns, event.duration_ms) == (3, 1200)
-    (usage,) = event.usage
-    assert (usage.model, usage.input_tokens, usage.output_tokens) == ("claude-sonnet-5-5", 10, 5)
-    assert (usage.cache_read_tokens, usage.cache_creation_tokens, usage.cost_usd) == (2, 1, 0.25)
+    assert (event.turns, event.duration_ms, event.ttft_ms) == (3, 1200, 80)
+    assert event.terminal_reason == "completed"
+    assert event.usage == (
+        ClaudeCodeUsage(
+            model="claude-sonnet-5-5",
+            input_tokens=10,
+            output_tokens=5,
+            cache_read_tokens=2,
+            cache_creation_tokens=1,
+            thinking_tokens=3,
+            web_search_requests=1,
+            cost_usd=0.25,
+            context_window=200000,
+            max_output_tokens=32000,
+        ),
+        ClaudeCodeUsage(model="claude-haiku-5-5", input_tokens=4, output_tokens=1),
+    )
+    assert event.cost_usd == 0.25  # of the run, of the models which reported one
+    assert (event.session_cost_usd, event.session_duration_api_ms) == (0.75, 3000)
+    assert (event.input_tokens, event.thinking_tokens, event.web_search_requests) == (14, 3, 1)
+
+
+def test_a_result_without_costs_has_no_cost() -> None:
+    (event,) = parse_events(
+        _line(
+            {
+                "type": "result",
+                "subtype": "success",
+                "total_cost_usd": 0.75,  # of the session, not of the run
+                "model_usage_since_last_result": {"m": {"inputTokens": 1}},
+            }
+        )
+    )
+
+    assert isinstance(event, ClaudeCodeResult)
+    assert event.cost_usd is None
+    assert event.session_cost_usd == 0.75
+
+
+def test_permission_denials_keep_the_tool_and_never_its_input() -> None:
+    (event,) = parse_events(
+        _line(
+            {
+                "type": "result",
+                "subtype": "error_max_turns",
+                "permission_denials": [
+                    {
+                        "tool_name": "Write",
+                        "tool_use_id": "toolu_1",
+                        "tool_input": {"content": "secret"},
+                    },
+                    {"tool": "Bash"},  # not a denial this version knows, the others stay
+                    "Read",
+                    {"tool_name": "Edit", "tool_use_id": 5},
+                ],
+            }
+        )
+    )
+
+    assert isinstance(event, ClaudeCodeResult)
+    assert event.permission_denials == (
+        ClaudeCodePermissionDenial(tool="Write", identifier="toolu_1"),
+    )
+    assert "secret" not in repr(event)
 
 
 @pytest.mark.parametrize(
@@ -319,8 +490,15 @@ def test_started_derives_its_failed_servers_from_their_status() -> None:
         {"num_turns": "3"},
         {"duration_ms": True},
         {"total_cost_usd": "free"},
-        {"modelUsage": {"m": "oops"}},
-        {"modelUsage": {"n": {"inputTokens": "x"}}},
+        {"duration_api_ms": "slow"},
+        {"ttft_ms": "fast"},
+        {"terminal_reason": 3},
+        {"model_usage_since_last_result": {"m": "oops"}},
+        {"model_usage_since_last_result": {"n": {"inputTokens": "x"}}},
+        {"model_usage_since_last_result": {"n": {"thinkingTokens": "x"}}},
+        {"model_usage_since_last_result": {"n": {"webSearchRequests": None}}},
+        {"model_usage_since_last_result": {"n": {"contextWindow": "big"}}},
+        {"model_usage_since_last_result": {"n": {"maxOutputTokens": 1.5}}},
         {"permission_denials": "none"},
         {"structured_output": 1},
         {"subtype": "success", "structured_output": 1},
@@ -650,7 +828,7 @@ def test_result_reports_what_it_consumed() -> None:
                 "result": "ok",
                 "stop_reason": "end_turn",
                 "duration_api_ms": 120,
-                "modelUsage": {
+                "model_usage_since_last_result": {
                     "a": {
                         "inputTokens": 1,
                         "outputTokens": 2,
@@ -670,7 +848,7 @@ def test_result_reports_what_it_consumed() -> None:
 
     assert isinstance(event, ClaudeCodeResult)
     assert event.stop_reason == "end_turn"
-    assert event.duration_api_ms == 120
+    assert event.session_duration_api_ms == 120
     assert (
         event.input_tokens,
         event.output_tokens,

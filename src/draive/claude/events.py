@@ -19,8 +19,11 @@ from draive.claude._wire import (
     WireMcpServer,
     WireMcpServerError,
     WireMessage,
+    WireMessageDelta,
+    WireMessageStart,
     WireNamed,
     WireOther,
+    WirePermissionDenial,
     WirePluginError,
     WireRateLimit,
     WireRetry,
@@ -47,9 +50,12 @@ __all__ = (
     "ClaudeCodeLoadError",
     "ClaudeCodeMCPServer",
     "ClaudeCodeMCPStatus",
+    "ClaudeCodePermissionDenial",
     "ClaudeCodeRateLimit",
     "ClaudeCodeReasoning",
     "ClaudeCodeReasoningDelta",
+    "ClaudeCodeRequestFinished",
+    "ClaudeCodeRequestStarted",
     "ClaudeCodeResult",
     "ClaudeCodeRetrying",
     "ClaudeCodeStarted",
@@ -209,6 +215,50 @@ class ClaudeCodeReasoningDelta(State):
 
 
 @final
+class ClaudeCodeRequestStarted(State):
+    """An API request of the main agent started streaming its message, subagents report none.
+
+    Attributes
+    ----------
+    message_id
+        Identifier of the message of the request, ``ClaudeCodeRequestFinished`` carries it too.
+    model
+        Model which answers the request.
+    input_tokens
+        Input tokens of the request, without the cached ones.
+    cache_read_tokens
+        Input tokens of the request served from the cache.
+    cache_creation_tokens
+        Input tokens of the request written to the cache.
+    ttft_ms
+        Time to the first token of the message in milliseconds, when reported.
+    """
+
+    message_id: str
+    model: str
+    input_tokens: int
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
+    ttft_ms: int | None = None
+
+
+@final
+class ClaudeCodeRequestFinished(State):
+    """An API request of the main agent finished its message, subagents report none.
+
+    Attributes
+    ----------
+    message_id
+        Identifier of the message of the request, as reported by its ``ClaudeCodeRequestStarted``.
+    output_tokens
+        Output tokens of the request.
+    """
+
+    message_id: str
+    output_tokens: int
+
+
+@final
 class ClaudeCodeCompacted(State):
     """The context of the session was compacted, ``system`` ``compact_boundary`` of the stream.
 
@@ -299,14 +349,60 @@ class ClaudeCodeToolResult(State):
 
 @final
 class ClaudeCodeUsage(State):
-    """Tokens and cost consumed by a model within the run."""
+    """Tokens and cost consumed by a model within the run, its subagents included.
+
+    Only this run is counted, not the earlier runs of a resumed session.
+
+    Attributes
+    ----------
+    model
+        Name of the model.
+    input_tokens
+        Input tokens, without the cached ones.
+    output_tokens
+        Output tokens, the thinking ones included.
+    cache_read_tokens
+        Input tokens served from the cache.
+    cache_creation_tokens
+        Input tokens written to the cache.
+    thinking_tokens
+        Output tokens spent on thinking.
+    web_search_requests
+        Web searches made by the model.
+    cost_usd
+        Cost estimated by Claude Code, when reported.
+    context_window
+        Size of the context window of the model in tokens, when reported.
+    max_output_tokens
+        Limit of the output tokens of a request of the model, when reported.
+    """
 
     model: str
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
+    thinking_tokens: int = 0
+    web_search_requests: int = 0
     cost_usd: float | None = None
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+
+
+@final
+class ClaudeCodePermissionDenial(State):
+    """Tool use which was denied within the run, its input is never kept.
+
+    Attributes
+    ----------
+    tool
+        Name of the denied tool.
+    identifier
+        Identifier of the denied tool use.
+    """
+
+    tool: str
+    identifier: str
 
 
 @final
@@ -317,10 +413,13 @@ class ClaudeCodeSuccess(State):
     ----------
     text
         Final text of the run.
+    terminal_reason
+        Reason reported by Claude Code for ending the run, i.e. ``completed``.
     """
 
     text: str = ""
     structured_output: Mapping[str, BasicValue] | Missing = Missing
+    terminal_reason: str | None = None
 
 
 @final
@@ -394,25 +493,62 @@ class ClaudeCodeFailure(State):
 class ClaudeCodeResult(State):
     """Outcome of the run and what it consumed, the last event of a stream.
 
+    What the run consumed is of this run only - a resumed session reports the earlier runs only
+    within the ``session_*`` totals.
+
     Attributes
     ----------
     outcome
         The answer or the error the run ended with.
+    session_id
+        Claude Code session of the run, when reported.
+    turns
+        Turns of the run.
+    duration_ms
+        Duration of the run in milliseconds.
+    permission_denials
+        Tool uses which were denied within the run.
+    usage
+        What each model consumed within the run, its subagents included.
+    stop_reason
+        Reason the last message of the run stopped, when reported.
+    ttft_ms
+        Time to the first token of the run in milliseconds, when reported.
+    session_cost_usd
+        Cost of the whole session estimated by Claude Code, the earlier runs of a resumed session
+        included, when reported.
+    session_duration_api_ms
+        Time the whole session spent on API requests in milliseconds, the earlier runs of a
+        resumed session included, when reported.
     """
 
     outcome: ClaudeCodeSuccess | ClaudeCodeFailure
     session_id: str | None = None
     turns: int = 0
     duration_ms: int = 0
-    cost_usd: float | None = None
-    permission_denials: int = 0
+    permission_denials: Sequence[ClaudeCodePermissionDenial] = ()
     usage: Sequence[ClaudeCodeUsage] = ()
     stop_reason: str | None = None
-    duration_api_ms: int | None = None
+    ttft_ms: int | None = None
+    session_cost_usd: float | None = None
+    session_duration_api_ms: int | None = None
 
     @property
     def failed(self) -> bool:
         return isinstance(self.outcome, ClaudeCodeFailure)
+
+    @property
+    def terminal_reason(self) -> str | None:
+        """Reason reported by Claude Code for ending the run, i.e. ``completed``."""
+        return self.outcome.terminal_reason
+
+    @property
+    def cost_usd(self) -> float | None:
+        """Cost of the run estimated by Claude Code, ``None`` when no model reported one."""
+        costs: Sequence[float] = tuple(
+            usage.cost_usd for usage in self.usage if usage.cost_usd is not None
+        )
+        return sum(costs) if costs else None
 
     @property
     def input_tokens(self) -> int:
@@ -434,6 +570,16 @@ class ClaudeCodeResult(State):
         """Input tokens of all models written to the cache."""
         return sum(usage.cache_creation_tokens for usage in self.usage)
 
+    @property
+    def thinking_tokens(self) -> int:
+        """Output tokens of all models spent on thinking."""
+        return sum(usage.thinking_tokens for usage in self.usage)
+
+    @property
+    def web_search_requests(self) -> int:
+        """Web searches of all models."""
+        return sum(usage.web_search_requests for usage in self.usage)
+
 
 type ClaudeCodeEvent = (
     ClaudeCodeStarted
@@ -441,6 +587,8 @@ type ClaudeCodeEvent = (
     | ClaudeCodeDelta
     | ClaudeCodeReasoning
     | ClaudeCodeReasoningDelta
+    | ClaudeCodeRequestStarted
+    | ClaudeCodeRequestFinished
     | ClaudeCodeToolUse
     | ClaudeCodeToolResult
     | ClaudeCodeCompacted
@@ -532,7 +680,7 @@ def events_of(
             events = _tool_results(message)
 
         case WireStreamEvent():
-            events = _delta(message)
+            events = _streamed(message)
 
         case WireSuccessResult() | WireErrorResult() | WireMalformedResult():
             events = (_result(message),)
@@ -656,7 +804,7 @@ def _tool_content(
             return "\n".join(part.text for part in parts if isinstance(part, WireTextPart))
 
 
-def _delta(
+def _streamed(
     message: WireStreamEvent,
     /,
 ) -> Sequence[ClaudeCodeEvent]:
@@ -669,6 +817,27 @@ def _delta(
 
         case WireContentBlockDelta(delta=WireThinkingDelta(thinking=thinking)) if thinking:
             return (ClaudeCodeReasoningDelta(text=thinking),)
+
+        case WireMessageStart(message=started):
+            return (
+                ClaudeCodeRequestStarted(
+                    message_id=started.id,
+                    model=started.model,
+                    input_tokens=started.usage.input_tokens,
+                    cache_read_tokens=started.usage.cache_read_input_tokens or 0,
+                    cache_creation_tokens=started.usage.cache_creation_input_tokens or 0,
+                    ttft_ms=message.ttft_ms,
+                ),
+            )
+
+        # without the identifier the delta can not be paired with its start
+        case WireMessageDelta(usage=usage) if message.api_message_id is not None:
+            return (
+                ClaudeCodeRequestFinished(
+                    message_id=message.api_message_id,
+                    output_tokens=usage.output_tokens,
+                ),
+            )
 
         case _:
             return ()
@@ -712,6 +881,7 @@ def _result(
             structured_output=Missing
             if message.structured_output is None
             else message.structured_output,
+            terminal_reason=message.terminal_reason,
         )
 
     return ClaudeCodeResult(
@@ -719,8 +889,12 @@ def _result(
         session_id=message.session_id,
         turns=message.num_turns,
         duration_ms=message.duration_ms,
-        cost_usd=message.total_cost_usd,
-        permission_denials=len(message.permission_denials),
+        # an entry without the tool or its identifier is not a denial which can be reported
+        permission_denials=tuple(
+            ClaudeCodePermissionDenial(tool=denial.tool_name, identifier=denial.tool_use_id)
+            for denial in message.permission_denials
+            if isinstance(denial, WirePermissionDenial)
+        ),
         usage=tuple(
             ClaudeCodeUsage(
                 model=model,
@@ -728,12 +902,18 @@ def _result(
                 output_tokens=usage.output_tokens,
                 cache_read_tokens=usage.cache_read_input_tokens,
                 cache_creation_tokens=usage.cache_creation_input_tokens,
+                thinking_tokens=usage.thinking_tokens,
+                web_search_requests=usage.web_search_requests,
                 cost_usd=usage.cost_usd,
+                context_window=usage.context_window,
+                max_output_tokens=usage.max_output_tokens,
             )
-            for model, usage in message.model_usage.items()
+            for model, usage in message.model_usage_since_last_result.items()
         ),
         stop_reason=message.stop_reason,
-        duration_api_ms=message.duration_api_ms,
+        ttft_ms=message.ttft_ms,
+        session_cost_usd=message.total_cost_usd,
+        session_duration_api_ms=message.duration_api_ms,
     )
 
 

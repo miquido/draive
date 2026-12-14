@@ -77,13 +77,14 @@ def test_default_arguments_isolate_and_deny_by_default() -> None:
     assert _value(arguments, "--tools") == ""  # no built-in tools unless configured
     assert "--disable-slash-commands" in arguments
     assert "--no-session-persistence" in arguments
+    # also without the deltas, the requests report their usage only within the stream
+    assert "--include-partial-messages" in arguments
     for absent in (
         "--system-prompt",
         "--append-system-prompt",
         "--max-turns",
         "--max-budget-usd",
         "--effort",
-        "--include-partial-messages",
         "--verbose",
         "--settings",
         "--mcp-config",

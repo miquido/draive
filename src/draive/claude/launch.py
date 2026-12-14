@@ -552,6 +552,9 @@ class ClaudeCodeLaunch(State):
             ",".join(config.tools),
             *_plugin_arguments(config),
             *_session_arguments(session),
+            # also without the deltas, the API requests of the main agent report their usage
+            # only within the stream
+            "--include-partial-messages",
         ]
         # Only what has no setting nor a field of the initialize request is an argument, none of
         # them grows with the configuration - the session and turn limits, the model, which wins
@@ -564,9 +567,6 @@ class ClaudeCodeLaunch(State):
 
         if config.max_budget_usd is not Missing:
             arguments.extend(("--max-budget-usd", str(config.max_budget_usd)))
-
-        if config.stream_deltas:
-            arguments.append("--include-partial-messages")
 
         return tuple(arguments)
 

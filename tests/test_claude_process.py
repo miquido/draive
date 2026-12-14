@@ -428,7 +428,7 @@ async def test_a_flood_of_error_output_does_not_block_the_process(tmp_path: Path
     )
 
     assert isinstance(events[-1], ClaudeCodeResult)
-    assert events[-1].outcome == ClaudeCodeSuccess(text="survived")
+    assert events[-1].outcome == ClaudeCodeSuccess(text="survived", terminal_reason="completed")
 
 
 @pytest.mark.asyncio

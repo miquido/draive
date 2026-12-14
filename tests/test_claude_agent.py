@@ -36,6 +36,7 @@ from draive.claude import (
     ClaudeCodeMCPServer,
     ClaudeCodeOAuthToken,
     ClaudeCodePermissionDecision,
+    ClaudeCodePermissionDenial,
     ClaudeCodePermissionDeny,
     ClaudeCodePermissionRequest,
     ClaudeCodeRateLimit,
@@ -49,6 +50,7 @@ from draive.claude import (
     ClaudeCodeStructuredOutputMissing,
     ClaudeCodeSuccess,
     ClaudeCodeTelemetry,
+    ClaudeCodeTimedOut,
     ClaudeCodeUnavailable,
     ClaudeCodeUnfinished,
     ClaudeCodeUsage,
@@ -152,9 +154,53 @@ async def test_agent_streams_text_and_reports_tools_and_result(tmp_path: Path) -
     assert result_of_tool.content.to_str() == "file body"
     assert result_of_tool.meta.get("failed") is False
     assert summary.event == "claude_code.result"
-    assert summary.meta.get("cost_usd") == 0.5
     assert summary.meta.get("turns") == 1
     assert chunks[-1] is summary
+
+
+@pytest.mark.asyncio
+async def test_the_result_reports_the_call_and_the_session_apart(tmp_path: Path) -> None:
+    # the fake reports larger cumulative totals of the session, as a resumed one does
+    setup = _Setup(tmp_path)
+
+    async with setup.scope():
+        chunks = await _call(claude_code_agent("coder"))
+
+    (summary,) = _events(chunks)
+    meta = dict(summary.meta)
+    assert meta.pop("session")
+    assert meta == {
+        "turns": 1,
+        "duration_ms": 12,
+        "permission_denials": 0,
+        "denied_tools": (),
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "cache_read_tokens": 2,
+        "cache_write_tokens": 1,
+        "thinking_tokens": 3,
+        "web_search_requests": 0,
+        "cost_usd": 0.5,
+        "ttft_ms": 7,
+        "terminal_reason": "completed",
+        "session_cost_usd": 1.5,
+        "session_duration_api_ms": 900,
+        "model": "fake-model",
+        "version": "0.0.0",
+        "models": {
+            "fake-model": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cache_read_tokens": 2,
+                "cache_write_tokens": 1,
+                "thinking_tokens": 3,
+                "web_search_requests": 0,
+                "cost_usd": 0.5,
+                "context_window": 200000,
+                "max_output_tokens": 32000,
+            }
+        },
+    }
 
 
 @pytest.mark.asyncio
@@ -364,15 +410,34 @@ async def test_no_tools_leave_the_launch_untouched(tmp_path: Path) -> None:
     assert "--allowedTools" not in arguments
 
 
+@pytest.mark.parametrize(
+    ("stream_deltas", "texts"),
+    [(True, ["hel", "lo"]), (False, ["hello"])],
+)
 @pytest.mark.asyncio
-async def test_streamed_text_is_not_repeated_by_the_complete_block(tmp_path: Path) -> None:
-    setup = _Setup(tmp_path, scenario="deltas", stream_deltas=True)
+async def test_streamed_text_is_not_repeated_by_the_complete_block(
+    tmp_path: Path,
+    stream_deltas: bool,
+    texts: list[str],
+) -> None:
+    setup = _Setup(tmp_path, scenario="deltas", stream_deltas=stream_deltas)
 
     async with setup.scope():
         chunks = await _call(claude_code_agent("coder"))
 
-    assert _texts(chunks) == ["hel", "lo"]
+    assert _texts(chunks) == texts
+    # the run streams the deltas also without them, for the usage of its requests
     assert "--include-partial-messages" in setup.recorded()["arguments"]
+    (usage,) = [event for event in _events(chunks) if event.event == "claude_code.usage"]
+    assert dict(usage.meta) == {
+        "model": "fake-model",
+        "message_id": "msg_1",
+        "input_tokens": 10,
+        "output_tokens": 5,  # of the delta, the start reports a stale count
+        "cache_read_tokens": 2,
+        "cache_write_tokens": 1,
+        "ttft_ms": 7,
+    }
 
 
 @pytest.mark.asyncio
@@ -681,7 +746,7 @@ async def test_streamed_text_is_not_repeated_and_keeps_blocks_apart(
     agent = claude_code_agent("coder")
     async with ctx.scope(
         "test",
-        ClaudeCodeConfig(),
+        ClaudeCodeConfig(stream_deltas=True),
         ClaudeCodeRunner(binary="/fake", running=_lines_runner(lines, "done")),
     ):
         chunks = await _call(agent, "hello")
@@ -793,11 +858,20 @@ async def test_usage_and_cost_are_recorded_in_draive_telemetry(
     async with setup.scope():
         await _call(claude_code_agent("coder"))
 
+    # of the call only - the fake reports larger cumulative totals of the session, as a resumed
+    # one does
     metrics = {record["metric"]: record["value"] for record in records if "metric" in record}
     assert metrics["model.input_tokens"] == 10
     assert metrics["model.output_tokens"] == 5
     assert metrics["model.input_tokens.cached"] == 2
+    assert metrics["model.output_tokens.reasoning"] == 3
     assert metrics["agent.claude_code.cost"] == 0.5
+    (cost,) = [record for record in records if record.get("metric") == "agent.claude_code.cost"]
+    assert cost["attributes"] == {
+        "model.provider": "claude_code",
+        "model.name": "fake-model",
+        "claude_code.terminal_reason": "completed",
+    }
     usage = next(record for record in records if record.get("metric") == "model.input_tokens")
     assert usage["attributes"] == {"model.provider": "claude_code", "model.name": "fake-model"}
 
@@ -1535,6 +1609,211 @@ async def test_failures_carry_their_kind_to_the_exception_and_the_event(
     assert _events(chunks)[-1].meta.get("kind") == kind
 
 
+_CONSUMED: ClaudeCodeResult = ClaudeCodeResult(
+    outcome=ClaudeCodeFailure(
+        reason="limit", subtype="error_max_turns", terminal_reason="max_turns"
+    ),
+    session_id="s",
+    turns=2,
+    duration_ms=30,
+    permission_denials=(
+        ClaudeCodePermissionDenial(tool="Write", identifier="toolu_1"),
+        ClaudeCodePermissionDenial(tool="Bash", identifier="toolu_2"),
+    ),
+    usage=(
+        ClaudeCodeUsage(model="big", input_tokens=4, output_tokens=6, cost_usd=0.25),
+        ClaudeCodeUsage(model="small", input_tokens=1, output_tokens=2, web_search_requests=1),
+    ),
+    session_cost_usd=2.0,
+)
+
+
+async def _failed_with(runner: ClaudeCodeRunner, config: ClaudeCodeConfig) -> ProcessingEvent:
+    chunks: list[Any] = []
+    async with ctx.scope("test", config, runner):
+        with pytest.raises(ClaudeCodeFailed):
+            async for chunk in claude_code_agent("coder").call(input="hello"):
+                chunks.append(chunk)
+
+    failed = _events(chunks)[-1]
+    assert failed.event == "claude_code.failed"
+    return failed
+
+
+@pytest.mark.asyncio
+async def test_a_failure_with_a_result_reports_what_the_run_consumed() -> None:
+    runner = _scripted(ClaudeCodeStarted(session_id="s", model="big", version="2.1.346"), _CONSUMED)
+
+    failed = await _failed_with(runner, ClaudeCodeConfig())
+
+    assert dict(failed.meta) == {
+        "error": "ClaudeCodeErrored",
+        "kind": "max_turns",
+        "session": "s",
+        "turns": 2,
+        "duration_ms": 30,
+        "permission_denials": 2,
+        "denied_tools": ("Write", "Bash"),
+        "input_tokens": 5,
+        "output_tokens": 8,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "thinking_tokens": 0,
+        "web_search_requests": 1,
+        "cost_usd": 0.25,  # of the models which reported one
+        "terminal_reason": "max_turns",
+        "session_cost_usd": 2.0,
+        "model": "big",
+        "version": "2.1.346",
+        "models": {
+            "big": {
+                "input_tokens": 4,
+                "output_tokens": 6,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "thinking_tokens": 0,
+                "web_search_requests": 0,
+                "cost_usd": 0.25,
+            },
+            "small": {
+                "input_tokens": 1,
+                "output_tokens": 2,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "thinking_tokens": 0,
+                "web_search_requests": 1,
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_missing_structured_output_reports_what_the_run_consumed() -> None:
+    runner = _scripted(
+        ClaudeCodeStarted(session_id="s"),
+        _CONSUMED.updating(outcome=ClaudeCodeSuccess(terminal_reason="completed")),
+    )
+
+    failed = await _failed_with(runner, ClaudeCodeConfig(output_schema={"type": "object"}))
+
+    assert failed.meta.get("kind") == "structured_output"
+    assert failed.meta.get("terminal_reason") == "completed"
+    assert failed.meta.get("input_tokens") == 5
+    assert failed.meta.get("denied_tools") == ("Write", "Bash")
+    assert "model" not in failed.meta  # not reported by the start
+
+
+@pytest.mark.asyncio
+async def test_a_failure_without_a_result_of_its_own_reports_no_consumption() -> None:
+    # the process raises the timeout of a stop which expired after the result was reported
+    async def running(launch: Any) -> AsyncGenerator[ClaudeCodeEvent]:
+        yield ClaudeCodeStarted(session_id="s")
+        yield _CONSUMED.updating(outcome=ClaudeCodeSuccess())
+        raise ClaudeCodeTimedOut(timeout=1, session_id="s")
+
+    failed = await _failed_with(
+        ClaudeCodeRunner(binary="/fake", running=running), ClaudeCodeConfig()
+    )
+
+    assert dict(failed.meta) == {"error": "ClaudeCodeTimedOut"}
+
+
+@pytest.mark.asyncio
+async def test_cost_is_recorded_per_model_which_reported_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records: list[dict[str, Any]] = []
+    _record_infos(monkeypatch, records)
+
+    await _failed_with(_scripted(ClaudeCodeStarted(session_id="s"), _CONSUMED), ClaudeCodeConfig())
+
+    costs = [record for record in records if record.get("metric") == "agent.claude_code.cost"]
+    assert costs == [
+        {
+            "metric": "agent.claude_code.cost",
+            "value": 0.25,
+            "unit": "usd",
+            "kind": "counter",
+            "attributes": {
+                "model.provider": "claude_code",
+                "model.name": "big",
+                "claude_code.terminal_reason": "max_turns",
+            },
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_each_request_of_the_main_agent_reports_its_usage() -> None:
+    def started(identifier: str, parent: str | None = None, **usage: int | None) -> dict[str, Any]:
+        return {
+            "type": "stream_event",
+            "parent_tool_use_id": parent,
+            "ttft_ms": 3,
+            "api_message_id": identifier,
+            "event": {
+                "type": "message_start",
+                "message": {
+                    "id": identifier,
+                    "model": "m",
+                    "usage": {"input_tokens": 100, "output_tokens": 1, **usage},
+                },
+            },
+        }
+
+    def finished(identifier: str, output: int, parent: str | None = None) -> dict[str, Any]:
+        return {
+            "type": "stream_event",
+            "parent_tool_use_id": parent,
+            "api_message_id": identifier,
+            "event": {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                # the API may repeat the input counts, they are taken from the start
+                "usage": {"output_tokens": output, "input_tokens": 999},
+            },
+        }
+
+    lines = [
+        started("msg_1", cache_read_input_tokens=7, cache_creation_input_tokens=None),
+        started("msg_sub", parent="t1"),  # a subagent, not the main agent
+        finished("msg_sub", 50, parent="t1"),
+        finished("msg_1", 20),
+        finished("msg_unknown", 30),  # without its start
+        started("msg_2", cache_creation_input_tokens=4),
+        finished("msg_2", 40),
+    ]
+    async with ctx.scope(
+        "test",
+        ClaudeCodeConfig(),
+        ClaudeCodeRunner(binary="/fake", running=_lines_runner(lines, "done")),
+    ):
+        chunks = await _call(claude_code_agent("coder"))
+
+    usage = [dict(event.meta) for event in _events(chunks) if event.event == "claude_code.usage"]
+    assert usage == [
+        {
+            "model": "m",
+            "message_id": "msg_1",
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "cache_read_tokens": 7,
+            "cache_write_tokens": 0,
+            "ttft_ms": 3,
+        },
+        {
+            "model": "m",
+            "message_id": "msg_2",
+            "input_tokens": 100,
+            "output_tokens": 40,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 4,
+            "ttft_ms": 3,
+        },
+    ]
+    assert _texts(chunks) == ["done"]
+
+
 @pytest.mark.asyncio
 async def test_a_subagent_reasoning_block_keeps_the_main_agent_preview() -> None:
     runner = _scripted(
@@ -1545,7 +1824,7 @@ async def test_a_subagent_reasoning_block_keeps_the_main_agent_preview() -> None
         ClaudeCodeResult(outcome=ClaudeCodeSuccess(), session_id="s"),
     )
 
-    events = _events(await _collect(runner))
+    events = _events(await _collect(runner, ClaudeCodeConfig(stream_deltas=True)))
 
     assert [
         (event.content.to_str(), event.meta.get("delta"), event.meta.get("parent"))
@@ -1555,6 +1834,24 @@ async def test_a_subagent_reasoning_block_keeps_the_main_agent_preview() -> None
         ("think", True, None),
         ("sub", None, "t1"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_without_stream_deltas_only_complete_reasoning_is_reported() -> None:
+    runner = _scripted(
+        ClaudeCodeStarted(session_id="s"),
+        ClaudeCodeReasoningDelta(text="think"),
+        ClaudeCodeReasoning(text="think"),
+        ClaudeCodeResult(outcome=ClaudeCodeSuccess(), session_id="s"),
+    )
+
+    events = _events(await _collect(runner))
+
+    assert [
+        (event.content.to_str(), event.meta.get("delta"))
+        for event in events
+        if event.event == "claude_code.reasoning"
+    ] == [("think", None)]
 
 
 @pytest.mark.asyncio
@@ -1576,7 +1873,7 @@ async def test_reasoning_notices_and_totals_are_reported_as_events() -> None:
             outcome=ClaudeCodeSuccess(),
             session_id="s",
             stop_reason="end_turn",
-            duration_api_ms=42,
+            session_duration_api_ms=42,
             usage=(
                 ClaudeCodeUsage(
                     model="m",
@@ -1589,7 +1886,7 @@ async def test_reasoning_notices_and_totals_are_reported_as_events() -> None:
         ),
     )
 
-    events = _events(await _collect(runner))
+    events = _events(await _collect(runner, ClaudeCodeConfig(stream_deltas=True)))
 
     assert [event.event for event in events] == [
         "claude_code.reasoning",
@@ -1630,7 +1927,8 @@ async def test_reasoning_notices_and_totals_are_reported_as_events() -> None:
     assert events[8].meta.get("cache_read_tokens") == 3
     assert events[8].meta.get("cache_write_tokens") == 4
     assert events[8].meta.get("stop_reason") == "end_turn"
-    assert events[8].meta.get("duration_api_ms") == 42
+    assert events[8].meta.get("session_duration_api_ms") == 42
+    assert "duration_api_ms" not in events[8].meta
 
 
 @pytest.mark.asyncio
@@ -1669,5 +1967,6 @@ async def test_cache_creation_tokens_are_recorded_as_cache_writes(
             "cached_input_tokens": 3,
             "cache_write_input_tokens": 4,
             "output_tokens": 2,
+            "reasoning_output_tokens": 0,
         }
     ]
