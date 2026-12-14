@@ -31,6 +31,9 @@
 - The file tools `Read` and `Edit` are denied on the `.credentials.json` of the run's configuration
     directory, and forked sessions never copy its link, which is removed when the run ends.
 - Development uses uv 0.13.15.
+- Dependencies updated: the `openai`, `openai_realtime` and `vllm` extras require OpenAI 3.68,
+    `anthropic` and `anthropic_bedrock` Anthropic 2.20, `gemini` google-genai 3.9.0 and `fastapi`
+    FastAPI 0.168; no major version changed.
 
 ### Removed
 
