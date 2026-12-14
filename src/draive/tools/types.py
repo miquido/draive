@@ -1,6 +1,7 @@
 from collections.abc import AsyncGenerator, Sequence
 from typing import (
     Any,
+    Literal,
     Protocol,
     runtime_checkable,
 )
@@ -20,10 +21,14 @@ __all__ = (
     "ToolArgumentsException",
     "ToolError",
     "ToolException",
+    "ToolExecution",
     "ToolOutputChunk",
     "ToolsLoading",
     "ToolsSuggesting",
 )
+
+
+type ToolExecution = Literal["inline", "task"]
 
 
 class ToolException(Exception):
@@ -111,6 +116,15 @@ class Tool(Protocol):
     @property
     def handling(self) -> ModelToolHandling:
         """Handling mode defining how results are surfaced."""
+        ...
+
+    @property
+    def execution(self) -> ToolExecution:
+        """Execution kind.
+
+        ``"inline"`` runs in the caller's request, ``"task"`` marks a task tool for an
+        MCP server with tasks.
+        """
         ...
 
     def call(

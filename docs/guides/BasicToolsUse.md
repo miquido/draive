@@ -100,6 +100,8 @@ instructions when the call matters.
 - `parameters=...` to provide an explicit arguments JSON schema instead of the inferred one
 - `handling="response" | "output"` to control whether the tool result only goes back to the model or
     is also streamed to the output as it is produced
+- `execution="inline" | "task"` to mark a tool as a task tool for an MCP server with tasks,
+    `Toolbox` runs both kinds the same way; `updating(execution=...)` replaces it
 - `meta=...` to attach metadata to the tool specification
 - `meta={"strict_parameters": True}` to have the provider enforce the argument schema, which makes
     the model always pass every argument rather than relying on its default. A tool taking a mapping

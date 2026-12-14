@@ -11,7 +11,12 @@ from draive.models import (
     ModelToolSpecification,
 )
 from draive.multimodal import Multimodal, MultimodalContent
-from draive.tools.types import ToolArgumentsException, ToolException, ToolOutputChunk
+from draive.tools.types import (
+    ToolArgumentsException,
+    ToolException,
+    ToolExecution,
+    ToolOutputChunk,
+)
 
 __all__ = (
     "CoroutineTool",
@@ -24,6 +29,7 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
     __slots__ = (
         "_declared_parameters",
         "description",
+        "execution",
         "handling",
         "name",
         "parameters",
@@ -40,6 +46,7 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         parameters: ModelToolParametersSpecification | None,
         handling: ModelToolHandling,
         meta: Meta,
+        execution: ToolExecution = "inline",
     ) -> None:
         """Initialize a function-backed tool.
 
@@ -58,6 +65,8 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
             Output handling mode used by the toolbox.
         meta : Meta
             Metadata attached to the generated tool specification.
+        execution : ToolExecution, default="inline"
+            Execution kind of the tool, ``"inline"`` or ``"task"``.
 
         Raises
         ------
@@ -82,6 +91,7 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
             meta=meta,
         )
         self.handling: ModelToolHandling = handling
+        self.execution: ToolExecution = execution
 
     def _inferred_parameters(self) -> ModelToolParametersSpecification:
         required: MutableSequence[str] = []
@@ -134,6 +144,7 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         function: Callable[Args, Output] | None = None,
         parameters: ModelToolParametersSpecification | None = None,
         handling: ModelToolHandling | None = None,
+        execution: ToolExecution | None = None,
         meta: Meta | MetaValues | None = None,
     ) -> Self:
         """Return a copy with selected attributes replaced.
@@ -151,6 +162,8 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
             is reused, otherwise the schema is inferred again from the callable.
         handling : ModelToolHandling | None, default=None
             Replacement handling mode.
+        execution : ToolExecution | None, default=None
+            Replacement execution kind. Passing ``None`` keeps the current value.
         meta : Meta | MetaValues | None, default=None
             Replacement metadata for the tool specification.
 
@@ -165,6 +178,7 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
             description=description if description is not None else self.description,
             parameters=parameters if parameters is not None else self._declared_parameters,
             handling=handling if handling is not None else self.handling,
+            execution=execution if execution is not None else self.execution,
             meta=Meta.of(meta) if meta is not None else self.specification.meta,
         )
 
@@ -310,6 +324,7 @@ def tool(
     description: str | None = None,
     parameters: ModelToolParametersSpecification | None = None,
     handling: ModelToolHandling = "response",
+    execution: ToolExecution = "inline",
     meta: Meta | MetaValues | None = None,
 ) -> FunctionToolWrapper: ...
 
@@ -323,6 +338,7 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
     description: str | None = None,
     parameters: ModelToolParametersSpecification | None = None,
     handling: ModelToolHandling = "response",
+    execution: ToolExecution = "inline",
     meta: Meta | MetaValues | None = None,
 ) -> FunctionToolWrapper | CoroutineTool[Args, Result] | GeneratorTool[Args]:
     """Create or configure a decorator that turns an async callable into a tool.
@@ -343,6 +359,9 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
         from the wrapped callable signature.
     handling : ModelToolHandling, default="response"
         Output handling mode used by the toolbox.
+    execution : ToolExecution, default="inline"
+        Execution kind of the tool. ``"inline"`` runs it in the caller's request, ``"task"``
+        marks a task tool for an MCP server with tasks. ``Toolbox`` runs both kinds the same way.
     meta : Meta | MetaValues | None, default=None
         Metadata attached to the generated tool specification.
 
@@ -382,6 +401,7 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
                 description=description,
                 parameters=parameters,
                 handling=handling,
+                execution=execution,
                 meta=Meta.of(meta),
             )
 
@@ -392,6 +412,7 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
                 description=description,
                 parameters=parameters,
                 handling=handling,
+                execution=execution,
                 meta=Meta.of(meta),
             )
 
