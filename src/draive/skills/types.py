@@ -2,7 +2,7 @@ import mimetypes
 import re
 from collections.abc import Iterator, Mapping, MutableSequence, Sequence
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any, Self, cast, final
+from typing import Annotated, Any, Literal, Protocol, Self, cast, final
 
 import yaml
 from haiway import (
@@ -16,19 +16,23 @@ from haiway import (
     State,
     ValidationError,
     Verifier,
+    ctx,
 )
 
 from draive.models import ModelInstructions
 from draive.resources import ResourceContent
 from draive.tools.function import tool
-from draive.tools.types import Tool
+from draive.tools.types import Tool, ToolError
 
 __all__ = (
     "Skill",
     "SkillException",
+    "SkillLoading",
     "SkillLoadingFailed",
     "SkillResource",
     "SkillResourceMissing",
+    "SkillUnavailable",
+    "SkillVerificationFailed",
 )
 
 
@@ -56,31 +60,34 @@ class SkillException(Exception):
 
 @final
 class SkillLoadingFailed(SkillException):
-    """Raised when a skill directory cannot be accessed.
+    """Raised when a skill file cannot be read.
 
     Parameters
     ----------
-    source : Path
-        Skill directory that could not be loaded.
+    skill : str
+        Skill identifier.
+    source : str
+        Where the skill is read from, such as its directory.
     """
 
     __slots__ = ("source",)
 
     def __init__(
         self,
-        source: Path,
-        /,
+        skill: str,
+        *,
+        source: str,
     ) -> None:
         super().__init__(
-            f"Failed to load skill directory: {source}",
-            skill=source.name or source.absolute().name,
+            f"Failed to load skill `{skill}` from {source}",
+            skill=skill,
         )
-        self.source: Path = source
+        self.source: str = source
 
 
 @final
 class SkillResourceMissing(SkillException):
-    """Raised when a requested skill resource cannot be resolved.
+    """Raised when a requested skill resource is not listed by the skill.
 
     Parameters
     ----------
@@ -106,17 +113,127 @@ class SkillResourceMissing(SkillException):
 
 
 @final
+class SkillVerificationFailed(SkillException):
+    """Raised when loaded skill content does not match what the skill promised.
+
+    Parameters
+    ----------
+    skill : str
+        Skill identifier.
+    source : str
+        Where the skill is read from.
+    reason : Literal["digest", "size", "frontmatter", "unlisted"]
+        Which verification failed.
+    """
+
+    __slots__ = ("reason", "source")
+
+    def __init__(
+        self,
+        skill: str,
+        *,
+        source: str,
+        reason: Literal["digest", "size", "frontmatter", "unlisted"],
+    ) -> None:
+        super().__init__(
+            f"Skill `{skill}` from {source} failed {reason} verification",
+            skill=skill,
+        )
+        self.source: str = source
+        self.reason: Literal["digest", "size", "frontmatter", "unlisted"] = reason
+
+
+@final
+class SkillUnavailable(SkillException):
+    """Raised when a remote skill cannot be obtained.
+
+    Parameters
+    ----------
+    skill : str
+        Skill identifier.
+    source : str
+        Where the skill was requested from.
+    reason : Literal["unsupported", "not_served", "invalid"]
+        Why the skill is unavailable.
+    """
+
+    __slots__ = ("reason", "source")
+
+    def __init__(
+        self,
+        skill: str,
+        *,
+        source: str,
+        reason: Literal["unsupported", "not_served", "invalid"],
+    ) -> None:
+        super().__init__(
+            f"Skill `{skill}` from {source} is unavailable ({reason})",
+            skill=skill,
+        )
+        self.source: str = source
+        self.reason: Literal["unsupported", "not_served", "invalid"] = reason
+
+
+class SkillLoading(Protocol):
+    """Loader of skill file contents.
+
+    Called with a normalized relative POSIX path of a file of the skill, it returns
+    the content of that file at the time of the call. It may be called concurrently.
+    """
+
+    async def __call__(
+        self,
+        path: str,
+        /,
+    ) -> ResourceContent: ...
+
+
+class _SkillUnlisted(Protocol):
+    def __call__(
+        self,
+        skill: str,
+        /,
+        *,
+        source: str,
+        path: str,
+    ) -> SkillResourceMissing | SkillVerificationFailed: ...
+
+
+def _verified_path(value: str) -> str:
+    if _normalize_path(value) != value:
+        raise ValueError(f"Skill resource path is not normalized: {value}")
+
+    return value
+
+
+def _verified_resources(
+    value: Mapping[str, SkillResource] | Literal["dynamic"],
+) -> Mapping[str, SkillResource] | Literal["dynamic"]:
+    match value:
+        case "dynamic":
+            return value
+
+        case resources:
+            if "SKILL.md" not in resources:
+                raise ValueError("Skill resources have to list SKILL.md")
+
+            for path, resource in resources.items():
+                if path != resource.path:
+                    raise ValueError(f"Skill resource listed under a different path: {path}")
+
+            return resources
+
+
+@final
 class SkillResource(State, serializable=True):
-    """Single skill resource referenced by relative path.
+    """Single skill file referenced by relative path.
 
     Parameters
     ----------
     path : str
-        Relative resource path in POSIX format.
-    content : ResourceContent
-        Resource payload.
-    meta : Meta | MetaValues | None, optional
-        Additional resource metadata.
+        Normalized relative file path in POSIX format.
+    meta : Meta, optional
+        Additional file metadata.
     """
 
     @classmethod
@@ -124,7 +241,6 @@ class SkillResource(State, serializable=True):
         cls,
         path: str,
         *,
-        content: ResourceContent,
         meta: Meta | MetaValues | None = None,
     ) -> Self:
         """Create a skill resource with normalized path and metadata.
@@ -132,11 +248,9 @@ class SkillResource(State, serializable=True):
         Parameters
         ----------
         path : str
-            Relative resource path in POSIX format.
-        content : ResourceContent
-            Resource payload.
+            Relative file path in POSIX format.
         meta : Meta | MetaValues | None, optional
-            Additional resource metadata.
+            Additional file metadata.
 
         Returns
         -------
@@ -150,18 +264,21 @@ class SkillResource(State, serializable=True):
         """
         return cls(
             path=_normalize_path(path),
-            content=content,
             meta=Meta.of(meta),
         )
 
-    path: str
-    content: ResourceContent
+    path: Annotated[str, Verifier(_verified_path)]
     meta: Meta = Meta.empty
 
 
 @final
-class Skill(State, serializable=True):
-    """Serializable definition of a Draive skill.
+class Skill(State):
+    """Lazy definition of a Draive skill.
+
+    A skill holds its discovery metadata and the list of its files; the content of
+    a file, `SKILL.md` included, is read through the skill's loader at the time it
+    is requested. A skill holds a loader, so it is not serializable, and two skills
+    built separately are not equal even when built from one source.
 
     Parameters
     ----------
@@ -169,37 +286,38 @@ class Skill(State, serializable=True):
         Skill name.
     description : str
         Human-readable skill description.
-    instructions : ModelInstructions
-        Instruction text loaded from `SKILL.md`.
-    resources : Mapping[str, SkillResource]
-        Skill resources indexed by normalized relative path.
-    meta : Meta, optional
+    resources : Mapping[str, SkillResource] | Literal["dynamic"]
+        Skill files indexed by normalized relative path, always holding `SKILL.md`,
+        or `"dynamic"` for a remote skill whose files are not listed.
+    meta : Meta
         Additional skill metadata.
     """
 
     @classmethod
     def of(
         cls,
-        /,
         name: str,
+        /,
         *,
         description: str,
         instructions: str,
-        resources: Sequence[SkillResource] = (),
+        files: Mapping[str, ResourceContent] = {},
         meta: Meta | MetaValues | None = None,
     ) -> Self:
-        """Create a skill from explicit components.
+        """Create an in-memory skill.
+
+        `SKILL.md` is rendered from `name`, `description` and `instructions`.
 
         Parameters
         ----------
         name : str
-            Skill name.
+            Skill name, following the Agent Skills name rules.
         description : str
-            Human-readable skill description.
+            Human-readable skill description, 1-1024 characters long.
         instructions : str
-            Instruction text.
-        resources : Sequence[SkillResource], optional
-            Resources to index by normalized path.
+            Instruction text following the `SKILL.md` frontmatter.
+        files : Mapping[str, ResourceContent], optional
+            Additional skill files indexed by relative path.
         meta : Meta | MetaValues | None, optional
             Additional skill metadata.
 
@@ -207,13 +325,48 @@ class Skill(State, serializable=True):
         -------
         skill : Self
             Skill instance.
+
+        Raises
+        ------
+        ValueError
+            If `name` or `description` is invalid, or a path of `files` is invalid,
+            duplicated after normalization or names `SKILL.md`.
         """
+        frontmatter: str = yaml.safe_dump(
+            {
+                "name": _verified_name(name),
+                "description": _verified_description(description),
+            },
+            sort_keys=False,
+        )
+        contents: dict[str, ResourceContent] = {
+            "SKILL.md": ResourceContent.of(
+                f"---\n{frontmatter}---\n{instructions}".encode(),
+                mime_type="text/markdown",
+            )
+        }
+        for path, content in files.items():
+            normalized_path: str = _normalize_path(path)
+            if normalized_path in contents:
+                raise ValueError(f"Duplicate or reserved skill file path: {path}")
+
+            contents[normalized_path] = content
+
+        async def load(
+            path: str,
+            /,
+        ) -> ResourceContent:
+            # the skill requests only the paths it lists, all of them are here
+            return contents[path]
+
         return cls(
             name=name,
             description=description,
-            instructions=instructions,
-            resources={resource.path: resource for resource in resources},
+            resources={path: SkillResource(path=path) for path in contents},
             meta=Meta.of(meta),
+            _loading=load,
+            _source="memory",
+            _unlisted=_resource_missing,
         )
 
     @classmethod
@@ -224,6 +377,9 @@ class Skill(State, serializable=True):
     ) -> Self:
         """Load a skill from a directory with `SKILL.md` and bundled files.
 
+        Only `SKILL.md` and the directory listing are read; other files are read
+        when requested.
+
         Parameters
         ----------
         path : Path | str
@@ -232,111 +388,122 @@ class Skill(State, serializable=True):
         Returns
         -------
         skill : Self
-            Loaded skill with metadata parsed from `SKILL.md` frontmatter and
-            resources indexed by relative paths.
+            Skill with metadata parsed from `SKILL.md` frontmatter and files
+            indexed by relative paths.
 
         Raises
         ------
         SkillLoadingFailed
-            If the directory or one of its files cannot be accessed.
+            If the directory or `SKILL.md` cannot be accessed.
         ValueError
             If `SKILL.md` is missing or its contents are invalid.
         """
         requested_path: Path = Path(path)
         # haiway Files refuses symlinked ancestors, resolve them up front
         root_path: Path = requested_path.resolve()
-        skill_file_path: Path = root_path / "SKILL.md"
-        try:
-            root_entries = await Files.traverse(root_path)
-            root_files: tuple[Path, ...] = tuple(
-                entry.path for entry in root_entries if not isinstance(entry, Directory)
+        skill_name: str = requested_path.name or requested_path.absolute().name
+        source: str = str(requested_path)
+
+        async def load(
+            path: str,
+            /,
+        ) -> ResourceContent:
+            try:
+                async with Files.access(root_path / path) as file:
+                    data: bytes = await file.read()
+
+            except FileException as exc:
+                raise SkillLoadingFailed(skill_name, source=source) from exc
+
+            mime_type: str | None
+            mime_type, _ = mimetypes.guess_type(PurePosixPath(path).name)
+            return ResourceContent.of(
+                data,
+                mime_type=mime_type or "application/octet-stream",
             )
-            if skill_file_path not in root_files:
-                raise ValueError(f"Missing SKILL.md in skill directory: {root_path}")
 
-            parsed_skill: ParsedSkillFile
-            async with Files.access(skill_file_path) as file:
-                parsed_skill = ParsedSkillFile.from_file((await file.read()).decode("utf-8"))
-
-            directory_name: str = requested_path.name or requested_path.absolute().name
-            if parsed_skill.frontmatter.name != directory_name:
-                raise ValueError(
-                    "SKILL.md frontmatter name must match its parent directory: "
-                    f"{parsed_skill.frontmatter.name} != {directory_name}"
-                )
-
-            resources: MutableSequence[SkillResource] = []
-            for entry in await Files.traverse(root_path, recursive=True):
-                if isinstance(entry, Directory):
-                    continue
-
-                file_path: Path = entry.path
-                async with Files.access(file_path) as file:
-                    mime_type: str | None
-                    mime_type, _ = mimetypes.guess_type(file_path.name)
-                    resources.append(
-                        SkillResource.of(
-                            file_path.relative_to(root_path).as_posix(),
-                            content=ResourceContent.of(
-                                await file.read(),
-                                mime_type=mime_type or "application/octet-stream",
-                            ),
-                        )
-                    )
+        try:
+            entries = await Files.traverse(root_path, recursive=True)
 
         except FileException as exc:
-            raise SkillLoadingFailed(requested_path) from exc
+            raise SkillLoadingFailed(skill_name, source=source) from exc
 
-        return cls.of(
+        resources: Mapping[str, SkillResource] = {
+            resource.path: resource
+            for resource in (
+                SkillResource.of(entry.path.relative_to(root_path).as_posix())
+                for entry in entries
+                if not isinstance(entry, Directory)
+            )
+        }
+        if "SKILL.md" not in resources:
+            raise ValueError(f"Missing SKILL.md in skill directory: {root_path}")
+
+        parsed_skill: ParsedSkillFile = ParsedSkillFile.from_file(
+            (await load("SKILL.md")).to_bytes().decode("utf-8")
+        )
+        if parsed_skill.frontmatter.name != skill_name:
+            raise ValueError(
+                "SKILL.md frontmatter name must match its parent directory: "
+                f"{parsed_skill.frontmatter.name} != {skill_name}"
+            )
+
+        return cls(
             name=parsed_skill.frontmatter.name,
             description=parsed_skill.frontmatter.description,
-            instructions=parsed_skill.instructions,
-            resources=tuple(resources),
+            resources=resources,
             meta=Meta.of(
                 {
                     **parsed_skill.frontmatter.metadata,
                     **parsed_skill.frontmatter.optional_metadata,
-                    "skill_source": str(requested_path),
+                    "skill_source": source,
                 }
             ),
+            _loading=load,
+            _source=source,
+            _unlisted=_resource_missing,
         )
 
     name: str
     description: str
-    instructions: ModelInstructions
-    resources: Mapping[str, SkillResource] = Map()
-    meta: Meta = Meta.empty
+    resources: Annotated[
+        Mapping[str, SkillResource] | Literal["dynamic"],
+        Verifier(_verified_resources),
+    ]
+    meta: Meta
+    _loading: SkillLoading
+    _source: str
+    _unlisted: _SkillUnlisted
 
-    def resource(
+    def __init__(
         self,
-        path: str,
-        /,
-    ) -> SkillResource:
-        """Read resource by a relative path-like identifier.
+        *,
+        name: str,
+        description: str,
+        resources: Mapping[str, SkillResource] | Literal["dynamic"],
+        meta: Meta,
+        _loading: SkillLoading,
+        _source: str,
+        _unlisted: _SkillUnlisted,
+    ) -> None:
+        """Initialize the skill.
 
-        Parameters
-        ----------
-        path : str
-            Relative POSIX-like path. Supports `./` path segments.
-
-        Returns
-        -------
-        resource : SkillResource
-            Matched skill resource.
+        Use `Skill.of` or `Skill.from_directory` to create skills.
 
         Raises
         ------
-        SkillResourceMissing
-            When no resource exists under the normalized path.
         ValueError
-            When path is absolute or traverses outside the skill root.
+            If `resources` lists no `SKILL.md` or keys files by other than their paths.
         """
-        if resolved := self.resources.get(_normalize_path(path)):
-            return resolved
-
-        raise SkillResourceMissing(
-            self.name,
-            path=path,
+        super().__init__(
+            name=name,
+            description=description,
+            # verified here as well to raise ValueError, construction wraps it otherwise
+            resources=_verified_resources(resources),
+            meta=meta,
+            _loading=_loading,
+            _source=_source,
+            _unlisted=_unlisted,
         )
 
     def has_resource(
@@ -344,7 +511,9 @@ class Skill(State, serializable=True):
         path: str,
         /,
     ) -> bool:
-        """Check if a resource exists under a relative path.
+        """Check if the skill lists a file under a relative path.
+
+        Reads nothing.
 
         Parameters
         ----------
@@ -354,9 +523,104 @@ class Skill(State, serializable=True):
         Returns
         -------
         exists : bool
-            `True` when resource can be resolved.
+            `True` when the normalized path is listed, always `False` for a dynamic skill.
+
+        Raises
+        ------
+        ValueError
+            When path is absolute or traverses outside the skill root.
         """
-        return _normalize_path(path) in self.resources
+        normalized_path: str = _normalize_path(path)
+        match self.resources:
+            case "dynamic":
+                return False
+
+            case resources:
+                return normalized_path in resources
+
+    async def resource(
+        self,
+        path: str,
+        /,
+    ) -> ResourceContent:
+        """Load a skill file by a relative path through the skill's loader.
+
+        Parameters
+        ----------
+        path : str
+            Relative POSIX-like path. Supports `./` path segments.
+
+        Returns
+        -------
+        content : ResourceContent
+            Content of the file at the time of the call.
+
+        Raises
+        ------
+        ValueError
+            When path is absolute or traverses outside the skill root.
+        SkillResourceMissing
+            When a local or in-memory skill lists no file under the normalized path.
+        SkillVerificationFailed
+            When a remote skill lists no file under the normalized path, or the
+            loaded content fails verification.
+        SkillException
+            When the loader fails to load the file.
+        """
+        normalized_path: str = _normalize_path(path)
+        match self.resources:
+            case "dynamic":
+                return await self._loading(normalized_path)
+
+            case resources:
+                if normalized_path in resources:
+                    return await self._loading(normalized_path)
+
+                raise self._unlisted(
+                    self.name,
+                    source=self._source,
+                    path=normalized_path,
+                )
+
+    async def instructions(self) -> ModelInstructions:
+        """Load the instructions of the skill from its `SKILL.md`.
+
+        Returns
+        -------
+        instructions : ModelInstructions
+            Body of `SKILL.md` following its frontmatter.
+
+        Raises
+        ------
+        SkillVerificationFailed
+            With reason `"frontmatter"` when the frontmatter of `SKILL.md` is invalid
+            or its `name` or `description` differs from the skill's.
+        SkillException
+            When `SKILL.md` cannot be loaded.
+        """
+        content: ResourceContent = await self.resource("SKILL.md")
+        try:
+            parsed_skill: ParsedSkillFile = ParsedSkillFile.from_file(
+                content.to_bytes().decode("utf-8")
+            )
+            if (
+                parsed_skill.frontmatter.name != self.name
+                or parsed_skill.frontmatter.description != self.description
+            ):
+                raise ValueError("SKILL.md frontmatter differs from the skill")
+
+        except ValueError as exc:
+            # no frontmatter values other than the name, they may carry anything
+            ctx.log_warning(
+                f"Skill `{self.name}` from {self._source} failed frontmatter verification"
+            )
+            raise SkillVerificationFailed(
+                self.name,
+                source=self._source,
+                reason="frontmatter",
+            ) from exc
+
+        return parsed_skill.instructions
 
     def resources_tool(
         self,
@@ -364,6 +628,27 @@ class Skill(State, serializable=True):
         description: str = "Read a resource file by relative path. "
         "Use this when you need access to instructions details or referenced resources.",
     ) -> Tool:
+        """Create a tool reading one skill file by relative path.
+
+        Textual files decoding as UTF-8 are returned as text, other files as
+        `ResourceContent`. Failures are reported to the model as `ToolError`. Over a
+        dynamic skill the returned tool counts the bytes it reads, from zero for as
+        long as it exists, and fails every call after which the count exceeds 16 MiB.
+
+        Parameters
+        ----------
+        name : str, optional
+            Tool name.
+        description : str, optional
+            Tool description presented to the model.
+
+        Returns
+        -------
+        tool : Tool
+            Tool reading skill files.
+        """
+        # owned by this tool alone, counts its reads of a dynamic skill
+        read_bytes: int = 0
 
         @tool(
             name=name,
@@ -384,10 +669,33 @@ class Skill(State, serializable=True):
         async def load_resource(
             path: str,
         ) -> str | ResourceContent:
-            content: ResourceContent = self.resource(path).content
+            nonlocal read_bytes
+            try:
+                normalized_path: str = _normalize_path(path)
+
+            except ValueError as exc:
+                raise ToolError(f"Invalid skill resource path `{path}`") from exc
+
+            try:
+                content: ResourceContent = await self.resource(normalized_path)
+
+            except SkillException as exc:
+                raise ToolError(_read_failure(exc, path=normalized_path)) from exc
+
+            data: bytes = content.to_bytes()
+            if self.resources == "dynamic":
+                # no await between the check and the update, concurrent calls count together
+                read_bytes += len(data)
+                if read_bytes > _DYNAMIC_READ_LIMIT:
+                    raise ToolError(
+                        f"Reading resource `{normalized_path}` of skill `{self.name}` failed: "
+                        f"size verification failed, reads of this tool exceeded "
+                        f"{_DYNAMIC_READ_LIMIT} bytes"
+                    )
+
             if _is_textual_mime_type(content.mime_type):
                 try:
-                    return content.to_bytes().decode("utf-8")
+                    return data.decode("utf-8")
 
                 except UnicodeDecodeError:
                     pass
@@ -395,6 +703,45 @@ class Skill(State, serializable=True):
             return content
 
         return load_resource
+
+
+_DYNAMIC_READ_LIMIT: int = 16_777_216  # 16 MiB
+
+
+def _resource_missing(
+    skill: str,
+    /,
+    *,
+    source: str,
+    path: str,
+) -> SkillResourceMissing:
+    return SkillResourceMissing(skill, path=path)
+
+
+def _read_failure(
+    exc: SkillException,
+    /,
+    *,
+    path: str,
+) -> str:
+    failure: str
+    match exc:
+        case SkillResourceMissing():
+            failure = "the resource is missing"
+
+        case SkillVerificationFailed():
+            failure = f"{exc.reason} verification failed"
+
+        case SkillLoadingFailed():
+            failure = "loading failed"
+
+        case SkillUnavailable():
+            failure = f"the skill is unavailable ({exc.reason})"
+
+        case _:  # SkillException is open to subclasses of other modules
+            failure = type(exc).__name__
+
+    return f"Reading resource `{path}` of skill `{exc.skill}` failed: {failure}"
 
 
 _NAME_PATTERN: re.Pattern[str] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")

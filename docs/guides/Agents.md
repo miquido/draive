@@ -503,8 +503,9 @@ clear role and the coordinator can select among them by name from the generated 
 
 - Prefer `Agent.steps(...)` for deterministic pipelines, typed artifacts, and explicit control.
 - Try `Agent.generative(...)` for prompt-first, tool-aware model agents.
-- Use `Agent.from_skill(...)` to turn a loaded `Skill` into a model-backed agent with access to its
-    bundled resources - see [Skills](./Skills.md).
+- Use `Agent.from_skill(...)` to turn a `Skill` into a model-backed agent which loads the skill
+    instructions at every turn and reads its bundled resources on request - see
+    [Skills](./Skills.md).
 - Expose one concrete agent via `Agent.as_tool(...)` when a model should call it directly.
 - Delegate using `AgentsGroup.as_tool(handling="response")` when the caller should continue
     reasoning after delegation.

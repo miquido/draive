@@ -6,8 +6,14 @@ reusable instructions and bundled resources for agents.
 In Draive, skill support is centered around:
 
 - `Skill.from_directory(...)` to load a skill directory from disk,
-- `Skill` for validated metadata, instructions, and resource access,
-- `Agent.from_skill(...)` to create a model-backed agent from a loaded skill.
+- `Skill.of(...)` to define a skill in memory,
+- `Skill` for validated metadata with lazily read instructions and resources,
+- `Agent.from_skill(...)` to create a model-backed agent from a skill.
+
+A `Skill` is lazy: it holds its name, description, metadata and the list of its files, and reads the
+content of a file, `SKILL.md` included, only when it is requested. A skill holds the loader reading
+its files, so it is not serializable, and two skills built separately are not equal even when built
+from the same directory.
 
 ## Skill Directory Format
 
@@ -21,9 +27,12 @@ my-skill/
 └── assets/
 ```
 
-`Skill.from_directory(...)` scans all regular files under the root directory (including `SKILL.md`)
-and registers them as `SkillResource` entries keyed by relative POSIX paths. Symbolic links are
-skipped, so a link pointing outside the skill root can't be loaded as a resource.
+`Skill.from_directory(...)` reads `SKILL.md` and lists all regular files under the root directory
+(including `SKILL.md`), registering them as `SkillResource` entries (a relative POSIX path and
+metadata) in `skill.resources`, keyed by their paths. No other file is read while loading: each
+request reads the file again, so changes made after loading are visible, while files added after
+loading are not listed and can't be read. Symbolic links are skipped, so a link pointing outside the
+skill root can't be loaded as a resource.
 
 ## SKILL.md Frontmatter
 
@@ -52,7 +61,7 @@ Current Draive parsing behavior:
 - `license`, `compatibility`, and `allowed-tools` are accepted and exposed through `skill.meta`
     under their original field names. `compatibility`, when provided, must contain `1..500`
     characters.
-- Unknown top-level frontmatter fields raise an error.
+- Unknown top-level frontmatter fields are ignored.
 
 ## Spec Compatibility Notes
 
@@ -88,24 +97,62 @@ print(skill.meta["skill_source"])  # path the skill was loaded from
 - resource paths stay within the skill root.
 
 Besides the frontmatter `metadata` and supported optional entries, `skill.meta` carries
-`skill_source` - the directory the skill was loaded from. Filesystem access failures raise
-`SkillLoadingFailed`, with the source directory and derived skill identifier attached.
+`skill_source` - the directory the skill was loaded from. Filesystem access failures, when loading
+or later when reading a file, raise `SkillLoadingFailed`, with the skill identifier and the source
+directory attached.
 
-## Accessing Bundled Resources
+## Reading Instructions and Resources
+
+Files are read through the scoped filesystem access as well, so reading has to run within a context
+scope.
 
 ```python
-from draive import SkillResourceMissing
+from draive import ResourceContent, SkillResourceMissing, ctx
 
-try:
-    reference = skill.resource("references/REFERENCE.md")
-    text = reference.content.to_bytes().decode("utf-8", errors="replace")
-except SkillResourceMissing:
-    text = "Missing reference"
+
+async with ctx.scope("skills.read"):
+    instructions: str = await skill.instructions()
+    try:
+        reference: ResourceContent = await skill.resource("references/REFERENCE.md")
+        text = reference.to_bytes().decode("utf-8", errors="replace")
+    except SkillResourceMissing:
+        text = "Missing reference"
 ```
 
-Resource lookup uses normalized relative POSIX paths and rejects invalid paths (absolute paths, `~`,
-or `..` traversal). Use `skill.has_resource(path)` to check availability without handling the
-exception.
+`await skill.instructions()` reads `SKILL.md`, checks that its frontmatter still holds the skill's
+`name` and `description`, and returns the Markdown body following the frontmatter. When the file was
+edited so that they differ, or its frontmatter is no longer valid, it raises
+`SkillVerificationFailed` with `reason="frontmatter"`.
+
+`await skill.resource(path)` returns the content of one file as `ResourceContent`. Resource lookup
+uses normalized relative POSIX paths and rejects invalid paths (absolute paths, `~`, or `..`
+traversal) with `ValueError`. A path the skill does not list raises `SkillResourceMissing` without
+reading anything. Use `skill.has_resource(path)` to check whether a path is listed; it reads
+nothing.
+
+## In-Memory Skills
+
+`Skill.of(...)` defines a skill without a directory. It renders `SKILL.md` from the given `name`,
+`description` and `instructions`, quoting the frontmatter values so that they are read back exactly,
+and serves the given files from memory:
+
+```python
+from draive import ResourceContent, Skill
+
+
+skill: Skill = Skill.of(
+    "csv-analysis",
+    description="Use when the user asks to analyze spreadsheets.",
+    instructions="Analyze CSV files using references/guide.md.",
+    files={
+        "references/guide.md": ResourceContent.of(b"# Guide", mime_type="text/markdown"),
+    },
+)
+```
+
+The `name` and `description` follow the same rules as the frontmatter of a skill directory, and the
+file paths the same rules as resource lookup; `files` can't hold `SKILL.md`. Invalid values raise
+`ValueError`.
 
 ## Creating Agents From Skills
 
@@ -129,11 +176,15 @@ async with ctx.scope(
         print(chunk)
 ```
 
-`Agent.from_skill(...)` uses the skill instructions as agent instructions, derives the agent
+`Agent.from_skill(...)` reads nothing from the skill when the agent is created. At the start of
+every turn it loads the agent instructions with `await skill.instructions()`, so a turn fails with
+the raised exception when the instructions can't be loaded or verified. It derives the agent
 identity from the skill `name`, `description` and `meta`, and automatically adds a
 `read_resource(path)` tool that lets the model read bundled files by relative path during execution.
 UTF-8 text resources are returned as text; binary resources are returned as typed `ResourceContent`
-so their original bytes and media type are preserved.
+so their original bytes and media type are preserved. A failed read is reported to the model as a
+tool error naming the path and the failure - an invalid path, a missing resource, a loading failure
+or a verification failure - without any file content.
 
 It also accepts the remaining `Agent.generative(...)` configuration:
 
@@ -145,3 +196,11 @@ It also accepts the remaining `Agent.generative(...)` configuration:
 
 The resources tool can also be obtained on its own with `skill.resources_tool()` - useful when
 building the agent by hand or exposing skill files to an existing toolbox.
+
+Remote skills whose files are not listed have `skill.resources` set to `"dynamic"`. A 16 MiB cap
+applies to each tool returned by `skill.resources_tool()` over such a skill, for the tool's
+lifetime: the tool counts the bytes it reads, and once the count exceeds 16 MiB, that call and every
+later call of the same tool fails with a size verification failure. An agent created with
+`Agent.from_skill(...)` keeps one such tool for as long as it exists, so the resource reads of a
+long-lived agent fail permanently once 16 MiB is reached; the instructions it loads each turn are
+not counted. Calling `skill.resource(path)` directly is not capped.

@@ -7,30 +7,27 @@ from draive.resources import ResourceContent
 from draive.skills import Skill, SkillLoadingFailed, SkillResource, SkillResourceMissing
 
 
-def test_skill_resource_lookup_uses_normalized_paths() -> None:
+@pytest.mark.asyncio
+async def test_skill_resource_lookup_uses_normalized_paths() -> None:
     skill = Skill.of(
         "csv-analysis",
         description="Use when user asks to analyze spreadsheets",
         instructions="Analyze CSV files using references.",
-        resources=(
-            SkillResource.of(
-                "references/guide.md",
-                content=ResourceContent.of(b"# guide", mime_type="text/plain"),
-            ),
-        ),
+        files={"./references/guide.md": ResourceContent.of(b"# guide", mime_type="text/plain")},
     )
 
-    resolved = skill.resource("./references/guide.md")
+    resolved = await skill.resource("./references/guide.md")
 
-    assert resolved.path == "references/guide.md"
-    assert resolved.content.to_bytes() == b"# guide"
+    assert skill.has_resource("references/guide.md")
+    assert resolved.to_bytes() == b"# guide"
 
 
-def test_skill_resource_lookup_raises_when_missing() -> None:
+@pytest.mark.asyncio
+async def test_skill_resource_lookup_raises_when_missing() -> None:
     skill = Skill.of("example", description="desc", instructions="Follow instructions")
 
     with pytest.raises(SkillResourceMissing) as exc_info:
-        skill.resource("references/missing.md")
+        await skill.resource("references/missing.md")
 
     assert exc_info.value.skill == "example"
     assert exc_info.value.path == "references/missing.md"
@@ -38,22 +35,13 @@ def test_skill_resource_lookup_raises_when_missing() -> None:
 
 def test_skill_rejects_absolute_or_parent_resource_paths() -> None:
     with pytest.raises(ValueError):
-        SkillResource.of(
-            "/references/guide.md",
-            content=ResourceContent.of(b"nope", mime_type="text/plain"),
-        )
+        SkillResource.of("/references/guide.md")
 
     with pytest.raises(ValueError):
-        SkillResource.of(
-            "../references/guide.md",
-            content=ResourceContent.of(b"nope", mime_type="text/plain"),
-        )
+        SkillResource.of("../references/guide.md")
 
     with pytest.raises(ValueError):
-        SkillResource.of(
-            "~references/guide.md",
-            content=ResourceContent.of(b"nope", mime_type="text/plain"),
-        )
+        SkillResource.of("~references/guide.md")
 
 
 @pytest.mark.asyncio
@@ -88,6 +76,7 @@ async def test_skill_from_directory_loads_frontmatter_and_resources(
 
     async with ctx.scope("test"):
         skill = await Skill.from_directory(skill_root)
+        instructions = await skill.instructions()
 
     assert skill.name == "csv-analysis"
     assert skill.description == "Use this skill when analyzing csv files."
@@ -96,8 +85,7 @@ async def test_skill_from_directory_loads_frontmatter_and_resources(
     assert skill.meta["license"] == "Apache-2.0"
     assert skill.meta["compatibility"] == "Requires Python 3.15 or newer."
     assert skill.meta["allowed-tools"] == "Read Bash(git:*)"
-    assert skill.instructions is not None
-    assert "Quick Start" in skill.instructions
+    assert "Quick Start" in instructions
     assert skill.has_resource("SKILL.md")
     assert skill.has_resource("references/guide.md")
     assert skill.has_resource("assets/schema.json")
@@ -124,7 +112,7 @@ async def test_skill_from_directory_translates_file_access_failures(tmp_path: Pa
             await Skill.from_directory(skill_root)
 
     assert exc_info.value.skill == "missing-skill"
-    assert exc_info.value.source == skill_root
+    assert exc_info.value.source == str(skill_root)
 
 
 @pytest.mark.asyncio
@@ -299,7 +287,7 @@ async def test_skill_resources_tool_preserves_binary_content() -> None:
         "image-skill",
         description="Provides an image.",
         instructions="Read the image.",
-        resources=(SkillResource.of("assets/image.png", content=content),),
+        files={"assets/image.png": content},
     )
 
     chunks = [chunk async for chunk in skill.resources_tool().call(path="assets/image.png")]
