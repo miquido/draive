@@ -1,11 +1,12 @@
 import asyncio
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from functools import partial
 from typing import final
 
 from haiway import Subprocess, SubprocessException, SubprocessMarker, ctx
 
-from draive.utils._pipes import Lines, StderrTail
+from draive.utils._pipes import Lines, StderrTail, discarding
 from draive.utils._tasks import completed, supervised
 
 __all__ = (
@@ -124,6 +125,21 @@ async def _abandoned(
     except SubprocessException as exc:
         ctx.log_error("Held process failed while its holder ended", exception=exc)
 
+    except Exception as exc:
+        # not a failure of the stop haiway reports - its message can carry sensitive data, the
+        # type only
+        ctx.log_error(f"Held process failed with {type(exc).__name__} while its holder ended")
+
+
+def _outputs_discarded(
+    discard: Callable[[asyncio.StreamReader], None],
+    started: asyncio.Future[Subprocess],
+    /,
+) -> None:
+    process: Subprocess = started.result()
+    discard(process.stdout)
+    discard(process.stderr)
+
 
 @asynccontextmanager
 async def held_process(
@@ -179,7 +195,11 @@ async def held_process(
 
     except BaseException:
         released.set()
-        await _abandoned(owner)
+        # it may start still, then both outputs are read until it is stopped
+        with discarding(failure="Reading the outputs of a held process failed") as discard:
+            started.add_done_callback(partial(_outputs_discarded, discard))
+            await _abandoned(owner)
+
         raise
 
     if not started.done():

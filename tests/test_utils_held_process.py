@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from haiway import SubprocessException, SubprocessMarker, ctx
+from haiway import Subprocess, SubprocessException, SubprocessMarker, ctx
 from haiway.helpers import processes as haiway_processes
 
 from draive.utils._pipes import OutputOverLimit
@@ -137,7 +137,7 @@ async def test_a_secret_which_can_not_be_redacted_fails_before_the_start(tmp_pat
                     directory=os.getcwd(),
                     grace=0.5,
                     output_limit=1024,
-                    secrets=("\udcff",),  # an undecodable byte of the environment
+                    secrets=("\ud800",),  # no bytes the process could see stand for it
                 ):
                     pytest.fail("entered")
 
@@ -148,6 +148,25 @@ async def test_a_secret_which_can_not_be_redacted_fails_before_the_start(tmp_pat
     finally:
         if started.exists() and (written := started.read_text()):
             _killed(int(written))
+
+
+@pytest.mark.asyncio
+async def test_a_secret_with_an_undecodable_byte_of_the_environment_is_redacted() -> None:
+    async with ctx.scope("test"):
+        async with held_process(
+            sys.executable,
+            "-c",
+            f"# {_MARK}\nimport os, sys\n"
+            "sys.stderr.buffer.write(b'a ' + os.environb[b'SECRET'] + b' b')",
+            environment={"SECRET": "token-\udcff"},  # as os.environ holds a byte not UTF-8
+            directory=os.getcwd(),
+            grace=0.5,
+            output_limit=1024,
+            secrets=("token-\udcff",),
+        ) as hold:
+            await hold.ended(5)
+
+    assert hold.stderr.text == "a *** b"
 
 
 @pytest.mark.asyncio
@@ -260,37 +279,76 @@ async def test_cancellation_before_the_start_leaves_no_process(tmp_path: Path) -
     assert not started.exists()
 
 
-@pytest.mark.asyncio
-async def test_cancellation_while_starting_stops_the_started_process(
+def _gated_start(
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> tuple[asyncio.Future[Subprocess], asyncio.Event]:
     # held after the process was created, before the holder can enter
-    created: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+    created: asyncio.Future[Subprocess] = asyncio.get_running_loop().create_future()
     gate = asyncio.Event()
     start = haiway_processes._start
 
     async def gated(launch: Any) -> Any:
         running = await start(launch)
-        created.set_result(running.subprocess.pid)
+        created.set_result(running.subprocess)
         await gate.wait()
         return running
 
     monkeypatch.setattr(haiway_processes, "_start", gated)
+    return created, gate
+
+
+async def _cancelled_while_starting(
+    code: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Subprocess:
+    created, gate = _gated_start(monkeypatch)
 
     async def holding() -> None:
-        async with _held("import time\ntime.sleep(60)"):
+        async with _held(code):
             pytest.fail("entered")
 
-    async with ctx.scope("test"):
-        task = asyncio.create_task(holding())
-        pid = await asyncio.wait_for(created, 5)
+    task = asyncio.create_task(holding())
+    try:
+        # shielded: a slow start must not fail the helper once it created the process
+        process = await asyncio.wait_for(asyncio.shield(created), 5)
         task.cancel()
         await asyncio.sleep(0.05)
-        gate.set()
+
+    finally:
+        gate.set()  # the stop runs on failure too
+        task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    assert not _alive(pid)  # a child of this process, reaped by its stop
+    return process
+
+
+@pytest.mark.asyncio
+async def test_cancellation_while_starting_stops_the_started_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with ctx.scope("test"):
+        process = await _cancelled_while_starting("import time\ntime.sleep(60)", monkeypatch)
+
+    assert not _alive(process.pid)  # a child of this process, reaped by its stop
+
+
+@pytest.mark.asyncio
+async def test_cancellation_while_starting_reads_both_outputs_through_the_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a process blocked on a full pipe would not end at the end of its input, it would be
+    # terminated
+    async with ctx.scope("test"):
+        process = await _cancelled_while_starting(
+            "import sys\n"
+            "sys.stdout.write('o' * (1024 * 1024))\n"
+            "sys.stderr.write('e' * (1024 * 1024))\n"
+            "sys.stdin.read()",
+            monkeypatch,
+        )
+
+    assert process.returncode == 0
 
 
 @pytest.mark.asyncio
@@ -322,13 +380,16 @@ async def test_a_release_ends_the_output_held_open_by_a_grandchild() -> None:
             _killed(grandchild)
 
 
-def _failing_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+def _failing_stop(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception | None = None,
+) -> None:
     # a stop of a real process does not fail - this one stops it, then reports a failure
     stop = haiway_processes._stop
 
     async def failing(running: Any) -> None:
         await stop(running)
-        raise SubprocessException("Subprocess did not exit after SIGKILL")
+        raise failure or SubprocessException("Subprocess did not exit after SIGKILL")
 
     monkeypatch.setattr(haiway_processes, "_stop", failing)
 
@@ -383,6 +444,32 @@ async def test_a_failed_stop_does_not_replace_the_cancellation(
             await task
 
         assert not _alive(holds[0].process.pid)
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_failure_of_the_stop_does_not_replace_the_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _failing_stop(monkeypatch, RuntimeError("secret message"))
+    entered = asyncio.Event()
+
+    async def holding() -> None:
+        async with _held(_STUBBORN, grace=0.2) as hold:
+            await _ready(hold)
+            entered.set()
+            await asyncio.Event().wait()
+
+    async with ctx.scope("test"):
+        with caplog.at_level("ERROR"):
+            task = asyncio.create_task(holding())
+            await asyncio.wait_for(entered.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    assert "Held process failed with RuntimeError" in caplog.text
+    assert "secret message" not in caplog.text
 
 
 @pytest.mark.asyncio

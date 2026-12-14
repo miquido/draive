@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from haiway import ValidationError, ctx
+from haiway import SubprocessMarker, ValidationError, ctx
 
 from draive.codex import (
     Codex,
@@ -244,6 +244,9 @@ async def test_stdio_secret_is_redacted_from_error_output(tmp_path: Path) -> Non
     assert "key-secret" not in raised.value.stderr
 
 
+_MANAGED = ("TMPPREFIX", "TMPDIR", "HOME", *SubprocessMarker.fresh().environment)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("policy", "expected"),
@@ -253,11 +256,47 @@ async def test_stdio_secret_is_redacted_from_error_output(tmp_path: Path) -> Non
         ({"exclude": ["A_*"]}, {"exclude": ["A_*", "DRAIVE_MCP_*"]}),
         (
             {"include_only": ["B"], "exclude": ["A_*"]},
-            {"include_only": ["B"], "exclude": ["A_*", "DRAIVE_MCP_*"]},
+            {"include_only": ["B", *_MANAGED], "exclude": ["A_*", "DRAIVE_MCP_*"]},
+        ),
+        (
+            {"include_only": [], "exclude": ["A_*"]},
+            {"include_only": [], "exclude": ["A_*", "DRAIVE_MCP_*"]},
+        ),
+        (
+            {"include_only": ["HOME", "B"]},
+            {
+                "include_only": [
+                    "HOME",
+                    "B",
+                    *(name for name in _MANAGED if name != "HOME"),
+                ],
+                "exclude": ["DRAIVE_MCP_*"],
+            },
         ),
         (
             {"filters": {"A_*": "exclude", "B": "include"}},
-            {"filters": {"A_*": "exclude", "B": "include", "DRAIVE_MCP_*": "exclude"}},
+            {
+                "filters": {
+                    "A_*": "exclude",
+                    "B": "include",
+                    "DRAIVE_MCP_*": "exclude",
+                    **dict.fromkeys(_MANAGED, "include"),
+                }
+            },
+        ),
+        (
+            {"filters": {"home": "exclude", "tmpdir": "include", "B": "include"}},
+            {
+                "filters": {
+                    "B": "include",
+                    "DRAIVE_MCP_*": "exclude",
+                    **dict.fromkeys(_MANAGED, "include"),
+                }
+            },
+        ),
+        (
+            {"filters": {"A_*": "exclude", "home": "exclude"}},
+            {"filters": {"A_*": "exclude", "home": "exclude", "DRAIVE_MCP_*": "exclude"}},
         ),
     ],
 )
@@ -278,7 +317,16 @@ async def test_command_environment_always_excludes_the_secrets(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("policy", [{"exclude": "A"}, {"exclude": 1}, {"filters": ["A"]}])
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {"exclude": "A"},
+        {"exclude": 1},
+        {"filters": ["A"]},
+        {"include_only": "A"},
+        {"include_only": 1},
+    ],
+)
 async def test_malformed_command_environment_exclusions_are_rejected(
     tmp_path: Path, policy: Any
 ) -> None:

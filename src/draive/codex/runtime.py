@@ -1026,11 +1026,12 @@ def _managed_policy(
         raise ValueError("Codex shell_environment_policy.set must be a table")
     # the marker of the process of the run reaches the commands the same way, its entries are
     # empty where the process is not marked by its environment
-    for name in ("TMPDIR", "HOME", *marker.environment):
+    reserved = ("TMPDIR", "HOME", *marker.environment)
+    for name in reserved:
         if name in variables:
             raise ValueError(f"Codex shell_environment_policy.set.{name} is managed by Draive")
     return {
-        **_without_secrets(policy),
+        **_with_managed_names(_without_secrets(policy), ("TMPPREFIX", *reserved)),
         "set": {
             "TMPPREFIX": str(Path(directories.shell_temporary) / "zsh"),
             **variables,
@@ -1039,6 +1040,29 @@ def _managed_policy(
             "HOME": directories.shell_home,
         },
     }
+
+
+def _with_managed_names(
+    policy: Mapping[str, BasicValue], names: Sequence[str]
+) -> Mapping[str, BasicValue]:
+    # Codex applies the include lists after "set", so a caller allowlist would remove the managed
+    # variables again. An empty list is no filter for Codex and must stay one, as are exclusions
+    result = dict(policy)
+    included = policy.get("include_only")
+    if included is not None:
+        if not isinstance(included, Sequence) or isinstance(included, str):
+            raise ValueError("Codex shell_environment_policy.include_only must be an array")
+        if included:
+            result["include_only"] = [*included, *(name for name in names if name not in included)]
+    filters = policy.get("filters")
+    if isinstance(filters, Mapping) and "include" in filters.values():
+        # names of the caller which differ in case only are rejected by Codex as duplicates
+        lowered = {name.lower() for name in names}
+        result["filters"] = {
+            **{key: value for key, value in filters.items() if key.lower() not in lowered},
+            **dict.fromkeys(names, "include"),
+        }
+    return result
 
 
 def _without_secrets(policy: Mapping[str, BasicValue]) -> Mapping[str, BasicValue]:

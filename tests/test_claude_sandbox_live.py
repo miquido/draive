@@ -731,7 +731,9 @@ async def test_background_commands_started_by_a_command_are_killed_after_the_run
     kind: str,
 ) -> None:
     token = f"background-{uuid.uuid4().hex}"
-    gate = tmp_path / "gate"
+    work = tmp_path / "work"  # the sandbox hides the rest of tmp_path from commands
+    work.mkdir()
+    gate = work / "gate"
     # the command itself holds the turn open until the test has seen the background process run
     command = (
         _BACKGROUND[kind].format(head=token[:12], tail=token[12:])
@@ -739,14 +741,14 @@ async def test_background_commands_started_by_a_command_are_killed_after_the_run
     )
     stub.add(Run("RUN-BACKGROUND", (lambda _: command,)))
 
-    task = asyncio.create_task(call(stub, "RUN-BACKGROUND"))
+    task = asyncio.create_task(call(stub, "RUN-BACKGROUND", directory=str(work)))
     try:
         assert await _eventually(lambda: bool(_processes(token))), (
             "the background process never ran"
         )
         observed = set(_processes(token))
         gate.touch()  # the command ends, and the turn with it
-        await task
+        await asyncio.wait_for(task, 60)
         assert await _eventually(lambda: not observed & set(_processes(token)), 10), observed
 
     finally:

@@ -12,6 +12,7 @@ __all__ = (
     "detached",
     "supervised",
     "threaded",
+    "unwound",
 )
 
 # tasks outliving whoever started them - the loop keeps its tasks weakly, they are referenced
@@ -25,6 +26,25 @@ async def completed[Result](
 ) -> Result:
     # cleanup has to complete however the caller was cancelled, also by scopes which cancel
     # again every await - the cancellation is propagated once the task is done
+    try:
+        await unwound(task)
+
+    except asyncio.CancelledError:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            # the cancellation wins, the failure is not dropped silently - its message can
+            # carry sensitive data, the type only
+            ctx.log_error(f"Task failed with {type(error).__name__} while its caller was cancelled")
+
+        raise
+
+    return task.result()
+
+
+async def unwound(
+    task: asyncio.Task[Any],
+    /,
+) -> None:
+    # waits until the task is done, a cancellation of the caller is propagated then
     cancelled: bool = False
     while not task.done():
         try:
@@ -34,14 +54,7 @@ async def completed[Result](
             cancelled = True
 
     if cancelled:
-        if not task.cancelled() and (error := task.exception()) is not None:
-            # the cancellation wins, the failure is not dropped silently - its message can
-            # carry sensitive data, the type only
-            ctx.log_error(f"Task failed with {type(error).__name__} while its caller was cancelled")
-
         raise asyncio.CancelledError
-
-    return task.result()
 
 
 async def threaded[Result](

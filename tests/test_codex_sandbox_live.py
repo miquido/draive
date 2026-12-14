@@ -299,6 +299,7 @@ async def test_shell_commands_resolve_through_the_minimal_path(sandbox_root: Pat
         {"inherit": "all", "exclude": ["UNRELATED_*"]},
         {"inherit": "all", "include_only": ["PATH", "DRAIVE_*"]},
         {"inherit": "all", "filters": {"UNRELATED_*": "exclude"}},
+        {"inherit": "all", "filters": {"PATH": "include"}},
     ],
 )
 async def test_commands_do_not_see_the_secrets_of_the_app_server(
@@ -332,6 +333,10 @@ async def test_commands_do_not_see_the_secrets_of_the_app_server(
         if item.get("type") == "function_call_output"
     )
     assert "PATH=" in output  # the command did run
+    # the private home and temporary directory survive the include lists of the caller
+    environment = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    assert Path(environment["HOME"]).name == "shell-home"
+    assert Path(environment["TMPDIR"]).name == "shell-tmp"
     assert "DRAIVE_MCP_" not in output
     assert "tok-secret" not in output
     assert "key-secret" not in output

@@ -1,9 +1,12 @@
 import asyncio
+import gc
+import logging
 import os
 import signal
 import sys
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager, suppress
+from typing import Any
 
 import pytest
 from haiway import Subprocess, ctx
@@ -112,6 +115,16 @@ async def test_tail_shows_a_part_of_a_secret_which_is_not_its_end() -> None:
     await _drained(tail, b"SECRET-VALUE-extra EXIT")
 
     assert tail.text == "***-extra EXIT"
+
+
+@pytest.mark.asyncio
+async def test_tail_redacts_a_secret_with_an_undecodable_byte_as_written() -> None:
+    tail = StderrTail(("token-\udcff",))  # as the environment holds a byte which is not UTF-8
+    tail.hide("late-\udcfe")
+
+    await _drained(tail, b"a token-\xff b late-\xfe c")
+
+    assert tail.text == "a *** b *** c"
 
 
 @pytest.mark.asyncio
@@ -441,3 +454,96 @@ async def test_lines_ending_after_waiting_count_every_wait_of_a_writer_which_nev
 
     finally:
         writer.cancel()
+
+
+class _SlowlyUnwinding(asyncio.StreamReader):
+    # a cancelled read unwinds only once let to, a call may be cancelled meanwhile
+    def __init__(self) -> None:
+        super().__init__()
+        self.unwind = asyncio.Event()
+
+    async def read(self, n: int = -1) -> bytes:
+        try:
+            return await super().read(n)
+
+        except asyncio.CancelledError:
+            await self.unwind.wait()
+            raise
+
+
+async def _cancelled_while_unwinding(reader: _SlowlyUnwinding, lines: Lines) -> asyncio.Task[bytes]:
+    pending = asyncio.create_task(lines.next())
+    reader.feed_data(b"partial")
+    lines.end_after_waiting(0.05)
+    await asyncio.sleep(0.2)  # waited for too long, the read is unwinding
+    pending.cancel()
+    await asyncio.sleep(0.05)
+    return pending
+
+
+@pytest.mark.asyncio
+async def test_lines_cancelled_while_ending_after_waiting_keep_the_partial_last_line() -> None:
+    reader = _SlowlyUnwinding()
+    lines = Lines(reader, limit=1024)
+    pending = await _cancelled_while_unwinding(reader, lines)
+    reader.unwind.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(pending, 5)
+
+    assert await asyncio.wait_for(lines.next(), 5) == b"partial"
+    assert await lines.next() == b""
+
+
+@pytest.mark.asyncio
+async def test_lines_cancelled_while_ending_after_waiting_leave_the_reader_free() -> None:
+    reader = _SlowlyUnwinding()
+    lines = Lines(reader, limit=1024)
+    pending = await _cancelled_while_unwinding(reader, lines)
+    try:
+        assert not pending.done()  # the cancellation waits for the read to unwind
+
+    finally:
+        reader.unwind.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(pending, 5)
+
+    # read at once, a read of the lines which was still unwinding would refuse it
+    asyncio.get_running_loop().call_soon(reader.feed_data, b"x")
+    assert await asyncio.wait_for(reader.read(1), 5) == b"x"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_keeping_reports_a_failure_of_the_read_it_took_over(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    unretrieved: list[dict[str, Any]] = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda _, context: unretrieved.append(context))
+    try:
+        async with ctx.scope("test"):
+            with caplog.at_level(logging.ERROR):
+                reader = asyncio.StreamReader()
+                lines = Lines(reader, limit=1024)
+                pending = asyncio.create_task(lines.next())
+                await asyncio.sleep(0.01)
+                keeping = asyncio.create_task(lines.keep())
+                await asyncio.sleep(0.01)  # waiting for the read it took over
+                # the read fails in the same iteration as keeping is cancelled
+                reader.set_exception(OSError("secret message"))
+                keeping.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await keeping
+
+                assert await asyncio.wait_for(pending, 5) == b""
+                del pending, keeping
+                gc.collect()
+                await asyncio.sleep(0)
+                gc.collect()
+
+    finally:
+        loop.set_exception_handler(None)
+
+    assert unretrieved == []
+    assert "OSError" in caplog.text
+    assert "secret message" not in caplog.text
