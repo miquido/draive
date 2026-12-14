@@ -394,7 +394,9 @@ Jobs are not retried by default (`retry_limit=0`). A job can still run more than
 bodies to be idempotent.
 
 `ServerContext(jobs_store=...)` from `draive.starlette` or `draive.fastapi` runs the jobs runtime
-within the application lifespan.
+within the application lifespan. Each try of a job records through the application's
+`observability`, as its requests do, starting a trace of its own linked to the scope which spawned
+the job.
 
 ## Putting it together
 

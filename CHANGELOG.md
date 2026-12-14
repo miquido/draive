@@ -31,9 +31,12 @@
 - The file tools `Read` and `Edit` are denied on the `.credentials.json` of the run's configuration
     directory, and forked sessions never copy its link, which is removed when the run ends.
 - Development uses uv 0.13.15.
-- Dependencies updated: draive requires haiway 0.72.2, the `openai`, `openai_realtime` and `vllm`
+- Dependencies updated: draive requires haiway 0.73.0, the `openai`, `openai_realtime` and `vllm`
     extras require OpenAI 3.68, `anthropic` and `anthropic_bedrock` Anthropic 2.20, `gemini`
-    google-genai 3.9.0 and `fastapi` FastAPI 0.168; no major version changed.
+    google-genai 3.9.0 and `fastapi` FastAPI 0.168; no major version changed. With haiway 0.73.0
+    the job tries run by `ServerContext` of `draive.starlette` and `draive.fastapi` record through
+    the application's `observability`, as its requests do; without one they log through the root
+    logger instead of a logger named after the job.
 
 ### Removed
 
