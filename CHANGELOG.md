@@ -5,6 +5,7 @@
 ### Added
 
 - Logins kept in the macOS keychain are supported by `ClaudeCodeLocalLogin`.
+- `draive` re-exports `JobObservabilityPreparing` of haiway 0.73.0.
 
 ### Changed
 
