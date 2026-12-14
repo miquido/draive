@@ -1,10 +1,19 @@
+import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-from draive.claude import ClaudeCodeConfig, ClaudeCodeSandbox
+from draive.claude import (
+    ClaudeCodeConfig,
+    ClaudeCodeLaunch,
+    ClaudeCodeNoSandbox,
+    ClaudeCodeSandbox,
+    ClaudeCodeUnavailable,
+)
 from draive.claude import _settings as settings_module
+from draive.claude._rules import file_pattern
 from draive.claude._settings import (
     command_reads,
     credential_variables,
@@ -13,6 +22,8 @@ from draive.claude._settings import (
     runtime_reads,
     spellings,
 )
+from draive.claude._storage import parent_path
+from draive.claude.workspace import CREDENTIALS_FILE, LAUNCH_PREFIX
 from tests._claude_cli import WORKSPACE, settings_of
 
 DARWIN = pytest.mark.skipif(sys.platform != "darwin", reason="paths of macOS")
@@ -126,3 +137,105 @@ def test_link_spellings_end_at_the_root_of_any_spelling(
     monkeypatch.setattr(settings_module, "is_linux", lambda: False)
 
     assert "//" not in link_spellings((path,))
+
+
+_PARENT = str(parent_path())
+
+
+@pytest.mark.parametrize(
+    "allowing",
+    [
+        pytest.param(
+            lambda path: ClaudeCodeConfig(additional_directories=(path,)), id="additional"
+        ),
+        pytest.param(
+            lambda path: ClaudeCodeConfig(
+                settings={"permissions": {"additionalDirectories": [path]}}
+            ),
+            id="settings-additional",
+        ),
+        pytest.param(
+            lambda path: ClaudeCodeConfig(
+                settings={"sandbox": {"filesystem": {"allowRead": [path]}}}
+            ),
+            id="settings-allow-read",
+        ),
+        pytest.param(
+            lambda path: ClaudeCodeConfig(
+                settings={"sandbox": {"filesystem": {"allowWrite": [path]}}}
+            ),
+            id="settings-allow-write",
+        ),
+        pytest.param(
+            lambda path: ClaudeCodeConfig(sandbox=ClaudeCodeSandbox(allowed_reads=(path,))),
+            id="allowed-reads",
+        ),
+        pytest.param(
+            lambda path: ClaudeCodeConfig(sandbox=ClaudeCodeSandbox(allowed_writes=(path,))),
+            id="allowed-writes",
+        ),
+        pytest.param(lambda path: ClaudeCodeConfig(plugin_directories=(path,)), id="plugins"),
+        pytest.param(lambda path: ClaudeCodeConfig(directory=path), id="directory"),
+    ],
+)
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param(_PARENT, id="parent"),
+        pytest.param(f"{_PARENT}/", id="parent-slash"),
+        pytest.param(f"/{_PARENT}/../{os.path.basename(_PARENT)}", id="parent-spelled"),
+        pytest.param(_PARENT.upper(), id="parent-case"),
+        pytest.param(f"{_PARENT}/{LAUNCH_PREFIX}abc", id="launch"),
+        pytest.param(f"{_PARENT}/{LAUNCH_PREFIX}abc/{CREDENTIALS_FILE}", id="credentials"),
+        pytest.param(f"/private{_PARENT}", id="parent-real", marks=DARWIN),
+        pytest.param(
+            f"/private/TMP/drv-{os.getuid()}/{LAUNCH_PREFIX}abc", id="real-case", marks=DARWIN
+        ),
+    ],
+)
+def test_allowing_the_private_directory_of_the_runs_is_refused(
+    allowing: Callable[[str], ClaudeCodeConfig],
+    path: str,
+) -> None:
+    # it holds the launch directories and the credentials files of local logins within them
+    with pytest.raises(ClaudeCodeUnavailable, match="private directory"):
+        ClaudeCodeLaunch.of(allowing(path), binary="/bin/claude", prompt=[], workspace=WORKSPACE)
+
+
+def test_allowing_a_link_to_the_private_directory_of_the_runs_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "link").symlink_to(_PARENT)
+    config = ClaudeCodeConfig(sandbox=ClaudeCodeSandbox(allowed_reads=(str(tmp_path / "link"),)))
+
+    with pytest.raises(ClaudeCodeUnavailable, match="private directory"):
+        ClaudeCodeLaunch.of(config, binary="/bin/claude", prompt=[], workspace=WORKSPACE)
+
+
+@pytest.mark.parametrize(
+    "ancestor",
+    ["/tmp", pytest.param("/private/tmp", marks=DARWIN)],
+)
+def test_allowing_an_ancestor_keeps_the_private_directory_of_the_runs_hidden(
+    ancestor: str,
+) -> None:
+    config = ClaudeCodeConfig(
+        tools=("Read", "Bash"),
+        additional_directories=(ancestor,),
+        sandbox=ClaudeCodeSandbox(allowed_reads=(ancestor,)),
+    )
+
+    launch = ClaudeCodeLaunch.of(config, binary="/bin/claude", prompt=[], workspace=WORKSPACE)
+
+    for spelling in spellings(_PARENT):
+        for tool in ("Read", "Edit"):
+            assert f"{tool}({file_pattern(spelling)}/**)" in launch.denied_tools
+            assert f"{tool}({file_pattern(spelling)})" in launch.denied_tools
+
+
+def test_allowing_the_private_directory_without_a_sandbox_keeps_launches_hidden() -> None:
+    # nothing confines the commands, the file tools are denied the launch directories regardless
+    config = ClaudeCodeConfig(additional_directories=(_PARENT,), sandbox=ClaudeCodeNoSandbox())
+
+    launch = ClaudeCodeLaunch.of(config, binary="/bin/claude", prompt=[], workspace=WORKSPACE)
+
+    for spelling in spellings(_PARENT):
+        assert f"Read({file_pattern(spelling)}/{LAUNCH_PREFIX}*/**)" in launch.denied_tools

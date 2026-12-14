@@ -313,7 +313,8 @@ class ClaudeCodeLaunch(State):
             When account connectors are enabled and the credential can not use them, the
             configuration of connectors or ``CLAUDE.md`` can not work, or the sandbox can not
             start for its tools missing, or the initialize request exceeds the limit of Claude
-            Code.
+            Code, or with ``ClaudeCodeSandbox`` a path the configuration allows the run lies
+            within the private directory of the runs - see ``prepare_settings``.
         ValueError
             When ``tools_server`` is given and the configured MCP servers use the ``draive`` name.
         """
@@ -465,6 +466,15 @@ class ClaudeCodeLaunch(State):
         -------
         Mapping[str, BasicValue]
             The settings, ``verbose`` is always set.
+
+        Raises
+        ------
+        ClaudeCodeUnavailable
+            When the commands of ``Bash`` are sandboxed and the configured working directory or
+            a path the configuration allows - the additional, plugin, ``allowed_reads`` and
+            ``allowed_writes`` ones and those of ``permissions`` and ``sandbox.filesystem`` of the
+            settings - is the private directory of the runs or lies within it in any spelling.
+            It holds the launch directories with the credentials of local logins.
         """
         return settings_value(config, workspace, tools_server)
 

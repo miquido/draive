@@ -25,6 +25,7 @@ from draive.claude.config import (
     ClaudeCodeSandbox,
     ClaudeCodeSkipAdditionalClaudeMd,
 )
+from draive.claude.exceptions import ClaudeCodeUnavailable
 from draive.claude.tools import TOOLS_SERVER_KEY, TOOLS_SERVER_RULE
 from draive.claude.workspace import CREDENTIALS_FILE, LAUNCH_PREFIX, ClaudeCodeWorkspace
 
@@ -416,13 +417,36 @@ def read_scopes(
     permissions = cast(Mapping[str, BasicValue], config.settings.get("permissions", {}))
     configured_sandbox = cast(Mapping[str, BasicValue], config.settings.get("sandbox", {}))
     filesystem = cast(Mapping[str, BasicValue], configured_sandbox.get("filesystem", {}))
-    own: list[str] = [
+    configured: tuple[str, ...] = (
         *config.additional_directories,
         *cast(Sequence[str], permissions.get("additionalDirectories", ())),
         *cast(Sequence[str], filesystem.get("allowRead", ())),
         *cast(Sequence[str], filesystem.get("allowWrite", ())),
         *sandbox.allowed_writes,
         *config.plugin_directories,  # read only, nothing makes them writable
+    )
+    # the private directory of the user holds the launch directories with the credentials files
+    # of local logins, an allowed path at or within it would open them to the run - it is never
+    # given by the configuration, in any spelling or case, which the rules of the file tools and
+    # the file systems of macOS ignore. Only the own directories of the run lie within it
+    private: tuple[str, ...] = tuple(
+        normpath(spelling).casefold() for spelling in spellings(str(parent_path()))
+    )
+    for path in (
+        *configured,
+        *sandbox.allowed_reads,
+        *(() if config.directory is Missing else (config.directory,)),
+    ):
+        for spelling in spellings(path):
+            folded: str = normpath(spelling).casefold()
+            if any(folded == root or folded.startswith(root + os.sep) for root in private):
+                raise ClaudeCodeUnavailable(
+                    f"allowed path '{path}' is within the private directory of the runs, which"
+                    " holds their credentials and is never readable by a run"
+                )
+
+    own: list[str] = [
+        *configured,
         workspace.directory,
         workspace.home,
         workspace.shell_home,
