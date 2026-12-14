@@ -30,6 +30,7 @@
     the login is never readable by the run.
 - The file tools `Read` and `Edit` are denied on the `.credentials.json` of the run's configuration
     directory, and forked sessions never copy its link, which is removed when the run ends.
+- Development uses uv 0.13.15.
 
 ### Removed
 
