@@ -1,13 +1,15 @@
 # TDS-002 — MCP skills
 
 - Status: proposed
-- Version: 0.4 (review triage: D-28 to D-36 from the main agent, review fixes, TDS-001 v0.9; no
-    question open)
-- Date: 2026-12-07
+- Version: 0.6 (round 6: every haiway citation re-grounded at haiway 0.73.0 as D-51; round 5: the
+    decisions of 2026-12-14 applied as D-37 to D-50 and matched to TDS-001 v0.12; round 4: review
+    triage D-28 to D-36)
+- Date: 2026-12-14
 - Author: not given by the brief
-- Grounded at: d1e0390 (branch `feature/mcp-rewrite`, plus uncommitted changes to `AGENTS.md`,
-    `Makefile` and `README.md` and the untracked `specs/`)
-- Related: [TDS-001](TDS-001-mcp-core.md) (the MCP core this specification builds on, version 0.9;
+- Grounded at: 7bc4353 (haiway 0.73.0, uvicorn 0.56.0 as installed in .venv); branch
+    `feature/mcp-rewrite`, with uncommitted changes under `specs/` and in `pyproject.toml` and
+    `uv.lock` (the haiway 0.73.0 pin)
+- Related: [TDS-001](TDS-001-mcp-core.md) (the MCP core this specification builds on, version 0.12;
     the changes it needed are listed in [Required from TDS-001](#required-from-tds-001) and applied
     there as its D-64); [TDS-003](TDS-003-mcp-tasks.md) (MCP Tasks extension, the specification D-6
     refers to)
@@ -35,69 +37,86 @@ keywords; they bind the protocol, not this document.
 ## Glossary
 
 Terms of [TDS-001](TDS-001-mcp-core.md#glossary) (MCP, extension, `MCPClient`, `MCPClients`,
-`MCPServer`, model-visible failure, tools bridge, request metadata) keep their meaning here.
+`MCPServer`, model-visible failure, tools bridge, request metadata, host context, serving state)
+keep their meaning here. "Host" alone always means the skills host below, never TDS-001's host
+context.
 
-| Term                   | Definition                                                                                                                                                                                      |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Skills extension       | The MCP extension `io.modelcontextprotocol/skills`, specified by SEP-2640 and the `ext-skills` repository ([R-1](#references), [R-3](#references), [R-4](#references)).                         |
-| Agent Skills           | The file format of a skill: a directory with `SKILL.md` (YAML frontmatter and Markdown instructions) and supporting files ([R-8](#references)).                                                 |
-| `Skill`                | The draive type of one skill: name, description, the list of its files by relative path, meta, and a loader reading a file on request (D-9, FR-37).                                             |
-| `SkillResource`        | The draive type of one file of a `Skill`: relative POSIX path and meta, without content (FR-37).                                                                                                |
-| Skill manifest         | The MCP `Skill` object of the extension: `uri` of `SKILL.md`, `frontmatter`, `resources` (a list of skill file entries or `"dynamic"`), optional `_meta` ([R-4](#references)).                  |
-| Skill file entry       | One element of a manifest's `resources`: `uri`, `digest`, `size` ([R-4](#references)).                                                                                                          |
-| Skill URI              | The URI of a skill's `SKILL.md`, which with the originating server identifies the skill ([R-2](#references)).                                                                                   |
-| Skill file             | `SKILL.md` or a supporting file of a skill, read through the core `resources/read` ([R-2](#references)).                                                                                        |
-| Digest                 | `sha256:` followed by 64 lower-case hexadecimal digits, the SHA-256 of a skill file's raw bytes; `size` is the length of the same bytes ([R-4](#references), [R-5](#references)).               |
-| Dynamic skill          | A skill whose manifest carries `"resources": "dynamic"` instead of entries, for generated content without stable digests ([R-5](#references)).                                                  |
-| Remote skill           | A skill of a server, consumed by an `MCPClient`.                                                                                                                                                |
-| Host                   | The application that presents skills to a model; in draive, the skills tools of `MCPSkillsClient` (FR-35, FR-47).                                                                               |
-| Activation             | Loading a skill's `SKILL.md` body into the model context. Reading `SKILL.md` through `resources/read` does not itself activate a skill ([R-2](#references)).                                    |
-| Progressive disclosure | Presenting a skill in three stages: name and description up front, the `SKILL.md` body on activation, supporting files on need ([R-8](#references), Progressive disclosure).                    |
-| Loader                 | The `SkillLoading` function of a `Skill` that returns one file's content by relative path: from a directory, from memory or from an MCP server.                                                 |
-| Held entry             | The skill entry a remote `Skill` was built from; every read of that skill is verified against it ([R-3](#references): "the host holds the entry from which it loaded the skill").               |
-| `MCPSkillsClient`      | The wrapper over one entered `MCPClient` that lists, loads and verifies remote skills and provides the skills tools (D-11).                                                                     |
-| Skills tools           | `read_skill` (catalog and activation), `read_skill_resource` (supporting files and directories) and, above the skills limit, `search_skills`, loaded from `MCPSkillsClient.tools` (D-10, D-21). |
+| Term                   | Definition                                                                                                                                                                                                                                                                                                 |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Skills extension       | The MCP extension `io.modelcontextprotocol/skills`, specified by SEP-2640 and the `ext-skills` repository ([R-1](#references), [R-3](#references), [R-4](#references)).                                                                                                                                    |
+| Agent Skills           | The file format of a skill: a directory with `SKILL.md` (YAML frontmatter and Markdown instructions) and supporting files ([R-8](#references)).                                                                                                                                                            |
+| `Skill`                | The draive type of one skill: name, description, the list of its files by relative path, meta, and a loader reading a file on request (D-9, FR-37).                                                                                                                                                        |
+| `SkillResource`        | The draive type of one file of a `Skill`: relative POSIX path and meta, without content (FR-37).                                                                                                                                                                                                           |
+| Skill manifest         | The MCP `Skill` object of the extension: `uri` of `SKILL.md`, `frontmatter`, `resources` (a list of skill file entries or `"dynamic"`), optional `_meta` ([R-4](#references)).                                                                                                                             |
+| Skill file entry       | One element of a manifest's `resources`: `uri`, `digest`, `size` ([R-4](#references)).                                                                                                                                                                                                                     |
+| Skill URI              | The URI of a skill's `SKILL.md`, which with the originating server identifies the skill ([R-2](#references)).                                                                                                                                                                                              |
+| Skill file             | `SKILL.md` or a supporting file of a skill, read through the core `resources/read` ([R-2](#references)).                                                                                                                                                                                                   |
+| Digest                 | `sha256:` followed by 64 lower-case hexadecimal digits, the SHA-256 of a skill file's raw bytes; `size` is the length of the same bytes ([R-4](#references), [R-5](#references)).                                                                                                                          |
+| Dynamic skill          | A skill whose manifest carries `"resources": "dynamic"` instead of entries, for generated content without stable digests ([R-5](#references)).                                                                                                                                                             |
+| Remote skill           | A skill of a server, consumed by an `MCPClient`.                                                                                                                                                                                                                                                           |
+| Host                   | The application that presents skills to a model; in draive, the skills tools of `MCPSkillsClient` (FR-35, FR-47). Not TDS-001's host context.                                                                                                                                                              |
+| Activation             | Loading a skill's `SKILL.md` body into the model context. Reading `SKILL.md` through `resources/read` does not itself activate a skill ([R-2](#references)). In the skills tools, an activation is an entry of the activation registry: the skill and, for a dynamic skill, its read count (FR-62, FR-67). |
+| Progressive disclosure | Presenting a skill in three stages: name and description up front, the `SKILL.md` body on activation, supporting files on need ([R-8](#references), Progressive disclosure).                                                                                                                               |
+| Loader                 | The `SkillLoading` function of a `Skill` that returns one file's content by relative path: from a directory, from memory or from an MCP server.                                                                                                                                                            |
+| Held entry             | The skill entry a remote `Skill` was built from; every read of that skill is verified against it ([R-3](#references): "the host holds the entry from which it loaded the skill").                                                                                                                          |
+| `MCPSkillsClient`      | The wrapper over one `MCPClient` built with `extensions=(MCPSkillsClient,)` that lists, loads and verifies remote skills and provides the skills tools (D-11, D-43).                                                                                                                                       |
+| Skills tools           | `read_skill` (catalog and activation), `read_skill_resource` (supporting files and directories) and, above the skills limit, `search_skills`, loaded from `MCPSkillsClient.tools` (D-10, D-21).                                                                                                            |
 
 ## Decisions
 
-| ID   | Question                                                                 | Decision                                                                                                                                                                                                                                                                                                                                                                                                                                             | Source                      | Date       |
-| ---- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- | ---------- |
-| D-1  | brief                                                                    | The Skills extension is built strictly on the extension points of [TDS-001](TDS-001-mcp-core.md); TDS-001 is not edited, and what it lacks is listed as [Required from TDS-001](#required-from-tds-001), with an open question where it is a design decision.                                                                                                                                                                                        | brief                       | 2026-12-07 |
-| D-2  | brief                                                                    | TDS-001 decisions bind: modern `2026-07-28` protocol only (TDS-001 D-6); Streamable HTTP only, no stdio (TDS-001 D-20); OAuth postponed, pluggable authentication hook only (TDS-001 D-34); no elicitation, prompts, completions, roots, sampling or logging (TDS-001 D-7 to D-9).                                                                                                                                                                   | brief                       | 2026-12-07 |
-| D-3  | brief                                                                    | Tool failures stay visible to the model (TDS-001 D-5); the server sets `ttlMs` `0` and `cacheScope` `"private"` (TDS-001 D-15); the client caches by `ttlMs` (TDS-001 D-14); `structuredContent` maps to artifacts (TDS-001 D-18).                                                                                                                                                                                                                   | brief                       | 2026-12-07 |
-| D-4  | brief                                                                    | The project is pre-release: no backward-compatibility guards, new features on by default, existing callers migrated.                                                                                                                                                                                                                                                                                                                                 | brief                       | 2026-12-07 |
-| D-5  | brief                                                                    | Project rules bind: strict typing; haiway `State` for messages and configuration, without `from __future__ import annotations` in `State` modules; `ctx` scoping and observability; typed exceptions; each layer releases its streams in an inline `try`/`finally`; public type-specific helpers are class or static methods.                                                                                                                        | brief                       | 2026-12-07 |
-| D-6  | brief                                                                    | MCP Tasks are out of scope; they get their own specification on haiway durable jobs.                                                                                                                                                                                                                                                                                                                                                                 | brief                       | 2026-12-07 |
-| D-7  | brief                                                                    | The extension's status, version and wire format are verified from the official sources; if it is experimental or draft, whether to implement it is an open question, since the project leaves experimental features off while the user asked for skills over MCP.                                                                                                                                                                                    | brief                       | 2026-12-07 |
-| D-8  | [OQ-1](#oq-1--adoption-of-a-beta-extension)                              | Implement, opt-in per side: a client declares the extension only when configured to; a server serves it only when given skills. This departs from the on-by-default rule (D-4) because MCP requires a developer opt-in for every extension, at every stage ([R-1](#references); C-2).                                                                                                                                                                | user                        | 2026-12-07 |
-| D-9  | [OQ-2](#oq-2--model-of-remote-skills)                                    | One lazy `Skill`: file references are read through an async `resource(path)` backed by a loader; local skills also stop reading their files on load, and every caller migrates.                                                                                                                                                                                                                                                                      | user                        | 2026-12-07 |
-| D-10 | [OQ-3](#oq-3--presentation-to-the-model)                                 | Catalog in a tool: the activation tool's description lists the skills, its arguments are server and URI, a read tool comes with it, all through a `ToolsProvider` with no instruction changes.                                                                                                                                                                                                                                                       | user                        | 2026-12-07 |
-| D-11 | [OQ-4](#oq-4--plug-in-points-in-the-mcp-core)                            | Server parameter, client wrapper: `MCPServer` takes `skills` and derives both the extension and the skill files from them, the only TDS-001 change; the client side wraps an entered `MCPClient` using `request()` and `description`, with no core change.                                                                                                                                                                                           | user                        | 2026-12-07 |
-| D-12 | [OQ-15](#oq-15--when-the-server-prepares-entries)                        | On entering the lifespan: entries (digests, sizes) are prepared when the server lifespan is entered, and an invalid skill fails the entering. This extends D-11's TDS-001 change to FR-131 (RQ-7).                                                                                                                                                                                                                                                   | user                        | 2026-12-07 |
-| D-13 | [OQ-9](#oq-9--bytes-of-a-text-files-digest)                              | UTF-8 text, else blob.                                                                                                                                                                                                                                                                                                                                                                                                                               | user                        | 2026-12-07 |
-| D-14 | [OQ-13](#oq-13--skills-methods-from-clients-not-declaring-the-extension) | Core fallback (`-32601`). The base protocol lets the supporting party "either revert to core protocol behavior or reject the request" ([R-12](#references)).                                                                                                                                                                                                                                                                                         | user                        | 2026-12-07 |
-| D-15 | [OQ-12](#oq-12--skills-without-a-skillmd-file)                           | Synthesize.                                                                                                                                                                                                                                                                                                                                                                                                                                          | user                        | 2026-12-07 |
-| D-16 | [OQ-19](#oq-19--lazy-instructions-in-agentgenerative)                    | Private step.                                                                                                                                                                                                                                                                                                                                                                                                                                        | user                        | 2026-12-07 |
-| D-17 | [OQ-6](#oq-6--size-limits)                                               | Warn on server, load on client.                                                                                                                                                                                                                                                                                                                                                                                                                      | user                        | 2026-12-07 |
-| D-18 | [OQ-11](#oq-11--skill-files-in-resourceslist)                            | The user: "What is the expected behavior from the protocol? We should either allow those only if the skill is used, or (if that is not possible) list them within resources." Applied by the main agent, since the extension is silent on `resources/list`: skill files are not listed in `resources/list`, only readable through `resources/read` and directory reads, unless a normative source requires listing; the re-check found none (C-8).   | user; applied by main agent | 2026-12-07 |
-| D-19 | [OQ-5](#oq-5--dynamic-remote-skills)                                     | Load, frontmatter checked.                                                                                                                                                                                                                                                                                                                                                                                                                           | user                        | 2026-12-07 |
-| D-20 | [OQ-14](#oq-14--refresh-after-a-verification-failure)                    | Refresh, no retry.                                                                                                                                                                                                                                                                                                                                                                                                                                   | user                        | 2026-12-07 |
-| D-21 | [OQ-16](#oq-16--bound-of-the-catalog-description)                        | The user: "we should load up to defined skills limit, above the limit we should provide tool search tool automatically." Applied by the main agent: `read_skill` lists skills up to `tools(skills_limit=...)` with a stated default; above it `tools(...)` adds a `search_skills` tool taking a query and returning matching skills (name, description, server, URI), the description pointing at it; matching, result bound and ordering specified. | user; applied by main agent | 2026-12-07 |
-| D-22 | [OQ-17](#oq-17--computing-digests-of-large-files)                        | On the loop (inline), a deliberate exception to "never block the event loop", since hashing happens once per lifespan entering and once per client read (C-9).                                                                                                                                                                                                                                                                                       | user                        | 2026-12-07 |
-| D-23 | [OQ-7](#oq-7--directory-reading)                                         | Both sides.                                                                                                                                                                                                                                                                                                                                                                                                                                          | user                        | 2026-12-07 |
-| D-24 | [OQ-8](#oq-8--disambiguating-skill-names)                                | Prefix on collision.                                                                                                                                                                                                                                                                                                                                                                                                                                 | user                        | 2026-12-07 |
-| D-25 | [OQ-18](#oq-18--caching-verified-files)                                  | Cache per entering.                                                                                                                                                                                                                                                                                                                                                                                                                                  | user                        | 2026-12-07 |
-| D-26 | [OQ-10](#oq-10--skills-over-the-tools-bridge)                            | Serve skills: `ClaudeCodeConfig` takes skills and the bridge serves them; Claude Code opts in on its side. Claude Code's support is beta and unverified, so a live check passes before this ships; the main agent runs the probe.                                                                                                                                                                                                                    | user                        | 2026-12-07 |
-| D-27 | RQ-8, C-7                                                                | `MCPClient.identifier` is kept: today it is a plain instance attribute (`src/draive/mcp/client.py:285`, `297`), which TDS-001 types as a read-only property `-> str`; a table omission of TDS-001, not a new client-side change.                                                                                                                                                                                                                     | main agent                  | 2026-12-07 |
-| D-28 | Review finding 1                                                         | A read outside the file list raises per variant: a local or in-memory skill raises `SkillResourceMissing`; a remote skill with a file list raises `SkillVerificationFailed` with reason `"unlisted"` from `Skill.resource` and from the skills tools, since the extension counts it as a verification failure, which triggers FR-45.                                                                                                                 | main agent (review triage)  | 2026-12-07 |
-| D-29 | Review finding 4                                                         | The loader of a remote skill verifies the full frontmatter when it loads `SKILL.md`, so one `instructions()` satisfies both FR-49 and FR-27.                                                                                                                                                                                                                                                                                                         | main agent (review triage)  | 2026-12-07 |
-| D-30 | Review finding 5                                                         | Frontmatter is normalized from parsed YAML to JSON values as [Frontmatter values](#frontmatter-values) defines (timestamps to ISO 8601 strings, keys to strings), the same on the server (FR-10) and the client (FR-27), then compared structurally.                                                                                                                                                                                                 | main agent (review triage)  | 2026-12-07 |
-| D-31 | Review finding 6                                                         | A verification failure also drops the cached listing, so no later call reuses the stale entry through FR-24.                                                                                                                                                                                                                                                                                                                                         | main agent (review triage)  | 2026-12-07 |
-| D-32 | Review finding 7                                                         | `SkillUnavailable` loses the reason `"declined"`, unreachable after D-17 and D-19.                                                                                                                                                                                                                                                                                                                                                                   | main agent (review triage)  | 2026-12-07 |
-| D-33 | Review finding 8                                                         | The activation registry belongs to the `ToolsProvider` returned by each `MCPSkillsClient.tools(...)` call: it lives as long as that provider instance, persists across its `load()` calls, is safe for concurrent tool calls, and is never shared between two providers.                                                                                                                                                                             | main agent (review triage)  | 2026-12-07 |
-| D-34 | Review finding 9                                                         | Concurrent cache misses on one file URI and digest are coalesced into a single `resources/read`.                                                                                                                                                                                                                                                                                                                                                     | main agent (review triage)  | 2026-12-07 |
-| D-35 | Review finding 10                                                        | The client follows `nextCursor` of `resources/directory/read` with the cycle stop of TDS-001 FR-19.                                                                                                                                                                                                                                                                                                                                                  | main agent (review triage)  | 2026-12-07 |
-| D-36 | Review finding 10                                                        | When a client's `skills/list` fails or the client is not entered, `tools(...).load()` and `search_skills` skip it with a warning (`ctx.log_warning`, exception type, no payload) and use the other clients; a later `read_skill` for that server fails visibly to the model.                                                                                                                                                                         | main agent (review triage)  | 2026-12-07 |
+| ID   | Question                                                                 | Decision                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Source                                                                       | Date       |
+| ---- | ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ---------- |
+| D-1  | brief                                                                    | The Skills extension is built strictly on the extension points of [TDS-001](TDS-001-mcp-core.md); TDS-001 is not edited, and what it lacks is listed as [Required from TDS-001](#required-from-tds-001), with an open question where it is a design decision.                                                                                                                                                                                                                                                                                               | brief                                                                        | 2026-12-07 |
+| D-2  | brief                                                                    | TDS-001 decisions bind: modern `2026-07-28` protocol only (TDS-001 D-6); Streamable HTTP only, no stdio (TDS-001 D-20); OAuth postponed, pluggable authentication hook only (TDS-001 D-34); no elicitation, prompts, completions, roots, sampling or logging (TDS-001 D-7 to D-9).                                                                                                                                                                                                                                                                          | brief                                                                        | 2026-12-07 |
+| D-3  | brief                                                                    | Tool failures stay visible to the model (TDS-001 D-5); the server sets `ttlMs` `0` and `cacheScope` `"private"` (TDS-001 D-15); the client caches by `ttlMs` (TDS-001 D-14); `structuredContent` maps to artifacts (TDS-001 D-18).                                                                                                                                                                                                                                                                                                                          | brief                                                                        | 2026-12-07 |
+| D-4  | brief                                                                    | The project is pre-release: no backward-compatibility guards, new features on by default, existing callers migrated.                                                                                                                                                                                                                                                                                                                                                                                                                                        | brief                                                                        | 2026-12-07 |
+| D-5  | brief                                                                    | Project rules bind: strict typing; haiway `State` for messages and configuration, without `from __future__ import annotations` in `State` modules; `ctx` scoping and observability; typed exceptions; each layer releases its streams in an inline `try`/`finally`; public type-specific helpers are class or static methods.                                                                                                                                                                                                                               | brief                                                                        | 2026-12-07 |
+| D-6  | brief                                                                    | MCP Tasks are out of scope; they get their own specification on haiway durable jobs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | brief                                                                        | 2026-12-07 |
+| D-7  | brief                                                                    | The extension's status, version and wire format are verified from the official sources; if it is experimental or draft, whether to implement it is an open question, since the project leaves experimental features off while the user asked for skills over MCP.                                                                                                                                                                                                                                                                                           | brief                                                                        | 2026-12-07 |
+| D-8  | [OQ-1](#oq-1--adoption-of-a-beta-extension)                              | Implement, opt-in per side: a client declares the extension only when configured to; a server serves it only when given skills. This departs from the on-by-default rule (D-4) because MCP requires a developer opt-in for every extension, at every stage ([R-1](#references); C-2).                                                                                                                                                                                                                                                                       | user                                                                         | 2026-12-07 |
+| D-9  | [OQ-2](#oq-2--model-of-remote-skills)                                    | One lazy `Skill`: file references are read through an async `resource(path)` backed by a loader; local skills also stop reading their files on load, and every caller migrates.                                                                                                                                                                                                                                                                                                                                                                             | user                                                                         | 2026-12-07 |
+| D-10 | [OQ-3](#oq-3--presentation-to-the-model)                                 | Catalog in a tool: the activation tool's description lists the skills, its arguments are server and URI, a read tool comes with it, all through a `ToolsProvider` with no instruction changes.                                                                                                                                                                                                                                                                                                                                                              | user                                                                         | 2026-12-07 |
+| D-11 | [OQ-4](#oq-4--plug-in-points-in-the-mcp-core)                            | Partly superseded by D-43 (the client declares the extension through the wrapper class). Server parameter, client wrapper: `MCPServer` takes `skills` and derives both the extension and the skill files from them, the only TDS-001 change; the client side wraps an entered `MCPClient` using `request()` and `description`, with no core change.                                                                                                                                                                                                         | user                                                                         | 2026-12-07 |
+| D-12 | [OQ-15](#oq-15--when-the-server-prepares-entries)                        | Partly superseded by D-37 (prepared on entering the server, which has no lifespan). On entering the lifespan: entries (digests, sizes) are prepared when the server lifespan is entered, and an invalid skill fails the entering. This extends D-11's TDS-001 change to FR-131 (RQ-7).                                                                                                                                                                                                                                                                      | user                                                                         | 2026-12-07 |
+| D-13 | [OQ-9](#oq-9--bytes-of-a-text-files-digest)                              | UTF-8 text, else blob.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | user                                                                         | 2026-12-07 |
+| D-14 | [OQ-13](#oq-13--skills-methods-from-clients-not-declaring-the-extension) | Core fallback (`-32601`). The base protocol lets the supporting party "either revert to core protocol behavior or reject the request" ([R-12](#references)).                                                                                                                                                                                                                                                                                                                                                                                                | user                                                                         | 2026-12-07 |
+| D-15 | [OQ-12](#oq-12--skills-without-a-skillmd-file)                           | Synthesize.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | user                                                                         | 2026-12-07 |
+| D-16 | [OQ-19](#oq-19--lazy-instructions-in-agentgenerative)                    | Private step.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | user                                                                         | 2026-12-07 |
+| D-17 | [OQ-6](#oq-6--size-limits)                                               | Warn on server, load on client.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | user                                                                         | 2026-12-07 |
+| D-18 | [OQ-11](#oq-11--skill-files-in-resourceslist)                            | The user: "What is the expected behavior from the protocol? We should either allow those only if the skill is used, or (if that is not possible) list them within resources." Applied by the main agent, since the extension is silent on `resources/list`: skill files are not listed in `resources/list`, only readable through `resources/read` and directory reads, unless a normative source requires listing; the re-check found none (C-8).                                                                                                          | user; applied by main agent                                                  | 2026-12-07 |
+| D-19 | [OQ-5](#oq-5--dynamic-remote-skills)                                     | Load, frontmatter checked.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | user                                                                         | 2026-12-07 |
+| D-20 | [OQ-14](#oq-14--refresh-after-a-verification-failure)                    | Refresh, no retry.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | user                                                                         | 2026-12-07 |
+| D-21 | [OQ-16](#oq-16--bound-of-the-catalog-description)                        | The user: "we should load up to defined skills limit, above the limit we should provide tool search tool automatically." Applied by the main agent: `read_skill` lists skills up to `tools(skills_limit=...)` with a stated default; above it `tools(...)` adds a `search_skills` tool taking a query and returning matching skills (name, description, server, URI), the description pointing at it; matching, result bound and ordering specified.                                                                                                        | user; applied by main agent                                                  | 2026-12-07 |
+| D-22 | [OQ-17](#oq-17--computing-digests-of-large-files)                        | On the loop (inline), a deliberate exception to "never block the event loop", since hashing happens once per lifespan entering and once per client read (C-9).                                                                                                                                                                                                                                                                                                                                                                                              | user                                                                         | 2026-12-07 |
+| D-23 | [OQ-7](#oq-7--directory-reading)                                         | Both sides.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | user                                                                         | 2026-12-07 |
+| D-24 | [OQ-8](#oq-8--disambiguating-skill-names)                                | Prefix on collision.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | user                                                                         | 2026-12-07 |
+| D-25 | [OQ-18](#oq-18--caching-verified-files)                                  | Cache per entering; since D-39 a client is entered once, so the cache lives as long as the wrapper.                                                                                                                                                                                                                                                                                                                                                                                                                                                         | user                                                                         | 2026-12-07 |
+| D-26 | [OQ-10](#oq-10--skills-over-the-tools-bridge)                            | Serve skills: `ClaudeCodeConfig` takes skills and the bridge serves them; Claude Code opts in on its side. Claude Code's support is beta and unverified, so a live check passes before this ships; the main agent runs the probe.                                                                                                                                                                                                                                                                                                                           | user                                                                         | 2026-12-07 |
+| D-27 | RQ-8, C-7                                                                | `MCPClient.identifier` is kept: today it is a plain instance attribute (`src/draive/mcp/client.py:285`, `297`), which TDS-001 types as a read-only property `-> str`; a table omission of TDS-001, not a new client-side change.                                                                                                                                                                                                                                                                                                                            | main agent                                                                   | 2026-12-07 |
+| D-28 | Review finding 1                                                         | A read outside the file list raises per variant: a local or in-memory skill raises `SkillResourceMissing`; a remote skill with a file list raises `SkillVerificationFailed` with reason `"unlisted"` from `Skill.resource` and from the skills tools, since the extension counts it as a verification failure, which triggers FR-45.                                                                                                                                                                                                                        | main agent (review triage)                                                   | 2026-12-07 |
+| D-29 | Review finding 4                                                         | The loader of a remote skill verifies the full frontmatter when it loads `SKILL.md`, so one `instructions()` satisfies both FR-49 and FR-27.                                                                                                                                                                                                                                                                                                                                                                                                                | main agent (review triage)                                                   | 2026-12-07 |
+| D-30 | Review finding 5                                                         | Frontmatter is normalized from parsed YAML to JSON values as [Frontmatter values](#frontmatter-values) defines (timestamps to ISO 8601 strings, keys to strings), the same on the server (FR-10) and the client (FR-27), then compared structurally.                                                                                                                                                                                                                                                                                                        | main agent (review triage)                                                   | 2026-12-07 |
+| D-31 | Review finding 6                                                         | A verification failure also drops the cached listing, so no later call reuses the stale entry through FR-24.                                                                                                                                                                                                                                                                                                                                                                                                                                                | main agent (review triage)                                                   | 2026-12-07 |
+| D-32 | Review finding 7                                                         | `SkillUnavailable` loses the reason `"declined"`, unreachable after D-17 and D-19.                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | main agent (review triage)                                                   | 2026-12-07 |
+| D-33 | Review finding 8                                                         | The activation registry belongs to the `ToolsProvider` returned by each `MCPSkillsClient.tools(...)` call: it lives as long as that provider instance, persists across its `load()` calls, is safe for concurrent tool calls, and is never shared between two providers.                                                                                                                                                                                                                                                                                    | main agent (review triage)                                                   | 2026-12-07 |
+| D-34 | Review finding 9                                                         | Superseded by D-40. Concurrent cache misses on one file URI and digest are coalesced into a single `resources/read`.                                                                                                                                                                                                                                                                                                                                                                                                                                        | main agent (review triage)                                                   | 2026-12-07 |
+| D-35 | Review finding 10                                                        | The client follows `nextCursor` of `resources/directory/read` with the cycle stop of TDS-001 FR-19.                                                                                                                                                                                                                                                                                                                                                                                                                                                         | main agent (review triage)                                                   | 2026-12-07 |
+| D-36 | Review finding 10                                                        | When a client's `skills/list` fails or the client is not entered, `tools(...).load()` and `search_skills` skip it with a warning (`ctx.log_warning`, exception type, no payload) and use the other clients; a later `read_skill` for that server fails visibly to the model.                                                                                                                                                                                                                                                                                | main agent (review triage)                                                   | 2026-12-07 |
+| D-37 | U1: haiway-native hosting                                                | `MCPServer` becomes a haiway `Disposable` whose entering prepares the skill entries and returns a private serving `State` (TDS-001 D-69, FR-131); there is no `MCPServer.lifespan`; the tools bridge is its own small host (TDS-001 FR-161). Partly supersedes D-12.                                                                                                                                                                                                                                                                                        | user, 2026-12-14                                                             | 2026-12-14 |
+| D-38 | U4: private extension seam                                               | The extension types are private to `draive.mcp` (TDS-001 D-72); the public surface of this extension is `MCPServer(skills=...)` and `MCPSkillsClient`.                                                                                                                                                                                                                                                                                                                                                                                                      | user, 2026-12-14                                                             | 2026-12-14 |
+| D-39 | U5: single-use client                                                    | `MCPClient` cannot be entered again (TDS-001 D-73, FR-172); this drops FR-53 and the re-entry clause of FR-62; each wrapper owns its extension declaration, so a wrapper over a client lacking the extension cannot be built (form: D-43).                                                                                                                                                                                                                                                                                                                  | user, 2026-12-14                                                             | 2026-12-14 |
+| D-40 | U7: smaller cuts                                                         | Drop FR-63 (coalesced reads). Supersedes D-34.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | user, 2026-12-14                                                             | 2026-12-14 |
+| D-41 | S1: two MCP servers in one host context                                  | At most one `MCPServer` per host context; a shadowed server's endpoint refuses every request with a fixed error, logged (TDS-001 D-76, FR-114).                                                                                                                                                                                                                                                                                                                                                                                                             | SubtaskManager (delegated by the user's decision U5 / within U1), 2026-12-14 | 2026-12-14 |
+| D-42 | S2: `close_timeout`                                                      | `MCPServer(close_timeout=...)` is removed; the bridge passes its `grace` to its uvicorn server (TDS-001 D-77, FR-117).                                                                                                                                                                                                                                                                                                                                                                                                                                      | SubtaskManager (delegated by the user's decision U5 / within U1), 2026-12-14 | 2026-12-14 |
+| D-43 | S3: client wrapper form                                                  | `MCPSkillsClient(client)` raises `ValueError` when the client was not built with its extension; the client declares extensions by taking the wrapper classes, `MCPClient.streamable_http(..., extensions=(MCPSkillsClient,))`, and each wrapper class carries its private extension declaration (TDS-001 D-78, FR-173). Partly supersedes D-11.                                                                                                                                                                                                             | SubtaskManager (delegated by the user's decision U5 / within U1), 2026-12-14 | 2026-12-14 |
+| D-44 | T1: optional wire fields                                                 | Optional wire fields are `T \| Missing = Missing`; `T \| None` only where the wire value is `null`; every decode that ignores unknown fields names `from_json(..., ignore_extra=True)` (TDS-001 D-79).                                                                                                                                                                                                                                                                                                                                                      | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-45 | T3: dynamic-skill read counter                                           | The read counter of a dynamic skill moves out of the immutable `Skill` into the activation that owns the read window; the migration notes say that a `Skill` with a loader is not serializable and compares loaders by identity, and that a `ClaudeCodeConfig` with skills is not storable (A-6).                                                                                                                                                                                                                                                           | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-46 | M4: citations                                                            | Every draive and library citation is re-grounded at 7bc4353 (haiway 0.72.0, uvicorn 0.56.0).                                                                                                                                                                                                                                                                                                                                                                                                                                                                | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-47 | M5: TDS-001 version                                                      | Cite TDS-001 version 0.12; the Required-from-TDS-001 table names the TDS-001 FR or D that applied each row; `Depends on` points at TDS-001 FRs, not RQ rows.                                                                                                                                                                                                                                                                                                                                                                                                | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-48 | cross-spec review of 2026-12-14: "host"                                  | The two places that said "host" in TDS-001's sense (the `MCPServer` interface and the skill entries) say "host context", as the Glossary requires.                                                                                                                                                                                                                                                                                                                                                                                                          | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-49 | [OQ-20](#oq-20--read-limit-of-dynamic-skills-outside-the-skills-tools)   | Resource tool counts too: each tool that `Skill.resources_tool()` returns (and so the resources tool of each agent of `Agent.from_skill`) counts the bytes read through it from a dynamic skill, the per-turn `skill.instructions()` reads of FR-38 not counted, and fails reads past 16 MiB for as long as that tool exists; `Skill.resource` called directly stays uncapped. A small addition with its own requirement and test (FR-68); the cap then lasts for the tool's lifetime, not per activation, since such an agent never loads the skill again. | user, 2026-12-14                                                             | 2026-12-14 |
+| D-50 | review of 2026-12-14 (read limit wording)                                | D-49's wording is narrowed to what FR-68 counts: the reads of the resources tool of an `Agent.from_skill` agent, not its per-turn `skill.instructions()` reads (FR-38); FR-41 has the guide state that the cap lasts for the tool's lifetime, so a long-lived `Agent.from_skill` agent's resource reads fail permanently once 16 MiB is reached; FR-28 and FR-29 cite FR-68 and D-49 next to FR-67.                                                                                                                                                         | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-51 | haiway 0.73.0 citations (brief of 2026-12-14)                            | Every haiway citation is re-grounded at haiway 0.73.0, diffed against 0.72.0: the `State` class moved from `attributes/state.py:996` to `1027`; `attributes/state.py:377-391`, `context/disposables.py:107-171` and `helpers/configuration.py:266-283` are unchanged. No requirement of this document changes.                                                                                                                                                                                                                                              | main agent (brief), 2026-12-14                                               | 2026-12-14 |
 
 ## Context and scope
 
@@ -249,36 +268,38 @@ require them, and bind ([C-6](#conflicts-between-sources)).
     one in a `Toolbox` (per CodeExplorer: `src/draive/tools/toolbox.py:109`, `463-491`), so two
     skills' `read_resource` tools collide.
 - `draive.mcp` does not touch skills (per CodeExplorer: no match of `skill` in `src/draive/mcp`).
-    The Claude Code integration disables bundled skills (`src/draive/claude/launch.py:595`) and
-    loads skills only from configured plugin directories (`src/draive/claude/config.py:619-620`);
-    the Codex integration disables its skill features (`src/draive/codex/config.py:803-804`, `830`).
-    Nothing in draive writes skill directories or executes skill files (per CodeExplorer).
+    The Claude Code integration disables bundled skills (`src/draive/claude/launch.py:613`) and
+    loads skills only from configured plugin directories (`src/draive/claude/config.py:691-692`,
+    `780`); the Codex integration disables its skill features (`src/draive/codex/config.py:808-809`,
+    `835`). Nothing in draive writes skill directories or executes skill files (per CodeExplorer).
 - The tools bridge starts only when the run's toolbox has a tool
-    (`src/draive/claude/agent.py:506-514`) and serves
-    `MCPServer(name=TOOLS_SERVER_KEY, tools=toolbox)` (`src/draive/claude/tools.py:140`). A run
+    (`src/draive/claude/agent.py:504-515`) and serves
+    `MCPServer(name=TOOLS_SERVER_KEY, tools=toolbox)` (`src/draive/claude/tools.py:136`). A run
     without plugin directories gets `--disable-slash-commands`
-    (`src/draive/claude/launch.py:821-826`). `ClaudeCodeConfig` is a haiway `Configuration`
-    (`src/draive/claude/config.py:548`), which a `ConfigurationRepository` stores and loads
-    (`.venv/lib/python3.15/site-packages/haiway/helpers/configuration.py:91-190`).
+    (`src/draive/claude/launch.py:836-843`). `ClaudeCodeConfig` is a haiway `Configuration`
+    (`src/draive/claude/config.py:613`), which a `ConfigurationRepository` stores and loads
+    (`.venv/lib/python3.15/site-packages/haiway/helpers/configuration.py:266-283`).
 - Documentation: `docs/guides/Skills.md` (nav at `mkdocs.yml:107`) states "Unknown top-level
     frontmatter fields raise an error" (`docs/guides/Skills.md:55`), which the code contradicts
     (`types.py:492-498`; [C-3](#conflicts-between-sources)).
 - Tests of skills: `tests/test_skills.py`, `tests/test_skills_types_hardening.py`,
     `tests/test_core_skills_symlinked_paths.py`, three tests of `tests/test_core_misc_s18.py`, and
     `tests/test_agents.py:370-386` (per CodeExplorer).
-- TDS-001 extension points: `MCPServerExtension` (identifier, settings, `unsupported`, `methods`,
-    `wrapping`) and `MCPClientExtension` (identifier, settings, `unsupported`, `result_types`)
-    ([TDS-001 Extensions](TDS-001-mcp-core.md#extensions)); TDS-001 FR-65 to FR-70, FR-86, FR-87,
-    FR-146 and FR-150. TDS-001 FR-57 declares `resources` only when the server has a resource or
-    template; TDS-001 FR-16 sets the cache fields on five core methods only; TDS-001 FR-17 caches
-    only `tools_fetch` and `resources_list`; TDS-001 FR-18 serves single pages;
-    `MCPClient.__aenter__` returns only `ResourcesRepository` and `ToolsProvider` states.
+- TDS-001 version 0.12 keeps its extension seam private to `draive.mcp`
+    ([TDS-001 Extensions](TDS-001-mcp-core.md#extensions), TDS-001 D-72): `MCPServer` derives the
+    skills extension from its `skills` (TDS-001 FR-153, FR-154), and `MCPClient` declares the
+    extension a wrapper class carries when that class is passed in `extensions` (TDS-001 FR-173). An
+    `MCPClient` is entered at most once (TDS-001 FR-172). Entering an `MCPServer` returns its
+    serving state (TDS-001 FR-131), which its endpoint reads from the host context (TDS-001 FR-114).
+    TDS-001 FR-16 sets the cache fields on five core methods only; TDS-001 FR-17 caches only
+    `tools_fetch` and `resources_list`; TDS-001 FR-18 serves single pages; `MCPClient.__aenter__`
+    returns only `ResourcesRepository` and `ToolsProvider` states.
 
 ### In scope
 
 - Serving draive skills from `MCPServer(skills=...)`: declaration, `skills/list`, `skills/get`,
-    directory reads and skill files through `resources/read`, prepared on entering the lifespan
-    (D-11, D-12, D-23).
+    directory reads and skill files through `resources/read`, prepared on entering the server (D-11,
+    D-12, D-23, D-37).
 - Consuming remote skills through `MCPSkillsClient`: declaration, listing, loading by URI, caching,
     verification, dynamic skills, and the skills tools with search (D-10, D-11, D-19, D-21).
 - The lazy `Skill`, `Skill.of`, and the migration of every caller (D-9, D-15).
@@ -291,7 +312,7 @@ require them, and bind ([C-6](#conflicts-between-sources)).
 - Approval flows: draive executes no skill content, so the extension's per-skill approval for
     execution never applies.
 - Codex: its integration does not use `draive.mcp` (TDS-001) and keeps its skill features off
-    (`src/draive/codex/config.py:803-804`, `830`).
+    (`src/draive/codex/config.py:808-809`, `835`).
 - Presenting local skills in the catalog tool: D-10 covers remote skills, which the tools address by
     server and URI.
 - Editing TDS-001 (D-1); its changes are listed below for its owner to apply.
@@ -299,40 +320,43 @@ require them, and bind ([C-6](#conflicts-between-sources)).
 ### Required from TDS-001
 
 The complete list of changes this specification needed in TDS-001 and in the Claude Code bridge it
-specifies (D-11, D-12, D-26, D-27). TDS-001 v0.9 applies every item as its D-64; the table is kept
-as the record of what was required. Bare requirement IDs in it are TDS-001 v0.9's; TDS-002's are
-written `TDS-002 FR-n`:
+specifies (D-11, D-12, D-26, D-27). TDS-001 v0.9 applied every item as its D-64; the table is kept
+as the record of what was required. Bare requirement IDs in the first four columns are TDS-001
+v0.9's; TDS-002's are written `TDS-002 FR-n`. The last column names what applies each row in TDS-001
+version 0.12, where D-69 (entering the server instead of a lifespan), D-72 (no explicit extensions)
+and D-77 (no `close_timeout`) changed RQ-1, RQ-7, RQ-9 and RQ-11:
 
-| ID    | TDS-001 text                                                     | Change                                                                                                                                                                                                                                                                                                                                      | New acceptance                                                                                                       |
-| ----- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| RQ-1  | [`MCPServer`](TDS-001-mcp-core.md#mcpserver) constructor, FR-154 | Add `skills: Iterable[Skill] = ()` after `tools`. Raise `ValueError` for two skills with one name, a skill file URI equal to the URI of a `Resource` in `resources`, or an `extensions` entry with identifier `io.modelcontextprotocol/skills` while `skills` is not empty. Behavior per TDS-002 FR-1 to FR-17.                             | Two skills named `a` raise `ValueError`; a `Resource` at `skill://a/SKILL.md` next to skill `a` raises `ValueError`. |
-| RQ-2  | FR-57                                                            | `resources: {}` exactly when the server has a resource, a template or a skill.                                                                                                                                                                                                                                                              | Given only skills, `capabilities` holds `"resources": {}` and `extensions` holds `io.modelcontextprotocol/skills`.   |
-| RQ-3  | FR-53                                                            | Skill files (`skill://<name>/<path>`) are exact-match resources read before templates, and are not listed in `resources/list` or `resources/templates/list` (TDS-002 FR-9, D-18).                                                                                                                                                           | `resources/list` of a server with only skills is empty; `resources/read` of `skill://a/SKILL.md` returns the file.   |
-| RQ-4  | FR-54                                                            | A skill file is sent as `TextResourceContents` when its bytes decode as UTF-8 and as `BlobResourceContents` otherwise, whatever its media type; `SKILL.md` has `mimeType` `text/markdown` (TDS-002 FR-9, D-13).                                                                                                                             | A skill file of bytes `0xE9` with `text/plain` is sent as a blob.                                                    |
-| RQ-5  | FR-153 (FR-66, FR-69, FR-87)                                     | The server registers the skills extension it derives: settings `{"directoryRead": true}` (FR-66), methods `skills/list`, `skills/get` and `resources/directory/read` (FR-69), `unsupported="core"` (FR-87), so a client not declaring it gets `-32601` for those methods (TDS-002 FR-11, FR-12).                                            | A client not declaring the extension gets `-32601` for `skills/list` and the file for `resources/read`.              |
-| RQ-6  | FR-16                                                            | No change: the extension sets `ttlMs` `0` and `cacheScope` `"private"` on its own results (TDS-002 FR-8).                                                                                                                                                                                                                                   | —                                                                                                                    |
-| RQ-7  | FR-131, FR-132                                                   | Required: entering the lifespan, after the disposables are entered, prepares the skills' entries (TDS-002 FR-17); a failure exits the disposables and propagates from the entering. Server lifespan state: `idle` → disposables, then skill entries → `serving`; exiting drops the entries, and the lifespan is not entered again (FR-132). | Given a skill whose loader fails, entering `MCPServer.lifespan()` raises and the disposables are exited.             |
-| RQ-8  | [`MCPClient`](TDS-001-mcp-core.md#mcpclient) members             | Add the row `identifier`, a read-only property `-> str` over today's instance attribute: the routing name of FR-62, the `identifier` argument or a generated UUID (D-27; `src/draive/mcp/client.py:192`, `297`).                                                                                                                            | `MCPClient.streamable_http("docs", url=u).identifier == "docs"`.                                                     |
-| RQ-9  | FR-82                                                            | The bridge serves `MCPServer(name="draive", tools=toolbox, skills=config.skills, close_timeout=grace)` "for each run with draive tools or skills" (TDS-002 FR-59).                                                                                                                                                                          | Given skills and no tools, the run's `mcp.json` holds the `draive` entry.                                            |
-| RQ-10 | FR-116, FR-117                                                   | The `draive` server entry and the bridge lifecycle apply to a run with draive tools or skills; `ClaudeCodeToolsBridge.serve` takes the skills next to the toolbox (TDS-002 FR-58, FR-59).                                                                                                                                                   | Given neither tools nor skills, no bridge starts and no `draive` entry is written.                                   |
-| RQ-11 | FR-129                                                           | A failure of the skill entries' preparation in the bridge's lifespan startup is a startup failure: `ClaudeCodeUnavailable`, chained (TDS-002 FR-17).                                                                                                                                                                                        | Given a skill whose loader fails, the run raises `ClaudeCodeUnavailable` before Claude Code is launched.             |
-| RQ-12 | FR-90                                                            | The negotiation pins `MCP_SDK_GENERATION=v2` and `MCP_PROTOCOL_NEGOTIATION=auto` apply to a run with skills and no tools (FR-90 of v0.9 reads "draive tools or skills"); the launch of a run with skills keeps `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1` and passes `--disable-slash-commands` per the live check (TDS-002 FR-60, FR-61).      | Given skills and no tools, the environment holds both pins; otherwise per TDS-002 FR-60.                             |
+| ID    | TDS-001 text                                                     | Change                                                                                                                                                                                                                                                                                                                                      | New acceptance                                                                                                       | Applied as (TDS-001 v0.12)                                                                |
+| ----- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| RQ-1  | [`MCPServer`](TDS-001-mcp-core.md#mcpserver) constructor, FR-154 | Add `skills: Iterable[Skill] = ()` after `tools`. Raise `ValueError` for two skills with one name, a skill file URI equal to the URI of a `Resource` in `resources`, or an `extensions` entry with identifier `io.modelcontextprotocol/skills` while `skills` is not empty. Behavior per TDS-002 FR-1 to FR-17.                             | Two skills named `a` raise `ValueError`; a `Resource` at `skill://a/SKILL.md` next to skill `a` raises `ValueError`. | Interfaces, `MCPServer` constructor; FR-154 (D-64; the `extensions` check gone with D-72) |
+| RQ-2  | FR-57                                                            | `resources: {}` exactly when the server has a resource, a template or a skill.                                                                                                                                                                                                                                                              | Given only skills, `capabilities` holds `"resources": {}` and `extensions` holds `io.modelcontextprotocol/skills`.   | FR-57 (D-64)                                                                              |
+| RQ-3  | FR-53                                                            | Skill files (`skill://<name>/<path>`) are exact-match resources read before templates, and are not listed in `resources/list` or `resources/templates/list` (TDS-002 FR-9, D-18).                                                                                                                                                           | `resources/list` of a server with only skills is empty; `resources/read` of `skill://a/SKILL.md` returns the file.   | FR-53 (D-64)                                                                              |
+| RQ-4  | FR-54                                                            | A skill file is sent as `TextResourceContents` when its bytes decode as UTF-8 and as `BlobResourceContents` otherwise, whatever its media type; `SKILL.md` has `mimeType` `text/markdown` (TDS-002 FR-9, D-13).                                                                                                                             | A skill file of bytes `0xE9` with `text/plain` is sent as a blob.                                                    | FR-54 (D-64)                                                                              |
+| RQ-5  | FR-153 (FR-66, FR-69, FR-87)                                     | The server registers the skills extension it derives: settings `{"directoryRead": true}` (FR-66), methods `skills/list`, `skills/get` and `resources/directory/read` (FR-69), `unsupported="core"` (FR-87), so a client not declaring it gets `-32601` for those methods (TDS-002 FR-11, FR-12).                                            | A client not declaring the extension gets `-32601` for `skills/list` and the file for `resources/read`.              | FR-153 (D-64, D-72)                                                                       |
+| RQ-6  | FR-16                                                            | No change: the extension sets `ttlMs` `0` and `cacheScope` `"private"` on its own results (TDS-002 FR-8).                                                                                                                                                                                                                                   | —                                                                                                                    | — (FR-16 unchanged)                                                                       |
+| RQ-7  | FR-131, FR-132                                                   | Required: entering the lifespan, after the disposables are entered, prepares the skills' entries (TDS-002 FR-17); a failure exits the disposables and propagates from the entering. Server lifespan state: `idle` → disposables, then skill entries → `serving`; exiting drops the entries, and the lifespan is not entered again (FR-132). | Given a skill whose loader fails, entering `MCPServer.lifespan()` raises and the disposables are exited.             | FR-131 (D-69, D-86): prepared on entering the server; FR-132 withdrawn                    |
+| RQ-8  | [`MCPClient`](TDS-001-mcp-core.md#mcpclient) members             | Add the row `identifier`, a read-only property `-> str` over today's instance attribute: the routing name of FR-62, the `identifier` argument or a generated UUID (D-27; `src/draive/mcp/client.py:192`, `297`).                                                                                                                            | `MCPClient.streamable_http("docs", url=u).identifier == "docs"`.                                                     | Interfaces, `MCPClient` `identifier` row (D-64)                                           |
+| RQ-9  | FR-82                                                            | The bridge serves `MCPServer(name="draive", tools=toolbox, skills=config.skills, close_timeout=grace)` "for each run with draive tools or skills" (TDS-002 FR-59).                                                                                                                                                                          | Given skills and no tools, the run's `mcp.json` holds the `draive` entry.                                            | FR-82 (D-85), without `close_timeout` (D-77)                                              |
+| RQ-10 | FR-116, FR-117                                                   | The `draive` server entry and the bridge lifecycle apply to a run with draive tools or skills; `ClaudeCodeToolsBridge.serve` takes the skills next to the toolbox (TDS-002 FR-58, FR-59).                                                                                                                                                   | Given neither tools nor skills, no bridge starts and no `draive` entry is written.                                   | FR-116, FR-117 (D-64)                                                                     |
+| RQ-11 | FR-129                                                           | A failure of the skill entries' preparation in the bridge's lifespan startup is a startup failure: `ClaudeCodeUnavailable`, chained (TDS-002 FR-17).                                                                                                                                                                                        | Given a skill whose loader fails, the run raises `ClaudeCodeUnavailable` before Claude Code is launched.             | FR-129 (D-64): a failure of entering the bridge's host context (FR-161)                   |
+| RQ-12 | FR-90                                                            | The negotiation pins `MCP_SDK_GENERATION=v2` and `MCP_PROTOCOL_NEGOTIATION=auto` apply to a run with skills and no tools (FR-90 of v0.9 reads "draive tools or skills"); the launch of a run with skills keeps `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1` and passes `--disable-slash-commands` per the live check (TDS-002 FR-60, FR-61).      | Given skills and no tools, the environment holds both pins; otherwise per TDS-002 FR-60.                             | FR-90 (D-64)                                                                              |
 
-The client side needs no other TDS-001 change: it uses `MCPClient.request`, `MCPClient.description`,
-`MCPClient.identifier` and the `extensions` parameter. `ClaudeCodeConfig` gains `skills` (TDS-002
+The client side uses `MCPClient.request`, `MCPClient.description`, `MCPClient.identifier` and the
+`extensions` parameter, which since D-43 takes the wrapper classes (TDS-001 FR-173, a core change
+TDS-001 made for D-78 rather than for a row above). `ClaudeCodeConfig` gains `skills` (TDS-002
 FR-58), a change to `draive.claude` outside TDS-001's tables.
 
 ### Assumptions and risks
 
-| ID  | Assumption                                                                                                                                                                                                                                                                                                                                                                                                 | Risk if it fails                                                                                                             |
-| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| A-1 | Resolved by D-27: `MCPClient.identifier` is kept (RQ-8).                                                                                                                                                                                                                                                                                                                                                   | —                                                                                                                            |
-| A-2 | Servers using a scheme other than `skill://` keep the same layout: `SKILL.md` at the root and files below it ([R-3](#references) describes only `skill://`).                                                                                                                                                                                                                                               | Their valid skills are skipped as invalid by FR-52.                                                                          |
-| A-3 | The Beta extension keeps its wire format; a breaking change adds a `revision` ([R-1](#references), [R-9](#references)).                                                                                                                                                                                                                                                                                    | An unannounced change breaks interoperability; an announced one disables the client side (FR-22) until updated.              |
-| A-4 | The pinned Claude Code declares the Skills extension, lists, activates and reads skills of an HTTP MCP server, and `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS` does not hide them (Claude Code listed as beta, [R-7](#references), per WebExplorer; unverified).                                                                                                                                                  | Skills of `ClaudeCodeConfig` never reach the model; FR-61 fails and FR-58 to FR-60 do not ship.                              |
-| A-5 | Whether `--disable-slash-commands` hides MCP-served skills is unknown.                                                                                                                                                                                                                                                                                                                                     | FR-60 omits the flag for runs with skills, which also re-enables Claude Code's built-in slash commands for those runs.       |
-| A-6 | Nobody stores a `ClaudeCodeConfig` holding skills, and nothing needs the JSON specification of `ClaudeCodeConfig`. A field whose type has no JSON specification leaves the class without one (haiway `attributes/state.py:375-387`); a probe of a `Configuration` with such a `Sequence` field found `to_json` and `from_json` working without skills and `to_json` raising `ValueError` with one (FR-58). | A configuration with skills cannot be stored as JSON; JSON schema of `ClaudeCodeConfig` is not available.                    |
-| A-7 | Servers serve skills whose files fit in the client's memory: the client accepts any size (D-17) and keeps every verified file for the entering (D-25).                                                                                                                                                                                                                                                     | A server with large skills makes the client hold their bytes until the client enters again; no limit applies (FR-29, FR-55). |
+| ID  | Assumption                                                                                                                                                                                                                                                                                                                                                                                                                                          | Risk if it fails                                                                                                                                      |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A-1 | Resolved by D-27: `MCPClient.identifier` is kept (TDS-001 Interfaces, `MCPClient`).                                                                                                                                                                                                                                                                                                                                                                 | —                                                                                                                                                     |
+| A-2 | Servers using a scheme other than `skill://` keep the same layout: `SKILL.md` at the root and files below it ([R-3](#references) describes only `skill://`).                                                                                                                                                                                                                                                                                        | Their valid skills are skipped as invalid by FR-52.                                                                                                   |
+| A-3 | The Beta extension keeps its wire format; a breaking change adds a `revision` ([R-1](#references), [R-9](#references)).                                                                                                                                                                                                                                                                                                                             | An unannounced change breaks interoperability; an announced one disables the client side (FR-22) until updated.                                       |
+| A-4 | The pinned Claude Code declares the Skills extension, lists, activates and reads skills of an HTTP MCP server, and `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS` does not hide them (Claude Code listed as beta, [R-7](#references), per WebExplorer; unverified).                                                                                                                                                                                           | Skills of `ClaudeCodeConfig` never reach the model; FR-61 fails and FR-58 to FR-60 do not ship.                                                       |
+| A-5 | Whether `--disable-slash-commands` hides MCP-served skills is unknown.                                                                                                                                                                                                                                                                                                                                                                              | FR-60 omits the flag for runs with skills, which also re-enables Claude Code's built-in slash commands for those runs.                                |
+| A-6 | Nobody stores a `ClaudeCodeConfig` holding skills, and nothing needs the JSON specification of `ClaudeCodeConfig`. A field whose type has no JSON specification leaves the class without one (`.venv/lib/python3.15/site-packages/haiway/attributes/state.py:377-391`); a probe of a `Configuration` with such a `Sequence` field found `to_json` and `from_json` working without skills and `to_json` raising `ValueError` with one (FR-58; D-45). | A configuration with skills cannot be stored as JSON; JSON schema of `ClaudeCodeConfig` is not available.                                             |
+| A-7 | Servers serve skills whose files fit in the client's memory: the client accepts any size (D-17) and keeps every verified file as long as the wrapper lives (D-25, D-39).                                                                                                                                                                                                                                                                            | A server with large skills makes the client hold their bytes until the wrapper and the skills it built are released; no limit applies (FR-29, FR-55). |
 
 ### Conflicts between sources
 
@@ -340,24 +364,24 @@ FR-58), a change to `draive.claude` outside TDS-001's tables.
 | --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | C-1 | The project leaves experimental protocol features off (TDS-001 D-5) while the user asked for skills over MCP; the extension is Beta, not Experimental ([R-1](#references)), and can still break ([R-9](#references)).                                                                                                   | Resolved by D-8.                                                                              |
 | C-2 | New features are on by default (D-4), while MCP says extensions "are always disabled by default and require explicit opt-in from the developer, at every stage" ([R-1](#references)).                                                                                                                                   | Resolved by D-8.                                                                              |
-| C-3 | `docs/guides/Skills.md:55` says unknown frontmatter keys raise an error; the code drops them (`src/draive/skills/types.py:492-498`), as a test and the changelog confirm (per CodeExplorer: `tests/test_core_misc_s18.py:82`, `CHANGELOG.md:429`).                                                                      | The documentation requirement corrects the guide (FR-41).                                     |
+| C-3 | `docs/guides/Skills.md:55` says unknown frontmatter keys raise an error; the code drops them (`src/draive/skills/types.py:492-498`), as a test and the changelog confirm (per CodeExplorer: `tests/test_core_misc_s18.py:82`, `CHANGELOG.md:548`).                                                                      | The documentation requirement corrects the guide (FR-41).                                     |
 | C-4 | The server example of [R-2](#references) answers with `ttlMs` `300000` and `cacheScope` `"public"`; D-3 fixes `0` and `"private"` on the server.                                                                                                                                                                        | D-3 binds; the example is not normative.                                                      |
 | C-5 | The decision log of `ext-skills` says dynamic skills omit `resources`; the specification and schema require `"resources": "dynamic"` ([R-4](#references), [R-5](#references), per WebExplorer).                                                                                                                         | The specification and schema bind.                                                            |
 | C-6 | SEP-2640 leaves open whether `skills/get` results carry `ttlMs` and `cacheScope` ([R-3](#references)); the schema and [R-2](#references) require them on list and get results.                                                                                                                                          | The schema binds; the SEP is a historical record. FR-8 covers both.                           |
-| C-7 | D-11 allows no client-side TDS-001 change, but `MCPSkillsClient` needs the client identifier (FR-30, FR-35), and TDS-001 v0.8 listed no `identifier` member of `MCPClient` while the current code has one as a plain instance attribute (`src/draive/mcp/client.py:285`, `297`).                                        | Resolved by D-27: kept; RQ-8 added the row, applied in TDS-001 v0.9.                          |
+| C-7 | D-11 allows no client-side TDS-001 change, but `MCPSkillsClient` needs the client identifier (FR-30, FR-35), and TDS-001 v0.8 listed no `identifier` member of `MCPClient` while the current code has one as a plain instance attribute (`src/draive/mcp/client.py:285`, `297`).                                        | Resolved by D-27: kept; RQ-8 added the row, applied in TDS-001 v0.9 and kept in v0.12.        |
 | C-8 | The user preferred allowing skill files "only if the skill is used", else listing them (D-18); a stateless server cannot know whether a skill is used, and the extension requires no listing. The conformance server check reports `SKILL.md ... is not listed in resources/list` ([R-11](#references), non-normative). | Applied as not listed (D-18, FR-9); the conformance report is a known deviation (Unverified). |
 | C-9 | D-22 hashes on the event loop, against "Never block the event loop with synchronous long-running operations" (`AGENTS.md`, Concurrency & Async).                                                                                                                                                                        | Recorded as a deliberate exception (D-22, NFR-2).                                             |
 
 ## Components and responsibilities
 
-| Component               | Module                                                         | Responsibility                                                                                                                          | Requirements                                                   |
-| ----------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| Skill model             | `draive/skills/types.py`                                       | The lazy `Skill`, its loaders for directories and memory, verified instructions, the resources tool, the skill exceptions.              | FR-37, FR-48 to FR-51                                          |
-| Skills protocol         | `draive/mcp/skills/types.py`                                   | `State` types of skill entries, file entries and the requests and results of the extension's methods; entry validation.                 | FR-6, FR-10, FR-52                                             |
-| Skills server           | `draive/mcp/skills/server.py`                                  | The server extension `MCPServer` registers for its `skills`: manifests, digests, `skills/list`, `skills/get`, skill files as resources. | FR-1 to FR-17                                                  |
-| Skills client           | `draive/mcp/skills/client.py`                                  | `MCPSkillsClient`: declaration constant, listing, loading by URI, caching, verification, held entries, the skills `ToolsProvider`.      | FR-20 to FR-36, FR-43 to FR-47, FR-52 to FR-57, FR-62 to FR-65 |
-| Agent integration       | `draive/agents/agent.py`                                       | `Agent.from_skill` over the lazy `Skill`, through a private step.                                                                       | FR-38                                                          |
-| Claude Code integration | `draive/claude/config.py`, `agent.py`, `tools.py`, `launch.py` | `ClaudeCodeConfig.skills`, the bridge serving them, the launch flags.                                                                   | FR-58 to FR-61                                                 |
+| Component               | Module                                                         | Responsibility                                                                                                                                                                         | Requirements                                                                 |
+| ----------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Skill model             | `draive/skills/types.py`                                       | The lazy `Skill`, its loaders for directories and memory, verified instructions, the resources tool, the skill exceptions.                                                             | FR-37, FR-48 to FR-51                                                        |
+| Skills protocol         | `draive/mcp/skills/types.py`                                   | Private `State` types of skill entries, file entries and the requests and results of the extension's methods; entry validation (D-38).                                                 | FR-6, FR-10, FR-52                                                           |
+| Skills server           | `draive/mcp/skills/server.py`                                  | The private server extension `MCPServer` derives from its `skills`: manifests, digests, `skills/list`, `skills/get`, skill files as resources, the skill entries of the serving state. | FR-1 to FR-17                                                                |
+| Skills client           | `draive/mcp/skills/client.py`                                  | `MCPSkillsClient`: private extension declaration, listing, loading by URI, caching, verification, held entries, the skills `ToolsProvider`.                                            | FR-20 to FR-36, FR-43 to FR-47, FR-52, FR-54 to FR-57, FR-62, FR-64 to FR-67 |
+| Agent integration       | `draive/agents/agent.py`                                       | `Agent.from_skill` over the lazy `Skill`, through a private step.                                                                                                                      | FR-38                                                                        |
+| Claude Code integration | `draive/claude/config.py`, `agent.py`, `tools.py`, `launch.py` | `ClaudeCodeConfig.skills`, the bridge serving them, the launch flags.                                                                                                                  | FR-58 to FR-61                                                               |
 
 Every module defining `State` omits `from __future__ import annotations` (NFR-1); public
 type-specific helpers are class or static methods (NFR-3).
@@ -366,8 +390,8 @@ type-specific helpers are class or static methods (NFR-3).
 
 All interfaces are asynchronous where they read, bound to the asyncio event loop and haiway context
 that created them, and not thread-safe, as in [TDS-001](TDS-001-mcp-core.md#interfaces). Names in
-`code` are public exports of `draive` (skill model) or `draive.mcp` (MCP types) unless marked
-private.
+`code` are public exports of `draive` (skill model) or of `draive.mcp` (`MCPSkillsClient`) unless
+marked private; every other MCP skills type is private to `draive.mcp` (D-38, FR-42).
 
 ### Skill model
 
@@ -395,22 +419,22 @@ class Skill(State):
 | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `from_directory` | `async classmethod (path: Path \| str, /) -> Self`                                                                                                               | Reads `SKILL.md` and the directory listing, no other file (FR-48). Raises `SkillLoadingFailed` on file access failures and `ValueError` on an invalid `SKILL.md`, as today (`src/draive/skills/types.py:245-302`).                                                                                                                                                                |
 | `of`             | `classmethod (name: str, /, *, description: str, instructions: str, files: Mapping[str, ResourceContent] = {}, meta: Meta \| MetaValues \| None = None) -> Self` | Builds an in-memory skill with a rendered `SKILL.md` (FR-50).                                                                                                                                                                                                                                                                                                                     |
-| `has_resource`   | `(path: str, /) -> bool`                                                                                                                                         | `True` exactly when the normalized `path` is a key of `resources` (always `False` for a dynamic skill); reads nothing. Raises `ValueError` for an invalid path (`types.py:514-527`).                                                                                                                                                                                              |
+| `has_resource`   | `(path: str, /) -> bool`                                                                                                                                         | `True` exactly when the normalized `path` is a key of `resources` (always `False` for a dynamic skill); reads nothing. Raises `ValueError` for an invalid path, as today (`types.py:342-359`, `514-527`).                                                                                                                                                                         |
 | `resource`       | `async (path: str, /) -> ResourceContent`                                                                                                                        | Loads one file through the skill's loader (FR-37), in any state of the skill. Raises `ValueError` for an invalid path; for a path not in `resources`, `SkillResourceMissing` from a local or in-memory skill and `SkillVerificationFailed` reason `"unlisted"` from a remote skill with a file list (D-28, FR-44); and whatever the loader raises (FR-26 to FR-28, FR-34, FR-48). |
 | `instructions`   | `async () -> ModelInstructions`                                                                                                                                  | Loads `SKILL.md`, checks its frontmatter against `name` and `description`, returns the body (FR-49).                                                                                                                                                                                                                                                                              |
-| `resources_tool` | `(name: str = "read_resource", description: str = <kept from types.py:364-365>) -> Tool`                                                                         | The tool reading one file by relative path (FR-51).                                                                                                                                                                                                                                                                                                                               |
+| `resources_tool` | `(name: str = "read_resource", description: str = <kept from types.py:364-365>) -> Tool`                                                                         | The tool reading one file by relative path (FR-51); over a dynamic skill each returned tool caps its reads at 16 MiB (FR-68).                                                                                                                                                                                                                                                     |
 
-`Skill` is no longer `serializable`: it holds a loader. Its fields are immutable; the loader is
-owned by the `Skill` and lives as long as it. A loader can be called concurrently. The loader
-contract per variant:
+`Skill` is no longer `serializable`: it holds a loader. It holds no mutable state; the loader is
+owned by the `Skill` and lives as long as it, and equality compares the loader by identity, so two
+`Skill`s built separately are not equal even from one directory (D-45). A loader can be called
+concurrently. The loader contract per variant:
 
 - local (FR-48) and in-memory (FR-50): returns the file's content;
 - remote with a file list: verifies size and digest (FR-26) and, for `SKILL.md`, the full
     frontmatter (FR-27, D-29) before returning;
-- remote dynamic: verifies the full frontmatter of `SKILL.md` (FR-27) and counts the bytes it
-    returns (FR-28). The counter is a mutable field of a private, non-`State` loader object owned by
-    that one `Skill`, read and updated with no `await` between the check and the update, so
-    concurrent reads on one event loop see a consistent total.
+- remote dynamic: verifies the full frontmatter of `SKILL.md` (FR-27) and returns other files
+    unverified (FR-28); it counts nothing, since the read limit belongs to the activation that owns
+    the read window (FR-67, D-45) and to each tool of `resources_tool()` (FR-68, D-49).
 
 ### Skill exceptions
 
@@ -427,63 +451,72 @@ No exception message contains file content, frontmatter values other than the na
 
 ### `MCPServer` (TDS-001 change)
 
-The constructor of [TDS-001 `MCPServer`](TDS-001-mcp-core.md#mcpserver) gains one keyword parameter,
-`skills: Iterable[Skill] = ()` (D-11), and entering its lifespan prepares the skills' entries
-(D-12); the complete list of TDS-001 changes is [Required from TDS-001](#required-from-tds-001).
-From the skills the server derives, with the skills as the one owner of the data:
+The constructor of [TDS-001 `MCPServer`](TDS-001-mcp-core.md#mcpserver) takes
+`skills: Iterable[Skill] = ()` (D-11), and entering the server as a haiway `Disposable` prepares the
+skills' entries and returns them in its serving state (D-12, D-37; TDS-001 FR-131); the TDS-001
+changes are listed in [Required from TDS-001](#required-from-tds-001). From the skills the server
+derives, with the skills as the one owner of the data:
 
-- the skills extension, registered as if passed in `extensions`, with settings
-    `{"directoryRead": true}` and `unsupported="core"` (FR-1, FR-11, FR-12),
+- the private skills extension, with settings `{"directoryRead": true}` and `unsupported="core"`
+    (FR-1, FR-11, FR-12; TDS-001 FR-153),
 - the skill files as resources readable through `resources/read` and not listed (FR-9), and
-- the entries, prepared on entering the lifespan and kept until it exits (FR-17).
+- the entries, prepared on each entering and held by the serving state that entering returns
+    (FR-17).
 
-The constructor raises `ValueError` for two skills with one name (FR-15), for a skill file URI equal
-to the URI of a `Resource` in `resources` (FR-15), and for `extensions` holding an extension with
-the identifier `io.modelcontextprotocol/skills` while `skills` is not empty (TDS-001 duplicate
-identifier rule).
+The constructor raises `ValueError` for two skills with one name and for a skill file URI equal to
+the URI of a `Resource` in `resources` (FR-15; TDS-001 FR-154). A host context holds at most one
+`MCPServer` (D-41); the endpoint of a shadowed one answers 503 (TDS-001 FR-114).
 
 ### `MCPSkillsClient`
 
 ```python
 @final
 class MCPSkillsClient:
-    extension: ClassVar[MCPClientExtension]  # FR-20
-
-    def __init__(self, client: MCPClient, /) -> None: ...
+    def __init__(self, client: MCPClient, /) -> None: ...  # ValueError per FR-66
 ```
+
+The class carries its extension declaration as a private class attribute, which
+`MCPClient.streamable_http(extensions=(MCPSkillsClient,))` reads (FR-20; TDS-001 FR-173).
 
 | Member      | Signature                                                                            | Behavior                                                                                                                                                                                                                              |
 | ----------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `extension` | class attribute `MCPClientExtension`                                                 | The client extension to pass in `MCPClient.streamable_http(extensions=...)` (FR-20).                                                                                                                                                  |
-| constructor | `(client: MCPClient, /)`                                                             | Wraps a client; sends nothing. The client is owned by the caller, who enters and exits it.                                                                                                                                            |
-| `skills`    | `async () -> Sequence[Skill]`                                                        | The server's listing as lazy skills (FR-21, FR-23, FR-24, FR-52). Raises `MCPException` when the client is not entered and the `MCPClient` exceptions of `request` otherwise.                                                         |
+| constructor | `(client: MCPClient, /)`                                                             | Wraps a client; sends nothing. Raises `ValueError` when the client was not built with `extensions` holding `MCPSkillsClient` (FR-66). The client is owned by the caller, who enters and exits it once (TDS-001 FR-172).               |
+| `skills`    | `async () -> Sequence[Skill]`                                                        | The server's listing as lazy skills (FR-21, FR-23, FR-24, FR-52). Raises the `MCPException` of `MCPClient.description` when the client is not entered (FR-21) and the `MCPClient` exceptions of `request` otherwise.                  |
 | `skill`     | `async (uri: str, /) -> Skill`                                                       | One skill by its `SKILL.md` URI, listed or not (FR-43). Raises `SkillUnavailable` and the `MCPClient` exceptions of `request`.                                                                                                        |
 | `tools`     | `staticmethod (*clients: MCPSkillsClient, skills_limit: int = 100) -> ToolsProvider` | The skills tools of one or more servers: `read_skill`, `read_skill_resource`, and `search_skills` above `skills_limit` (FR-35, FR-47, FR-56); `ValueError` for no client, two clients with one identifier, or `skills_limit` below 1. |
 
 A `Skill` returned by `skills` or `skill` loads its files through the wrapper with the entry it was
-built from (FR-46); concurrent cache misses on one file are coalesced (FR-63); its `meta` holds
-`mcp_server` (the client identifier) and `skill_uri` (the `SKILL.md` URI) besides the frontmatter
-metadata mapped as `from_directory` maps it (`src/draive/skills/types.py:295-301`). The wrapper
-reads the client identifier from `MCPClient.identifier` (`src/draive/mcp/client.py:297`; D-27,
-RQ-8).
+built from (FR-46); its `meta` holds `mcp_server` (the client identifier) and `skill_uri` (the
+`SKILL.md` URI) besides the frontmatter metadata mapped as `from_directory` maps it
+(`src/draive/skills/types.py:290-301`). The wrapper reads the client identifier from
+`MCPClient.identifier` (`src/draive/mcp/client.py:297`; D-27). The wrapper owns its caches (FR-24,
+FR-55); they live as long as the wrapper and never outlive its client's one connection (D-39).
 
 Each `tools(...)` call returns a new provider owning its own activation registry (FR-62, D-33); the
 registry lives as long as that provider instance and persists across its `load()` calls. Two
-providers (for example, those of two agents) never share activations.
+providers (for example, those of two agents) never share activations or read counts (FR-67).
 
 ### `ClaudeCodeConfig` (draive.claude change)
 
 `ClaudeCodeConfig` gains `skills: Sequence[Skill] = ()` (FR-58). The tools bridge starts when the
-run has a draive tool or a skill and serves both (FR-59); `ClaudeCodeToolsBridge.serve` takes the
-skills next to the toolbox. A `ClaudeCodeConfig` holding skills cannot be stored in or loaded from a
-`ConfigurationRepository`, since `Skill` is not serializable (A-6).
+run has a draive tool or a skill and serves both through the server of TDS-001 FR-82 in its own host
+context (FR-59; TDS-001 FR-161); `ClaudeCodeToolsBridge.serve` takes the skills next to the toolbox.
+A `ClaudeCodeConfig` holding skills cannot be stored in or loaded from a `ConfigurationRepository`,
+since `Skill` is not serializable (A-6, D-45).
 
 ## Data model
 
 ### Wire types
 
-Each type mirrors [R-4](#references) under the rules of
-[TDS-001](TDS-001-mcp-core.md#rules-for-every-protocol-type):
+Each type is private to `draive.mcp` (D-38) and mirrors [R-4](#references) under the rules of
+[TDS-001](TDS-001-mcp-core.md#rules-for-every-protocol-type) (D-44): every received object is
+decoded with `from_json(..., ignore_extra=True)`, or the mapping form with `ignore_extra=True`, so
+unknown members such as an entry's `_meta` are dropped; an optional member is
+`T | Missing = Missing` so that encoding omits it; and `T | None` appears only where the wire value
+is `null`. The file and manifest types below have no optional field: [R-4](#references) requires
+every member they keep. The optional `cursor` of a request and `nextCursor` of a result are
+`str | Missing = Missing`, and the cache fields of results are typed as TDS-001 types them. A
+listing is decoded entry by entry, so one invalid entry is skipped alone (FR-52).
 
 | draive type               | Schema interface                     | Fields and restriction                                                                                                                           |
 | ------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -493,8 +526,8 @@ Each type mirrors [R-4](#references) under the rules of
 | `MCPSkillEntry`           | `Skill`                              | `MCPSkillManifest \| MCPDynamicSkillManifest`, discriminated by `resources` (an array or the tag `"dynamic"`); anything else is invalid (FR-52). |
 
 `frontmatter` holds `name` and `description` as strings in both variants (FR-52). `_meta` of an
-entry is read and ignored. The extension identifier is the constant
-`MCP_SKILLS_EXTENSION = "io.modelcontextprotocol/skills"`.
+entry is ignored. The extension identifier `"io.modelcontextprotocol/skills"` is a private constant
+of `draive.mcp` (D-38).
 
 ### Frontmatter values
 
@@ -521,31 +554,38 @@ order, objects by the same key set and equal values per key.
 ### Skill state on the client
 
 A remote `Skill` is immutable and bound to one entry (the held entry) for its whole lifetime; it has
-no activation state. `resource(path)` works in any state of the tools, subject to the file list of
-the held entry (FR-44) or, for a dynamic skill, the read limit (FR-28). A skill of an
+no activation state and no read count. `resource(path)` works in any state of the tools, subject to
+the file list of the held entry (FR-44); for a dynamic skill no limit applies to it (D-49, FR-28):
+the skills tools count the reads of each activation (FR-67), and each tool `resources_tool()`
+returns counts its own reads from zero for as long as the tool exists (FR-68). A skill of an
 `MCPSkillManifest` has the entry's file list as `resources`; a skill of an `MCPDynamicSkillManifest`
 has `"dynamic"` (FR-28). Refreshing a skill (FR-45) builds a new `Skill`.
 
 Activation is a state of the skills tools, kept in the activation registry of one provider (FR-62,
-D-33), per pair of server and skill URI:
+D-33), per pair of server and skill URI; an activation of a dynamic skill also holds its read count
+(FR-67, D-45):
 
-| State     | Events and outcome                                                                                                                                                                                                              |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| inactive  | `read_skill` → `instructions()` succeeds → activated with that skill; or it fails → still inactive, failure as a `ToolError` (FR-36). `read_skill_resource` → `ToolError` telling the model to call `read_skill` first (FR-47). |
-| activated | `read_skill_resource` → read through the activated skill (FR-44, FR-47). `read_skill` again → replaced by the new skill when it succeeds, kept when it fails. The client entered again (FR-53) → inactive.                      |
+| State     | Events and outcome                                                                                                                                                                                                                                                                             |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| inactive  | `read_skill` → `instructions()` succeeds → activated with that skill (a dynamic skill's count holding the bytes of that `SKILL.md`); or it fails → still inactive, failure as a `ToolError` (FR-36). `read_skill_resource` → `ToolError` telling the model to call `read_skill` first (FR-47). |
+| activated | `read_skill_resource` → read through the activated skill (FR-44, FR-47), counted for a dynamic skill (FR-67). `read_skill` again → replaced by a new activation when it succeeds, kept when it fails.                                                                                          |
 
-The wrapper keeps, per entering of its client, the listing and the entries by URI for `ttlMs`
-(FR-24) and the verified files by URI and digest (FR-55); all are dropped when the client enters
-again (FR-53), and the listing, the entry and the files of one URI when it fails verification
-(FR-45, D-31).
+The wrapper keeps the listing and the entries by URI for `ttlMs` (FR-24) and the verified files by
+URI and digest (FR-55) as long as it lives; its client connects once (TDS-001 FR-172), so nothing
+cached crosses connections (D-39). The listing, the entry and the files of one URI are dropped when
+it fails verification (FR-45, D-31).
 
 ### Skill entries on the server
 
-| State      | Events and outcome                                                                                                                                                           |
-| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| unprepared | Server constructed; requests are answered 503 before the lifespan (TDS-001 FR-114). Lifespan entered → prepared, or the entering raises (FR-17) → stopped.                   |
-| prepared   | Entries, directory trees and size warnings fixed; `skills/list`, `skills/get`, directory reads answered from them; files read per request (FR-9). Lifespan exited → stopped. |
-| stopped    | Terminal: the entries are dropped (TDS-001 FR-131); entering the lifespan again raises `MCPException` (TDS-001 FR-132).                                                      |
+The entries belong to a serving state, not to the server: each entering of the server prepares its
+own and returns them in a new serving state, and they go with that state when the host context exits
+the server (FR-17; TDS-001 FR-131, [Serving state](TDS-001-mcp-core.md#serving-state)).
+
+| Host context holds                                           | Events and outcome                                                                                                                                                                                                        |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| no serving state of the server (before entering, after exit) | Requests are answered 503 (TDS-001 FR-114). Entering → a serving state with prepared entries, or the entering raises (FR-17) and no serving state exists.                                                                 |
+| the serving state of another `MCPServer` (shadowed, D-41)    | Requests are answered 503 and logged (TDS-001 FR-114); the shadowed server's entries are never read.                                                                                                                      |
+| its serving state                                            | Entries, directory trees and size warnings fixed; `skills/list`, `skills/get`, directory reads answered from them; files read per request (FR-9). Exit → the entries go with the state; entering again prepares new ones. |
 
 ## Behavior requirements
 
@@ -741,8 +781,8 @@ accepts what a draive server sends.
     `frontmatter` has all three keys.
 1. Given a `SKILL.md` with `date: 2026-01-01` (a YAML date), then the entry's `frontmatter` holds
     `"date": "2026-01-01"`.
-1. Given a `SKILL.md` with `x: !!binary aGk=`, then entering the server lifespan raises `ValueError`
-    naming the skill.
+1. Given a `SKILL.md` with `x: !!binary aGk=`, then entering the server raises `ValueError` naming
+    the skill.
 
 **Source:** [R-4](#references), `Skill.frontmatter`; [R-3](#references), Integrity and verification;
 D-30.
@@ -806,8 +846,8 @@ that does is not guaranteed to be loadable by any conforming host" ([R-3](#refer
 
 **Acceptance:**
 
-1. Given a skill of 513 files, when the lifespan is entered, then one warning names the skill and
-    512 files, and `skills/get` of it answers its entry.
+1. Given a skill of 513 files, when the server is entered, then one warning names the skill and 512
+    files, and `skills/get` of it answers its entry.
 
 **Source:** D-17; [R-3](#references), Limits.
 
@@ -849,12 +889,12 @@ server MUST answer with `-32603` and message `Internal error` and log the failur
 with the skill name.
 
 **Rationale:** Internal failures are `-32603` ([R-2](#references)); messages are not sent and
-payloads are not logged (TDS-001 FR-72, FR-147). Failures while preparing entries fail the lifespan
-instead (FR-17).
+payloads are not logged (TDS-001 FR-72, FR-147). Failures while preparing entries fail the entering
+of the server instead (FR-17).
 
 **Acceptance:**
 
-1. Given a skill whose loader raises `RuntimeError("secret")` for `a.md` after the lifespan was
+1. Given a skill whose loader raises `RuntimeError("secret")` for `a.md` after the server was
     entered, when a client reads `skill://n/a.md`, then the answer is `-32603` `Internal error`,
     and no log record contains `secret`.
 
@@ -862,56 +902,71 @@ instead (FR-17).
 
 ### FR-17 — Entry preparation
 
-**Statement:** Entering the server lifespan MUST, after the disposables are entered, read every file
-of every skill through its loader, compute its entry (FR-6, FR-7, FR-10), its directory tree (FR-12)
-and its size check (FR-13), keep them until the lifespan exits, and raise the loader's exception or
-`ValueError` (for frontmatter failing FR-10 or FR-49's name and description check), exiting the
-disposables, when any skill fails.
+**Statement:** Entering an `MCPServer` as a haiway `Disposable` MUST read every file of every skill
+through its loader, compute its entry (FR-6, FR-7, FR-10), its directory tree (FR-12) and its size
+check (FR-13), hold them in the serving state the entering returns, and raise the loader's exception
+or `ValueError` (for frontmatter failing FR-10 or FR-49's name and description check), returning no
+serving state, when any skill fails.
 
-**Rationale:** D-12 chose preparation on entering the lifespan, with an invalid skill failing the
-entering; entries then never change while the server serves, so `skills/list` and `skills/get`
+**Rationale:** D-12 chose preparation when the server starts serving, with an invalid skill failing
+it; D-37 makes that the entering of the server, whose serving state carries the entries (TDS-001
+FR-131). Entries then never change while a serving state lives, so `skills/list` and `skills/get`
 cannot fail on a file. A file changed on disk after entering is served with its new bytes while the
-entry keeps the old digest, and clients fail verification (D-12, option consequence).
+entry keeps the old digest, and clients fail verification (D-12, option consequence). In a
+`ServerContext`, haiway disposes the disposables it already entered when one fails
+(`.venv/lib/python3.15/site-packages/haiway/context/disposables.py:107-171`).
 
 **Acceptance:**
 
-1. Given a loader counting reads and a skill of three files, when the lifespan is entered and
+1. Given a loader counting reads and a skill of three files, when the server is entered and
     `skills/list` is answered twice, then the loader was called three times.
-1. Given a skill whose loader raises `FileException` for one file, then entering the lifespan raises
-    it and the disposables are exited.
+1. Given a skill whose loader raises `FileException` for one file, then entering the server raises
+    it.
 1. Given the bridge serving such a skill, then the run raises `ClaudeCodeUnavailable` (TDS-001
     FR-129).
 
-**Source:** D-12; TDS-001 FR-131 (RQ-7).
+**Source:** D-12; D-37; TDS-001 FR-131;
+`.venv/lib/python3.15/site-packages/haiway/context/disposables.py:107-171`.
+
+**Depends on:** TDS-001 FR-131, TDS-001 FR-129
 
 ### FR-20 — Client declaration
 
-**Statement:** `MCPSkillsClient.extension` MUST be an `MCPClientExtension` with identifier
-`io.modelcontextprotocol/skills`, settings `{}`, `unsupported="core"` and no result types; a client
-declares it only when the application passes it in `extensions` (TDS-001 FR-68).
+**Statement:** The private extension declaration `MCPSkillsClient` carries MUST have identifier
+`io.modelcontextprotocol/skills`, settings `{}`, `unsupported="core"` and no result types, so that
+only a client built with `MCPSkillsClient` in `extensions` declares the extension, in
+`server/discover` and in the later requests TDS-001 FR-150 leaves it in (TDS-001 FR-68, FR-173).
 
-**Rationale:** The client opts in only when configured to (D-8); `"core"` keeps entering working
-against servers without skills (TDS-001 FR-150); the client sends no settings because the extension
-defines none for clients ([R-3](#references)).
+**Rationale:** The client opts in only when configured to (D-8), by passing the wrapper class
+(D-43); `"core"` keeps entering working against servers without skills, and the client stops
+declaring the extension after a `server/discover` that does not declare it (TDS-001 FR-150); the
+client sends no settings because the extension defines none for clients ([R-3](#references)).
 
 **Acceptance:**
 
-1. Given `MCPClient.streamable_http(url=u, extensions=[MCPSkillsClient.extension])`, then every
-    request's `clientCapabilities.extensions` holds `{"io.modelcontextprotocol/skills": {}}`.
+1. Given `MCPClient.streamable_http(url=u, extensions=(MCPSkillsClient,))` and a server declaring
+    the extension, then every request's `clientCapabilities.extensions` holds
+    `{"io.modelcontextprotocol/skills": {}}`.
 1. Given a client without it, then no request declares the extension.
-1. Given a client with it and a server not declaring the extension, then entering succeeds.
+1. Given a client with it and a server not declaring the extension, then entering succeeds and the
+    requests after `server/discover` do not declare the extension.
 
-**Source:** D-8; TDS-001 FR-68, FR-150.
+**Source:** D-8; D-43; TDS-001 FR-68, FR-150, FR-173.
+
+**Depends on:** TDS-001 FR-150, TDS-001 FR-173
 
 ### FR-21 — Use only after the server's declaration
 
-**Statement:** When the entered client's `description.capabilities.extensions` does not hold
-`io.modelcontextprotocol/skills` without a `revision` key, `MCPSkillsClient` MUST send no request of
-the extension, return an empty sequence from `skills`, and raise `SkillUnavailable` with reason
-`"unsupported"` from `skill`.
+**Statement:** `MCPSkillsClient.skills` and `skill` MUST read the client's `description` at the
+start of every call and, when its `capabilities.extensions` does not hold
+`io.modelcontextprotocol/skills` without a `revision` key, send no request of the extension, return
+an empty sequence from `skills`, and raise `SkillUnavailable` with reason `"unsupported"` from
+`skill`.
 
 **Rationale:** "Clients issue `skills/list` and `skills/get` only after observing the server's
-declaration" ([R-2](#references)); an unknown `revision` disables the extension (FR-22).
+declaration" ([R-2](#references)); an unknown `revision` disables the extension (FR-22). Reading
+`description` first makes a call on a client that is not entered raise its `MCPException` (TDS-001
+Interfaces) before any cache is consulted, the part of FR-53 that D-39 leaves.
 
 **Acceptance:**
 
@@ -919,8 +974,10 @@ declaration" ([R-2](#references)); an unknown `revision` disables the extension 
     the server receives no `skills/list`.
 1. When `skill("skill://a/SKILL.md")` is awaited, then `SkillUnavailable` with reason
     `"unsupported"` is raised and no request is sent.
+1. Given a wrapper with a cached listing over a client that has exited, when `skills()` is awaited,
+    then the `MCPException` of `MCPClient.description` is raised.
 
-**Source:** [R-2](#references), Capabilities.
+**Source:** [R-2](#references), Capabilities; TDS-001 Interfaces, `MCPClient.description`.
 
 **Depends on:** FR-22
 
@@ -961,14 +1018,15 @@ in the order received.
 
 ### FR-24 — Caching skills results
 
-**Statement:** Within one entering of its client, `MCPSkillsClient` MUST answer `skills` from a
-previous complete listing, and `skill(uri)` from a previous `skills/get` result for that URI or the
-entry of a previous complete listing, without a request exactly while fewer than `ttlMs`
-milliseconds have passed since that result was received (the smallest `ttlMs` of a listing's pages;
-`0` or absent never reused), and send the request otherwise.
+**Statement:** For as long as it lives, `MCPSkillsClient` MUST answer `skills` from a previous
+complete listing, and `skill(uri)` from a previous `skills/get` result for that URI or the entry of
+a previous complete listing, without a request exactly while fewer than `ttlMs` milliseconds have
+passed since that result was received (the smallest `ttlMs` of a listing's pages; `0` or absent
+never reused), and send the request otherwise.
 
 **Rationale:** The client caches by `ttlMs` (D-3, TDS-001 FR-17); `skills/list` entries are complete
-so a `skills/get` is not needed for a listed skill ([R-2](#references)).
+so a `skills/get` is not needed for a listed skill ([R-2](#references)). The client connects once
+(TDS-001 FR-172), so a wrapper's cache never crosses connections (D-39).
 
 **Acceptance:**
 
@@ -977,9 +1035,9 @@ so a `skills/get` is not needed for a listed skill ([R-2](#references)).
 1. Given that listing, when `skill(uri)` of a listed URI is awaited, then no `skills/get` is sent.
 1. Given `ttlMs` `0`, then every call sends its request.
 
-**Source:** D-3; TDS-001 FR-17; [R-2](#references), Listing.
+**Source:** D-3; D-39; TDS-001 FR-17, FR-172; [R-2](#references), Listing.
 
-**Depends on:** FR-53
+**Depends on:** TDS-001 FR-172
 
 ### FR-25 — No retrieval ahead of need
 
@@ -1052,25 +1110,23 @@ so `resource("SKILL.md")` and `instructions()` both apply it; D-30 defines equal
 ### FR-28 — Dynamic remote skills
 
 **Statement:** `MCPSkillsClient` MUST build a skill from an entry with `"resources": "dynamic"`
-whose `resources` is `"dynamic"`, whose loader verifies the frontmatter of `SKILL.md` per FR-27,
+whose `resources` is `"dynamic"`, whose loader verifies the frontmatter of `SKILL.md` per FR-27, and
 whose `resource(path)` reads any valid relative path under the skill root without digest or size
-checks, and which raises `SkillVerificationFailed` with reason `"size"` once the bytes it has read
-reach more than 16,777,216 in total over its lifetime, counted by the loader object described in
-[Skill model](#skill-model).
+checks and without counting the bytes it returns.
 
-**Rationale:** D-19 chose to load dynamic skills with the frontmatter checked and the 16 MiB limit
-applied to the bytes actually read ([R-3](#references): such a host "applies the total-size limit to
-what it actually retrieves").
+**Rationale:** D-19 chose to load dynamic skills with the frontmatter checked; the 16 MiB limit on
+the bytes actually read belongs to the activation that owns the read window (D-45, FR-67) and to
+each tool of `Skill.resources_tool()` (FR-68, D-49), so the `Skill` stays immutable.
 
 **Acceptance:**
 
 1. Given a dynamic entry `skill://d/SKILL.md`, when `resource("x/y.md")` is awaited, then the server
     receives `resources/read` of `skill://d/x/y.md` and its content is returned unverified.
-1. Given a dynamic skill whose reads total 16,777,217 bytes, then the read crossing the limit raises
-    `SkillVerificationFailed` with reason `"size"`.
+1. Given a dynamic skill and reads through `resource` totalling 16,777,217 bytes, then every read
+    returns its content.
 1. Given a frontmatter mismatch, then `instructions()` raises per FR-27.
 
-**Source:** D-19; [R-3](#references), Skill entries, Limits.
+**Source:** D-19; D-45; D-49; [R-3](#references), Skill entries.
 
 **Depends on:** FR-27
 
@@ -1079,14 +1135,14 @@ what it actually retrieves").
 **Statement:** `MCPSkillsClient` MUST accept entries with any number of files and any total `size`.
 
 **Rationale:** D-17 chose to load on the client; hosts "MUST support skills up to and including
-these limits, and MAY support larger ones" ([R-3](#references)). Dynamic skills keep the read limit
-of FR-28 (D-19).
+these limits, and MAY support larger ones" ([R-3](#references)). Dynamic skills keep the read limits
+of FR-67 and FR-68 (D-19, D-49).
 
 **Acceptance:**
 
 1. Given an entry with 600 files totalling 20 MiB, then `skills()` returns it.
 
-**Source:** D-17; [R-3](#references), Limits.
+**Source:** D-17; D-49; [R-3](#references), Limits.
 
 ### FR-30 — Skill identity and name collisions
 
@@ -1277,9 +1333,9 @@ loader the one owner of the content; D-16 chose a private step.
 1. Given a skill whose loader counts calls, when `Agent.from_skill(skill)` is built, then the loader
     was not called; after two turns it was called twice for `SKILL.md`.
 1. Given a loader raising `SkillVerificationFailed`, then the turn fails with that exception.
-1. The signature of `Agent.generative` is the one at `src/draive/agents/agent.py:126-175`.
+1. The signature of `Agent.generative` is the one at `src/draive/agents/agent.py:126-166`.
 
-**Source:** D-9; D-16; `src/draive/agents/agent.py:200-245`, `419-439`.
+**Source:** D-9; D-16; `src/draive/agents/agent.py:222-231`, `357-439`.
 
 ### FR-39 — Observability
 
@@ -1302,10 +1358,10 @@ already counted by TDS-001 FR-73.
 
 ### FR-40 — Tests
 
-**Statement:** The change MUST add offline unit tests that check every acceptance criterion of FR-1
-to FR-65 and NFR-1 to NFR-3, except those of FR-40, FR-41 and FR-61 and FR-32's code-search
-criterion, which are checked by review, the documentation build and the live check, against
-in-process servers and clients, and migrate the tests of
+**Statement:** The change MUST add offline unit tests that check every acceptance criterion of the
+requirements FR-1 to FR-68 that are not withdrawn and of NFR-1 to NFR-3, except those of FR-40,
+FR-41 and FR-61 and FR-32's code-search criterion, which are checked by review, the documentation
+build and the live check, against in-process servers and clients, and migrate the tests of
 [Compatibility and migration](#compatibility-and-migration) to the lazy `Skill`; FR-61 is the live
 check.
 
@@ -1314,8 +1370,8 @@ check.
 **Acceptance:**
 
 1. `make test` passes with no test opening a network connection outside loopback.
-1. Every acceptance criterion of FR-1 to FR-65 and NFR-1 to NFR-3, except those named in the
-    statement, maps to at least one test.
+1. Every acceptance criterion of the requirements FR-1 to FR-68 that are not withdrawn and of NFR-1
+    to NFR-3, except those named in the statement, maps to at least one test.
 
 **Source:** `AGENTS.md`, Testing & CI; TDS-001 NFR-4.
 
@@ -1328,7 +1384,10 @@ check.
 `docs/guides/Skills.md` describes serving skills with `MCPServer(skills=...)` and consuming them
 with `MCPSkillsClient` and its tools (stating that the extension is Beta and opt-in on both sides),
 `docs/guides/ClaudeCode.md` describes `ClaudeCodeConfig.skills`, and `docs/guides/Skills.md` states
-that unknown frontmatter keys are ignored.
+that unknown frontmatter keys are ignored and that each tool of `Skill.resources_tool()` caps its
+reads of a dynamic skill at 16 MiB for the tool's lifetime, so the resource reads of a long-lived
+`Agent.from_skill` agent fail permanently once 16 MiB is reached, while a direct `Skill.resource`
+call is not capped (FR-68).
 
 **Rationale:** Docs follow API changes (`AGENTS.md`, Documentation); C-3.
 
@@ -1336,25 +1395,31 @@ that unknown frontmatter keys are ignored.
 
 1. `rg -n "Unknown top-level frontmatter fields raise an error" docs` finds nothing.
 1. `rg -n "MCPSkillsClient" docs/guides/Skills.md` finds the new section, which contains `Beta`.
+1. `docs/guides/Skills.md` states the 16 MiB cap of the resources tool over a dynamic skill, that it
+    lasts for the tool's lifetime so that a long-lived `Agent.from_skill` agent's resource reads
+    fail permanently once 16 MiB is reached, and that `Skill.resource` is not capped.
 1. `make docs` succeeds.
 
-**Source:** `AGENTS.md`, Documentation; `docs/guides/Skills.md:55`; C-3.
+**Source:** `AGENTS.md`, Documentation; `docs/guides/Skills.md:55`; C-3; D-49.
 
 ### FR-42 — Public exports
 
 **Statement:** The change MUST export `Skill`, `SkillResource`, `SkillLoading`, `SkillException`,
 `SkillLoadingFailed`, `SkillResourceMissing`, `SkillVerificationFailed` and `SkillUnavailable` from
-`draive`, and `MCPSkillsClient`, `MCP_SKILLS_EXTENSION`, `MCPSkillFile`, `MCPSkillManifest`,
-`MCPDynamicSkillManifest` and `MCPSkillEntry` from `draive.mcp`.
+`draive`, and `MCPSkillsClient` as the only name of this extension exported from `draive.mcp`.
 
-**Rationale:** Public surface is centralized (`AGENTS.md`, Contribution Checklist).
+**Rationale:** Public surface is centralized (`AGENTS.md`, Contribution Checklist); the public
+surface of the extension is `MCPServer(skills=...)` and `MCPSkillsClient`, and its wire types and
+identifier constant stay private to `draive.mcp` (D-38; TDS-001 D-72).
 
 **Acceptance:**
 
 1. `from draive import SkillVerificationFailed, SkillUnavailable, SkillLoading` and
-    `from draive.mcp import MCPSkillsClient, MCP_SKILLS_EXTENSION` succeed.
+    `from draive.mcp import MCPSkillsClient` succeed.
+1. `draive.mcp.__all__` holds none of the wire types of [Wire types](#wire-types) and no constant of
+    the extension identifier.
 
-**Source:** `AGENTS.md`; `src/draive/__init__.py:300-305`.
+**Source:** `AGENTS.md`; D-38; TDS-001 D-72; `src/draive/__init__.py:304-310`, `573-577`.
 
 ### FR-43 — Loading a skill by URI
 
@@ -1469,7 +1534,7 @@ read no other file, and return a skill whose loader reads the file at the reques
 resolved root at each call through haiway `Files`.
 
 **Rationale:** D-9: local skills also stop reading their files on load; `SKILL.md` is needed for
-name and description and their checks (kept, `src/draive/skills/types.py:257-266`).
+name and description and their checks (kept, `src/draive/skills/types.py:257-266`, `403-420`).
 
 **Acceptance:**
 
@@ -1565,22 +1630,10 @@ of [R-4](#references) and the skill root rule of [R-3](#references) (derived).
 
 **Source:** [R-3](#references), Skill entries, Skill URIs; [R-4](#references).
 
-### FR-53 — Wrapper lifetime
+### FR-53 — Wrapper lifetime (withdrawn)
 
-**Statement:** `MCPSkillsClient` MUST drop its cached listings, entries and verified files when it
-observes that its client was entered again (a different `description` object than the one its cache
-was built under); while the client is not entered its calls raise the client's `MCPException`.
-
-**Rationale:** Caches are per entering (TDS-001 FR-17); the client owns the connection (TDS-001
-`MCPClient`).
-
-**Acceptance:**
-
-1. Given a cached listing, when the client exits and enters again, then the next `skills()` sends
-    `skills/list`.
-1. Given an exited client, then `skills()` raises `MCPException`.
-
-**Source:** TDS-001 FR-17, `MCPClient` (`description` per entering).
+Withdrawn by D-39: an `MCPClient` is entered once (TDS-001 FR-172), so the wrapper's caches never
+cross connections (FR-24, FR-55); a call on a client that is not entered raises through FR-21.
 
 ### FR-54 — Concurrent use
 
@@ -1599,23 +1652,24 @@ another call's progress (derived).
 
 ### FR-55 — Cache of verified files
 
-**Statement:** Within one entering of its client, `MCPSkillsClient` MUST keep the bytes of each file
-it verified against a digest, keyed by URI and digest, and serve a later read of a file whose held
+**Statement:** For as long as it lives, `MCPSkillsClient` MUST keep the bytes of each file it
+verified against a digest, keyed by URI and digest, and serve a later read of a file whose held
 entry has the same URI and digest from that cache without a request.
 
-**Rationale:** D-25 chose a cache per entering; "a cached file whose digest matches the current
-entry can be served without fetching it again" ([R-3](#references)). Only verified bytes enter it
-(FR-26); dynamic skills have no digest and are not cached.
+**Rationale:** D-25 chose a cache per entering, which the single-use client makes the wrapper's
+lifetime (D-39, TDS-001 FR-172); "a cached file whose digest matches the current entry can be served
+without fetching it again" ([R-3](#references)). Only verified bytes enter it (FR-26); dynamic
+skills have no digest and are not cached. No requirement coalesces concurrent misses on one file
+(D-40); FR-54 still gives each call its verified result.
 
 **Acceptance:**
 
 1. Given an activated skill, when `read_skill_resource` of one file is called twice, then the server
     receives one `resources/read`.
-1. When the client enters again, then the next read sends `resources/read`.
 
-**Source:** D-25; [R-3](#references), Integrity and verification.
+**Source:** D-25; D-39; D-40; [R-3](#references), Integrity and verification.
 
-**Depends on:** FR-26, FR-53
+**Depends on:** FR-26, TDS-001 FR-172
 
 ### FR-56 — Search tool
 
@@ -1674,25 +1728,29 @@ Code opts in to the extension on its own side.
 1. `ClaudeCodeConfig.from_json(ClaudeCodeConfig().to_json())` equals `ClaudeCodeConfig()` (no
     skills), and `to_json()` of a configuration with a skill raises `ValueError` (A-6).
 
-**Source:** D-26; `src/draive/claude/config.py:548-700`.
+**Source:** D-26; D-45; `src/draive/claude/config.py:613-793`.
 
 ### FR-59 — Bridge with skills
 
 **Statement:** The tools bridge MUST start for a run whose toolbox has a tool or whose configuration
-has a skill, and construct
-`MCPServer(name="draive", tools=toolbox, skills=config.skills, close_timeout=grace)`.
+has a skill, and serve the `MCPServer` of TDS-001 FR-82 with `skills=config.skills` in its host
+context of TDS-001 FR-161.
 
-**Rationale:** Today the bridge starts only with tools (`src/draive/claude/agent.py:506-514`) and
-builds its server from the toolbox alone (`src/draive/claude/tools.py:140`); D-26 adds skills (RQ-9,
-RQ-10).
+**Rationale:** Today the bridge starts only with tools (`src/draive/claude/agent.py:504-515`) and
+builds its server from the toolbox alone (`src/draive/claude/tools.py:136`); D-26 adds skills. The
+full constructor call is TDS-001's (D-42: no `close_timeout`, the `grace` goes to uvicorn), and the
+skill entries are prepared when the bridge enters its server (FR-17, D-37).
 
 **Acceptance:**
 
-1. Given skills and no tools, then the run's `mcp.json` holds the `draive` entry (TDS-001 FR-116).
+1. Given skills and no tools, then the `mcpServers` of the run's `initialize` control request hold
+    the `draive` entry (TDS-001 FR-116).
 1. Given neither, then no bridge starts.
 
-**Source:** D-26; `src/draive/claude/agent.py:506-514`; `src/draive/claude/tools.py:140`; TDS-001
-FR-82.
+**Source:** D-26; D-37; D-42; `src/draive/claude/agent.py:504-515`;
+`src/draive/claude/tools.py:136`; TDS-001 FR-82, FR-116, FR-161.
+
+**Depends on:** TDS-001 FR-82, TDS-001 FR-116, TDS-001 FR-161
 
 ### FR-60 — Claude Code launch with skills
 
@@ -1700,11 +1758,11 @@ FR-82.
 set to `1` and omit `--disable-slash-commands` exactly when the live check of FR-61 shows that the
 flag hides skills the bridge serves.
 
-**Rationale:** Bundled skills stay off (`src/draive/claude/launch.py:595`), since they are Claude
+**Rationale:** Bundled skills stay off (`src/draive/claude/launch.py:613`), since they are Claude
 Code's own and not the run's; draive passes `--disable-slash-commands` only when no plugin directory
-is configured and already omits it for plugin runs (`src/draive/claude/launch.py:821-826`), which
-run with the same isolated configuration directory (`launch.py:587`) and setting sources
-(`launch.py:493-494`, default none at `src/draive/claude/config.py:699`); whether the flag also
+is configured and already omits it for plugin runs (`src/draive/claude/launch.py:836-843`), which
+run with the same isolated configuration directory (`launch.py:605`) and setting sources
+(`launch.py:525-526`, default none at `src/draive/claude/config.py:784`); whether the flag also
 hides MCP-served skills is unverified (A-5). Omitting it when it hides them is derived from D-26
 (the run serves the skills): keeping it would leave the configured skills unreachable, and rejecting
 such a configuration would contradict D-26.
@@ -1714,7 +1772,7 @@ such a configuration would contradict D-26.
 1. Given a run with skills, then its environment holds `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1`.
 1. The launch arguments of a run with skills match the result recorded by FR-61.
 
-**Source:** D-26; `src/draive/claude/launch.py:595`, `821-826`.
+**Source:** D-26; `src/draive/claude/launch.py:613`, `836-843`.
 
 **Depends on:** FR-61
 
@@ -1738,16 +1796,15 @@ WebExplorer) and is unverified here (A-4, A-5); the caller runs the probe (D-26)
 ### FR-62 — Activation registry
 
 **Statement:** Each provider returned by `MCPSkillsClient.tools(...)` MUST keep its own activation
-registry, mapping a server and skill URI to the skill activated by its last successful `read_skill`,
-for the lifetime of that provider across its `load()` calls, updated in one step with no `await`
-between lookup and update, and treating an activation made under an earlier entering of the client
-(FR-53) as absent.
+registry, mapping a server and skill URI to the activation made by its last successful `read_skill`
+(the skill and, for a dynamic skill, its read count of FR-67), for the lifetime of that provider
+across its `load()` calls, updated in one step with no `await` between lookup and update.
 
 **Rationale:** D-33 places activation in the provider; the window lasts at least until the skill
 leaves context ([R-3](#references)), which draive cannot observe, so it lasts as long as the
-provider and the entering (derived). Each tool call reads the registry once at its start and uses
-the skill found for the whole call, so concurrent calls on one event loop see either the old or the
-new activation, never a mix.
+provider (derived). Each tool call reads the registry once at its start and uses the activation
+found for the whole call, so concurrent calls on one event loop see either the old or the new
+activation, never a mix. The single-use client (D-39) removed the clause for a client entered again.
 
 **Acceptance:**
 
@@ -1758,33 +1815,15 @@ new activation, never a mix.
 1. Given an activated skill, when the server's listing changes a file's digest and the cache
     expires, then `read_skill_resource` of that file still verifies against the activated entry;
     after `read_skill` again, reads verify against the new entry.
-1. Given an activated skill, when the client exits and enters again, then `read_skill_resource` of
-    it tells the model to call `read_skill` first.
 
-**Source:** D-33; [R-3](#references), Integrity and verification.
+**Source:** D-33; D-39; [R-3](#references), Integrity and verification.
 
-**Depends on:** FR-46, FR-53
+**Depends on:** FR-46
 
-### FR-63 — Coalesced file reads
+### FR-63 — Coalesced file reads (withdrawn)
 
-**Statement:** When a read of a file with a digest misses the cache of FR-55 while a
-`resources/read` of the same URI and digest is in flight in the same entering, `MCPSkillsClient`
-MUST wait for that read and give its verified content or its failure to every waiting call instead
-of sending another request.
-
-**Rationale:** D-34. The shared read runs as its own task (`ctx.spawn`), so cancelling one waiting
-call does not cancel it for the others; it is removed from the in-flight map when it completes.
-
-**Acceptance:**
-
-1. Given ten concurrent `resource("a.md")` calls on one skill and a slow server, then the server
-    receives one `resources/read` and all ten return the same content.
-1. Given that read failing verification, then all ten raise `SkillVerificationFailed`.
-1. Given two waiting calls, when the first is cancelled, then the second still returns the content.
-
-**Source:** D-34; D-25.
-
-**Depends on:** FR-26, FR-55
+Withdrawn by D-40: no requirement coalesces concurrent cache misses on one file; each call still
+gets its own verified result (FR-54, FR-55).
 
 ### FR-64 — Directory read pages on the client
 
@@ -1825,6 +1864,96 @@ use the listings of the other clients.
 
 **Depends on:** FR-35, FR-36, FR-39
 
+### FR-66 — Wrapper over a client without the extension
+
+**Statement:** The `MCPSkillsClient` constructor MUST raise `ValueError`, sending nothing, when its
+client was not built with `MCPSkillsClient` in `extensions`.
+
+**Rationale:** D-39: each wrapper owns its extension declaration, so a wrapper over a client lacking
+it cannot be built; D-43 chose a `ValueError` at construction, found through the private check of
+TDS-001 FR-173.
+
+**Acceptance:**
+
+1. Given `MCPClient.streamable_http(url=u)`, then `MCPSkillsClient(client)` raises `ValueError`.
+1. Given `extensions=(MCPSkillsClient,)` or `extensions=(MCPSkillsClient, MCPTasksClient)`, then
+    `MCPSkillsClient(client)` returns a wrapper, before and after the client is entered.
+
+**Source:** D-39; D-43; TDS-001 FR-173.
+
+**Depends on:** TDS-001 FR-173
+
+### FR-67 — Read limit of a dynamic skill
+
+**Statement:** The skills tools MUST count, per activation of a dynamic skill (FR-62), the bytes of
+the `SKILL.md` its `read_skill` loaded and of every file a `read_skill_resource` call read through
+it, updating the count with no `await` between its check and its update, and fail with a `ToolError`
+reporting a size verification failure (FR-36), without returning the content, every read after which
+the count exceeds 16,777,216 bytes.
+
+**Rationale:** D-19 chose to apply the 16 MiB limit to the bytes actually read ([R-3](#references):
+such a host "applies the total-size limit to what it actually retrieves"); D-45 places the counter
+in the activation that owns the read window, so each successful `read_skill` starts a new count and
+two providers never share one (D-33). Reads through a tool of `Skill.resources_tool()` are capped by
+FR-68 (D-49); a direct `Skill.resource` call is not (FR-28).
+
+**Acceptance:**
+
+1. Given an activated dynamic skill whose `SKILL.md` has 1,000 bytes, when `read_skill_resource`
+    reads files of 16,000,000 and then 777,217 bytes, then the first returns its content and the
+    second fails with a tool error naming the URI and a size verification failure.
+1. Given that activation, when `read_skill` of the skill succeeds again, then a read of 1,000 bytes
+    returns its content.
+1. Given two concurrent reads that each keep the count under the limit alone but exceed it together,
+    then exactly one of them fails.
+
+**Source:** D-19; D-45; [R-3](#references), Limits.
+
+**Depends on:** FR-28, FR-36, FR-62
+
+### FR-68 — Read limit of the resources tool
+
+**Statement:** Each tool returned by a call of `Skill.resources_tool()` on a dynamic skill (FR-28)
+MUST count the bytes of every file its calls read through `resource(path)` (the decoded `data` of
+the returned `ResourceContent`), from zero when the tool is built and for as long as the tool
+exists, updating the count with no `await` between its check and its update, and fail with a
+`ToolError` reporting a size verification failure (FR-36), without returning the content, every call
+after whose read the count exceeds 16,777,216 bytes.
+
+**Rationale:** D-49 extends the 16 MiB limit on the bytes actually read ([R-3](#references), Limits)
+to the resources tool, so an agent of `Agent.from_skill`, which builds one such tool per agent
+(`src/draive/agents/agent.py:428`, `431`), reads a dynamic skill under the same bound as the skills
+tools (FR-67). The count belongs to the tool, which owns it alone, and not to the immutable `Skill`
+(D-45); the tool never sees a new activation, so its count lasts as long as it does (D-49). A
+`ResourceContent` holds its bytes base64-encoded in `data` (`src/draive/resources/types.py:213`), so
+the decoded length is the size of the file the extension limits. A failed read returns no bytes and
+adds none; a read that takes the count past the limit adds its bytes, so every later call of the
+same tool fails too, as with FR-67. A skill with a file list is verified against its entry (FR-26)
+and a local or in-memory skill is not remote, so neither is counted.
+
+**Acceptance:**
+
+1. Given a dynamic skill and `t = skill.resources_tool()`, when `t` reads files of 16,000,000 and
+    then 777,216 bytes, then both return their content, and when `t` then reads a file of 1 byte,
+    the call fails with a tool error naming the path and a size verification failure and without
+    the content.
+1. Given that `t`, when a new tool `skill.resources_tool()` reads a file of 1,000 bytes, then it
+    returns its content.
+1. Given the same dynamic skill, when `skill.resource(path)` is awaited for files totalling
+    16,777,217 bytes, then every read returns its content.
+1. Given a new tool of a dynamic skill and two concurrent calls that each keep the count under the
+    limit alone but exceed it together, then exactly one of them fails.
+1. Given two agents built by `Agent.from_skill` of one dynamic skill, when reads through the first
+    agent's `read_resource` tool exceed the limit, then a read of 1,000 bytes through the second
+    agent's tool returns its content.
+1. Given a remote skill with a file list, when its resources tool reads files totalling 16,777,217
+    bytes that pass verification, then every read returns its content.
+
+**Source:** D-49; D-45; FR-67; [R-3](#references), Limits; `src/draive/agents/agent.py:428`, `431`;
+`src/draive/resources/types.py:213`.
+
+**Depends on:** FR-28, FR-36, FR-51
+
 ### NFR-1 — Strict typing and `State` rules
 
 **Statement:** The new and changed modules MUST pass `make lint` (Ruff, Bandit, Pyright strict) with
@@ -1845,7 +1974,7 @@ no ignore added and without `from __future__ import annotations` in any module d
 
 **Rationale:** D-22 chose inline hashing, a deliberate exception to "Never block the event loop with
 synchronous long-running operations" (`AGENTS.md`, Concurrency & Async; C-9): the server hashes once
-per lifespan entering (FR-17) and the client once per file read (FR-26).
+per entering of the server (FR-17) and the client once per file read (FR-26).
 
 **Acceptance:**
 
@@ -1880,64 +2009,68 @@ those types, with private helpers as module functions.
 
 ### Failure modes
 
-| Failure                                               | What happens                                                          | Requirement                |
-| ----------------------------------------------------- | --------------------------------------------------------------------- | -------------------------- |
-| Server does not declare the extension                 | Empty listing; `SkillUnavailable("unsupported")` by URI.              | FR-21                      |
-| Unknown `revision`                                    | As not declared.                                                      | FR-22                      |
-| Invalid entry                                         | Skipped with a warning; `SkillUnavailable("invalid")` by URI.         | FR-52                      |
-| Unknown skill URI                                     | `SkillUnavailable("not_served")`.                                     | FR-43                      |
-| Digest, size, frontmatter, unlisted file              | `SkillVerificationFailed`; content unused; entry refreshed, no retry. | FR-26, FR-27, FR-44, FR-45 |
-| Transport failure, timeout                            | `SkillLoadingFailed` with the `MCPException` as cause.                | FR-34                      |
-| Loader failure on the server                          | `-32603` `Internal error`, logged by type.                            | FR-16                      |
-| Local file changed after loading                      | New bytes returned; a changed name or description fails.              | FR-48, FR-49               |
-| Failures inside the tools                             | `ToolError` visible to the model.                                     | FR-36, FR-51               |
-| One client's listing fails in the tools               | Client skipped with a warning; its skills fail visibly later.         | FR-65                      |
-| Shared read fails while calls wait                    | Every waiting call gets the same failure.                             | FR-63                      |
-| Dynamic skill reads beyond 16,777,216 bytes           | `SkillVerificationFailed("size")`.                                    | FR-28                      |
-| Directory read of an unknown or file URI (server)     | `-32602`.                                                             | FR-12                      |
-| Directory read on a server without `directoryRead`    | Model told listing is not available; no request.                      | FR-31                      |
-| Empty `search_skills` query                           | `ToolError` asking for a query.                                       | FR-57                      |
-| `skills_limit` below 1                                | `ValueError` from `MCPSkillsClient.tools`.                            | FR-35                      |
-| Skill loader or frontmatter failure at lifespan entry | Entering fails with the loader's exception or `ValueError`.           | FR-17                      |
-| Same, in the Claude Code bridge                       | `ClaudeCodeUnavailable` before launch (RQ-11).                        | FR-17, FR-59               |
+| Failure                                                                                  | What happens                                                                                            | Requirement                |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | -------------------------- |
+| Server does not declare the extension                                                    | Empty listing; `SkillUnavailable("unsupported")` by URI.                                                | FR-21                      |
+| Unknown `revision`                                                                       | As not declared.                                                                                        | FR-22                      |
+| Invalid entry                                                                            | Skipped with a warning; `SkillUnavailable("invalid")` by URI.                                           | FR-52                      |
+| Unknown skill URI                                                                        | `SkillUnavailable("not_served")`.                                                                       | FR-43                      |
+| Digest, size, frontmatter, unlisted file                                                 | `SkillVerificationFailed`; content unused; entry refreshed, no retry.                                   | FR-26, FR-27, FR-44, FR-45 |
+| Transport failure, timeout                                                               | `SkillLoadingFailed` with the `MCPException` as cause.                                                  | FR-34                      |
+| Loader failure on the server                                                             | `-32603` `Internal error`, logged by type.                                                              | FR-16                      |
+| Local file changed after loading                                                         | New bytes returned; a changed name or description fails.                                                | FR-48, FR-49               |
+| Failures inside the tools                                                                | `ToolError` visible to the model.                                                                       | FR-36, FR-51               |
+| One client's listing fails in the tools                                                  | Client skipped with a warning; its skills fail visibly later.                                           | FR-65                      |
+| Dynamic skill reads beyond 16,777,216 bytes in one activation of the skills tools        | `ToolError` reporting a size verification failure; no content.                                          | FR-67                      |
+| Dynamic skill reads beyond 16,777,216 bytes through one tool of `Skill.resources_tool()` | `ToolError` reporting a size verification failure; no content; every later call of that tool fails too. | FR-68                      |
+| Directory read of an unknown or file URI (server)                                        | `-32602`.                                                                                               | FR-12                      |
+| Directory read on a server without `directoryRead`                                       | Model told listing is not available; no request.                                                        | FR-31                      |
+| Empty `search_skills` query                                                              | `ToolError` asking for a query.                                                                         | FR-57                      |
+| `skills_limit` below 1                                                                   | `ValueError` from `MCPSkillsClient.tools`.                                                              | FR-35                      |
+| Skill loader or frontmatter failure when the server is entered                           | Entering fails with the loader's exception or `ValueError`; no serving state.                           | FR-17                      |
+| Same, in the Claude Code bridge                                                          | `ClaudeCodeUnavailable` before launch (TDS-001 FR-129).                                                 | FR-17, FR-59               |
+| Wrapper over a client without the extension                                              | `ValueError` from the constructor.                                                                      | FR-66                      |
+| Call on a client not entered                                                             | The `MCPException` of `MCPClient.description`.                                                          | FR-21                      |
 
 ## Compatibility and migration
 
 The project is pre-release (D-4): the eager `Skill` is replaced, not kept.
 
-| Changed API                            | Before                                                                  | After                                                                                                                                                  |
-| -------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `Skill.instructions`                   | field `ModelInstructions`                                               | `async instructions() -> ModelInstructions` (FR-49)                                                                                                    |
-| `Skill.resource`                       | `(path) -> SkillResource`                                               | `async (path) -> ResourceContent` (FR-37)                                                                                                              |
-| `SkillResource.content`                | field `ResourceContent`                                                 | removed; `SkillResource` is path and meta (FR-37)                                                                                                      |
-| `SkillResource.of`                     | `(path, *, content, meta=None)` (`src/draive/skills/types.py:122-155`)  | `(path, *, meta=None)`, normalizing the path as today; callers passing content give it to `Skill.of(files=...)` instead (derived from FR-37 and NFR-3) |
-| `Skill.resource` of a path not listed  | `SkillResourceMissing`                                                  | the same for local and in-memory skills; `SkillVerificationFailed("unlisted")` for remote skills with a file list (D-28)                               |
-| `ParsedSkillFile`, `ParsedFrontmatter` | module-level, not exported (`types.py:436`, `456`)                      | kept as they are; FR-49 parses with them, and FR-10 and FR-27 parse the full mapping per [Frontmatter values](#frontmatter-values)                     |
-| `Skill` serialization                  | `serializable=True`                                                     | not serializable (holds a loader)                                                                                                                      |
-| `Skill.of`                             | fields and resources with content                                       | `(name, /, *, description, instructions, files={}, meta=None)`, renders `SKILL.md` (FR-50)                                                             |
-| `SkillLoadingFailed`                   | `(source: Path, /)`, `skill` from the directory name (`types.py:69-79`) | `(skill: str, *, source: str)`, also for MCP failures (FR-34)                                                                                          |
-| `MCPServer`                            | no skills                                                               | `skills: Iterable[Skill] = ()` (D-11, RQ-1)                                                                                                            |
-| `ClaudeCodeConfig`                     | no skills                                                               | `skills: Sequence[Skill] = ()` (FR-58)                                                                                                                 |
-| `ClaudeCodeToolsBridge.serve`          | toolbox only                                                            | toolbox and skills (FR-59, RQ-10)                                                                                                                      |
+| Changed API                                   | Before                                                                  | After                                                                                                                                                  |
+| --------------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Skill.instructions`                          | field `ModelInstructions`                                               | `async instructions() -> ModelInstructions` (FR-49)                                                                                                    |
+| `Skill.resource`                              | `(path) -> SkillResource`                                               | `async (path) -> ResourceContent` (FR-37)                                                                                                              |
+| `SkillResource.content`                       | field `ResourceContent`                                                 | removed; `SkillResource` is path and meta (FR-37)                                                                                                      |
+| `SkillResource.of`                            | `(path, *, content, meta=None)` (`src/draive/skills/types.py:122-155`)  | `(path, *, meta=None)`, normalizing the path as today; callers passing content give it to `Skill.of(files=...)` instead (derived from FR-37 and NFR-3) |
+| `Skill.resource` of a path not listed         | `SkillResourceMissing`                                                  | the same for local and in-memory skills; `SkillVerificationFailed("unlisted")` for remote skills with a file list (D-28)                               |
+| `ParsedSkillFile`, `ParsedFrontmatter`        | module-level, not exported (`types.py:436`, `456`)                      | kept as they are; FR-49 parses with them, and FR-10 and FR-27 parse the full mapping per [Frontmatter values](#frontmatter-values)                     |
+| `Skill` serialization                         | `serializable=True`                                                     | not serializable (holds a loader, D-45)                                                                                                                |
+| `Skill` equality                              | fields compared, all data                                               | the loader compared by identity: two `Skill`s built separately, also from one directory, are not equal (D-45)                                          |
+| `Skill.of`                                    | fields and resources with content                                       | `(name, /, *, description, instructions, files={}, meta=None)`, renders `SKILL.md` (FR-50)                                                             |
+| `SkillLoadingFailed`                          | `(source: Path, /)`, `skill` from the directory name (`types.py:69-79`) | `(skill: str, *, source: str)`, also for MCP failures (FR-34)                                                                                          |
+| `MCPServer`                                   | no skills                                                               | `skills: Iterable[Skill] = ()`, entries prepared on entering the server (D-11, D-37; TDS-001 FR-131, FR-154)                                           |
+| `ClaudeCodeConfig`                            | no skills; storable in a `ConfigurationRepository`                      | `skills: Sequence[Skill] = ()` (FR-58); not storable while it holds skills (A-6, D-45)                                                                 |
+| `ClaudeCodeToolsBridge.serve`                 | toolbox only                                                            | toolbox and skills (FR-59; TDS-001 FR-82)                                                                                                              |
+| `Skill.resources_tool()` over a dynamic skill | no remote skills                                                        | each returned tool caps the bytes it reads at 16 MiB for as long as it exists; `Skill.resource` stays uncapped (FR-68, D-49)                           |
 
 Callers to migrate, found by `rg` over the repository at the grounded commit:
 
-| Caller                                                                                | Uses                                                       | Requirement  |
-| ------------------------------------------------------------------------------------- | ---------------------------------------------------------- | ------------ |
-| `src/draive/agents/agent.py:419-439`                                                  | `skill.instructions`, `skill.resources_tool()`             | FR-38, FR-51 |
-| `tests/test_skills.py` (16 tests)                                                     | `Skill.of`, `SkillResource.of`, `resource`, `instructions` | FR-40, FR-50 |
-| `tests/test_skills_types_hardening.py:11-60`                                          | `instructions`, `has_resource`, `SkillResource.of`         | FR-40        |
-| `tests/test_core_skills_symlinked_paths.py:10-28`                                     | `instructions`                                             | FR-40        |
-| `tests/test_core_misc_s18.py:18`, `77-95`                                             | `ParsedSkillFile.from_file`, `from_directory`              | FR-40        |
-| `tests/test_agents.py:370-386`                                                        | `Skill.of`                                                 | FR-40, FR-50 |
-| `docs/guides/Skills.md`, `docs/guides/Agents.md:506-507` (from_skill), `llms.txt:100` | eager API                                                  | FR-41        |
-| `skills/draive/references/workflows.md:104`, `115`, `149`                             | `Agent.from_skill`                                         | FR-41        |
-| `skills/draive/references/generation.md:238-262`                                      | `Skill.of`, `resource(...).content`, `resources_tool`      | FR-41        |
-| `src/draive/claude/agent.py:506-514`, `src/draive/claude/tools.py:105-145`            | bridge start and server construction                       | FR-59        |
-| `docs/guides/ClaudeCode.md`                                                           | bridge and launch flags                                    | FR-41        |
+| Caller                                                                                | Uses                                                       | Requirement         |
+| ------------------------------------------------------------------------------------- | ---------------------------------------------------------- | ------------------- |
+| `src/draive/agents/agent.py:419-439`                                                  | `skill.instructions`, `skill.resources_tool()`             | FR-38, FR-51, FR-68 |
+| `tests/test_skills.py` (16 tests)                                                     | `Skill.of`, `SkillResource.of`, `resource`, `instructions` | FR-40, FR-50        |
+| `tests/test_skills_types_hardening.py:11-59`                                          | `instructions`, `has_resource`, `SkillResource.of`         | FR-40               |
+| `tests/test_core_skills_symlinked_paths.py:10-28`                                     | `instructions`                                             | FR-40               |
+| `tests/test_core_misc_s18.py:18`, `77-95`                                             | `ParsedSkillFile.from_file`, `from_directory`              | FR-40               |
+| `tests/test_agents.py:370-386`                                                        | `Skill.of`                                                 | FR-40, FR-50        |
+| `docs/guides/Skills.md`, `docs/guides/Agents.md:506-507` (from_skill), `llms.txt:100` | eager API                                                  | FR-41               |
+| `skills/draive/references/workflows.md:104`, `115`, `149`                             | `Agent.from_skill`                                         | FR-41               |
+| `skills/draive/references/generation.md:238-262`                                      | `Skill.of`, `resource(...).content`, `resources_tool`      | FR-41               |
+| `src/draive/claude/agent.py:504-515`, `src/draive/claude/tools.py:101-136`            | bridge start and server construction                       | FR-59               |
+| `docs/guides/ClaudeCode.md`                                                           | bridge and launch flags                                    | FR-41               |
 
 At the grounded commit the Claude Code and Codex integrations do not use `Skill`
-(`src/draive/claude/launch.py:595`, `src/draive/codex/config.py:803-804`, `830`); Claude Code gains
+(`src/draive/claude/launch.py:613`, `src/draive/codex/config.py:808-809`, `835`); Claude Code gains
 skills through FR-58 to FR-60 (D-26), and Codex is unchanged (a non-goal). Rollback is reverting the
 change; no data is persisted.
 
@@ -1948,40 +2081,39 @@ classes; **Err** errors; **Conc** concurrency; **Int** interruption and restart;
 **Lim** limits; **Sec** security; **Cfg** configuration; **Obs** observability; **Mig**
 compatibility and migration; **Life** resource lifecycle. "DM" refers to [Data model](#data-model).
 
-| Row                          | N            | In            | Err                         | Conc                                       | Int                                      | St                          | Lim                                        | Sec                            | Cfg                              | Obs                                                  | Mig      | Life                         |
-| ---------------------------- | ------------ | ------------- | --------------------------- | ------------------------------------------ | ---------------------------------------- | --------------------------- | ------------------------------------------ | ------------------------------ | -------------------------------- | ---------------------------------------------------- | -------- | ---------------------------- |
-| Server declaration           | FR-1, FR-2   | FR-15         | FR-15                       | N/A: fixed at construction                 | N/A: stateless per request               | N/A: no state               | N/A: constant                              | FR-11                          | FR-12                            | TDS-001 FR-73                                        | FR-41    | N/A: allocates nothing       |
-| `skills/list` (server)       | FR-4, FR-6   | FR-4          | FR-16                       | N/A: read-only over fixed skills           | TDS-001 FR-22 (cancelled handler)        | FR-17                       | FR-13                                      | FR-11, FR-14                   | FR-8                             | FR-16                                                | FR-40    | FR-17                        |
-| `skills/get` (server)        | FR-5         | FR-5          | FR-5, FR-16                 | N/A: read-only                             | TDS-001 FR-22                            | FR-17                       | FR-13                                      | FR-11                          | FR-8                             | FR-16                                                | FR-40    | FR-17                        |
-| Skill files (server)         | FR-9         | FR-9          | FR-16                       | N/A: each read independent                 | TDS-001 FR-22                            | N/A: no state               | TDS-001 FR-40                              | FR-9                           | FR-9 (not listed)                | FR-16                                                | FR-40    | N/A: loader per call         |
-| Entries and digests (server) | FR-6, FR-7   | FR-10         | FR-16                       | NFR-2                                      | FR-17                                    | FR-17                       | FR-13                                      | FR-14                          | N/A: no setting                  | FR-16                                                | N/A: new | FR-17                        |
-| Client declaration           | FR-20        | FR-22         | FR-21                       | N/A: constant                              | N/A: per request                         | FR-53                       | N/A: constant                              | FR-20 (opt-in)                 | FR-20                            | N/A: nothing to report                               | N/A: new | N/A: allocates nothing       |
-| Listing (client)             | FR-23        | FR-52         | FR-21, FR-34                | FR-54                                      | FR-24 (only complete listings cached)    | FR-24, FR-53                | FR-29                                      | FR-52                          | N/A: no setting                  | FR-39                                                | N/A: new | FR-53                        |
-| Load by URI (client)         | FR-43        | FR-52         | FR-43                       | FR-54                                      | FR-24                                    | FR-24                       | FR-29                                      | FR-30                          | N/A: no setting                  | FR-39                                                | N/A: new | FR-53                        |
-| Remote file read             | FR-26        | FR-44         | FR-26, FR-34                | FR-54                                      | FR-26 (nothing returned unless verified) | DM client skill state       | FR-29                                      | FR-25, FR-32                   | N/A: no setting                  | FR-39                                                | N/A: new | FR-46                        |
-| Activation (`read_skill`)    | FR-35        | FR-30, FR-36  | FR-27, FR-36                | FR-54                                      | FR-26                                    | FR-62                       | FR-35                                      | FR-33                          | FR-35, FR-56 (`skills_limit`)    | FR-39                                                | N/A: new | FR-62, FR-53                 |
-| `read_skill_resource`        | FR-47        | FR-44, FR-47  | FR-36                       | FR-54                                      | FR-26                                    | FR-62                       | FR-29                                      | FR-33, FR-44                   | N/A: no setting                  | FR-39                                                | N/A: new | FR-62                        |
-| Dynamic entries              | FR-28        | FR-52         | FR-28                       | FR-28 (loader counter, Skill model), FR-54 | FR-28                                    | FR-28                       | FR-28                                      | FR-28                          | N/A: no setting                  | FR-39                                                | N/A: new | FR-28                        |
-| Local `Skill`                | FR-48        | FR-37         | FR-48, FR-49                | FR-37 (loader concurrent)                  | N/A: no persisted state                  | N/A: immutable              | N/A: no limit today, unchanged             | FR-32                          | N/A: no setting                  | N/A: unchanged                                       | FR-48    | FR-48 (file opened per read) |
-| In-memory `Skill`            | FR-50        | FR-50         | FR-50                       | FR-37                                      | N/A: memory only                         | N/A: immutable              | N/A: in memory                             | FR-32                          | N/A: no setting                  | N/A: unchanged                                       | FR-50    | FR-50                        |
-| `instructions()`             | FR-49        | FR-49         | FR-49, FR-27                | FR-54                                      | N/A: no state                            | N/A: no state               | N/A: one file                              | FR-33                          | N/A: no setting                  | FR-39                                                | FR-49    | N/A: allocates nothing       |
-| `Agent.from_skill`           | FR-38        | FR-38         | FR-38                       | N/A: per turn                              | FR-38 (read per turn)                    | N/A: no state               | N/A: one file                              | FR-33                          | N/A: unchanged                   | N/A: unchanged                                       | FR-38    | FR-38                        |
-| `resources_tool`             | FR-51        | FR-51         | FR-51                       | FR-37                                      | N/A: per call                            | N/A: no state               | N/A: one file                              | FR-32                          | FR-51 (name, description)        | N/A: toolbox records                                 | FR-51    | N/A: per call                |
-| Wrapper lifecycle            | FR-53        | N/A: no input | FR-53                       | FR-54                                      | FR-53                                    | FR-53                       | N/A: per entering                          | N/A: no data                   | N/A: no setting                  | N/A: nothing to report                               | N/A: new | FR-53                        |
-| Directory reads (server)     | FR-12        | FR-12         | FR-12, FR-11                | N/A: read-only over prepared trees         | TDS-001 FR-22                            | FR-17                       | FR-12 (one page)                           | FR-12 (skill directories only) | FR-12 (`directoryRead`)          | N/A: answered from prepared trees, no failure to log | N/A: new | FR-17                        |
-| Directory reads (client)     | FR-31        | FR-31         | FR-31, FR-36                | FR-54                                      | N/A: per call, nothing kept              | FR-46                       | FR-64 (cursor cycle stop)                  | FR-31 (filtered to the entry)  | FR-31 (server's `directoryRead`) | FR-39                                                | N/A: new | N/A: allocates nothing       |
-| `search_skills`              | FR-56        | FR-57         | FR-57                       | FR-54                                      | N/A: per call                            | N/A: no state               | FR-56 (20 results)                         | FR-25, FR-33                   | FR-35 (`skills_limit`)           | N/A: toolbox records                                 | N/A: new | N/A: allocates nothing       |
-| Verified-file cache          | FR-55        | FR-55         | FR-26 (failures not cached) | FR-63 (coalesced misses)                   | FR-53                                    | FR-53                       | FR-29, FR-55 (unbounded per entering, A-7) | FR-26, FR-55 (keyed by digest) | N/A: no setting                  | N/A: nothing to report                               | N/A: new | FR-45, FR-53                 |
-| Claude Code bridge skills    | FR-58, FR-59 | FR-58         | FR-17, FR-59 (RQ-11)        | N/A: one bridge per run                    | FR-17 (prepared per bridge start)        | FR-59                       | FR-13                                      | FR-32, FR-60                   | FR-58, FR-60                     | FR-61                                                | FR-41    | FR-59 (RQ-10)                |
-| Activation registry          | FR-62        | FR-47         | FR-36, FR-47                | FR-62 (one-step update)                    | FR-62 (provider lifetime)                | DM activation states, FR-62 | N/A: one entry per server and URI          | FR-33, FR-62 (never shared)    | N/A: no setting                  | N/A: tool calls recorded by the toolbox              | N/A: new | FR-62                        |
-| Coalesced reads              | FR-63        | FR-63         | FR-63                       | FR-63                                      | FR-63 (waiter cancelled)                 | N/A: in-flight map only     | N/A: one read per URI and digest           | FR-26                          | N/A: no setting                  | FR-39                                                | N/A: new | FR-63                        |
-| Skipped clients              | FR-65        | FR-65         | FR-65, FR-36                | FR-54                                      | FR-65 (client not entered)               | N/A: no state               | N/A: per client                            | N/A: no data crosses           | N/A: no setting                  | FR-39, FR-65                                         | N/A: new | N/A: allocates nothing       |
+| Row                          | N            | In                                   | Err                           | Conc                                 | Int                                      | St                                            | Lim                                                                                                         | Sec                            | Cfg                                | Obs                                                  | Mig          | Life                                            |
+| ---------------------------- | ------------ | ------------------------------------ | ----------------------------- | ------------------------------------ | ---------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | ------------------------------ | ---------------------------------- | ---------------------------------------------------- | ------------ | ----------------------------------------------- |
+| Server declaration           | FR-1, FR-2   | FR-15                                | FR-15                         | N/A: fixed at construction           | N/A: stateless per request               | N/A: no state                                 | N/A: constant                                                                                               | FR-11                          | FR-12                              | TDS-001 FR-73                                        | FR-41        | N/A: allocates nothing                          |
+| `skills/list` (server)       | FR-4, FR-6   | FR-4                                 | FR-16                         | N/A: read-only over fixed skills     | TDS-001 FR-22 (cancelled handler)        | FR-17                                         | FR-13                                                                                                       | FR-11, FR-14                   | FR-8                               | FR-16                                                | FR-40        | FR-17                                           |
+| `skills/get` (server)        | FR-5         | FR-5                                 | FR-5, FR-16                   | N/A: read-only                       | TDS-001 FR-22                            | FR-17                                         | FR-13                                                                                                       | FR-11                          | FR-8                               | FR-16                                                | FR-40        | FR-17                                           |
+| Skill files (server)         | FR-9         | FR-9                                 | FR-16                         | N/A: each read independent           | TDS-001 FR-22                            | N/A: no state                                 | TDS-001 FR-40                                                                                               | FR-9                           | FR-9 (not listed)                  | FR-16                                                | FR-40        | N/A: loader per call                            |
+| Entries and digests (server) | FR-6, FR-7   | FR-10                                | FR-16                         | NFR-2                                | FR-17                                    | FR-17, DM skill entries on the server         | FR-13                                                                                                       | FR-14                          | N/A: no setting                    | FR-16                                                | N/A: new     | FR-17 (entries go with the serving state)       |
+| Client declaration           | FR-20        | FR-22                                | FR-21, FR-66                  | N/A: constant                        | N/A: per request                         | TDS-001 FR-150 (inactive after discovery)     | N/A: constant                                                                                               | FR-20 (opt-in)                 | FR-20                              | N/A: nothing to report                               | N/A: new     | N/A: allocates nothing                          |
+| Listing (client)             | FR-23        | FR-52                                | FR-21, FR-34                  | FR-54                                | FR-24 (only complete listings cached)    | FR-24, TDS-001 FR-172                         | FR-29                                                                                                       | FR-52                          | N/A: no setting                    | FR-39                                                | N/A: new     | FR-24 (cache owned by the wrapper)              |
+| Load by URI (client)         | FR-43        | FR-52                                | FR-43                         | FR-54                                | FR-24                                    | FR-24                                         | FR-29                                                                                                       | FR-30                          | N/A: no setting                    | FR-39                                                | N/A: new     | FR-24                                           |
+| Remote file read             | FR-26        | FR-44                                | FR-26, FR-34                  | FR-54                                | FR-26 (nothing returned unless verified) | DM client skill state                         | FR-29                                                                                                       | FR-25, FR-32                   | N/A: no setting                    | FR-39                                                | N/A: new     | FR-46                                           |
+| Activation (`read_skill`)    | FR-35        | FR-30, FR-36                         | FR-27, FR-36                  | FR-54                                | FR-26                                    | FR-62                                         | FR-35                                                                                                       | FR-33                          | FR-35, FR-56 (`skills_limit`)      | FR-39                                                | N/A: new     | FR-62                                           |
+| `read_skill_resource`        | FR-47        | FR-44, FR-47                         | FR-36                         | FR-54                                | FR-26                                    | FR-62                                         | FR-29                                                                                                       | FR-33, FR-44                   | N/A: no setting                    | FR-39                                                | N/A: new     | FR-62                                           |
+| Dynamic entries              | FR-28        | FR-52                                | FR-28, FR-67                  | FR-67 (one-step count update), FR-54 | FR-28                                    | FR-62, FR-67                                  | FR-67, FR-68 (reads through the resources tool); a direct `Skill.resource` read is not capped (D-49, FR-28) | FR-28                          | N/A: no setting                    | FR-39                                                | N/A: new     | FR-67 (count lives with its activation)         |
+| Local `Skill`                | FR-48        | FR-37                                | FR-48, FR-49                  | FR-37 (loader concurrent)            | N/A: no persisted state                  | N/A: immutable                                | N/A: no limit today, unchanged                                                                              | FR-32                          | N/A: no setting                    | N/A: unchanged                                       | FR-48        | FR-48 (file opened per read)                    |
+| In-memory `Skill`            | FR-50        | FR-50                                | FR-50                         | FR-37                                | N/A: memory only                         | N/A: immutable                                | N/A: in memory                                                                                              | FR-32                          | N/A: no setting                    | N/A: unchanged                                       | FR-50        | FR-50                                           |
+| `instructions()`             | FR-49        | FR-49                                | FR-49, FR-27                  | FR-54                                | N/A: no state                            | N/A: no state                                 | N/A: one file                                                                                               | FR-33                          | N/A: no setting                    | FR-39                                                | FR-49        | N/A: allocates nothing                          |
+| `Agent.from_skill`           | FR-38        | FR-38                                | FR-38                         | N/A: per turn                        | FR-38 (read per turn)                    | N/A: no state                                 | FR-68 (through its resources tool)                                                                          | FR-33                          | N/A: unchanged                     | N/A: unchanged                                       | FR-38        | FR-38                                           |
+| `resources_tool`             | FR-51        | FR-51                                | FR-51, FR-68                  | FR-37, FR-68 (one-step count update) | N/A: per call                            | FR-68 (the tool's count over a dynamic skill) | FR-68 (16 MiB per tool over a dynamic skill)                                                                | FR-32                          | FR-51 (name, description)          | N/A: toolbox records                                 | FR-51, FR-68 | FR-68 (the count lives with the tool)           |
+| Wrapper lifecycle            | FR-66        | FR-66 (client without the extension) | FR-21, FR-66                  | FR-54                                | TDS-001 FR-172 (client entered once)     | TDS-001 FR-172                                | N/A: no limit applies to wrappers                                                                           | N/A: no data                   | FR-20 (`extensions` of the client) | N/A: nothing to report                               | N/A: new     | FR-24, FR-55 (caches released with the wrapper) |
+| Directory reads (server)     | FR-12        | FR-12                                | FR-12, FR-11                  | N/A: read-only over prepared trees   | TDS-001 FR-22                            | FR-17                                         | FR-12 (one page)                                                                                            | FR-12 (skill directories only) | FR-12 (`directoryRead`)            | N/A: answered from prepared trees, no failure to log | N/A: new     | FR-17                                           |
+| Directory reads (client)     | FR-31        | FR-31                                | FR-31, FR-36                  | FR-54                                | N/A: per call, nothing kept              | FR-46                                         | FR-64 (cursor cycle stop)                                                                                   | FR-31 (filtered to the entry)  | FR-31 (server's `directoryRead`)   | FR-39                                                | N/A: new     | N/A: allocates nothing                          |
+| `search_skills`              | FR-56        | FR-57                                | FR-57                         | FR-54                                | N/A: per call                            | N/A: no state                                 | FR-56 (20 results)                                                                                          | FR-25, FR-33                   | FR-35 (`skills_limit`)             | N/A: toolbox records                                 | N/A: new     | N/A: allocates nothing                          |
+| Verified-file cache          | FR-55        | FR-55                                | FR-26 (failures not cached)   | FR-54 (misses not coalesced, D-40)   | TDS-001 FR-172                           | TDS-001 FR-172                                | FR-29, FR-55 (unbounded per wrapper, A-7)                                                                   | FR-26, FR-55 (keyed by digest) | N/A: no setting                    | N/A: nothing to report                               | N/A: new     | FR-45, FR-55 (released with the wrapper)        |
+| Claude Code bridge skills    | FR-58, FR-59 | FR-58                                | FR-17, FR-59 (TDS-001 FR-129) | N/A: one bridge per run              | FR-17 (prepared per bridge start)        | FR-59                                         | FR-13                                                                                                       | FR-32, FR-60                   | FR-58, FR-60                       | FR-61                                                | FR-41        | FR-59 (TDS-001 FR-161)                          |
+| Activation registry          | FR-62        | FR-47                                | FR-36, FR-47                  | FR-62 (one-step update)              | FR-62 (provider lifetime)                | DM activation states, FR-62                   | N/A: one entry per server and URI                                                                           | FR-33, FR-62 (never shared)    | N/A: no setting                    | N/A: tool calls recorded by the toolbox              | N/A: new     | FR-62                                           |
+| Skipped clients              | FR-65        | FR-65                                | FR-65, FR-36                  | FR-54                                | FR-65 (client not entered)               | N/A: no state                                 | N/A: per client                                                                                             | N/A: no data crosses           | N/A: no setting                    | FR-39, FR-65                                         | N/A: new     | N/A: allocates nothing                          |
 
 ## Open questions
 
-No question is open. OQ-1 to OQ-4 are resolved by D-8 to D-11 and OQ-5 to OQ-19 by D-12 to D-26;
-each is kept below as asked, as the record of the decision. The "Why it matters" lines name the
-requirements as they stood when the question was asked.
+No question is open. OQ-1 to OQ-4 are resolved by D-8 to D-11, OQ-5 to OQ-19 by D-12 to D-26 and
+OQ-20 by D-49; each is kept below as asked, as the record of the decision. The "Why it matters"
+lines name the requirements as they stood when the question was asked.
 
 ### OQ-1 — Adoption of a Beta extension
 
@@ -2197,9 +2329,9 @@ requirements as they stood when the question was asked.
 - **Question:** Should the Claude Code tools bridge, which is a draive `MCPServer`, also serve
     draive skills to Claude Code over the Skills extension?
 - **Why it matters:** Out of scope unless chosen. draive disables Claude Code's bundled skills
-    (`src/draive/claude/launch.py:595`) and loads skills only from plugin directories
-    (`src/draive/claude/config.py:619-620`); Claude Code's support of the extension is listed as
-    beta ([R-7](#references), per WebExplorer); executing skill content needs per-skill approval
+    (`src/draive/claude/launch.py:613`) and loads skills only from plugin directories
+    (`src/draive/claude/config.py:691-692`, `780`); Claude Code's support of the extension is listed
+    as beta ([R-7](#references), per WebExplorer); executing skill content needs per-skill approval
     ([R-5](#references)).
 - **Options:**
     - **Not now** — a non-goal of this specification.
@@ -2373,6 +2505,37 @@ requirements as they stood when the question was asked.
         no public change.
 - **Recommendation:** none.
 
+### OQ-20 — Read limit of dynamic skills outside the skills tools
+
+**Resolved** by [D-49](#decisions) on 2026-12-14. The question as asked (round 5):
+
+- **Header:** Dynamic cap
+- **Question:** A remote skill can be marked "dynamic": its files carry no checksums, so draive caps
+    what it reads from such a skill at 16 MiB. The review of 2026-12-14 moved that counter out of
+    the skill object into the skills tools, where it counts per activation (from the model loading
+    the skill with `read_skill` until it loads it again). Code that uses such a skill directly, for
+    example an agent built with `Agent.from_skill` that reads the skill's files through its resource
+    tool, now reads without any cap. Should draive cap those reads too?
+- **Why it matters:** Decides the reach of FR-67 and the "Lim" cell of the dynamic entries row of
+    [Coverage](#coverage). The extension asks a host loading a dynamic skill to apply the total-size
+    limit to what it retrieves ([R-3](#references), Skill entries, Limits); this document calls the
+    skills tools the host (Glossary), and D-45 keeps the `Skill` free of a counter, so a read
+    through `Skill.resource` is uncounted under either option.
+- **Options:**
+    - **Only the skills tools** — reads through the skills tools are capped at 16 MiB per activation;
+        reads through `Skill.resource` and `Skill.resources_tool()` are not, and the documentation
+        (FR-41) tells applications that present dynamic skills themselves to apply their own limit. No
+        further work; an agent built from a dynamic skill can read without a bound.
+    - **Resource tool counts too** — each tool that `Skill.resources_tool()` returns (and so each
+        agent of `Agent.from_skill`) counts the bytes it reads from a dynamic skill and fails reads
+        past 16 MiB for as long as that tool exists; `Skill.resource` called directly stays uncapped.
+        A small addition with its own requirement and test; the cap then lasts for the tool's
+        lifetime, not per activation, since such an agent never loads the skill again.
+- **Recommendation:** none; whether an agent built from one skill acts as a host under the extension
+    is not settled by the cited text.
+- **Blocks:** nothing; FR-67 holds under both options, and the answer adds or does not add a
+    requirement on `Skill.resources_tool()`.
+
 ## Unverified
 
 - Statements attributed to [R-1](#references), [R-2](#references), [R-4](#references) to
@@ -2392,7 +2555,7 @@ requirements as they stood when the question was asked.
     skills served over MCP (A-5) are not verified; FR-61 is the check.
 - What `--disable-slash-commands` turns off besides slash commands, and so what a run without it
     exposes beyond the bridge's skills, is not verified against Claude Code's documentation; plugin
-    runs already run without it (`src/draive/claude/launch.py:825-826`).
+    runs already run without it (`src/draive/claude/launch.py:836-843`).
 - [R-12](#references)'s fallback sentence, the
     `ReadResourceDirectoryResult extends PaginatedResult, CacheableResult` declaration of
     [R-4](#references) (`ttlMs` and `cacheScope` required, `resultType` from `Result`), the R-5
@@ -2402,6 +2565,11 @@ requirements as they stood when the question was asked.
 - A-6 rests on a local probe with a `Configuration` holding a `Sequence` of a `State` with a
     callable field, standing in for `Skill`; it is to be confirmed on `ClaudeCodeConfig` itself
     (FR-58).
+- That a `Skill` compares its loader by identity (D-45,
+    [Compatibility and migration](#compatibility-and-migration)) is taken from the triage decision:
+    haiway's `State` is a native struct
+    (`.venv/lib/python3.15/site-packages/haiway/attributes/state.py:1027`) whose equality code was
+    not read here; a Python function or bound method compares equal only to itself.
 - FR-61 live check: not run yet. Result (Claude Code version, flags, outcome): pending.
 - The conformance check of [R-11](#references) expects skill files in `resources/list`; FR-9 leaves
     them out (D-18), so that check reports a failure against a draive server (C-8).
@@ -2409,77 +2577,83 @@ requirements as they stood when the question was asked.
 ## Traceability
 
 Each requirement with its source, the number of its acceptance criteria and what it depends on. D-1
-to D-7 trace to the brief, D-8 to D-26 to the user's answers of 2026-12-07, and D-27 to D-36 to the
-main agent.
+to D-7 trace to the brief, D-8 to D-26 to the user's answers of 2026-12-07, D-27 to D-36 to the main
+agent, D-37 to D-40 to the user's decisions of 2026-12-14, D-41 to D-43 to the SubtaskManager's
+decisions delegated by the user or taken within D-37, D-44 to D-48 to the main agent's review triage
+of 2026-12-14, D-49 to the user's answer of 2026-12-14 and D-50 to the main agent's review triage of
+2026-12-14.
 
-| ID                                                      | Title                                     | Source                                                                                                                                                                                                                                                                                                                                                                                          | Acceptance criteria | Depends on                        |
-| ------------------------------------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- | --------------------------------- |
-| [FR-1](#fr-1--server-declaration)                       | Server declaration                        | D-8; D-11; [R-2](#references), Capabilities.                                                                                                                                                                                                                                                                                                                                                    | 2                   | FR-12                             |
-| [FR-2](#fr-2--resources-capability-with-skills)         | `resources` capability with skills        | [R-3](#references), Capabilities; D-11.                                                                                                                                                                                                                                                                                                                                                         | 1                   | —                                 |
-| [FR-3](#fr-3--skill-uris)                               | Skill URIs                                | [R-3](#references), Skill URIs; derived from `Skill` having no path prefix (`src/draive/skills/types.py:304-308`).                                                                                                                                                                                                                                                                              | 1                   | —                                 |
-| [FR-4](#fr-4--skillslist-on-the-server)                 | `skills/list` on the server               | [R-4](#references) (`ListSkillsResult`); TDS-001 FR-18, FR-48; D-2.                                                                                                                                                                                                                                                                                                                             | 2                   | FR-6, FR-8, FR-11, FR-17          |
-| [FR-5](#fr-5--skillsget-on-the-server)                  | `skills/get` on the server                | [R-2](#references), errors table; [R-4](#references) (`GetSkillResult`).                                                                                                                                                                                                                                                                                                                        | 2                   | FR-6, FR-8, FR-11, FR-17          |
-| [FR-6](#fr-6--manifest-of-a-served-skill)               | Manifest of a served skill                | [R-2](#references), Listing; derived ordering for reproducible results.                                                                                                                                                                                                                                                                                                                         | 1                   | FR-3, FR-7                        |
-| [FR-7](#fr-7--digests-and-sizes-on-the-server)          | Digests and sizes on the server           | [R-3](#references), Integrity and verification; [R-4](#references), `SkillResource`; D-13.                                                                                                                                                                                                                                                                                                      | 1                   | FR-17                             |
-| [FR-8](#fr-8--cache-fields-of-skills-results)           | Cache fields of skills results            | [R-2](#references); D-3 (TDS-001 D-15).                                                                                                                                                                                                                                                                                                                                                         | 1                   | —                                 |
-| [FR-9](#fr-9--skill-files-through-resourcesread)        | Skill files through `resources/read`      | [R-3](#references), Reading, Backward compatibility; [R-5](#references); D-11; D-13; D-18.                                                                                                                                                                                                                                                                                                      | 5                   | FR-17                             |
-| [FR-10](#fr-10--frontmatter-of-a-served-skill)          | Frontmatter of a served skill             | [R-4](#references), `Skill.frontmatter`; [R-3](#references), Integrity and verification; D-30.                                                                                                                                                                                                                                                                                                  | 3                   | FR-17                             |
-| [FR-11](#fr-11--clients-not-declaring-the-extension)    | Clients not declaring the extension       | D-14; TDS-001 FR-5, FR-87.                                                                                                                                                                                                                                                                                                                                                                      | 2                   | —                                 |
-| [FR-12](#fr-12--directory-reads-on-the-server)          | Directory reads on the server             | D-23; [R-3](#references), Directory listing; [R-2](#references), Directories; TDS-001 FR-18.                                                                                                                                                                                                                                                                                                    | 3                   | FR-8, FR-17                       |
-| [FR-13](#fr-13--size-limits-of-served-skills)           | Size limits of served skills              | D-17; [R-3](#references), Limits.                                                                                                                                                                                                                                                                                                                                                               | 1                   | FR-17                             |
-| [FR-14](#fr-14--dynamic-skills-not-served)              | Dynamic skills not served                 | derived from FR-6 and FR-37: the listing of a `Skill` is fixed at construction.                                                                                                                                                                                                                                                                                                                 | 1                   | —                                 |
-| [FR-15](#fr-15--skill-configuration-errors)             | Skill configuration errors                | derived from FR-3 and TDS-001 FR-53.                                                                                                                                                                                                                                                                                                                                                            | 2                   | —                                 |
-| [FR-16](#fr-16--failures-while-serving-skills)          | Failures while serving skills             | [R-2](#references), errors table; TDS-001 FR-72, FR-147.                                                                                                                                                                                                                                                                                                                                        | 1                   | —                                 |
-| [FR-17](#fr-17--entry-preparation)                      | Entry preparation                         | D-12; TDS-001 FR-131 (RQ-7).                                                                                                                                                                                                                                                                                                                                                                    | 3                   | —                                 |
-| [FR-20](#fr-20--client-declaration)                     | Client declaration                        | D-8; TDS-001 FR-68, FR-150.                                                                                                                                                                                                                                                                                                                                                                     | 3                   | —                                 |
-| [FR-21](#fr-21--use-only-after-the-servers-declaration) | Use only after the server's declaration   | [R-2](#references), Capabilities.                                                                                                                                                                                                                                                                                                                                                               | 2                   | FR-22                             |
-| [FR-22](#fr-22--unknown-revision)                       | Unknown `revision`                        | [R-1](#references), versioning.                                                                                                                                                                                                                                                                                                                                                                 | 1                   | —                                 |
-| [FR-23](#fr-23--listing-remote-skills)                  | Listing remote skills                     | [R-2](#references), Listing; TDS-001 FR-19.                                                                                                                                                                                                                                                                                                                                                     | 2                   | FR-21, FR-24, FR-52               |
-| [FR-24](#fr-24--caching-skills-results)                 | Caching skills results                    | D-3; TDS-001 FR-17; [R-2](#references), Listing.                                                                                                                                                                                                                                                                                                                                                | 3                   | FR-53                             |
-| [FR-25](#fr-25--no-retrieval-ahead-of-need)             | No retrieval ahead of need                | [R-3](#references), Integrity and verification.                                                                                                                                                                                                                                                                                                                                                 | 1                   | —                                 |
-| [FR-26](#fr-26--digest-and-size-verification)           | Digest and size verification              | [R-3](#references), Integrity and verification; [R-5](#references); D-13.                                                                                                                                                                                                                                                                                                                       | 3                   | FR-46                             |
-| [FR-27](#fr-27--frontmatter-verification)               | Frontmatter verification                  | [R-3](#references), Integrity and verification; D-29; D-30.                                                                                                                                                                                                                                                                                                                                     | 3                   | FR-26                             |
-| [FR-28](#fr-28--dynamic-remote-skills)                  | Dynamic remote skills                     | D-19; [R-3](#references), Skill entries, Limits.                                                                                                                                                                                                                                                                                                                                                | 3                   | FR-27                             |
-| [FR-29](#fr-29--size-limits-of-remote-skills)           | Size limits of remote skills              | D-17; [R-3](#references), Limits.                                                                                                                                                                                                                                                                                                                                                               | 1                   | —                                 |
-| [FR-30](#fr-30--skill-identity-and-name-collisions)     | Skill identity and name collisions        | [R-2](#references), Identity; D-24; TDS-001 D-13.                                                                                                                                                                                                                                                                                                                                               | 2                   | —                                 |
-| [FR-31](#fr-31--directory-reads-on-the-client)          | Directory reads on the client             | D-23; [R-3](#references), Capabilities, Directory listing; [R-2](#references).                                                                                                                                                                                                                                                                                                                  | 2                   | FR-44, FR-47                      |
-| [FR-32](#fr-32--no-execution-and-no-tool-grants)        | No execution and no tool grants           | [R-5](#references), Security.                                                                                                                                                                                                                                                                                                                                                                   | 2                   | —                                 |
-| [FR-33](#fr-33--untrusted-skill-content)                | Untrusted skill content                   | D-10; [R-5](#references), Security.                                                                                                                                                                                                                                                                                                                                                             | 1                   | —                                 |
-| [FR-34](#fr-34--failures-of-remote-skills)              | Failures of remote skills                 | D-5; [R-2](#references), errors table; TDS-001 Exceptions.                                                                                                                                                                                                                                                                                                                                      | 2                   | —                                 |
-| [FR-35](#fr-35--catalog-tool)                           | Catalog tool                              | D-10; D-21; [R-3](#references), Hosts: End-to-End Integration; the `ValueError` cases are derived from FR-30 (a server argument names one client, so identifiers are unique) and from D-21's wording "load up to defined skills limit, above the limit [...] provide tool search tool" (search is added above the limit, not in place of the catalog, so the catalog lists at least one skill). | 4                   | FR-23, FR-27, FR-30, FR-43, FR-56 |
-| [FR-36](#fr-36--model-visible-skill-failures)           | Model-visible skill failures              | D-3; `src/draive/tools/toolbox.py:704-714`, `743-749`.                                                                                                                                                                                                                                                                                                                                          | 2                   | —                                 |
-| [FR-37](#fr-37--lazy-skill-model)                       | Lazy skill model                          | D-9; `src/draive/skills/types.py:310-340` (path rules kept).                                                                                                                                                                                                                                                                                                                                    | 3                   | —                                 |
-| [FR-38](#fr-38--agentfrom_skill-with-lazy-instructions) | `Agent.from_skill` with lazy instructions | D-9; D-16; `src/draive/agents/agent.py:200-245`, `419-439`.                                                                                                                                                                                                                                                                                                                                     | 3                   | —                                 |
-| [FR-39](#fr-39--observability)                          | Observability                             | `AGENTS.md`, Logging & Observability; TDS-001 FR-72, FR-73.                                                                                                                                                                                                                                                                                                                                     | 1                   | —                                 |
-| [FR-40](#fr-40--tests)                                  | Tests                                     | `AGENTS.md`, Testing & CI; TDS-001 NFR-4.                                                                                                                                                                                                                                                                                                                                                       | 2                   | —                                 |
-| [FR-41](#fr-41--documentation)                          | Documentation                             | `AGENTS.md`, Documentation; `docs/guides/Skills.md:55`; C-3.                                                                                                                                                                                                                                                                                                                                    | 3                   | —                                 |
-| [FR-42](#fr-42--public-exports)                         | Public exports                            | `AGENTS.md`; `src/draive/__init__.py:300-305`.                                                                                                                                                                                                                                                                                                                                                  | 1                   | —                                 |
-| [FR-43](#fr-43--loading-a-skill-by-uri)                 | Loading a skill by URI                    | [R-2](#references), Getting.                                                                                                                                                                                                                                                                                                                                                                    | 2                   | FR-24                             |
-| [FR-44](#fr-44--reads-restricted-to-the-manifest)       | Reads restricted to the manifest          | [R-3](#references), Integrity and verification; [R-2](#references), Integrity; D-28.                                                                                                                                                                                                                                                                                                            | 2                   | FR-46, FR-52                      |
-| [FR-45](#fr-45--refresh-after-a-verification-failure)   | Refresh after a verification failure      | D-20; D-31; [R-2](#references), errors table.                                                                                                                                                                                                                                                                                                                                                   | 3                   | FR-24, FR-55                      |
-| [FR-46](#fr-46--entry-held-by-a-remote-skill)           | Entry held by a remote skill              | [R-3](#references), Integrity and verification.                                                                                                                                                                                                                                                                                                                                                 | 1                   | —                                 |
-| [FR-47](#fr-47--read-tool)                              | Read tool                                 | [R-3](#references), Reading; `src/draive/skills/types.py:384-395`.                                                                                                                                                                                                                                                                                                                              | 2                   | FR-44, FR-62                      |
-| [FR-48](#fr-48--local-skill-loading)                    | Local skill loading                       | D-9; `src/draive/skills/types.py:245-302`.                                                                                                                                                                                                                                                                                                                                                      | 3                   | —                                 |
-| [FR-49](#fr-49--verified-instructions-of-a-skill)       | Verified instructions of a skill          | D-9; `src/draive/skills/types.py:455-508`.                                                                                                                                                                                                                                                                                                                                                      | 2                   | —                                 |
-| [FR-50](#fr-50--in-memory-skills)                       | In-memory skills                          | D-15; `src/draive/skills/types.py:180-217`, `400-420`.                                                                                                                                                                                                                                                                                                                                          | 3                   | —                                 |
-| [FR-51](#fr-51--resources-tool)                         | Resources tool                            | D-3; D-9; `src/draive/skills/types.py:361-397`.                                                                                                                                                                                                                                                                                                                                                 | 2                   | FR-36                             |
-| [FR-52](#fr-52--invalid-remote-entries)                 | Invalid remote entries                    | [R-3](#references), Skill entries, Skill URIs; [R-4](#references).                                                                                                                                                                                                                                                                                                                              | 2                   | —                                 |
-| [FR-53](#fr-53--wrapper-lifetime)                       | Wrapper lifetime                          | TDS-001 FR-17, `MCPClient` (`description` per entering).                                                                                                                                                                                                                                                                                                                                        | 2                   | —                                 |
-| [FR-54](#fr-54--concurrent-use)                         | Concurrent use                            | derived from FR-26 and TDS-001 NFR-5.                                                                                                                                                                                                                                                                                                                                                           | 1                   | —                                 |
-| [FR-55](#fr-55--cache-of-verified-files)                | Cache of verified files                   | D-25; [R-3](#references), Integrity and verification.                                                                                                                                                                                                                                                                                                                                           | 2                   | FR-26, FR-53                      |
-| [FR-56](#fr-56--search-tool)                            | Search tool                               | D-21.                                                                                                                                                                                                                                                                                                                                                                                           | 3                   | FR-57                             |
-| [FR-57](#fr-57--search-matching)                        | Search matching                           | D-21.                                                                                                                                                                                                                                                                                                                                                                                           | 3                   | —                                 |
-| [FR-58](#fr-58--skills-of-claude-code-runs)             | Skills of Claude Code runs                | D-26; `src/draive/claude/config.py:548-700`.                                                                                                                                                                                                                                                                                                                                                    | 2                   | —                                 |
-| [FR-59](#fr-59--bridge-with-skills)                     | Bridge with skills                        | D-26; `src/draive/claude/agent.py:506-514`; `src/draive/claude/tools.py:140`; TDS-001 FR-82.                                                                                                                                                                                                                                                                                                    | 2                   | —                                 |
-| [FR-60](#fr-60--claude-code-launch-with-skills)         | Claude Code launch with skills            | D-26; `src/draive/claude/launch.py:595`, `821-826`.                                                                                                                                                                                                                                                                                                                                             | 2                   | FR-61                             |
-| [FR-61](#fr-61--live-check-of-claude-code-skills)       | Live check of Claude Code skills          | D-26; A-4; A-5.                                                                                                                                                                                                                                                                                                                                                                                 | 1                   | —                                 |
-| [FR-62](#fr-62--activation-registry)                    | Activation registry                       | D-33; [R-3](#references), Integrity and verification.                                                                                                                                                                                                                                                                                                                                           | 4                   | FR-46, FR-53                      |
-| [FR-63](#fr-63--coalesced-file-reads)                   | Coalesced file reads                      | D-34; D-25.                                                                                                                                                                                                                                                                                                                                                                                     | 3                   | FR-26, FR-55                      |
-| [FR-64](#fr-64--directory-read-pages-on-the-client)     | Directory read pages on the client        | D-35; [R-3](#references), Directory listing; TDS-001 FR-19.                                                                                                                                                                                                                                                                                                                                     | 2                   | FR-31                             |
-| [FR-65](#fr-65--clients-skipped-by-the-skills-tools)    | Clients skipped by the skills tools       | D-36.                                                                                                                                                                                                                                                                                                                                                                                           | 2                   | FR-35, FR-36, FR-39               |
-| [NFR-1](#nfr-1--strict-typing-and-state-rules)          | Strict typing and `State` rules           | D-5; TDS-001 NFR-1, NFR-2.                                                                                                                                                                                                                                                                                                                                                                      | 1                   | —                                 |
-| [NFR-2](#nfr-2--digests-on-the-event-loop)              | Digests on the event loop                 | D-22; `AGENTS.md`, Concurrency & Async.                                                                                                                                                                                                                                                                                                                                                         | 1                   | —                                 |
-| [NFR-3](#nfr-3--type-specific-helpers-on-the-class)     | Type-specific helpers on the class        | D-5; TDS-001 NFR-7.                                                                                                                                                                                                                                                                                                                                                                             | 1                   | —                                 |
+| ID                                                           | Title                                       | Source                                                                                                                                                                                                                                                                                                                                                                                          | Acceptance criteria | Depends on                                    |
+| ------------------------------------------------------------ | ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- | --------------------------------------------- |
+| [FR-1](#fr-1--server-declaration)                            | Server declaration                          | D-8; D-11; [R-2](#references), Capabilities.                                                                                                                                                                                                                                                                                                                                                    | 2                   | FR-12                                         |
+| [FR-2](#fr-2--resources-capability-with-skills)              | `resources` capability with skills          | [R-3](#references), Capabilities; D-11.                                                                                                                                                                                                                                                                                                                                                         | 1                   | —                                             |
+| [FR-3](#fr-3--skill-uris)                                    | Skill URIs                                  | [R-3](#references), Skill URIs; derived from `Skill` having no path prefix (`src/draive/skills/types.py:304-308`).                                                                                                                                                                                                                                                                              | 1                   | —                                             |
+| [FR-4](#fr-4--skillslist-on-the-server)                      | `skills/list` on the server                 | [R-4](#references) (`ListSkillsResult`); TDS-001 FR-18, FR-48; D-2.                                                                                                                                                                                                                                                                                                                             | 2                   | FR-6, FR-8, FR-11, FR-17                      |
+| [FR-5](#fr-5--skillsget-on-the-server)                       | `skills/get` on the server                  | [R-2](#references), errors table; [R-4](#references) (`GetSkillResult`).                                                                                                                                                                                                                                                                                                                        | 2                   | FR-6, FR-8, FR-11, FR-17                      |
+| [FR-6](#fr-6--manifest-of-a-served-skill)                    | Manifest of a served skill                  | [R-2](#references), Listing; derived ordering for reproducible results.                                                                                                                                                                                                                                                                                                                         | 1                   | FR-3, FR-7                                    |
+| [FR-7](#fr-7--digests-and-sizes-on-the-server)               | Digests and sizes on the server             | [R-3](#references), Integrity and verification; [R-4](#references), `SkillResource`; D-13.                                                                                                                                                                                                                                                                                                      | 1                   | FR-17                                         |
+| [FR-8](#fr-8--cache-fields-of-skills-results)                | Cache fields of skills results              | [R-2](#references); D-3 (TDS-001 D-15).                                                                                                                                                                                                                                                                                                                                                         | 1                   | —                                             |
+| [FR-9](#fr-9--skill-files-through-resourcesread)             | Skill files through `resources/read`        | [R-3](#references), Reading, Backward compatibility; [R-5](#references); D-11; D-13; D-18.                                                                                                                                                                                                                                                                                                      | 5                   | FR-17                                         |
+| [FR-10](#fr-10--frontmatter-of-a-served-skill)               | Frontmatter of a served skill               | [R-4](#references), `Skill.frontmatter`; [R-3](#references), Integrity and verification; D-30.                                                                                                                                                                                                                                                                                                  | 3                   | FR-17                                         |
+| [FR-11](#fr-11--clients-not-declaring-the-extension)         | Clients not declaring the extension         | D-14; TDS-001 FR-5, FR-87.                                                                                                                                                                                                                                                                                                                                                                      | 2                   | —                                             |
+| [FR-12](#fr-12--directory-reads-on-the-server)               | Directory reads on the server               | D-23; [R-3](#references), Directory listing; [R-2](#references), Directories; TDS-001 FR-18.                                                                                                                                                                                                                                                                                                    | 3                   | FR-8, FR-17                                   |
+| [FR-13](#fr-13--size-limits-of-served-skills)                | Size limits of served skills                | D-17; [R-3](#references), Limits.                                                                                                                                                                                                                                                                                                                                                               | 1                   | FR-17                                         |
+| [FR-14](#fr-14--dynamic-skills-not-served)                   | Dynamic skills not served                   | derived from FR-6 and FR-37: the listing of a `Skill` is fixed at construction.                                                                                                                                                                                                                                                                                                                 | 1                   | —                                             |
+| [FR-15](#fr-15--skill-configuration-errors)                  | Skill configuration errors                  | derived from FR-3 and TDS-001 FR-53.                                                                                                                                                                                                                                                                                                                                                            | 2                   | —                                             |
+| [FR-16](#fr-16--failures-while-serving-skills)               | Failures while serving skills               | [R-2](#references), errors table; TDS-001 FR-72, FR-147.                                                                                                                                                                                                                                                                                                                                        | 1                   | —                                             |
+| [FR-17](#fr-17--entry-preparation)                           | Entry preparation                           | D-12; D-37; TDS-001 FR-131; `.venv/lib/python3.15/site-packages/haiway/context/disposables.py:107-171`.                                                                                                                                                                                                                                                                                         | 3                   | TDS-001 FR-131, TDS-001 FR-129                |
+| [FR-20](#fr-20--client-declaration)                          | Client declaration                          | D-8; D-43; TDS-001 FR-68, FR-150, FR-173.                                                                                                                                                                                                                                                                                                                                                       | 3                   | TDS-001 FR-150, TDS-001 FR-173                |
+| [FR-21](#fr-21--use-only-after-the-servers-declaration)      | Use only after the server's declaration     | [R-2](#references), Capabilities; TDS-001 Interfaces, `MCPClient.description`.                                                                                                                                                                                                                                                                                                                  | 3                   | FR-22                                         |
+| [FR-22](#fr-22--unknown-revision)                            | Unknown `revision`                          | [R-1](#references), versioning.                                                                                                                                                                                                                                                                                                                                                                 | 1                   | —                                             |
+| [FR-23](#fr-23--listing-remote-skills)                       | Listing remote skills                       | [R-2](#references), Listing; TDS-001 FR-19.                                                                                                                                                                                                                                                                                                                                                     | 2                   | FR-21, FR-24, FR-52                           |
+| [FR-24](#fr-24--caching-skills-results)                      | Caching skills results                      | D-3; D-39; TDS-001 FR-17, FR-172; [R-2](#references), Listing.                                                                                                                                                                                                                                                                                                                                  | 3                   | TDS-001 FR-172                                |
+| [FR-25](#fr-25--no-retrieval-ahead-of-need)                  | No retrieval ahead of need                  | [R-3](#references), Integrity and verification.                                                                                                                                                                                                                                                                                                                                                 | 1                   | —                                             |
+| [FR-26](#fr-26--digest-and-size-verification)                | Digest and size verification                | [R-3](#references), Integrity and verification; [R-5](#references); D-13.                                                                                                                                                                                                                                                                                                                       | 3                   | FR-46                                         |
+| [FR-27](#fr-27--frontmatter-verification)                    | Frontmatter verification                    | [R-3](#references), Integrity and verification; D-29; D-30.                                                                                                                                                                                                                                                                                                                                     | 3                   | FR-26                                         |
+| [FR-28](#fr-28--dynamic-remote-skills)                       | Dynamic remote skills                       | D-19; D-45; D-49; [R-3](#references), Skill entries.                                                                                                                                                                                                                                                                                                                                            | 3                   | FR-27                                         |
+| [FR-29](#fr-29--size-limits-of-remote-skills)                | Size limits of remote skills                | D-17; D-49; [R-3](#references), Limits.                                                                                                                                                                                                                                                                                                                                                         | 1                   | —                                             |
+| [FR-30](#fr-30--skill-identity-and-name-collisions)          | Skill identity and name collisions          | [R-2](#references), Identity; D-24; TDS-001 D-13.                                                                                                                                                                                                                                                                                                                                               | 2                   | —                                             |
+| [FR-31](#fr-31--directory-reads-on-the-client)               | Directory reads on the client               | D-23; [R-3](#references), Capabilities, Directory listing; [R-2](#references).                                                                                                                                                                                                                                                                                                                  | 2                   | FR-44, FR-47                                  |
+| [FR-32](#fr-32--no-execution-and-no-tool-grants)             | No execution and no tool grants             | [R-5](#references), Security.                                                                                                                                                                                                                                                                                                                                                                   | 2                   | —                                             |
+| [FR-33](#fr-33--untrusted-skill-content)                     | Untrusted skill content                     | D-10; [R-5](#references), Security.                                                                                                                                                                                                                                                                                                                                                             | 1                   | —                                             |
+| [FR-34](#fr-34--failures-of-remote-skills)                   | Failures of remote skills                   | D-5; [R-2](#references), errors table; TDS-001 Exceptions.                                                                                                                                                                                                                                                                                                                                      | 2                   | —                                             |
+| [FR-35](#fr-35--catalog-tool)                                | Catalog tool                                | D-10; D-21; [R-3](#references), Hosts: End-to-End Integration; the `ValueError` cases are derived from FR-30 (a server argument names one client, so identifiers are unique) and from D-21's wording "load up to defined skills limit, above the limit [...] provide tool search tool" (search is added above the limit, not in place of the catalog, so the catalog lists at least one skill). | 4                   | FR-23, FR-27, FR-30, FR-43, FR-56             |
+| [FR-36](#fr-36--model-visible-skill-failures)                | Model-visible skill failures                | D-3; `src/draive/tools/toolbox.py:704-714`, `743-749`.                                                                                                                                                                                                                                                                                                                                          | 2                   | —                                             |
+| [FR-37](#fr-37--lazy-skill-model)                            | Lazy skill model                            | D-9; `src/draive/skills/types.py:310-340` (path rules kept).                                                                                                                                                                                                                                                                                                                                    | 3                   | —                                             |
+| [FR-38](#fr-38--agentfrom_skill-with-lazy-instructions)      | `Agent.from_skill` with lazy instructions   | D-9; D-16; `src/draive/agents/agent.py:222-231`, `357-439`.                                                                                                                                                                                                                                                                                                                                     | 3                   | —                                             |
+| [FR-39](#fr-39--observability)                               | Observability                               | `AGENTS.md`, Logging & Observability; TDS-001 FR-72, FR-73.                                                                                                                                                                                                                                                                                                                                     | 1                   | —                                             |
+| [FR-40](#fr-40--tests)                                       | Tests                                       | `AGENTS.md`, Testing & CI; TDS-001 NFR-4.                                                                                                                                                                                                                                                                                                                                                       | 2                   | —                                             |
+| [FR-41](#fr-41--documentation)                               | Documentation                               | `AGENTS.md`, Documentation; `docs/guides/Skills.md:55`; C-3; D-49.                                                                                                                                                                                                                                                                                                                              | 4                   | —                                             |
+| [FR-42](#fr-42--public-exports)                              | Public exports                              | `AGENTS.md`; D-38; TDS-001 D-72; `src/draive/__init__.py:304-310`, `573-577`.                                                                                                                                                                                                                                                                                                                   | 2                   | —                                             |
+| [FR-43](#fr-43--loading-a-skill-by-uri)                      | Loading a skill by URI                      | [R-2](#references), Getting.                                                                                                                                                                                                                                                                                                                                                                    | 2                   | FR-24                                         |
+| [FR-44](#fr-44--reads-restricted-to-the-manifest)            | Reads restricted to the manifest            | [R-3](#references), Integrity and verification; [R-2](#references), Integrity; D-28.                                                                                                                                                                                                                                                                                                            | 2                   | FR-46, FR-52                                  |
+| [FR-45](#fr-45--refresh-after-a-verification-failure)        | Refresh after a verification failure        | D-20; D-31; [R-2](#references), errors table.                                                                                                                                                                                                                                                                                                                                                   | 3                   | FR-24, FR-55                                  |
+| [FR-46](#fr-46--entry-held-by-a-remote-skill)                | Entry held by a remote skill                | [R-3](#references), Integrity and verification.                                                                                                                                                                                                                                                                                                                                                 | 1                   | —                                             |
+| [FR-47](#fr-47--read-tool)                                   | Read tool                                   | [R-3](#references), Reading; `src/draive/skills/types.py:384-395`.                                                                                                                                                                                                                                                                                                                              | 2                   | FR-44, FR-62                                  |
+| [FR-48](#fr-48--local-skill-loading)                         | Local skill loading                         | D-9; `src/draive/skills/types.py:245-302`.                                                                                                                                                                                                                                                                                                                                                      | 3                   | —                                             |
+| [FR-49](#fr-49--verified-instructions-of-a-skill)            | Verified instructions of a skill            | D-9; `src/draive/skills/types.py:455-508`.                                                                                                                                                                                                                                                                                                                                                      | 2                   | —                                             |
+| [FR-50](#fr-50--in-memory-skills)                            | In-memory skills                            | D-15; `src/draive/skills/types.py:180-217`, `400-420`.                                                                                                                                                                                                                                                                                                                                          | 3                   | —                                             |
+| [FR-51](#fr-51--resources-tool)                              | Resources tool                              | D-3; D-9; `src/draive/skills/types.py:361-397`.                                                                                                                                                                                                                                                                                                                                                 | 2                   | FR-36                                         |
+| [FR-52](#fr-52--invalid-remote-entries)                      | Invalid remote entries                      | [R-3](#references), Skill entries, Skill URIs; [R-4](#references).                                                                                                                                                                                                                                                                                                                              | 2                   | —                                             |
+| [FR-53](#fr-53--wrapper-lifetime-withdrawn)                  | Wrapper lifetime (withdrawn)                | Withdrawn by [D-39](#decisions).                                                                                                                                                                                                                                                                                                                                                                | —                   | —                                             |
+| [FR-54](#fr-54--concurrent-use)                              | Concurrent use                              | derived from FR-26 and TDS-001 NFR-5.                                                                                                                                                                                                                                                                                                                                                           | 1                   | —                                             |
+| [FR-55](#fr-55--cache-of-verified-files)                     | Cache of verified files                     | D-25; D-39; D-40; [R-3](#references), Integrity and verification.                                                                                                                                                                                                                                                                                                                               | 1                   | FR-26, TDS-001 FR-172                         |
+| [FR-56](#fr-56--search-tool)                                 | Search tool                                 | D-21.                                                                                                                                                                                                                                                                                                                                                                                           | 3                   | FR-57                                         |
+| [FR-57](#fr-57--search-matching)                             | Search matching                             | D-21.                                                                                                                                                                                                                                                                                                                                                                                           | 3                   | —                                             |
+| [FR-58](#fr-58--skills-of-claude-code-runs)                  | Skills of Claude Code runs                  | D-26; D-45; `src/draive/claude/config.py:613-793`.                                                                                                                                                                                                                                                                                                                                              | 2                   | —                                             |
+| [FR-59](#fr-59--bridge-with-skills)                          | Bridge with skills                          | D-26; D-37; D-42; `src/draive/claude/agent.py:504-515`; `src/draive/claude/tools.py:136`; TDS-001 FR-82, FR-116, FR-161.                                                                                                                                                                                                                                                                        | 2                   | TDS-001 FR-82, TDS-001 FR-116, TDS-001 FR-161 |
+| [FR-60](#fr-60--claude-code-launch-with-skills)              | Claude Code launch with skills              | D-26; `src/draive/claude/launch.py:613`, `836-843`.                                                                                                                                                                                                                                                                                                                                             | 2                   | FR-61                                         |
+| [FR-61](#fr-61--live-check-of-claude-code-skills)            | Live check of Claude Code skills            | D-26; A-4; A-5.                                                                                                                                                                                                                                                                                                                                                                                 | 1                   | —                                             |
+| [FR-62](#fr-62--activation-registry)                         | Activation registry                         | D-33; D-39; [R-3](#references), Integrity and verification.                                                                                                                                                                                                                                                                                                                                     | 3                   | FR-46                                         |
+| [FR-63](#fr-63--coalesced-file-reads-withdrawn)              | Coalesced file reads (withdrawn)            | Withdrawn by [D-40](#decisions).                                                                                                                                                                                                                                                                                                                                                                | —                   | —                                             |
+| [FR-64](#fr-64--directory-read-pages-on-the-client)          | Directory read pages on the client          | D-35; [R-3](#references), Directory listing; TDS-001 FR-19.                                                                                                                                                                                                                                                                                                                                     | 2                   | FR-31                                         |
+| [FR-65](#fr-65--clients-skipped-by-the-skills-tools)         | Clients skipped by the skills tools         | D-36.                                                                                                                                                                                                                                                                                                                                                                                           | 2                   | FR-35, FR-36, FR-39                           |
+| [FR-66](#fr-66--wrapper-over-a-client-without-the-extension) | Wrapper over a client without the extension | D-39; D-43; TDS-001 FR-173.                                                                                                                                                                                                                                                                                                                                                                     | 2                   | TDS-001 FR-173                                |
+| [FR-67](#fr-67--read-limit-of-a-dynamic-skill)               | Read limit of a dynamic skill               | D-19; D-45; [R-3](#references), Limits.                                                                                                                                                                                                                                                                                                                                                         | 3                   | FR-28, FR-36, FR-62                           |
+| [FR-68](#fr-68--read-limit-of-the-resources-tool)            | Read limit of the resources tool            | D-49; D-45; FR-67; [R-3](#references), Limits; `src/draive/agents/agent.py:428`, `431`; `src/draive/resources/types.py:213`.                                                                                                                                                                                                                                                                    | 6                   | FR-28, FR-36, FR-51                           |
+| [NFR-1](#nfr-1--strict-typing-and-state-rules)               | Strict typing and `State` rules             | D-5; TDS-001 NFR-1, NFR-2.                                                                                                                                                                                                                                                                                                                                                                      | 1                   | —                                             |
+| [NFR-2](#nfr-2--digests-on-the-event-loop)                   | Digests on the event loop                   | D-22; `AGENTS.md`, Concurrency & Async.                                                                                                                                                                                                                                                                                                                                                         | 1                   | —                                             |
+| [NFR-3](#nfr-3--type-specific-helpers-on-the-class)          | Type-specific helpers on the class          | D-5; TDS-001 NFR-7.                                                                                                                                                                                                                                                                                                                                                                             | 1                   | —                                             |
 
 ## References
 
@@ -2497,6 +2671,6 @@ main, commit `c040fe23ec084fbb540390f994a50c8c75e72f7b` (2026-11-29, per WebExpl
 | R-7  | `ext-skills` implementations list, `docs/implementations.md`, main                                                                                                                                                                                                                          |
 | R-8  | Agent Skills specification, `https://agentskills.io/specification` (undated)                                                                                                                                                                                                                |
 | R-9  | `ext-skills` README, main                                                                                                                                                                                                                                                                   |
-| R-10 | [TDS-001](TDS-001-mcp-core.md), version 0.9                                                                                                                                                                                                                                                 |
+| R-10 | [TDS-001](TDS-001-mcp-core.md), version 0.12                                                                                                                                                                                                                                                |
 | R-11 | MCP conformance suite, skills scenarios (`src/scenarios/client/skills/verification.ts`, `src/scenarios/server/skills/helpers.ts`, `src/scenarios/server/skills/manifest.ts`), `github.com/modelcontextprotocol/conformance`, main (`96a6f94`, 2026-11-10, per WebExplorer); added by PR 330 |
 | R-12 | MCP 2026-07-28 Versioning and Compatibility, `https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning.md`                                                                                                                                                                 |

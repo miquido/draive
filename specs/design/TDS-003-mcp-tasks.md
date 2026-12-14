@@ -1,29 +1,36 @@
 # TDS-003 — MCP tasks
 
-- Status: draft
-- Version: 0.1 (round 1: grounded outline, requirement list and open questions; requirement bodies
-    follow the answers to the blocking questions)
-- Date: 2026-12-07
+- Status: proposed
+- Version: 0.6 (round 6: haiway 0.73.0 provides RQ-H-4, applied as D-69, and every haiway citation
+    is re-grounded at 0.73.0 as D-70; round 5: the decisions of 2026-12-14 applied as D-46 to D-68
+    to match TDS-001 version 0.12; round 4: review triage of version 0.3 applied as D-36 to D-45;
+    round 3: the answers of 2026-12-11 to OQ-10 to OQ-21 as D-20 to D-30, the main agent's defaults
+    as D-31 to D-34 and its record of implied choices as D-35; no question open)
+- Date: 2026-12-14
 - Author: not given by the brief
-- Grounded at: d1e0390 (branch `feature/mcp-rewrite`, plus uncommitted changes to `AGENTS.md`,
-    `Makefile` and `README.md` and the untracked `specs/`); haiway 0.68.1 as installed in `.venv`
-- Related: [TDS-001](TDS-001-mcp-core.md) (the MCP core this specification builds on; changes to it
-    in [Required from TDS-001](#required-from-tds-001)); [TDS-002](TDS-002-mcp-skills.md) (the
-    extension layering this document follows)
+- Grounded at: 7bc4353 (haiway 0.73.0, uvicorn 0.56.0 as installed in .venv); branch
+    `feature/mcp-rewrite`, with uncommitted changes under `specs/` and in `pyproject.toml` and
+    `uv.lock` (the haiway 0.73.0 pin); the MCP subscriptions page is cited at
+    `modelcontextprotocol/modelcontextprotocol` commit e913a6032fb7dcb9862ddf25953f07cbc6f2c563
+- Related: [TDS-001](TDS-001-mcp-core.md) (the MCP core this specification builds on, version 0.12,
+    which applies the changes listed in [Required from TDS-001](#required-from-tds-001));
+    [TDS-002](TDS-002-mcp-skills.md) (the extension layering this document follows)
 
 ## Purpose
 
 This specification defines draive's implementation of the MCP Tasks extension
 (`io.modelcontextprotocol/tasks`) in `draive.mcp`, built on the extension points of
-[TDS-001](TDS-001-mcp-core.md) and on haiway's durable jobs: an `MCPServer` running draive tools as
-MCP tasks backed by haiway jobs, and an `MCPClient` driving a remote task of a `tools/call` to its
-final result. It also defines how a task reaches the model and the migration of existing callers.
-Its audience are the draive maintainers who implement it.
+[TDS-001](TDS-001-mcp-core.md) and on haiway's durable jobs: an `MCPServer` running flagged draive
+tools as MCP tasks backed by haiway jobs, an `MCPClient` extension that hands a remote task to the
+model as a handle, a tools provider through which the model reads and cancels the task, a task
+handle API for applications, and tasks on the Claude Code tools bridge. Its audience are the draive
+maintainers who implement it.
 
-The document is a `draft` of round 1. It holds the facts the design rests on, the requirement list
-and the open questions; the blocking questions ([OQ-1](#oq-1--closing-the-gaps-of-haiway-jobs) to
-[OQ-9](#oq-9--task-handles-on-the-client)) decide the interfaces, so the requirement statements and
-acceptance criteria are written once they are answered.
+The document is `proposed`: every question is resolved (see [Open questions](#open-questions)).
+Nothing waits on haiway: the one change it required,
+[RQ-H-4](#rq-h-4--job-tries-within-the-applications-observability) (D-66), is provided by haiway
+0.73.0, which draive pins (D-69). The tasks of the tools bridge wait on a live check of Claude Code
+(FR-61).
 
 ## Normative language
 
@@ -31,43 +38,111 @@ The key words MUST, MUST NOT, REQUIRED, SHALL, SHALL NOT, SHOULD, SHOULD NOT, RE
 OPTIONAL in this document are to be interpreted as described in BCP 14
 ([RFC 2119](https://www.rfc-editor.org/rfc/rfc2119),
 [RFC 8174](https://www.rfc-editor.org/rfc/rfc8174)) when, and only when, they appear in all
-capitals. Quotations of the MCP specification and of its extensions keep their own capitalised
-keywords; they bind the protocol, not this document.
+capitals. Quotations of the MCP specification, of its extensions and of RFCs keep their own
+capitalised keywords; they bind the protocol, not this document.
 
 ## Glossary
 
 Terms of [TDS-001](TDS-001-mcp-core.md#glossary) (MCP, extension, `MCPClient`, `MCPServer`,
-model-visible failure, tools bridge, server lifespan, request metadata) keep their meaning here.
+model-visible failure, tools bridge, host context, serving state, task job, request metadata) keep
+their meaning here.
 
-| Term             | Definition                                                                                                                                                                                                    |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Tasks extension  | The MCP extension `io.modelcontextprotocol/tasks`, specified by SEP-2663 and the `ext-tasks` repository ([R-1](#references), [R-4](#references), [R-7](#references)).                                         |
-| Task             | The durable state machine of one `tools/call` the server chose to run asynchronously, identified by a task ID and polled with `tasks/get` ([R-1](#references)).                                               |
-| Task ID          | The `taskId` string of a task; the only handle a client holds ([R-6](#references)).                                                                                                                           |
-| Task status      | One of `working`, `input_required`, `completed`, `failed`, `cancelled`; the last three are terminal ([R-1](#references)).                                                                                     |
-| Task result      | `CreateTaskResult`: a result with `resultType: "task"` carrying the task fields, the answer to a `tools/call` the server runs as a task ([R-6](#references)).                                                 |
-| Declaring client | A client whose request carries `io.modelcontextprotocol/tasks` in `clientCapabilities.extensions` ([R-1](#references)); the declaration travels per request (TDS-001 FR-68).                                  |
-| Task tool        | A draive tool of an `MCPServer` that the server runs as a task for a declaring client ([OQ-4](#oq-4--which-tools-run-as-tasks)).                                                                              |
-| Job              | A haiway durable job: a registered coroutine function with one `State` argument and a `State` result, stored in a job store and run by a jobs runtime (`haiway/context/jobs/access.py:142-150`).              |
-| Job store        | A haiway `JobsStore`: `InMemoryJobsStore` (one process) or `PostgresJobStore` (shared by every runtime using one database) (`haiway/context/jobs/memory.py:323-335`, `haiway/postgres/jobs.py:875-893`).      |
-| Jobs runtime     | What `Jobs.scope(store=..., concurrency_limit=...)` binds for its duration: it makes `Jobs.spawn`, `Jobs.handle` and `Jobs.query` available and claims and runs jobs (`haiway/context/jobs/access.py:27-98`). |
-| Job status       | haiway `JobStatus`: `pending`, `claimed`, `failed` or `finished`, derived from the job's last attempt (`haiway/context/jobs/types.py:40`, `501-518`).                                                         |
-| Task owner       | The principal of TDS-001 FR-111 under which a task was created, reduced to a key the server compares on every task request, if [OQ-7](#oq-7--access-to-a-task) binds tasks to their creator.                  |
-| Task TTL         | `ttlMs` of a task: how long after creation the server keeps it, in integer milliseconds, `null` for unlimited ([R-6](#references)). Not the cache `ttlMs` of TDS-001 D-15, which describes result caching.    |
-| Poll interval    | `pollIntervalMs` of a task: the suggested delay between two `tasks/get` of one task, in integer milliseconds ([R-6](#references)).                                                                            |
+| Term             | Definition                                                                                                                                                                                                                                                                                         |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tasks extension  | The MCP extension `io.modelcontextprotocol/tasks`, specified by SEP-2663 and the `ext-tasks` repository ([R-1](#references), [R-4](#references), [R-7](#references)).                                                                                                                              |
+| Task             | The durable state machine of one `tools/call` the server chose to run asynchronously, identified by a task ID and polled with `tasks/get` ([R-1](#references)).                                                                                                                                    |
+| Task ID          | The `taskId` string of a task; on a draive server the sealed form of a job ID defined in [Task IDs](#task-ids) (D-10).                                                                                                                                                                             |
+| Task tag         | The 32-byte HMAC-SHA256 under the task key of a fixed label, the server name and a job ID, the part of a task ID that makes it a bearer token (D-10, D-47).                                                                                                                                        |
+| Task key         | The secret of a server's task configuration under which task tags are computed (`MCPServerTasks.key`, FR-27).                                                                                                                                                                                      |
+| Task status      | One of `working`, `input_required`, `completed`, `failed`, `cancelled`; the last three are terminal ([R-1](#references)).                                                                                                                                                                          |
+| Task result      | `CreateTaskResult`: a result with `resultType: "task"` carrying the task fields, the answer to a `tools/call` the server runs as a task ([R-6](#references)).                                                                                                                                      |
+| Declaring client | A client whose request carries `io.modelcontextprotocol/tasks` in `clientCapabilities.extensions` ([R-1](#references)); the declaration travels per request (TDS-001 FR-68).                                                                                                                       |
+| Task tool        | A draive tool whose `execution` is `"task"` (FR-49); an `MCPServer` with tasks runs it as a task for a declaring client (D-16).                                                                                                                                                                    |
+| Handle text      | The text a remote task tool returns to the model in place of the task's result (FR-31, [Handle text](#handle-text)).                                                                                                                                                                               |
+| Status tool      | The tool `mcp_task_status` of `MCPTasksClient.tools(...)`, through which the model reads a task's status and result (FR-42, D-11, D-20).                                                                                                                                                           |
+| Cancel tool      | The tool `mcp_task_cancel` of `MCPTasksClient.tools(...)`, through which the model cancels a task (FR-43, D-25).                                                                                                                                                                                   |
+| Job              | A haiway durable job: a registered coroutine function with one `State` argument and a `State` result, stored in a job store and run by a jobs runtime (`haiway/context/jobs/access.py:203-211`).                                                                                                   |
+| Job name         | The name a job is registered and stored under; the task job's is `draive.mcp.tasks` (FR-7).                                                                                                                                                                                                        |
+| Job store        | A haiway `JobsStore`: `InMemoryJobsStore` (one process) or `PostgresJobStore` (shared by every runtime using one database) (`haiway/context/jobs/memory.py:399-430`, `haiway/postgres/jobs.py:647-690`).                                                                                           |
+| Jobs runtime     | What `Jobs.scope(store=..., concurrency_limit=...)` binds for its duration: it makes `Jobs.spawn`, `handle`, `query`, `cancel` and `binding` available and claims and runs jobs (`haiway/context/jobs/access.py:28-125`). The host enters the one task jobs run on (TDS-001 FR-131, FR-161; D-46). |
+| Job status       | haiway `JobStatus`: `pending`, `claimed`, `failed`, `finished` or `cancelled`, derived from the job summary (`haiway/context/jobs/types.py:44`, `641-661`).                                                                                                                                        |
+| Task TTL         | `ttlMs` of a task: how long after creation the server keeps it, in integer milliseconds, `null` for unlimited ([R-6](#references)). Not the cache `ttlMs` of TDS-001 D-15, which describes result caching.                                                                                         |
+| Poll interval    | `pollIntervalMs` of a task: the suggested delay between two `tasks/get` of one task, in integer milliseconds ([R-6](#references)).                                                                                                                                                                 |
 
 ## Decisions
 
-| ID  | Question | Decision                                                                                                                                                                                                                                                                                                                                                                                            | Source | Date       |
-| --- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ---------- |
-| D-1 | brief    | The Tasks extension is built strictly on the extension points of [TDS-001](TDS-001-mcp-core.md) (FR-65 to FR-70, FR-86, FR-87, FR-131, FR-132); TDS-001 is not edited, and what it lacks is listed as [Required from TDS-001](#required-from-tds-001).                                                                                                                                              | brief  | 2026-12-07 |
-| D-2 | brief    | TDS-001 decisions bind: modern `2026-07-28` protocol only (TDS-001 D-6); Streamable HTTP only, no stdio (TDS-001 D-20); OAuth postponed, the authentication and authorization hooks only (TDS-001 D-24, D-34); no elicitation, prompts, completions, roots, sampling or logging (TDS-001 D-7 to D-9); no progress notifications (TDS-001 D-19); JSON responses except subscriptions (TDS-001 D-17). | brief  | 2026-12-07 |
-| D-3 | brief    | Tool failures stay visible to the model (TDS-001 D-5); the server sets the cache fields `ttlMs` `0` and `cacheScope` `"private"` (TDS-001 D-15); `structuredContent` maps to artifacts (TDS-001 D-18, D-31, D-32); metrics are recorded per method and outcome (TDS-001 D-22).                                                                                                                      | brief  | 2026-12-07 |
-| D-4 | brief    | The extension is opt-in per side, as TDS-002 D-8, because MCP requires a developer opt-in for every extension at every stage ([R-2](#references)): a client declares it only when configured to, a server serves tasks only when configured to.                                                                                                                                                     | brief  | 2026-12-07 |
-| D-5 | brief    | Tasks run on haiway durable jobs (`haiway.context.jobs`), with `InMemoryJobsStore` and `PostgresJobStore` as the stores; every statement about jobs is grounded in the installed haiway 0.68.1.                                                                                                                                                                                                     | brief  | 2026-12-07 |
-| D-6 | brief    | The project is pre-release: no backward-compatibility guards; existing callers are migrated.                                                                                                                                                                                                                                                                                                        | brief  | 2026-12-07 |
-| D-7 | brief    | Project rules bind: strict typing; haiway `State` without `from __future__ import annotations` in `State` modules; `ctx` scoping and observability; typed exceptions; each layer releases its streams in an inline `try`/`finally`; public type-specific helpers are class or static methods; `ctx.spawn` for concurrency and haiway `Jobs` for durable or detached work.                           | brief  | 2026-12-07 |
-| D-8 | brief    | How a task reaches the model (blocking call, handle polled by a tool, or result deferred to a later turn) is not assumed; it is [OQ-2](#oq-2--how-a-task-reaches-the-model). Whether tasks reach Claude Code and Codex is not decided; it is recorded as an assumption or a question.                                                                                                               | brief  | 2026-12-07 |
+| ID   | Question                                                                               | Decision                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Source                                                                       | Date       |
+| ---- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ---------- |
+| D-1  | brief                                                                                  | The Tasks extension is built strictly on the extension points of [TDS-001](TDS-001-mcp-core.md) (FR-65 to FR-70, FR-86, FR-87, FR-131, FR-132); TDS-001 is not edited, and what it lacks is listed as [Required from TDS-001](#required-from-tds-001).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | brief                                                                        | 2026-12-07 |
+| D-2  | brief                                                                                  | TDS-001 decisions bind: modern `2026-07-28` protocol only (TDS-001 D-6); Streamable HTTP only, no stdio (TDS-001 D-20); OAuth postponed, the authentication and authorization hooks only (TDS-001 D-24, D-34); no elicitation, prompts, completions, roots, sampling or logging (TDS-001 D-7 to D-9); no progress notifications (TDS-001 D-19); JSON responses except subscriptions (TDS-001 D-17).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | brief                                                                        | 2026-12-07 |
+| D-3  | brief                                                                                  | Tool failures stay visible to the model (TDS-001 D-5); the server sets the cache fields `ttlMs` `0` and `cacheScope` `"private"` (TDS-001 D-15); `structuredContent` maps to artifacts (TDS-001 D-18, D-31, D-32); metrics are recorded per method and outcome (TDS-001 D-22).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | brief                                                                        | 2026-12-07 |
+| D-4  | brief                                                                                  | The extension is opt-in per side, as TDS-002 D-8, because MCP requires a developer opt-in for every extension at every stage ([R-2](#references)): a client declares it only when configured to, a server serves tasks only when configured to.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | brief                                                                        | 2026-12-07 |
+| D-5  | brief                                                                                  | Tasks run on haiway durable jobs (`haiway.context.jobs`), with `InMemoryJobsStore` and `PostgresJobStore` as the stores; every statement about jobs is grounded in the installed haiway, 0.73.0 since round 6 (0.72.0 in rounds 2 to 5, 0.68.1 in round 1).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | brief                                                                        | 2026-12-11 |
+| D-6  | brief                                                                                  | The project is pre-release: no backward-compatibility guards; existing callers are migrated.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | brief                                                                        | 2026-12-07 |
+| D-7  | brief                                                                                  | Project rules bind: strict typing; haiway `State` without `from __future__ import annotations` in `State` modules; `ctx` scoping and observability; typed exceptions; each layer releases its streams in an inline `try`/`finally`; public type-specific helpers are class or static methods; `ctx.spawn` for concurrency and haiway `Jobs` for durable or detached work.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | brief                                                                        | 2026-12-07 |
+| D-8  | brief                                                                                  | How a task reaches the model is not assumed; it is [OQ-2](#oq-2--how-a-task-reaches-the-model) (answered by D-11). Whether tasks reach Claude Code is [OQ-15](#oq-15--tasks-over-the-claude-code-bridge).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | brief                                                                        | 2026-12-07 |
+| D-9  | [OQ-1](#oq-1--closing-the-gaps-of-haiway-jobs)                                         | Partly superseded by D-66 (G-11 opened: RQ-H-4) and D-69 (haiway 0.73.0 closes G-11). Extend haiway first: the job store stays the single owner of task data, with no draive task store. haiway 0.71 and 0.72 delivered most of it; after D-46 and D-47 no gap remains (D-62).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | user                                                                         | 2026-12-07 |
+| D-10 | [OQ-7](#oq-7--access-to-a-task)                                                        | Sealed bearer task IDs: task ID = job ID + HMAC(server key, job ID), with the encoding, the key's type and source as a `Sensitive` setting and constant-time verification specified; a bad or foreign tag answers like an unknown task. No owner binding. Logs show only job IDs, which cannot reach a task without the tag. Rotating the key invalidates open tasks, and the documentation says so.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | user                                                                         | 2026-12-11 |
+| D-11 | [OQ-2](#oq-2--how-a-task-reaches-the-model)                                            | Handle and status tool: a remote MCP tool answering with a task returns the task handle to the model at once; a client tools provider adds a status/result tool (and a cancel tool if judged needed, a question if it is a product call) that the model polls.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | user                                                                         | 2026-12-07 |
+| D-12 | [OQ-9](#oq-9--task-handles-on-the-client)                                              | Partly superseded by D-52 (no `result`: a result is read with `get` or `wait`). Implied by D-11: a client task handle API (start, read status, read result, cancel, resume by task ID). Persisting task IDs is the caller's job.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | user                                                                         | 2026-12-07 |
+| D-13 | [OQ-3](#oq-3--jobs-runtime-and-job-names)                                              | Superseded by D-46 (the host provides the jobs runtime) and D-47 (one static task job). The server lifespan owns `Jobs.scope`: `MCPServer` takes the job store and a concurrency limit; entering the lifespan enters `Jobs.scope` after the disposables. The job name is derived from the server name and registered once per process, handling haiway's duplicate-registration `ValueError` for same-name servers in one process.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | user                                                                         | 2026-12-07 |
+| D-14 | [OQ-5](#oq-5--reaching-the-jobs-runtime-from-requests)                                 | Superseded by D-46: request handlers run in the host's request scope, where the host binds its jobs runtime. Request handlers reach the runtime through the public `Jobs.binding()` captured in the lifespan (follows from D-9 and D-13).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | user                                                                         | 2026-12-07 |
+| D-15 | [OQ-6](#oq-6--request-context-inside-a-task)                                           | Rebuild both: the job rebuilds `MCPRequest` and the principal from its argument; `authorizing` must return a serializable `State`; principal secrets land in the job store in clear text, recorded as a security note, minding that haiway's `Sensitive` does not hide values from serialization.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | user                                                                         | 2026-12-07 |
+| D-16 | [OQ-4](#oq-4--which-tools-run-as-tasks)                                                | Flag on the tool: a `tool(...)` parameter and a `Tool` attribute mark a task tool; `MCPServer` runs flagged tools as tasks for clients that declare the extension.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | user                                                                         | 2026-12-11 |
+| D-17 | [OQ-8](#oq-8--cancellation)                                                            | Leave it to tools: `tasks/cancel` calls `Jobs.cancel` and the task reports `cancelled` at once; draive neither watches nor interrupts the running tool; a tool may call `Jobs.cancel_requested()` itself to stop early, and the documentation says so; haiway discards a late result.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | user                                                                         | 2026-12-11 |
+| D-18 | [OQ-16](#oq-16--task-tools-called-by-non-declaring-clients)                            | Run synchronously: a task tool called by a client not declaring the extension runs in the request as without tasks.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | user                                                                         | 2026-12-07 |
+| D-19 | notes of the haiway maintainer                                                         | Job identifiers are not secret: haiway writes them to error and warning logs and lists them in query results, so a design using identifiers as bearer tokens protects those logs and who can query jobs. haiway 0.70.0 broke custom stores (they implement cancel), added the `cancelled` status, refuses old in-memory page tokens, and a `Job` handle kept after its scope closed raises `JobsMissing`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | user                                                                         | 2026-12-11 |
+| D-20 | [OQ-21](#oq-21--tool-of-a-resumed-task)                                                | Partly superseded by D-52 (no `result`). Task ID and tool name: the handle text names the tool, the status tool takes `server`, `tool` and `task_id`, `result` takes the tool's name, and persisted handles keep both; task results are checked and labelled exactly like direct results.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | user                                                                         | 2026-12-11 |
+| D-21 | [OQ-11](#oq-11--execution-limits)                                                      | haiway defaults: 3600 s per try, no retry, no setting.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | user                                                                         | 2026-12-11 |
+| D-22 | [OQ-10](#oq-10--task-ttl-and-expiry)                                                   | Unlimited: `ttlMs` `null`; a task is answered as long as the store holds its job.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | user                                                                         | 2026-12-11 |
+| D-23 | [OQ-18](#oq-18--observability-of-task-runs)                                            | Superseded by D-46: task runs record through the observability of the host's jobs runtime context. Server setting: the task configuration takes an observability in the forms `asgi(...)` takes, used for every task run.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | user                                                                         | 2026-12-11 |
+| D-24 | [OQ-13](#oq-13--waiting-for-a-task-on-the-client)                                      | Wait helper: `wait(task_id, ..., *, timeout)`; the user gave no defaults (D-32 to D-34).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | user                                                                         | 2026-12-11 |
+| D-25 | [OQ-20](#oq-20--cancel-tool-for-the-model)                                             | Cancel tool: `mcp_task_cancel` in the same provider.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | user                                                                         | 2026-12-11 |
+| D-26 | [OQ-12](#oq-12--poll-interval-of-the-server)                                           | Server setting, sent on every task and shown in the status tool's text; the user gave no default (D-31).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | user                                                                         | 2026-12-11 |
+| D-27 | [OQ-14](#oq-14--pushed-task-notifications)                                             | Polling only.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | user                                                                         | 2026-12-11 |
+| D-28 | [OQ-15](#oq-15--tasks-over-the-claude-code-bridge)                                     | Partly superseded by D-46 (the in-memory store is the bridge host's jobs runtime's, TDS-001 FR-161) and D-47 (gated only by the live check). Serve tasks: the bridge's server gets an in-memory store and a random key per run; a live check of the pinned Claude Code passes before shipping, as TDS-002 FR-61; where Claude Code does not declare tasks, task tools run synchronously.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | user                                                                         | 2026-12-11 |
+| D-29 | [OQ-17](#oq-17--stopping-early-outside-a-task)                                         | draive helper: a static method of `MCPServerTasks`, `False` outside a task.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | user                                                                         | 2026-12-11 |
+| D-30 | [OQ-19](#oq-19--default-concurrency-limit)                                             | Superseded by D-46: the concurrency of task jobs is the host's. Default 2.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | user                                                                         | 2026-12-11 |
+| D-31 | default left open by D-26                                                              | `MCPServerTasks.poll_interval` defaults to 1.0 s, sent as `pollIntervalMs` `1000`: haiway's own `Job.wait` polls a store every 1.0 s by default (`runtime.py:398-415`), and Claude Code polls once per interval ([R-17](#references)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | main agent (defaults left open by the user)                                  | 2026-12-11 |
+| D-32 | default left open by D-24                                                              | `wait` polls at the task's `pollIntervalMs` when it is above 0, otherwise every 1.0 s, haiway's `Job.wait` default (`runtime.py:398-415`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | main agent (defaults left open by the user)                                  | 2026-12-11 |
+| D-33 | default left open by D-24                                                              | `wait` has `timeout: float = 3600.0` seconds, the per-try limit of a draive task job (D-21); at the timeout it raises `MCPTimeout` and leaves the task running, sending no `tasks/cancel`, as cancelling haiway's `Job.wait` "never affects the job" (`runtime.py:409`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | main agent (defaults left open by the user)                                  | 2026-12-11 |
+| D-34 | default left open by D-24                                                              | A failed `tasks/get` inside `wait` ends the wait at once with that failure, no retry, task untouched: each request already has its timeout and authentication retry (TDS-001 FR-20, FR-123), and haiway's `Job.wait` propagates read failures (`runtime.py:442-447`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | main agent (defaults left open by the user)                                  | 2026-12-11 |
+| D-35 | choices implied by the round-2 answers                                                 | Partly superseded by D-46, D-47, D-49 and D-51 (the `MCPServerTasks` fields, the job name, the public client extension). Kept unless the user overrides them: the derived tasks extension with `unsupported="reject"` and the TDS-001 FR-87 clarification (RQ-1); the `MCPServerTasks` fields; the task ID format; the job name `draive.mcp.tasks/<server name>`; `ToolExecution`; `MCPTasksClient`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | main agent                                                                   | 2026-12-11 |
+| D-36 | DocsReviewer finding 1                                                                 | The job result is one private `State`, `_MCPTaskOutcome`, whose field `outcome` is `_MCPTaskCompleted \| _MCPTaskError`, told apart by `kind` (`Literal["completed"]`, `Literal["error"]`): haiway registers a job only with a single `State` subclass as its result (`registration.py:124-137`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | main agent (review triage)                                                   | 2026-12-11 |
+| D-37 | DocsReviewer finding 2                                                                 | Superseded by D-46: the task job reads the serving state of TDS-001 FR-131 (FR-68). The task job function is one module-level function; it finds its server's core `tools/call` handler and task settings through a private state `_MCPTasksServing` bound in the lifespan context before `Jobs.scope` is entered, never through a closure, so a second same-name server never runs the first one's tools.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | main agent (review triage)                                                   | 2026-12-11 |
+| D-38 | DocsReviewer finding 3                                                                 | Partly superseded by D-46: the host's states and observability come from the context of the host's jobs runtime. Each run of the job opens its scope with the lifespan's states, the rebuilt `MCPRequest` and principal, the marker `_MCPTaskRun` and the task observability.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | main agent (review triage)                                                   | 2026-12-11 |
+| D-39 | DocsReviewer finding 6                                                                 | `tasks/update` of a task the server finds is acknowledged with an empty result; an unknown or invalid task ID still gets `-32602` `Unknown task`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | main agent (review triage)                                                   | 2026-12-11 |
+| D-40 | DocsReviewer finding 7                                                                 | A `failed` task carries `statusMessage` equal to its `error.message`, which is always a fixed text of draive (`Internal error`, or a core error message such as `Unknown tool: <name>`), never exception text; a tool's `isError` result stays a `completed` task as it is.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | main agent (review triage)                                                   | 2026-12-11 |
+| D-41 | DocsReviewer finding 8                                                                 | Superseded by D-52. `start` binds a private state `_MCPTaskStarting` holding an `asyncio.Future[MCPTaskCreated]` it creates for its one call; the completion resolves it, so `start` never parses the handle text.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | main agent (review triage)                                                   | 2026-12-11 |
+| D-42 | DocsReviewer finding 10                                                                | Reworded by D-63. draive's choice: `MCPServerTasks.cancel_requested()` returns `True` when haiway raises `JobsMissing` inside a task run, which haiway documents for a closed runtime running the job (`haiway/context/jobs/access.py:438-440`): nothing will take the result then, as haiway itself answers `True` for a job its store no longer holds (`access.py:426-428`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | main agent (review triage)                                                   | 2026-12-11 |
+| D-43 | DocsReviewer finding 14                                                                | Superseded by D-47: the server name replaces the job name in the tag input. The task tag is the HMAC of a fixed label, the job name and the job ID, so a task ID verifies only for the job name it was made for; the task ID stays 64 characters.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | main agent (review triage)                                                   | 2026-12-11 |
+| D-44 | DocsReviewer finding 16                                                                | The status tool reports `input_required` as a model-visible `ToolError` saying the task waits for input this client cannot give, and puts the status message in parentheses after the status.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | main agent (review triage)                                                   | 2026-12-11 |
+| D-45 | DocsReviewer finding 4                                                                 | Superseded by D-46. Until haiway limits claims (RQ-H-2), the guide tells applications that a process serving tasks enters no other `Jobs.scope` with `concurrency_limit` above 0.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | main agent (review triage)                                                   | 2026-12-11 |
+| D-46 | U1: haiway-native hosting                                                              | Partly superseded by D-67 (`jobs_store` is an argument of `MCPServer.asgi`, TDS-001 D-93). Task jobs spawn and run on the jobs runtime of the host: a `ServerContext` enters it after binding the serving state (TDS-001 FR-131), the tools bridge is its own host with its own `Jobs.scope` on an in-memory store (TDS-001 FR-161). `MCPServerTasks` loses `store`, `concurrency_limit` and `observability`: the store is the host's (`MCPServer(jobs_store=...)` for `asgi()`), and the concurrency and the observability of task runs are the host's. Withdraws FR-24, FR-54, FR-58, FR-70, RQ-H-2, RQ-H-3 and C-8; rewrites FR-11, FR-23, FR-56 and FR-68. Supersedes D-13, D-14, D-23, D-30, D-37, D-45 and parts of D-28, D-35 and D-38.                                                                                                                                                                        | user, 2026-12-14                                                             | 2026-12-14 |
+| D-47 | U2: one static task job                                                                | One task job, `draive.mcp.tasks`, is registered when `draive.mcp` imports its tasks module (FR-7); the server name travels in the job argument (FR-8) and replaces the job name in the input of the task tag (FR-14); a run whose argument names a server other than the one serving in its runtime's context fails the task with a fixed error (FR-71); the trade-off, one jobs store per MCP server, is documented (FR-51). Drops RQ-H-1; tasks on the bridge are gated only by the live check of FR-61. Supersedes D-43 and parts of D-13 and D-35.                                                                                                                                                                                                                                                                                                                                                                | user, 2026-12-14                                                             | 2026-12-14 |
+| D-48 | U3: ack and close subscriptions (allowed by the verified MCP text)                     | A declaring client's `subscriptions/listen` with `taskIds` is acknowledged with `notifications` `{}` and ended at once (FR-59; TDS-001 FR-25, FR-26); `-32021` for `taskIds` from a non-declaring client stays, through `subscription_members` (FR-25; TDS-001 FR-167); the live check watches for a client resubscribing in a loop (FR-61).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | user, 2026-12-14                                                             | 2026-12-14 |
+| D-49 | U4: private extension seam                                                             | The extension types are private to `draive.mcp` (TDS-001 D-72): `MCPTasksClient` carries its client extension privately instead of a public `extension` attribute (FR-30), and `MCPServer` takes no explicit extensions, which withdraws FR-57.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | user, 2026-12-14                                                             | 2026-12-14 |
+| D-50 | U5: single-use client                                                                  | An `MCPClient` is entered at most once (TDS-001 FR-172); `MCPTasksClient` owns its extension declaration, so it cannot be built over a client lacking it (FR-72, form D-55).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | user, 2026-12-14                                                             | 2026-12-14 |
+| D-51 | U6: one endpoint configuration                                                         | The principal class of task runs is the `principal` of `MCPServer(authorization=MCPServerAuthorization(...))` (TDS-001 D-74); `MCPServerTasks.principal` goes, and a server with `authorization` always has the class, so FR-29 keeps only the runtime checks.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | user, 2026-12-14                                                             | 2026-12-14 |
+| D-52 | U7: smaller cuts                                                                       | `MCPTasksClient.result` is dropped, `get` and `wait` cover it (FR-48 withdrawn); `start` reads the created task through the private raw-result request of TDS-001 FR-171 and decodes `resultType` itself (FR-73), which drops `_MCPTaskStarting`, FR-67 and RQ-12. Supersedes D-41 and parts of D-12 and D-20.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | user, 2026-12-14                                                             | 2026-12-14 |
+| D-53 | S1: two MCP servers in one host context                                                | At most one `MCPServer` per host context (per `ServerContext`, per jobs runtime), as TDS-001 D-76 states; a shadowed server's endpoint answers 503 (TDS-001 FR-114), a task run naming another server fails per D-47 (FR-71), and the documentation says so (FR-51).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | SubtaskManager (delegated by the user's decision U5 / within U1), 2026-12-14 | 2026-12-14 |
+| D-54 | S2: `close_timeout`                                                                    | `MCPServer(close_timeout=...)` is removed (TDS-001 D-77): the server claims no bound on the exit of the host's jobs runtime, which withdraws FR-58 and C-8.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | SubtaskManager (delegated by the user's decision U5 / within U1), 2026-12-14 | 2026-12-14 |
+| D-55 | S3: client wrapper form                                                                | `MCPTasksClient(client)` raises `ValueError` when the client was not built with its extension (FR-72); a client declares tasks with `MCPClient.streamable_http(..., extensions=(MCPTasksClient,))` (TDS-001 FR-173).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | SubtaskManager (delegated by the user's decision U5 / within U1), 2026-12-14 | 2026-12-14 |
+| D-56 | T1: optional wire fields                                                               | Optional wire fields of the task types are `T \| Missing = Missing`; `ttl_ms` stays `int \| None`, its wire value being `null`; every decode of a received task names `from_json(..., ignore_extra=True)` ([Wire types](#wire-types)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-57 | T4: `Sensitive`                                                                        | haiway 0.72.0's `Sensitive` redacts `str` and `repr`, while `to_json` and `to_mapping` return the raw value; this document says so where it relies on it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-58 | B1: exports                                                                            | The task types are exported from `draive.mcp` only, which needs the `mcp` extra (TDS-001 FR-81); `ToolExecution` stays in `draive` (FR-52).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-59 | M2: principal of the bridge                                                            | Task runs on the bridge decode the private `_ClaudeCodeBridgePrincipal` of TDS-001 FR-115 (FR-46).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-60 | M4: citations                                                                          | Every draive and library citation is re-grounded at 7bc4353 (haiway 0.72.0, uvicorn 0.56.0).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-61 | M5: TDS-001 references                                                                 | TDS-001 version 0.12 is cited; [Required from TDS-001](#required-from-tds-001) gains an Applied as column; `Depends on` names TDS-001 FRs instead of RQ rows; the stale context of the extension seam is refreshed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-62 | M6: haiway dependencies                                                                | Partly superseded by D-66 (FR-51 and FR-56 depend on the haiway change RQ-H-4, listed again under [Required from haiway](#required-from-haiway)) and D-69 (haiway 0.73.0 provides RQ-H-4, so nothing waits on haiway again). Nothing waits on haiway: the Required from haiway list is removed and the Purpose says so.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-63 | m9: D-42                                                                               | D-42 is reworded as draive's choice, citing haiway `context/jobs/access.py:438-440`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-64 | m13: moved library citations                                                           | The moved haiway citations are corrected (`executor.py:532-536` for the logged job IDs).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-65 | cross-spec review of 2026-12-14                                                        | Partly superseded by D-69 (a `ServerContext` host records task runs through the observability it was given, also when its ASGI server runs inside a `ctx.scope`). FR-71 also fails a run whose argument holds no principal while the serving server has `authorization` (derived choice, symmetric with the existing case; A-3 updated); FR-11 points decode failures to FR-10; FR-56 and FR-51 state that a `ServerContext` host logs task runs through `draive.mcp.tasks` only when the ASGI server runs outside any haiway scope, and through the enclosing scope's observability otherwise.                                                                                                                                                                                                                                                                                                                       | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-66 | task logs of a `ServerContext` host (escalated by the main agent from FR-51 and FR-56) | Partly superseded by D-69 (haiway 0.73.0 provides RQ-H-4; the interim text is dropped). Change haiway: the `ServerContext` jobs runtime runs each job try within the application's observability (the observability `ServerContext` was given), so job scopes record through it; requested as [RQ-H-4](#rq-h-4--job-tries-within-the-applications-observability). Until it ships, the current behavior stays as the interim one: FR-51 and FR-56 keep their text and depend on RQ-H-4. Partly supersedes D-9 and D-62.                                                                                                                                                                                                                                                                                                                                                                                                | user, 2026-12-14                                                             | 2026-12-14 |
+| D-67 | answer to TDS-001 OQ-35 (TDS-001 D-92, D-93)                                           | `jobs_store` moves from `MCPServer(...)` to `MCPServer.asgi(jobs_store=...)` (TDS-001 D-93), so the text naming it follows; a mounted endpoint records its requests through the server's `observability` when given (TDS-001 D-92, FR-174), while task runs keep the host's observability (D-46, FR-56). Partly supersedes D-46.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | main agent (triage of the user's answer), 2026-12-14                         | 2026-12-14 |
+| D-68 | review of 2026-12-14 (FR-56, RQ-H-4)                                                   | FR-56 states its effect as recording through the observability of the try's scope, which holds before and after RQ-H-4 whatever binding haiway chooses for it; RQ-H-4 names its effect on every `ServerContext` user (job records of a default `ServerContext` move from per-job loggers to the root logger) and states the base of its paths so it can be handed to haiway's maintainers as is.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | main agent (review triage), 2026-12-14                                       | 2026-12-14 |
+| D-69 | haiway 0.73.0 (brief of 2026-12-14)                                                    | haiway 0.73.0 provides [RQ-H-4](#rq-h-4--job-tries-within-the-applications-observability) and `pyproject.toml:27` pins `haiway~=0.73.0`: `Jobs.scope(..., observability=...)` prepares the observability of each try right before its scope is entered, still linked to the spawning scope (`context/jobs/access.py:35`, `101-108`; `context/jobs/executor.py:683-703`; `context/jobs/types.py:47-57`), and `ServerContext` passes `observability=self._job_observability`, which prepares its `observability` with `traceparent=None` and `tracestate=None` (`starlette/context.py:214-218`, `313-337`). FR-56 and FR-51 state this behavior as normative and drop the interim text, FR-56's acceptance 4 replaces its acceptance 2 and 3 and is numbered 2, FR-50 no longer excludes it, A-8 is withdrawn, G-11 is closed and nothing is required from haiway any more. Partly supersedes D-9, D-62, D-65 and D-66. | main agent (brief), 2026-12-14                                               | 2026-12-14 |
+| D-70 | haiway 0.73.0 citations (brief of 2026-12-14)                                          | Every haiway citation is re-grounded at haiway 0.73.0, diffed against 0.72.0: lines moved in `context/jobs/access.py`, `executor.py`, `runtime.py`, `types.py` and `__init__.py`, `starlette/context.py` and `attributes/state.py`, and the other cited files are unchanged. The probes of a `type[State]` attribute and of the job result round trip were run again on 0.73.0 with the same outcome. The one new failure 0.73.0 adds to task runs, an exception raised by the host's job observability preparer, fails the try like one the job raises (`context/jobs/access.py:105-106`; `executor.py:684-693`); FR-22 and the coverage of task run observability name it.                                                                                                                                                                                                                                          | main agent (brief), 2026-12-14                                               | 2026-12-14 |
 
 ## Context and scope
 
@@ -82,6 +157,10 @@ Facts in this section are per WebExplorer unless marked as read here (see
     "are always disabled by default and require explicit opt-in from the developer, at every stage";
     "An absent `revision` means the initial revision, and a peer that receives a `revision` it does
     not know should not enable the extension" ([R-2](#references)).
+- Version. The latest tag is `v0.2.3` (`cc9aaac`); `main` is one commit ahead, `09781e8`
+    (2026-12-07), which changes one line in `specification/2026-07-28/tasks.md`, the draft and the
+    SEP: "The initial `status` may have any valid Task Status value". The schema did not change
+    after `cc9aaac` ([R-3](#references), [R-4](#references), fetched 2026-12-11).
 - Declaration. The server puts `"io.modelcontextprotocol/tasks": {}` under `capabilities.extensions`
     of `server/discover`; a client puts the same key under
     `_meta["io.modelcontextprotocol/clientCapabilities"].extensions` of a request.
@@ -94,19 +173,18 @@ Facts in this section are per WebExplorer unless marked as read here (see
 - Durability. A server MUST NOT return a task result "until a `tasks/get` for the returned `taskId`
     would resolve"; "In eventually-consistent environments, the server MUST wait for consistency
     before responding" ([R-4](#references), [R-7](#references)).
-- Task fields ([R-6](#references)): `taskId` (string), `status`, `statusMessage?` (string),
-    `createdAt` and `lastUpdatedAt` (ISO 8601 strings, both required; `lastUpdatedAt` is only "ISO
-    8601 timestamp when the task was last updated"), `ttlMs` (integer or `null`, required),
-    `pollIntervalMs?` (integer). Variants by status: `InputRequiredTask` adds `inputRequests`,
-    `CompletedTask` adds `result: { [key: string]: unknown }`, `FailedTask` adds
-    `error: JSONRPCErrorObject` (`code`, `message`, `data?`); `working` and `cancelled` add nothing.
-    `CreateTaskResult` is `Result & Task` with `resultType: "task"`.
+- Task fields ([R-6](#references)): `Task` holds `taskId` (string), `status: TaskStatus`,
+    `statusMessage?` (string), `createdAt` and `lastUpdatedAt` (ISO 8601 strings, both required),
+    `ttlMs` (number or `null`, required), `pollIntervalMs?` (number). `TaskStatus` is `"working"`,
+    `"input_required"`, `"completed"`, `"failed"` or `"cancelled"`. Detailed variants by status:
+    `InputRequiredTask` adds `inputRequests`, `CompletedTask` adds
+    `result: { [key: string]:   unknown }`, `FailedTask` adds `error: JSONRPCErrorObject` (`code`,
+    `message`, `data?`); `working` and `cancelled` add nothing. `CreateTaskResult` is
+    `Result & Task` with `resultType` `"task"`, so it carries no `result` or `error`.
 - Methods ([R-4](#references), [R-6](#references)): `tasks/get` (`taskId`) returns the detailed task
     with `resultType: "complete"`; `tasks/update` (`taskId`, `inputResponses`) answers outstanding
     input requests and returns an empty acknowledgement; `tasks/cancel` (`taskId`) returns an empty
-    acknowledgement. There is no `tasks/list` and no `tasks/result`: "Because there is no
-    `tasks/list`, a server cannot inadvertently leak the existence of one caller's tasks to
-    another."
+    acknowledgement. There is no `tasks/list` and no `tasks/result`.
 - Status rules. "`completed`, `failed`, and `cancelled` are terminal — once reached, the task's
     state does not change" ([R-1](#references)). "If the request completed with a result (even if
     `isError: true` for tool results), the task uses `completed` status"; `failed` "MUST NOT be used
@@ -116,13 +194,11 @@ Facts in this section are per WebExplorer unless marked as read here (see
     to retrieve task: Task has expired"; "Missing required client capabilities: -32021", which
     servers MUST return to a non-declaring client sending `tasks/get`, `tasks/update` or
     `tasks/cancel`, or asking for task notifications on `subscriptions/listen`; `-32603` for
-    internal errors ([R-4](#references), Protocol Errors and Task Status Notifications;
-    [R-7](#references)).
+    internal errors ([R-4](#references); [R-7](#references)).
 - Non-declaring clients. "A server MUST NOT return CreateTaskResult to a client that did not include
-    the extension capability on its request", "regardless of prior declarations"; "If a server is
-    unable to service a request to a client that does not declare this extension capability without
-    returning CreateTaskResult, the server MUST return an error with the code -32021"
-    ([R-4](#references), Capability Negotiation).
+    the extension capability on its request", "regardless of prior declarations"; a server unable to
+    serve such a client without a task returns `-32021` ([R-4](#references), Capability
+    Negotiation).
 - TTL. "Time-to-live duration from creation in integer milliseconds, null for unlimited. The server
     may discard the task after the TTL elapses. This value MAY change over the lifetime of a task.";
     servers "MAY mark a task as `failed` at any point after the TTL elapses, and subsequently delete
@@ -132,155 +208,204 @@ Facts in this section are per WebExplorer unless marked as read here (see
     "Servers MAY rate-limit clients polling more frequently than the recorded `pollIntervalMs`"
     ([R-4](#references), [R-6](#references)).
 - Push. "Servers MAY push status updates via `notifications/tasks` notifications in addition to
-    servicing client polls"; clients "MAY continue polling `tasks/get` ... but need not do so"; a
-    `subscriptions/listen` filter gains `taskIds`, whose acknowledgement lists "the task IDs it has
-    agreed to send task status notifications for, if any"; and "`notifications/progress` and
-    `notifications/message` notifications MUST NOT be sent on the `subscriptions/listen` stream for
-    a task" ([R-4](#references)). The base subscriptions page has no `taskIds` ([R-8](#references)).
+    servicing client polls"; a `subscriptions/listen` filter gains `taskIds`, whose acknowledgement
+    lists "the task IDs it has agreed to send task status notifications for, if any"
+    ([R-4](#references)). The base subscriptions page has no `taskIds` ([R-8](#references)).
 - Input. A task in `input_required` lists its `inputRequests` in `tasks/get`, answered through
-    `tasks/update`; "Servers SHOULD resolve multi round-trip exchanges synchronously before
-    returning a task" ([R-4](#references), [R-7](#references)).
-- Cancellation. On `tasks/cancel`, "The server MUST acknowledge the request with an empty result";
-    "A server is not obligated to actually stop the work; it is only obligated to acknowledge the
-    request. Eventual transition to `cancelled` is not guaranteed."; "The `notifications/cancelled`
-    notification MUST NOT be used for task cancellation"; "Servers SHOULD return a JSON-RPC error if
-    the taskId does not correspond to a known task" ([R-4](#references)). Cancelling a terminal task
-    is not addressed in the sections read.
-- Security. Task IDs: "A server MAY use task IDs as bearer tokens for a server's stored state";
-    "Servers MUST generate them with sufficient entropy that a third party cannot enumerate or guess
-    them"; "Auth binding. Servers MUST perform authentication and authorization checks on each
-    task-related request to ensure that the client has permission to access a task"; "Because there
-    is no `tasks/list`, a server cannot inadvertently leak the existence of one caller's tasks to
-    another". The text read does not say that a task is visible only to the principal that created
-    it ([C-7](#conflicts-between-sources)). Hosts "MUST apply the same trust model to these payloads
-    as they would to standard elicitation/sampling requests. A task is not a higher-trust channel."
-    ([R-4](#references)).
+    `tasks/update` ([R-4](#references), [R-7](#references)).
+- Cancellation. "On success, the server MUST acknowledge the request with an empty result";
+    cancellation is cooperative and "Eventual transition to `cancelled` is not guaranteed"; "The
+    `notifications/cancelled` notification MUST NOT be used for task cancellation"; "Servers SHOULD
+    return a JSON-RPC error if the `taskId` does not correspond to a known task". What
+    `tasks/cancel` does for a task already terminal is not specified ([R-4](#references), fetched at
+    `09781e8`).
+- Security. "A server MAY use task IDs as bearer tokens for a server's stored state"; "Servers MUST
+    generate them with sufficient entropy that a third party cannot enumerate or guess them"; "Auth
+    binding. Servers MUST perform authentication and authorization checks on each task-related
+    request to ensure that the client has permission to access a task"; "A task is not a
+    higher-trust channel." ([R-4](#references)).
 - Clients. Clients "SHOULD persist task IDs to durable storage so that polling can resume after a
-    crash or restart" ([R-4](#references)). `statusMessage` "MAY be exposed to the end-user or
-    model"; the extension says nothing else on how a host presents a task to a model
+    crash or restart"; `statusMessage` "MAY be exposed to the end-user or model"
     ([R-4](#references)).
-- Implementations. Claude Code: "MCP tasks are in public beta in the Claude Code terminal", for
-    servers "connected on protocol revision 2026-07-28", with the opt-out
-    `CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND` ([R-10](#references), 2026-11-06); whether it declares
-    the identifier and polls `tasks/get` is not verified, and the client matrix leaves its Tasks
-    cell blank ([R-11](#references)). Codex: no statement found ([R-16](#references)). The
-    conformance suite has server-side task scenarios ([R-12](#references)).
+- Implementations. Claude Code's MCP documentation says that on a `2026-07-28` connection each
+    request carries `"io.modelcontextprotocol/tasks": {}` under `extensions`, that "Right after the
+    task answer, Claude Code sends `tasks/get` ... then repeats it once per poll interval", and that
+    `tasks/cancel` is "Not sent on exit" ([R-17](#references), undated); a third-party article says
+    "one-shot `claude -p` runs ... don't get MCP tasks" ([R-18](#references), updated 2026-11-04).
+    Codex: no statement found ([R-16](#references)).
 
 ### The current system
 
-- Tools. `Toolbox.handle` runs the requests of one model turn concurrently and yields a
-    `ModelToolResponse` for every request, in request order, before the generation loop continues
-    (`src/draive/tools/toolbox.py:288-322`); the agent loop feeds those responses into the same
-    iteration (`src/draive/agents/agent.py:289-300`). `ModelToolResponse` has `identifier`, `tool`,
-    `status` (`"success"` or `"error"`), `content` and `meta`, and no pending state (per
-    CodeExplorer: `src/draive/models/types.py:523-588`). `ModelToolHandling` is `"response"` or
-    `"output"` (`src/draive/models/types.py:441`). No mechanism delivers a tool result on a later
-    turn (per CodeExplorer: searches for `deferred`, `detached`, `background`, `pending`).
+- Tools. `Toolbox.handle` runs the requests of one model turn concurrently and yields a response for
+    every request, in request order (`src/draive/tools/toolbox.py:288-322`). The `Tool` protocol has
+    `name`, `description`, `parameters`, `specification`, `handling` and `call`
+    (`src/draive/tools/types.py:86-135`); its only implementations are the `_ToolFunction`
+    subclasses `CoroutineTool` and `GeneratorTool`, which `tool(...)` builds
+    (`src/draive/tools/function.py:23-84`, `173-242`, `307-400`); `updating(...)` replaces `name`,
+    `description`, `parameters`, `handling` and `meta` (`function.py:129-170`). No tool carries an
+    execution mode.
 - Tool failures. `ToolError` and `ToolArgumentsException` reach the model with their text, any other
-    exception by its type name (`src/draive/tools/toolbox.py:704-714`); `Toolbox.call` raises
-    `ToolException` carrying that text (per CodeExplorer: `toolbox.py:743-749`).
-- Tool metadata. `tool(name=..., description=..., parameters=..., handling=..., meta=...)` keeps
-    `meta` on the tool's specification; the current MCP server does not send it (per CodeExplorer:
-    `src/draive/tools/function.py:307-327`, `src/draive/mcp/server.py:369-373`).
-- Serialization. `MultimodalContent`, its parts and `ModelToolResponse` are `serializable` `State`s,
-    media are base64 text (per CodeExplorer: `src/draive/multimodal/content.py:37`,
-    `src/draive/resources/types.py:213-214`, `src/draive/models/types.py:523`).
-- Integrations. The Claude Code tools bridge serves draive tools from an `MCPServer` (TDS-001 FR-82;
-    `src/draive/claude/tools.py:140`). Codex receives draive tools through its dynamic-tool API, not
-    through `draive.mcp` (per CodeExplorer: `src/draive/codex/runtime.py:280-281`, `358-392`).
-- Jobs in draive. draive re-exports haiway's `Jobs`, `JobsStore`, `InMemoryJobsStore` and
-    `migrate_postgres_jobs` and uses none of them (per CodeExplorer: `src/draive/__init__.py:52`,
-    `64-66`; `src/draive/postgres/__init__.py:12`, `35`).
-- TDS-001 extension points: `MCPServerExtension` (identifier, settings, `unsupported`, `methods`,
-    `wrapping`) and `MCPClientExtension` (identifier, settings, `unsupported`, `result_types`)
-    ([TDS-001 Extensions](TDS-001-mcp-core.md#extensions)); `unsupported` is one value per extension
-    (TDS-001 FR-87). TDS-001 FR-137: "The core binds no haiway `Jobs` runtime; the Tasks extension
-    specifies its own". `MCPRequest` and the principal are bound in the request scope of every
-    handler and tool call (TDS-001 FR-67, FR-111, FR-137).
+    exception by its type name (`src/draive/tools/toolbox.py:704-714`); the toolbox logs a
+    `ToolError` text (`toolbox.py:717-734`).
+- Serialization. haiway `State` classes have a JSON specification unless one of their attributes
+    cannot be described; `serializable=True` makes that a class-creation error
+    (`.venv/lib/python3.15/site-packages/haiway/attributes/state.py:387-388`). `Sensitive` redacts
+    `str` and `repr` only: "`to_mapping`, `to_json` and direct attribute access intentionally return
+    the actual value" (`haiway/types/sensitive.py:17-22`, `53-56`; D-57). A `State` attribute typed
+    `type[State]` is accepted (probed here with haiway 0.73.0; it is not checked at runtime: `int`
+    was accepted).
+- Context. `ctx.contains_state(T)` tells whether a state of type `T` is bound
+    (`haiway/context/access.py:497-517`); `ctx.state(T)` creates a default instance when none is
+    bound and `T` allows it (`access.py:519-545`). A root `ctx.scope` without `observability` uses
+    "a logger with the scope name" (`access.py:204-205`).
+- Integrations. The Claude Code tools bridge serves draive tools from an `MCPServer`, as its own
+    host (TDS-001 FR-82, FR-161). Codex receives draive tools through its dynamic-tool API, not
+    through `draive.mcp` (`src/draive/codex/runtime.py:277-278`).
+- Jobs in draive. draive re-exports haiway's jobs types (`src/draive/__init__.py:52`, `65-67`),
+    `PostgresJobStore` and `migrate_postgres_jobs` (`src/draive/postgres/__init__.py:8`, `12`) and
+    uses none of them (`rg -n "Jobs\.(scope|spawn|register)" src/draive` finds nothing).
+    `pyproject.toml:27` pins `haiway~=0.73.0`. `draive.mcp` imports only with the `mcp` extra
+    (`src/draive/mcp/__init__.py:1-6`; TDS-001 FR-81).
+- The MCP code at this commit is still the SDK-based `src/draive/mcp/client.py` and `server.py`;
+    TDS-001 is specified, not implemented, so every core interface this document uses is TDS-001's.
+- TDS-001 version 0.12. The extension seam is private to `draive.mcp` (TDS-001 D-72):
+    `MCPServerExtension` (identifier, settings, `unsupported`, `methods`, `wrapping`,
+    `subscription_members`) and `MCPClientExtension` (identifier, settings, `unsupported`,
+    `result_types`) ([TDS-001 Extensions](TDS-001-mcp-core.md#extensions)). A wrapper runs only for
+    a declaring client; for a client not declaring an extension with `unsupported="reject"`, its
+    methods get `-32021` and the core methods it wraps run without the wrapper (TDS-001 FR-70,
+    FR-87). The server is a haiway `Disposable` whose entering returns its serving state; its
+    endpoint runs in the host context, and the request scope nested in it holds the host's states,
+    the principal, the `MCPRequest` and the host's jobs runtime (TDS-001 FR-131, FR-137). One
+    `MCPServer` serves per host context (TDS-001 D-76). A completion of a client extension receives
+    the session (`identifier`, `request` and the raw-result request of TDS-001 FR-171), the sent
+    request and the result (TDS-001 [Extensions](TDS-001-mcp-core.md#extensions)).
 
 ### haiway jobs as found
 
-All paths are under `.venv/lib/python3.15/site-packages/haiway/`; each was opened here unless marked
-per CodeExplorer.
+All paths are under `.venv/lib/python3.15/site-packages/haiway/` (haiway 0.73.0,
+`haiway-0.73.0.dist-info/METADATA:3`) and were opened here; the behavior marked "probed" was run
+here against the installed version.
 
-- API. `Jobs.scope(*, store, concurrency_limit=2)` opens the store, binds the runtime and claims
-    jobs for its duration; `concurrency_limit=0` only spawns (`context/jobs/access.py:27-66`).
-    `Jobs.register(function, /, *, name=None, time_limit=3600.0, retry_limit=0, retry_delay=None, retry_catching=Exception)`
-    (`access.py:100-141`); `Jobs.spawn(job, /, argument) -> Job[Result]` (`access.py:230-273`);
-    `Jobs.handle(identifier, /) -> Job[State] | Missing` (`access.py:275-303`);
-    `Jobs.query(*, names=None, statuses=None, pagination) -> Paginated[JobSummary]`
-    (`access.py:305-361`). `Job` has `identifier: UUID`, `name: str`, `result()` and `typed()`
-    (`context/jobs/runtime.py:130-221`). No other operation exists: no cancel, no wait, no update.
-- Registration. One positional `State` argument, a `State` result, stored as `to_json` text
-    (`access.py:148-150`; `context/jobs/registration.py:47-77`; `runtime.py:63-73`). The registry is
-    global to the process, keyed by name, and "Registering a name which is taken raises
-    `ValueError`, the registry never replaces a job" (`access.py:158-159`;
-    `registration.py:100-110`). With Postgres, "registered names have to be unique per database"
-    (`postgres/jobs.py:880-883`).
-- Identifiers. The store makes the job's UUID; the caller cannot supply one: `uuid7()` in the memory
-    store, `uuid4()` in Postgres (per CodeExplorer: `context/jobs/memory.py:151`,
-    `postgres/jobs.py:692`). Python's `uuid7` is a 48-bit millisecond timestamp, a 42-bit counter
-    incremented within one millisecond, and 32 random bits
-    (`cpython-3.15.1/lib/python3.15/uuid.py:845-881`).
-- Status. `JobStatus = Literal["pending", "claimed", "failed", "finished"]`, derived from the last
-    attempt; `finished` and `failed` are final (`context/jobs/types.py:40`, `501-518`;
-    `context/jobs/store.py:109-119`). There is no cancelled status.
-- Context. A job runs "in a context copied when the runtime was entered, so nothing of the spawning
-    scope reaches the job but its argument and, when spawned inside a scope, its position"
-    (`access.py:239-244`; `context/jobs/executor.py:64-67`). The runtime is a context variable set
-    by `Jobs.scope` (`access.py:78`); `JobsRuntime.binding()` binds it elsewhere, but `JobsRuntime`
-    is not exported by `haiway.context.jobs` (`runtime.py:119-127`;
-    `context/jobs/__init__.py:48-89`).
-- Execution. A try is cancelled at its `time_limit` and fails with `TimeoutError`; a failure is
-    retried only while `attempt <= retry_limit` and `retry_catching` accepts it; the stored failure
-    detail is the exception's qualified type name, never its message (`executor.py:262-376`;
-    `types.py:244-259`). Each try runs in `ctx.scope(<job name>)`, whose exit logs a regular
-    exception's message at error level (`executor.py:288-295`; `context/observability.py:899-907`).
-- Crash and restart. A claim is a lease with the deadline `time_limit` after the claim, never
-    renewed; a claim that passes its deadline without a release counts as a try, and "a job claimed
-    once its tries are used up fails with `TimeoutError` at once, without running"
-    (`access.py:174-180`; `executor.py:271-274`). Stopping a runtime gives its running jobs back
-    uncounted (`JobReturn`) (`access.py:42-47`).
-- Results. `Job.result()` returns the result, `Missing` while pending, or raises `JobException` with
-    the type name; it decodes with the result type registered in the reading process and raises
-    `RuntimeError` when none is (`runtime.py:151-194`). Waiting is polling only: "Poll it to wait
-    for a job running elsewhere" (`runtime.py:155-156`).
-- Query. `Jobs.query` filters by names and statuses only; the store's `JobQuery` has `identifiers`,
-    but the runtime does not pass it (`types.py:341-361`; `runtime.py:98-111`). `JobSummary` holds
-    `name`, `identifier`, `attempts` and `created`, never the argument or outcome
-    (`types.py:473-499`). No job carries metadata other than its name, argument and observability
-    origin (`types.py:188-206`).
-- Retention. `InMemoryJobsStore` keeps pending jobs and the 256 jobs that settled last, and is for
-    one process (`memory.py:39`, `323-335`); `PostgresJobStore` never deletes rows: "how long
-    settled jobs are kept is up to the deployment" (`postgres/jobs.py:887-889`). Its schema is
-    installed with `migrate_postgres_jobs` (`postgres/jobs.py:536-560`). Claims use
-    `FOR UPDATE SKIP LOCKED`, "so concurrent claims, of one runtime or of many, never hand out one
-    job twice" (`postgres/jobs.py:902-905`).
+- Runtime. `Jobs.scope(*, store, concurrency_limit=2, observability=None)` opens the store, binds
+    the runtime for its duration and claims jobs; `0` makes it spawn only; a negative or `bool`
+    limit raises `ValueError` before the store opens (`context/jobs/access.py:28-125`).
+    `observability` is a `JobObservabilityPreparing`, a callable taking no argument and returning an
+    `Observability` (`context/jobs/types.py:47-57`), called "once for each try, retries included,
+    right before its `ctx.scope` is entered"; an exception it raises "is logged with its type and
+    fails the try like one the job raises, retried by the same policy", and without it a try
+    "records through the backend of the context the scope was entered in, or through logging named
+    after the job when there is none" (`access.py:101-108`).
+- Hosting. `haiway.starlette.ServerContext(..., jobs_store=None, jobs_concurrency_limit=2)` uses an
+    `InMemoryJobsStore` when `jobs_store` is `None`; `jobs_concurrency_limit` `0` makes its runtime
+    spawn only, for worker processes sharing a persistent store (`starlette/context.py:95-111`,
+    `141-157`). Its lifespan enters the disposables, binds their states with `ctx.updating`, then
+    enters `Jobs.scope` and keeps `Jobs.binding()`, so jobs run in a context holding the
+    disposables' states (`context.py:194-231`); its middleware enters that binding around every
+    request scope (`context.py:268-281`; `starlette/middleware.py:184-192`). The lifespan opens no
+    `ctx.scope`; it enters `Jobs.scope` with `observability=self._job_observability`, which resolves
+    the context's `observability` for each try as `request_observability` does for each request,
+    with `traceparent=None` and `tracestate=None` in place of the request's trace context: an
+    `Observability` as it is, a `Logger` as a new `LoggerObservability`, an `ObservabilityPreparing`
+    by calling it (`context.py:214-218`, `283-337`). A `JobsBinding` is entered around code outside
+    the runtime's context, by many tasks at once; entering it once the scope began to exit raises
+    `JobsMissing` (`context/jobs/access.py:454-481`; exported by `context/jobs/__init__.py:5`).
+- Registration.
+    `Jobs.register(..., name, time_limit=3600.0, retry_limit=0, retry_delay=None,   retry_catching=Exception)`;
+    one positional `State` argument and a `State` result, stored as JSON (`access.py:185-292`).
+    The registry is global to the process: "Registering a name which is taken raises `ValueError`,
+    the registry never replaces a job" (`access.py:219-220`;
+    `context/jobs/registration.py:168-178`); probed. No public operation looks a registered job up
+    by name: `JobsRegistry.job` is internal and `JobsRegistry` is not exported
+    (`registration.py:157-166`; `context/jobs/__init__.py:1-52`). `Jobs.spawn` refuses a
+    `JobFunction` that is not the one registered under its name (`runtime.py:153-155`).
+- Claims. A runtime claims pending jobs of every name registered in the process, whatever scope
+    registered them (`context/jobs/executor.py:280`), so two runtimes of one process sharing a store
+    run each other's jobs; with Postgres, "any open runtime claims any pending job of a name it
+    runs, so registered names have to be unique per database" (`postgres/jobs.py:653-656`). A name
+    registered at import is therefore claimed by every runtime of every process that imports it and
+    shares the store.
+- Context of a job. A job "runs in a context copied when the runtime was entered, so nothing of the
+    spawning scope reaches the job but its argument and ... its position" (`access.py:303-308`;
+    `executor.py:116`, `540-552`). Each try runs in `ctx.scope(<job name>, kind="consumer")`, linked
+    to the spawning scope, with the observability the runtime's preparer returns, or none of its own
+    without a preparer (`executor.py:683-703`); a scope given no observability reuses the current
+    backend if one exists, otherwise a logger named after the scope
+    (`context/observability.py:965-991`). haiway's logger observability logs a scope's exception
+    with its message at error level (`context/observability.py:896-907`).
+- Identifiers. Both stores make the job ID with `uuid7()` (`context/jobs/memory.py:161`;
+    `postgres/jobs.py:460`): a millisecond timestamp, a counter and 32 random bits (the interpreter
+    of `.venv`, Python 3.15.1, `cpython-3.15-macos-aarch64-none/lib/python3.15/uuid.py:845-906`), so
+    a job ID is guessable from a neighbour. haiway writes job IDs to error and warning logs (for
+    example `executor.py:532-536`) and lists them in `Jobs.query` (D-19).
+- Status and times. `JobStatus` is `pending`, `claimed`, `failed`, `finished` or `cancelled`
+    (`context/jobs/types.py:44`). `JobSummary` has `name`, `identifier`, `attempts`, `created`,
+    `claimable` and `cancelled`, and derives `status` and `updated` ("When the job last changed
+    state, by the clock of the store") (`types.py:568-661`).
+    `Jobs.query(identifiers=..., names=...,   statuses=..., pagination=...)` filters by identifier
+    (`access.py:483-546`). The `statuses` filter and the summary's `status` may read different
+    clocks (`access.py:498-501`). Probed: right after `Jobs.spawn`, the summary is `pending` with
+    `updated == created`.
+- Outcomes. `Jobs.handle(identifier) -> Job[State] | Missing` (`access.py:346-374`). `Job.result()`
+    returns the decoded result, `Missing` while pending, or raises `JobException` (detail: the
+    exception's qualified type name, never its message), `JobCancelledException`,
+    `JobMissingException` when the store dropped the job, or `JobDecodeFailure`
+    (`runtime.py:341-396`; `types.py:60-119`, `134-163`). A settled job never changes outcome: a
+    cancel leaves a settled job unchanged (`access.py:390-392`).
+- Cancellation. `Jobs.cancel(identifier) -> JobSummary | Missing` is recorded in and fenced by the
+    store: the job is settled as cancelled and never claimed again; "The running attempt is not
+    stopped - it runs to its end or its time limit, and a job may call `Jobs.cancel_requested` to
+    stop early"; a late result is recorded on the attempt only; idempotent (`access.py:376-415`).
+    `Jobs.cancel_requested()` is true when the job being run was cancelled or the store no longer
+    holds it; outside a running job it raises `RuntimeError` inside a scope or binding and
+    `JobsMissing` outside any (`access.py:417-452`). Probed: a running job saw `True` after
+    `Jobs.cancel`, its result was not its outcome, the summary stayed `cancelled`, and a call inside
+    a binding outside a job raised `RuntimeError`.
+- Execution. A try past `time_limit` fails with `TimeoutError`; a failure is retried while tries are
+    left and `retry_catching` accepts it; an argument that fails to decode fails the job at once
+    (`access.py:228-255`; `executor.py:507-536`, `630-653`). Claims that pass their deadline without
+    a release count as tries (`access.py:238-244`).
+- Shutdown. On exit the runtime stops claiming and cancels running tries; a try ending without a
+    result before its claim's deadline is given back with `JobReturn`, "not counted as a try and
+    claimable at once by another runtime"; "The shutdown waits for the running tries without a
+    bound, so a job which ignores its cancellation holds up the exit until it ends"
+    (`access.py:51-63`).
+- Handles after the scope. A runtime whose scope closed raises `JobsMissing` for every operation
+    (`runtime.py:142-144`, `259-263`; D-19).
+- Retention. `InMemoryJobsStore` keeps pending jobs and only "the 256 which settled last", and its
+    jobs live as long as the store object (`memory.py:43`, `403-409`). `PostgresJobStore` never
+    deletes rows: "how long settled jobs are kept is up to the deployment"; it owns its pool, "Use
+    one store for each runtime", and its schema is installed with `migrate_postgres_jobs`
+    (`postgres/jobs.py:295`, `647-690`). Neither store offers expiry or deletion.
 
 ### Gaps between the extension and haiway jobs
 
-| ID  | The extension needs                                                                   | haiway 0.68.1 offers                                                                                                                                                 | Decided by                                                                                        |
-| --- | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| G-1 | `createdAt` and `lastUpdatedAt` of one task on every `tasks/get`                      | Times only in `JobSummary`, reachable through `Jobs.query` by name and status, not by identifier (`runtime.py:98-111`)                                               | [OQ-1](#oq-1--closing-the-gaps-of-haiway-jobs)                                                    |
-| G-2 | Access checks per task request against the creator                                    | No owner or metadata field; the argument cannot be read back (`types.py:188-206`, `473-499`)                                                                         | [OQ-1](#oq-1--closing-the-gaps-of-haiway-jobs), [OQ-7](#oq-7--access-to-a-task)                   |
-| G-3 | Unguessable task IDs                                                                  | `uuid4` in Postgres; `uuid7` in memory, guessable from a neighbour within 32 random bits (`uuid.py:845-881`)                                                         | [OQ-1](#oq-1--closing-the-gaps-of-haiway-jobs)                                                    |
-| G-4 | `tasks/cancel`, and the `cancelled` status if work is stopped                         | No cancel operation and no cancelled status (`access.py`, `types.py:40`)                                                                                             | [OQ-1](#oq-1--closing-the-gaps-of-haiway-jobs), [OQ-8](#oq-8--cancellation)                       |
-| G-5 | `ttlMs` and expiry                                                                    | No retention setting; Postgres keeps rows, memory keeps 256 settled jobs (`memory.py:39`; `postgres/jobs.py:887-889`)                                                | [OQ-10](#oq-10--task-ttl-and-expiry)                                                              |
-| G-6 | Spawning from request handlers                                                        | The runtime is a context variable of the context `Jobs.scope` entered (`access.py:78`; `runtime.py:119-127`); a lifespan task's context does not reach request tasks | [OQ-3](#oq-3--jobs-runtime-and-job-names), [OQ-5](#oq-5--reaching-the-jobs-runtime-from-requests) |
-| G-7 | One job per served tool call, per server                                              | A process-global registry with unique names, per database in Postgres (`registration.py:100-110`)                                                                    | [OQ-3](#oq-3--jobs-runtime-and-job-names)                                                         |
-| G-8 | The request context of the tool call (`MCPRequest`, principal; TDS-001 FR-67, FR-111) | Only the argument reaches the job (`access.py:239-244`)                                                                                                              | [OQ-6](#oq-6--request-context-inside-a-task)                                                      |
+Round 1 listed G-1 to G-8 against haiway 0.68.1; their state on 0.73.0, with G-9 to G-11 found
+later:
+
+| ID   | The extension needs                                                                          | haiway 0.73.0 offers                                                                                                                                              | State                                                                                                              |
+| ---- | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| G-1  | `createdAt` and `lastUpdatedAt` of one task on every `tasks/get`                             | `Jobs.query(identifiers=...)` and `JobSummary.created`, `updated` (`access.py:483-546`; `types.py:598-639`)                                                       | Closed: FR-13.                                                                                                     |
+| G-2  | Access checks per task request                                                               | No owner field, none needed: D-10 binds no owner                                                                                                                  | Closed by D-10: FR-15.                                                                                             |
+| G-3  | Unguessable task IDs                                                                         | `uuid7` job IDs in both stores, logged and listed (`memory.py:161`; `postgres/jobs.py:460`; D-19)                                                                 | Closed in draive by D-10: the task tag (FR-14, FR-16).                                                             |
+| G-4  | `tasks/cancel` and the `cancelled` status                                                    | `Jobs.cancel`, `JobStatus` `"cancelled"`, `Jobs.cancel_requested` (`access.py:376-452`; `types.py:44`)                                                            | Closed: FR-18, FR-28.                                                                                              |
+| G-5  | `ttlMs` and expiry                                                                           | No retention setting; Postgres keeps rows, memory keeps 256 settled jobs (`memory.py:43`; `postgres/jobs.py:659-661`)                                             | Closed by D-22: `ttlMs` `null` (FR-19).                                                                            |
+| G-6  | Spawning and reading from request handlers                                                   | The host binds its runtime around every request scope (`starlette/middleware.py:184-192`; TDS-001 FR-137, FR-161)                                                 | Closed by D-46: FR-3.                                                                                              |
+| G-7  | One job per server name, also for two servers of one name in one process                     | Process-global registry, `ValueError` on a taken name, no public lookup (`registration.py:157-178`)                                                               | Closed by D-47: one job registered at import (FR-7, FR-53).                                                        |
+| G-8  | The request context of the tool call (`MCPRequest`, principal; TDS-001 FR-67, FR-111)        | Only the argument reaches the job (`access.py:303-308`)                                                                                                           | Closed in draive by D-15: FR-8, FR-11, FR-29.                                                                      |
+| G-9  | A server's runtime runs only that server's task jobs                                         | Every runtime claims every name registered in the process (`executor.py:280`)                                                                                     | Closed by D-47 and D-53: a run for another server fails (FR-71); one jobs store per MCP server (FR-51).            |
+| G-10 | A lifespan exit bounded by `close_timeout` (TDS-001 D-60)                                    | The shutdown waits for running tries without a bound (`access.py:57-59`)                                                                                          | Closed by D-54: the server claims no bound on the host's exit.                                                     |
+| G-11 | Task runs of a `ServerContext` host recording through the application's observability (D-66) | The lifespan enters `Jobs.scope` with a preparer of the context's `observability` for each try (`starlette/context.py:214-218`, `313-318`; `executor.py:683-703`) | Closed by D-69: haiway 0.73.0 provides [RQ-H-4](#rq-h-4--job-tries-within-the-applications-observability) (FR-56). |
 
 ### In scope
 
-- Serving draive tools as tasks from an `MCPServer`: declaration, task creation on `tools/call`,
-    `tasks/get`, `tasks/update`, `tasks/cancel`, the jobs behind them, access scoping, TTL,
-    failures, restarts and several server instances.
-- Driving a remote task of a `tools/call` to its final result in `MCPClient`, and the client API for
-    it.
-- How a task reaches the model ([OQ-2](#oq-2--how-a-task-reaches-the-model)) and what it needs from
-    `src/draive/tools/`.
-- The tools bridge of Claude Code, as far as [OQ-15](#oq-15--tasks-over-the-claude-code-bridge)
-    decides.
+- Serving flagged draive tools as tasks from an `MCPServer`: declaration, task creation on
+    `tools/call`, `tasks/get`, `tasks/update`, `tasks/cancel`, the jobs behind them, task IDs and
+    access, failures, restarts and several server instances.
+- The tool flag in `src/draive/tools/`.
+- On the client: the extension declaration, handing a remote task to the model as handle text, the
+    status tool, and the task handle API.
+- Tasks on the Claude Code tools bridge (FR-46, FR-61).
 - Tests, documentation and public exports of the above.
 
 ### Non-goals
@@ -288,243 +413,1885 @@ per CodeExplorer.
 - Tasks for requests other than `tools/call`: the extension defines none ([R-4](#references)).
 - Input requests inside a task (`input_required`, `tasks/update` with responses): draive declares no
     input kinds (TDS-001 D-7) and its tools raise none.
-- Progress notifications (TDS-001 D-19), and `notifications/progress` or `notifications/message` on
-    a task subscription.
+- Progress notifications (TDS-001 D-19).
 - A `tasks/list` method: the extension has none ([R-4](#references)).
-- Codex: draive tools reach Codex through its dynamic-tool API, not through `draive.mcp`
-    (`src/draive/codex/runtime.py:280-281`, per CodeExplorer).
+- Binding a task to the principal that created it (D-10).
+- Interrupting a running task tool on `tasks/cancel` (D-17).
+- Persisting task IDs on the client: the caller's (D-12).
+- A draive task store beside the job store (D-9).
+- Codex: draive tools reach Codex through its dynamic-tool API, not through `draive.mcp`.
 - Deleting settled jobs from a Postgres job store: retention of rows stays the deployment's
-    (`postgres/jobs.py:887-889`), whatever [OQ-10](#oq-10--task-ttl-and-expiry) decides about
-    reported expiry.
-- Editing TDS-001 or haiway: their changes are listed below for their owners to apply.
+    (`postgres/jobs.py:659-661`); draive reports tasks as unlimited (D-22).
+- Editing TDS-001, TDS-002 or haiway: TDS-001 version 0.12 applies the changes this document needed
+    ([Required from TDS-001](#required-from-tds-001)); the one change it required of haiway is
+    provided by haiway 0.73.0 ([Required from haiway](#required-from-haiway), D-66, D-69).
+- Several `MCPServer`s in one host context, or two MCP servers sharing one jobs store: one server
+    per host context and one jobs store per MCP server (D-47, D-53; FR-71).
+- Changing how draive launches Claude Code so that it backgrounds MCP calls as tasks
+    (`CLAUDE_AUTO_BACKGROUND_TASKS`, input kept open until tasks settle): D-28 decides the bridge's
+    server side only; the launch as found sets neither (`src/draive/claude/launch.py:519-523`,
+    `src/draive/claude/process.py:843-845`), so task tools on the bridge run synchronously unless
+    the live check of FR-61 shows otherwise (A-4, C-4).
 
 ### Required from TDS-001
 
-Changes to TDS-001 this design needs whatever the answers are; rows marked "pending" depend on the
-named question and are completed with the answers. Bare requirement IDs are TDS-001's.
+The changes to TDS-001 this design needed, as version 0.4 listed them; TDS-001 version 0.12 applies
+or replaces each as the Applied as column names, and the table is kept as the record of what was
+required. Bare requirement and decision IDs in it are TDS-001's; this document's are written
+`TDS-003 FR-n`. Nothing is required from TDS-002.
 
-| ID   | TDS-001 text                                                               | Change                                                                                                                                                                                                                                                                                                                         | New acceptance                                                                                                             |
-| ---- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
-| RQ-1 | FR-87, [Extensions](TDS-001-mcp-core.md#extensions)                        | `unsupported` per extension cannot express the Tasks extension, which falls back to core for `tools/call` (its wrapper inactive) and rejects its own `tasks/*` methods with `-32021` ([R-4](#references)). Change: an extension's own methods always need the declaration (`-32021`); `unsupported` governs only its wrappers. | Given the tasks extension, a non-declaring client gets `-32021` for `tasks/get` and a synchronous result for `tools/call`. |
-| RQ-2 | [`MCPServer`](TDS-001-mcp-core.md#mcpserver) constructor                   | Pending [OQ-3](#oq-3--jobs-runtime-and-job-names) and [OQ-4](#oq-4--which-tools-run-as-tasks): the parameter that enables tasks and names the job store and task tools.                                                                                                                                                        | Pending.                                                                                                                   |
-| RQ-3 | FR-131, [Server lifespan state](TDS-001-mcp-core.md#server-lifespan-state) | Pending [OQ-3](#oq-3--jobs-runtime-and-job-names): if the server owns the jobs runtime, entering the lifespan enters it after the disposables, and exiting stops it before the disposables.                                                                                                                                    | Pending.                                                                                                                   |
-| RQ-4 | FR-67, FR-137                                                              | Pending [OQ-6](#oq-6--request-context-inside-a-task): what a task-run tool finds of `MCPRequest` and the principal.                                                                                                                                                                                                            | Pending.                                                                                                                   |
-| RQ-5 | FR-82                                                                      | Pending [OQ-15](#oq-15--tasks-over-the-claude-code-bridge).                                                                                                                                                                                                                                                                    | Pending.                                                                                                                   |
+| ID    | TDS-001 text                                                                           | Change                                                                                                                                                                                                                                                         | Applied as                                                                                                                                              |
+| ----- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| RQ-1  | FR-87                                                                                  | With `unsupported="reject"`, a core method the extension wraps runs without the wrapper for a non-declaring client, and only the extension's own methods get `-32021` (TDS-003 FR-4, D-35).                                                                    | FR-87 (D-65)                                                                                                                                            |
+| RQ-2  | [`MCPServer`](TDS-001-mcp-core.md#mcpserver), [Settings](TDS-001-mcp-core.md#settings) | `MCPServer(tasks: MCPServerTasks \| None = None)` with the key and interval checks (TDS-003 FR-27, FR-63) and the derived tasks extension: settings `{}`, methods `tasks/get`, `tasks/update`, `tasks/cancel`, a `tools/call` wrapper, `unsupported="reject"`. | FR-155, FR-156 (D-65); the concurrency setting and the explicit-extension check dropped by D-69 and D-72                                                |
+| RQ-3  | FR-131, FR-132                                                                         | The task job registered and the jobs runtime entered in the server lifespan.                                                                                                                                                                                   | Replaced by D-69 and D-70: the host enters the runtime after binding the serving state (FR-131, FR-161), the job is registered at import (TDS-003 FR-7) |
+| RQ-4  | FR-67, FR-137                                                                          | `MCPRequest` and the types it holds round-trip through `to_json` and `from_json`; a task-run tool finds the rebuilt request (TDS-003 FR-11).                                                                                                                   | FR-159, FR-67 (D-65)                                                                                                                                    |
+| RQ-5  | FR-82, FR-136                                                                          | Tasks on the Claude Code bridge after the live check of TDS-003 FR-61, in the context captured when the bridge was entered (TDS-003 FR-46).                                                                                                                    | FR-82, FR-160, FR-161 (D-65, D-69, D-85)                                                                                                                |
+| RQ-6  | FR-111, FR-137                                                                         | A private accessor for the principal bound for the request, whatever its type.                                                                                                                                                                                 | FR-162 (D-65)                                                                                                                                           |
+| RQ-7  | FR-48 to FR-50, FR-70, FR-147                                                          | Private accessors for a tool of the server by name and for the core `tools/call` handler run for a given `MCPRequest`, letting `asyncio.CancelledError` propagate (TDS-003 FR-69).                                                                             | FR-163, FR-164 (D-65, D-66)                                                                                                                             |
+| RQ-8  | [Extensions](TDS-001-mcp-core.md#extensions)                                           | `MCPClientSession.identifier`, so a completion names its client (TDS-003 FR-31).                                                                                                                                                                               | FR-165 (D-65)                                                                                                                                           |
+| RQ-9  | FR-59 to FR-61, FR-145, D-32                                                           | A private conversion of a `tools/call` result object for a named tool of an entered client, as a remote tool call converts it (TDS-003 FR-32).                                                                                                                 | FR-166 (D-65, D-67)                                                                                                                                     |
+| RQ-10 | FR-25, FR-26                                                                           | An extension sees the `taskIds` member of a subscription filter, for `-32021` (TDS-003 FR-25) and an acknowledgement agreeing to no task ID (TDS-003 FR-59).                                                                                                   | FR-167 (D-65, D-71); the agreement part withdrawn with FR-168                                                                                           |
+| RQ-11 | FR-131, FR-132                                                                         | The private `_MCPTasksServing` bound in the lifespan context.                                                                                                                                                                                                  | Replaced by D-69: the serving state of FR-131 (FR-169 withdrawn)                                                                                        |
+| RQ-12 | FR-86                                                                                  | A client result completion runs in the context of the caller of `request` (TDS-003 FR-67).                                                                                                                                                                     | Replaced by D-75: the raw-result request of FR-171 (FR-170 withdrawn)                                                                                   |
 
-No change to TDS-001 FR-70 (the wrapper runs before the core handler and can return the task result
-without running the tool) or FR-86 (the client completion takes over `resultType: "task"`).
+TDS-001 FR-70 needed no change: the wrapper runs before the core handler and can return the task
+result without running the tool.
+
+### Required from haiway
+
+What this design required of haiway, requested from its maintainers; this document does not edit
+haiway (D-1). RQ-H-1 to RQ-H-3 of earlier versions were dropped by D-46 and D-47 and their IDs are
+not reused. RQ-H-4 is provided by haiway 0.73.0 (D-69), so nothing is required from haiway any more;
+the item stays as the record of what was asked. Paths are under
+`.venv/lib/python3.15/site-packages/haiway/` (haiway 0.73.0).
+
+#### RQ-H-4 — Job tries within the application's observability
+
+**Status:** provided by haiway 0.73.0 (D-69); required by D-66. FR-51 and FR-56 state the behavior
+it gives as normative.
+
+**Behavior before haiway 0.73.0:** `ServerContext(..., observability=...)` used its observability
+for request scopes only, and its lifespan entered `Jobs.scope(store=..., concurrency_limit=...)`
+without opening a `ctx.scope`, so each try's scope opened without an observability recorded through
+the context the runtime was entered in: a Python logger named after the job when the ASGI server ran
+the application outside any `ctx.scope`, the observability of that scope otherwise (this document's
+version 0.5, grounded at haiway 0.72.0).
+
+**Provided by haiway 0.73.0:** `Jobs.scope` takes
+`observability: JobObservabilityPreparing | None = None`, called once for each try, retries
+included, right before the try's `ctx.scope` is entered, which then "records through the backend it
+returns, still linked to the scope which spawned the job" (`context/jobs/access.py:35`, `101-108`;
+`context/jobs/types.py:47-57`); the try's scope keeps the job's name, the kind `consumer` and the
+link to the spawning scope (`context/jobs/executor.py:683-703`). `ServerContext`'s lifespan passes
+`observability=self._job_observability` (`starlette/context.py:214-218`), which resolves the
+context's `observability` with `traceparent=None` and `tracestate=None` through the same code as
+`request_observability`: an `Observability` as it is, a `Logger` as a new `LoggerObservability`, an
+`ObservabilityPreparing` by calling it (`starlette/context.py:283-337`). The observability given to
+the try's scope wins over the one of the context it runs in (`context/observability.py:965-1008`),
+so it applies also when the ASGI server runs inside a `ctx.scope`. A preparer that raises fails the
+try like an exception of the job, logged with its type (`context/jobs/access.py:105-106`;
+`context/jobs/executor.py:684-693`). Each acceptance criterion below follows from these lines;
+acceptance 1, 2 and 4 were probed here on 0.73.0 with `Logger` observabilities in place of the test
+observabilities, a `ServerContext` lifespan entered directly and the job spawned inside its
+`request_jobs_runtime`.
+
+**Required behavior:** The jobs runtime of a `ServerContext` runs each try of every job within the
+observability the `ServerContext` was given, so that the try's scope and every log, metric and event
+recorded inside it reach that observability: an `Observability` as it is, a `Logger` as the
+`LoggerObservability` that `request_observability` builds from it, and for an
+`ObservabilityPreparing` a backend it returns when called with `traceparent=None` and
+`tracestate=None` (how often it is called is haiway's choice). That observability is used also when
+the ASGI server runs inside a `ctx.scope` of its own. The try's scope name (the job's name), its
+kind and its link to the scope that spawned the job (`context/jobs/executor.py:697-702`) are
+unchanged. The change reaches every `ServerContext` user: the default `observability` is the root
+logger (`starlette/context.py:39`, `146`), so the job records of a `ServerContext` given no
+`observability` move from the per-job loggers to the root logger, and logging configuration of a
+per-job logger stops applying to them.
+
+**Acceptance:**
+
+1. Given
+    `haiway.starlette.application(ServerContext(observability=<test Observability T>), routes=...)`
+    run by an ASGI server outside any `ctx.scope`, and a registered job that logs through
+    `ctx.log_info`, when a request spawns the job, then T receives the job's record and the
+    entering and exiting of its try's scope, and no handler of the logger named after the job
+    receives the record.
+1. Given the same with `ServerContext(observability=getLogger("app"))` and a handler on the logger
+    `app`, then that handler receives the job's record.
+1. Given the same with
+    `ServerContext(observability=<an ObservabilityPreparing returning a test Observability T>)`,
+    then T receives the job's record.
+1. Given the application of acceptance 1 run by an ASGI server started inside
+    `ctx.scope("outer", observability=<test Observability O>)`, then T receives the job's record
+    and O does not.
+
+**Why draive needs it:** draive's `MCPServer` runs flagged tools as MCP tasks on haiway jobs of its
+host's jobs runtime (FR-3, FR-10; D-46), and the tools record through `ctx` observability
+(`AGENTS.md`, Logging & Observability). Before haiway 0.73.0, in a `ServerContext` host each request
+recorded through the application's observability while each task run recorded through the Python
+logger `draive.mcp.tasks`, so a deployment observing through OpenTelemetry or another backend lost
+the logs, metrics and traces of every task run unless it started its ASGI server inside a
+`ctx.scope`. draive could not change this on its side: a job runs in the context copied when its
+runtime was entered, which the `ServerContext` lifespan enters (`starlette/context.py:194-231`), and
+D-46 keeps the observability of task runs the host's. draive pins haiway 0.73.0
+(`pyproject.toml:27`), and FR-56's acceptance 2 replaces the interim criteria (D-69).
 
 ### Assumptions and risks
 
-| ID  | Assumption                                                                                                                                                                                                    | Risk if it fails                                                                                                    |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| A-1 | The `2026-07-28` schema of `ext-tasks` stays as read at `cc9aaac`; a breaking change adds a `revision` ([R-2](#references), [R-3](#references)).                                                              | An unannounced change breaks interoperability; an announced one disables the extension on the client until updated. |
-| A-2 | A process that crashes while running a task's job leaves the task `working` until the claim's deadline, `time_limit` after the claim (3600 s by default), and then fails or retries it (`access.py:167-180`). | Clients poll a dead task for up to `time_limit`; [OQ-11](#oq-11--execution-limits) sets the limit.                  |
-| A-3 | Every server instance sharing a job store and a job name serves the same tools with the same behavior (G-7).                                                                                                  | An instance claims a job for a tool it does not have and the task fails.                                            |
-| A-4 | Claude Code declares the Tasks extension towards an HTTP server and polls `tasks/get` ([R-10](#references); unverified).                                                                                      | Tasks on the bridge never run as tasks; [OQ-15](#oq-15--tasks-over-the-claude-code-bridge) asks for a live check.   |
-| A-5 | `InMemoryJobsStore` is used only by servers running as one process; tasks of several instances need `PostgresJobStore` (`memory.py:323-335`).                                                                 | A poll reaching another instance answers `-32602` for a task that exists.                                           |
+| ID  | Assumption                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Risk if it fails                                                                                                                                                                                                                                                                                           |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A-1 | The `2026-07-28` schema of `ext-tasks` stays as read at `cc9aaac` (unchanged at `09781e8`); a breaking change adds a `revision` ([R-2](#references), [R-3](#references)).                                                                                                                                                                                                                                                                                                                                                                                                  | An unannounced change breaks interoperability; an announced one disables the extension on the client until updated.                                                                                                                                                                                        |
+| A-2 | A process that crashes while running a task's job leaves the task `working` until the claim's deadline, `time_limit` after the claim, and then fails or retries it (`access.py:228-244`).                                                                                                                                                                                                                                                                                                                                                                                  | Clients poll a dead task for up to 3600 s, haiway's default limit (D-21).                                                                                                                                                                                                                                  |
+| A-3 | Every host whose jobs runtime shares a job store serves the same `MCPServer`: the same name, the same tools with the same behavior, and the same `authorization.principal` class.                                                                                                                                                                                                                                                                                                                                                                                          | A host claims a job for a tool it does not have: the task fails with `-32602` `Unknown tool` (FR-9); for another server name, a principal on a server without `authorization` or no principal on a server with it, with `-32603` (FR-71); for a principal the server cannot decode, with `-32603` (FR-10). |
+| A-4 | Claude Code takes MCP tasks in a `claude -p` run reading `--input-format stream-json` only with `CLAUDE_AUTO_BACKGROUND_TASKS` at `1`, `CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND` not `1` and `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS` not `0`, and "the run doesn't wait for MCP tasks after input closes" ([R-17](#references), per WebExplorer 2026-12-11); draive starts `-p --input-format stream-json` (`src/draive/claude/launch.py:520-524`), sets none of these variables, and ends the input once the turn's result arrives (`src/draive/claude/process.py:843-845`). | Task tools on the bridge run synchronously (FR-4) or, if Claude Code takes a task anyway, the run ends without following it and the exit of the bridge's host drops the task with its in-memory store (FR-46; TDS-001 FR-161); the live check of FR-61 records which.                                      |
+| A-5 | `InMemoryJobsStore` is used only by servers running as one process; tasks of several instances need `PostgresJobStore` (`memory.py:403-409`).                                                                                                                                                                                                                                                                                                                                                                                                                              | A poll reaching another instance answers `-32602` for a task that exists.                                                                                                                                                                                                                                  |
+| A-6 | The task key has at least 256 bits of entropy (FR-27 checks only its length).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | A low-entropy key lets a third party forge tags for job IDs it guesses or reads from logs (D-19), and read their tasks.                                                                                                                                                                                    |
+| A-7 | Each job store holds the task jobs of one MCP server name (D-47): a deployment gives every MCP server its own store.                                                                                                                                                                                                                                                                                                                                                                                                                                                       | A host of another server claims a task job from the shared store and fails it with `-32603` (FR-71); the task is lost to its own server.                                                                                                                                                                   |
+| A-8 | Withdrawn by D-69: haiway 0.73.0 provides [RQ-H-4](#rq-h-4--job-tries-within-the-applications-observability) and draive pins it (`pyproject.toml:27`).                                                                                                                                                                                                                                                                                                                                                                                                                     | —                                                                                                                                                                                                                                                                                                          |
 
 ### Conflicts between sources
 
-| ID  | Conflict                                                                                                                                                                                                                                                                                         | How this document records it                                                                                    |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
-| C-1 | The extensions overview says "Beta, to Core" ([R-2](#references)); the `ext-tasks` README says the `2026-07-28` schema is "Stable" ([R-3](#references)).                                                                                                                                         | Both are non-experimental, so the project rule on experimental features does not apply; D-4 binds.              |
-| C-2 | `specification/2026-07-28/tasks.md` was edited (commit `899c1bb`, 2026-10-09) after the "lock 2026-07-28 specification and schema" commit `0d0a6bd` (2026-08-24) ([R-3](#references), per WebExplorer).                                                                                          | The file at `cc9aaac` binds; recorded under [Unverified](#unverified).                                          |
-| C-3 | SEP-2663 examples show `resultType: "task"` on `tasks/get` responses; the current specification requires `"complete"` ([R-4](#references), [R-7](#references)).                                                                                                                                  | The specification binds; the SEP is a historical record.                                                        |
-| C-4 | The Claude Code changelog says MCP tasks are in public beta ([R-10](#references)); the client matrix leaves Claude Code's Tasks cell blank ([R-11](#references)).                                                                                                                                | A-4; a live check before any bridge requirement ships.                                                          |
-| C-5 | TDS-001 FR-67 binds `MCPRequest` for "the tool calls of every request", while a job sees only its argument (G-8).                                                                                                                                                                                | [OQ-6](#oq-6--request-context-inside-a-task); RQ-4.                                                             |
-| C-6 | A job's per-try scope logs a regular exception's message at error level (`context/observability.py:899-907`), while TDS-001 FR-72 never logs tool results; a tool's own exception message is logged today only for `ToolError` (`src/draive/tools/toolbox.py:717`, per CodeExplorer).            | The job body never raises for a tool failure: it returns the `isError` result of TDS-001 FR-49 (planned FR-10). |
-| C-7 | The brief asks that a task be visible only to the principal that created it "if the extension requires that"; the extension requires an authorization check on each task request and allows task IDs as bearer tokens, without naming the creator ([R-4](#references), Security Considerations). | [OQ-7](#oq-7--access-to-a-task) offers both readings.                                                           |
+| ID  | Conflict                                                                                                                                                                                                                                                                                                                                                                                                           | How this document records it                                                                                        |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| C-1 | The extensions overview says "Beta, to Core" ([R-2](#references)); the `ext-tasks` README says the `2026-07-28` schema is "Stable" ([R-3](#references)).                                                                                                                                                                                                                                                           | Both are non-experimental, so the project rule on experimental features does not apply; D-4 binds.                  |
+| C-2 | `specification/2026-07-28/tasks.md` was edited after the commit locking the `2026-07-28` specification, the last time on 2026-12-07 (`09781e8`) ([R-3](#references)).                                                                                                                                                                                                                                              | The file at `09781e8` binds; its only change since `cc9aaac` (initial status of any value) agrees with FR-3.        |
+| C-3 | SEP-2663 examples show `resultType: "task"` on `tasks/get` responses; the current specification requires `"complete"` ([R-4](#references), [R-7](#references)).                                                                                                                                                                                                                                                    | The specification binds; the SEP is a historical record.                                                            |
+| C-4 | Claude Code's documentation says it declares the extension and polls `tasks/get` ([R-17](#references)), and also that "a one-shot `claude -p "<prompt>"` run doesn't get MCP tasks" and that a stream-json session's input has to stay open ([R-17](#references)), which the third-party article agrees with ([R-18](#references)); the client matrix leaves Claude Code's Tasks cell blank ([R-11](#references)). | A-4; launching Claude Code for tasks is a non-goal; the live check of FR-61 before tasks on the bridge ship (D-28). |
+| C-5 | TDS-001 FR-67 binds `MCPRequest` for "the tool calls of every request", while a job sees only its argument.                                                                                                                                                                                                                                                                                                        | D-15: the job rebuilds it (FR-11); TDS-001 FR-159.                                                                  |
+| C-6 | A job's per-try scope logs a regular exception's message at error level (`executor.py:695-703`; `context/observability.py:896-907`), while TDS-001 FR-72 never logs tool results.                                                                                                                                                                                                                                  | The job body never raises for a handler failure (FR-10).                                                            |
+| C-7 | D-12 says "resume by task ID", while TDS-001 D-32 names the artifact of a `structuredContent` result after the tool, and TDS-001 FR-59 validates it against the tool's `outputSchema`; a task's `result` does not name its tool ([R-6](#references)).                                                                                                                                                              | Resolved by D-20: handles carry the tool's name (FR-32, FR-44).                                                     |
+| C-8 | Withdrawn by D-46 and D-54: the server claims no bound on the exit of the host's jobs runtime.                                                                                                                                                                                                                                                                                                                     | —                                                                                                                   |
+| C-9 | Withdrawn by D-46: the jobs concurrency is the host's setting, which haiway checks (`access.py:124-125`).                                                                                                                                                                                                                                                                                                          | —                                                                                                                   |
 
 ## Components and responsibilities
 
-Planned, pending the blocking questions:
-
-| Component     | Module                       | Responsibility                                                                                                                            | Requirements   |
-| ------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
-| Task protocol | `draive/mcp/tasks/types.py`  | `State` types of the task variants, `CreateTaskResult`, the requests and results of `tasks/get`, `tasks/update`, `tasks/cancel`.          | FR-12, FR-30   |
-| Task server   | `draive/mcp/tasks/server.py` | The server extension: the `tools/call` wrapper, the job of a task tool, `tasks/*` methods, task IDs, access checks, status mapping, TTL.  | FR-1 to FR-26  |
-| Task client   | `draive/mcp/tasks/client.py` | The client extension: declaration, the completion of `resultType: "task"`, polling, cancellation, failure mapping, handles if any (OQ-9). | FR-30 to FR-41 |
-| Tools layer   | `draive/tools/`              | What [OQ-2](#oq-2--how-a-task-reaches-the-model) requires.                                                                                | FR-45          |
-| Claude Code   | `draive/claude/tools.py`     | What [OQ-15](#oq-15--tasks-over-the-claude-code-bridge) requires.                                                                         | FR-46          |
+| Component     | Module                                 | Responsibility                                                                                                                                                       | Requirements                                                                        |
+| ------------- | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Tool flag     | `draive/tools/types.py`, `function.py` | `ToolExecution`, `Tool.execution`, the `tool(...)` and `updating(...)` parameter.                                                                                    | FR-49                                                                               |
+| Task protocol | `draive/mcp/tasks/types.py`            | `State` types of the task variants, `MCPTaskCreated`, the requests and results of `tasks/get`, `tasks/update`, `tasks/cancel`, `MCPServerTasks`, `MCPTaskCancelled`. | FR-12, FR-30, FR-40                                                                 |
+| Task server   | `draive/mcp/tasks/server.py`           | The derived server extension: the `tools/call` wrapper, the task job registered at import, `tasks/*` methods, task IDs, status mapping, `cancel_requested`.          | FR-1 to FR-29, FR-53, FR-55, FR-56, FR-59, FR-60, FR-63, FR-65, FR-68, FR-69, FR-71 |
+| Task client   | `draive/mcp/tasks/client.py`           | `MCPTasksClient`: its private client extension and completion, the handle API with `wait`, the tools provider with the status and cancel tools.                      | FR-30 to FR-47, FR-62, FR-64, FR-66, FR-72, FR-73                                   |
+| Claude Code   | `draive/claude/tools.py`               | The bridge's task configuration (TDS-001 FR-160, FR-161) and its live check.                                                                                         | FR-46, FR-61                                                                        |
 
 ## Interfaces
 
-Pending [OQ-1](#oq-1--closing-the-gaps-of-haiway-jobs) to [OQ-9](#oq-9--task-handles-on-the-client):
-the server configuration (job store, task tools, limits), the jobs runtime ownership, the client
-extension and any task handle depend on them. Fixed already:
+All interfaces are asynchronous and bound to the asyncio event loop and haiway context as TDS-001
+[Interfaces](TDS-001-mcp-core.md#interfaces) states; none is thread-safe. Names in `code` are public
+exports of `draive.mcp` unless marked private; `ToolExecution` is exported from `draive` (FR-52).
 
-- The extension identifier is the constant `MCP_TASKS_EXTENSION = "io.modelcontextprotocol/tasks"`,
-    declared with settings `{}` on both sides ([R-6](#references)).
-- New client exceptions derive from `MCPException` (TDS-001
-    [Exceptions](TDS-001-mcp-core.md#exceptions)): a task the server cancelled and a task the client
-    cannot complete are listed with the client requirements (FR-34, FR-35).
+### Tool flag
+
+```python
+type ToolExecution = Literal["inline", "task"]  # src/draive/tools/types.py
+
+
+class Tool(Protocol):
+    ...  # name, description, parameters, specification, handling, call as today
+
+    @property
+    def execution(self) -> ToolExecution: ...
+```
+
+- `tool(..., execution: ToolExecution = "inline")`: the new keyword of every overload of
+    `src/draive/tools/function.py:268-316` and of its implementation at `317-328`, kept by
+    `_ToolFunction` and replaced by `updating(..., execution: ToolExecution | None = None)` (FR-49).
+- `"inline"` runs the tool in the caller's request; `"task"` marks a task tool for an `MCPServer`
+    with tasks (FR-2). `Toolbox` and every other caller run both the same way.
+
+### `MCPServerTasks`
+
+```python
+@final
+class MCPServerTasks(State):
+    key: Annotated[bytes, Sensitive]
+    poll_interval: float = 1.0
+
+    @staticmethod
+    async def cancel_requested() -> bool: ...  # FR-60
+```
+
+| Field           | Type and unit        | Range                          | Default        | Owner and lifetime                                                                                                                                           |
+| --------------- | -------------------- | ------------------------------ | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `key`           | `bytes`, `Sensitive` | at least 32 bytes (FR-27)      | none, required | The application supplies it, from an environment variable or a secret store; the server only reads it. Changing it invalidates every open task's ID (FR-16). |
+| `poll_interval` | `float`, seconds     | finite, at least 0.001 (FR-63) | 1.0 (D-31)     | Sent as `pollIntervalMs`, its milliseconds rounded to the nearest integer (FR-20).                                                                           |
+
+`MCPServer(..., tasks: MCPServerTasks | None = None)`
+([TDS-001 `MCPServer`](TDS-001-mcp-core.md#mcpserver)): `None` serves no tasks. With it, the server
+derives the tasks extension (TDS-001 FR-156) and checks the key and the interval at construction
+(TDS-001 FR-155). What `MCPServerTasks` no longer holds comes from elsewhere (D-46, D-51):
+
+- the job store and the concurrency are those of the host's jobs runtime: the
+    `ServerContext(jobs_store=..., jobs_concurrency_limit=...)` of a host mounting
+    `MCPServer.endpoint`, or `MCPServer.asgi(jobs_store=...)` (D-67), haiway's `InMemoryJobsStore`
+    and a limit of 2 by default (`starlette/context.py:95-111`, `141-157`; TDS-001 FR-133); the
+    tools bridge's own (TDS-001 FR-161);
+- the principal class is `authorization.principal` of the server (FR-11, FR-29);
+- task runs record through the observability of the try's scope (FR-56): for a `ServerContext` host,
+    the observability it was given; for the tools bridge, the agent's.
+
+The task job is registered once, at import, with haiway's defaults: 3600 s per try, no retry (D-21,
+FR-7, FR-22). `MCPServerTasks.cancel_requested()` answers, inside a tool run by a task job, whether
+the task was cancelled (`Jobs.cancel_requested()`, `True` once the runtime running it closed), and
+`False` anywhere else (FR-60, D-29, D-42).
+
+### `MCPTasksClient`
+
+```python
+@final
+class MCPTasksClient:
+    def __init__(self, client: MCPClient, /) -> None: ...  # FR-72
+```
+
+| Member      | Signature                                                                                          | Behavior                                                                                                                                                                                      |
+| ----------- | -------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| constructor | `(client: MCPClient, /)`                                                                           | Wraps a client built with `extensions=(MCPTasksClient, ...)` (TDS-001 FR-173); raises `ValueError` for any other client (FR-72); sends nothing; the caller owns, enters and exits the client. |
+| `start`     | `async (tool: str, /, arguments: Mapping[str, BasicValue]) -> MCPTaskCreated \| MultimodalContent` | One `tools/call` through the raw-result request (TDS-001 FR-171): the created task, or the converted result when the server answers at once; `ToolError` for an `isError` result (FR-73).     |
+| `get`       | `async (task_id: str, /) -> MCPTask`                                                               | One `tasks/get` (FR-40); `MCPInvalidMessage` for `input_required` (FR-35); `MCPProtocolError` for a JSON-RPC error, `-32602` for an unknown task.                                             |
+| `wait`      | `async (task_id: str, /, tool: str, *, timeout: float = 3600.0) -> MultimodalContent`              | Polls `tasks/get` until the task is terminal (FR-37, FR-38, FR-39, FR-62, FR-64).                                                                                                             |
+| `cancel`    | `async (task_id: str, /) -> None`                                                                  | One `tasks/cancel` (FR-40).                                                                                                                                                                   |
+| `tools`     | `staticmethod (*clients: MCPTasksClient) -> ToolsProvider`                                         | The status and cancel tools for the clients (FR-42 to FR-44, FR-47); `ValueError` for no client or two clients with one identifier.                                                           |
+
+The class carries its private `MCPClientExtension` (FR-30), which `MCPClient.streamable_http` reads
+from it (TDS-001 FR-173). Every member except the constructor and `tools` raises `MCPException` when
+the client is not entered, and the `MCPClient` exceptions of `request` otherwise (TDS-001 FR-71,
+FR-146). The handle API keeps no state: a caller persists the server, the tool's name and the task
+ID (D-12, D-20) and resumes the task after a restart by calling `get`, `wait` or `cancel` through a
+new client of the same server built with the extension (TDS-001 FR-172).
+
+### Exceptions
+
+| Exception          | Base                     | Attributes | Raised when                                                                              |
+| ------------------ | ------------------------ | ---------- | ---------------------------------------------------------------------------------------- |
+| `MCPTaskCancelled` | `MCPException` (TDS-001) | —          | `wait` reads a task in status `cancelled` (FR-62). Its message holds no task ID (FR-41). |
+
+Other failures surface as TDS-001's `MCPException` family, `ToolError` for model-visible failures of
+the status and cancel tools (FR-33, FR-34, FR-47), and `ValueError` for configuration and arguments
+(FR-27, FR-44, FR-63, FR-64, FR-72). The new exception follows from TDS-001 FR-71, under which every
+client failure is an instance of the exception table, none of which means a cancelled task
+(derived).
 
 ## Data model
 
 ### Wire types
 
 Each type mirrors [R-6](#references) under the rules of
-[TDS-001](TDS-001-mcp-core.md#rules-for-every-protocol-type); the field list is to be re-checked
-against the schema text before code is written ([Unverified](#unverified)).
+[TDS-001](TDS-001-mcp-core.md#rules-for-every-protocol-type).
 
-| draive type            | Schema interface    | Fields                                                                                                                                |
-| ---------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `MCPWorkingTask`       | `WorkingTask`       | `task_id`, `status: Literal["working"]`, `status_message`, `created_at`, `last_updated_at`, `ttl_ms: int \| None`, `poll_interval_ms` |
-| `MCPInputRequiredTask` | `InputRequiredTask` | as above with `status: Literal["input_required"]` and `input_requests`; decoded on the client only (non-goal on the server)           |
-| `MCPCompletedTask`     | `CompletedTask`     | as above with `status: Literal["completed"]` and `result`                                                                             |
-| `MCPFailedTask`        | `FailedTask`        | as above with `status: Literal["failed"]` and `error: MCPError`                                                                       |
-| `MCPCancelledTask`     | `CancelledTask`     | as above with `status: Literal["cancelled"]`                                                                                          |
-| `MCPTask`              | `DetailedTask`      | the union of the five variants, tagged by `status`                                                                                    |
+| draive type           | Schema interface    | Fields                                                                                                                                                                                    |
+| --------------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MCPTaskStatus`       | `TaskStatus`        | `Literal["working", "input_required", "completed", "failed", "cancelled"]`                                                                                                                |
+| `MCPTaskCreated`      | `CreateTaskResult`  | `task_id: str`, `status: MCPTaskStatus`, `status_message: str \| Missing`, `created_at: datetime`, `last_updated_at: datetime`, `ttl_ms: int \| None`, `poll_interval_ms: int \| Missing` |
+| `MCPWorkingTask`      | `WorkingTask`       | `task_id`, `status: Literal["working"]`, `status_message`, `created_at`, `last_updated_at`, `ttl_ms`, `poll_interval_ms`                                                                  |
+| private, decoded only | `InputRequiredTask` | as above with `status: Literal["input_required"]` and `input_requests`; recognized to raise FR-35                                                                                         |
+| `MCPCompletedTask`    | `CompletedTask`     | as above with `status: Literal["completed"]` and `result: Mapping[str, BasicValue]`                                                                                                       |
+| `MCPFailedTask`       | `FailedTask`        | as above with `status: Literal["failed"]` and `error: MCPError` (TDS-001)                                                                                                                 |
+| `MCPCancelledTask`    | `CancelledTask`     | as above with `status: Literal["cancelled"]`                                                                                                                                              |
+| `MCPTask`             | `DetailedTask`      | `MCPWorkingTask \| MCPCompletedTask \| MCPFailedTask \| MCPCancelledTask`, tagged by `status`                                                                                             |
 
-`created_at` and `last_updated_at` are ISO 8601 strings on the wire and `datetime` in draive;
-`ttl_ms` is `None` exactly for an unlimited TTL ([R-6](#references)). The task's `ttlMs` is its
-retention, not the cache field of TDS-001 FR-16 and D-15, which TDS-001 sets on five other methods,
-not on `tools/call` or `tasks/*` results; no task result carries `cacheScope`.
+`created_at` and `last_updated_at` are ISO 8601 strings on the wire and `datetime` in draive; a
+draive server writes them in UTC with the offset `+00:00` (FR-13). `ttl_ms` is `None` exactly for an
+unlimited TTL, whose wire value is `null`. `status_message` and `poll_interval_ms` are `Missing`
+exactly when absent on the wire, so encoding omits them (D-56). The client decodes every received
+task with `from_json(..., ignore_extra=True)` (or the mapping form), ignoring unknown fields
+([TDS-001 Rules](TDS-001-mcp-core.md#rules-for-every-protocol-type)). `MCPTaskCreated` keeps any
+status because the initial status may be any value ([R-4](#references) at `09781e8`).
+
+### Task IDs
+
+| Part     | Bytes         | Content                                                                                                                                                                          |
+| -------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Job ID   | 16            | `UUID.bytes` of the job's identifier (big-endian, as `uuid` defines it)                                                                                                          |
+| Task tag | 32            | `hmac.digest(key, b"draive.mcp.tasks.id\x00" + server_name.encode("utf-8") + b"\x00" + job_id_bytes, "sha256")` ([R-19](#references); D-47)                                      |
+| Task ID  | 64 characters | base64url of the 48 bytes, RFC 4648 §5 alphabet `A-Z a-z 0-9 - _`, no padding ([R-20](#references)); 48 bytes encode to exactly 64 characters, so each 48 bytes have one task ID |
+
+The label and the job ID have fixed lengths, so each (server name, job ID) pair has one tag input.
+Verification decodes a task ID of exactly 64 characters of that alphabet into 48 bytes and compares
+the tag with the one recomputed for the server's name by `hmac.compare_digest` (FR-16).
+
+### Job argument and result (private)
+
+| Type         | Fields                                                                                                                                                                                                                                                                                                     | Invariant                                                                                                                                                                                                       |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Job argument | `server: str` (the server name); `request: MCPRequest`; `principal: str \| None` (the principal's `to_json` text)                                                                                                                                                                                          | `principal` is `None` exactly when no principal was bound for the request, that is when the server has no `authorization` (FR-8, FR-29).                                                                        |
+| Job result   | `_MCPTaskOutcome`: `outcome: _MCPTaskCompleted \| _MCPTaskError`; `_MCPTaskCompleted` has `kind: Literal["completed"]` and `result: Mapping[str, BasicValue]` (the core handler's result object); `_MCPTaskError` has `kind: Literal["error"]`, `code: int`, `message: str`, `data: BasicValue \| Missing` | One `State` subclass, as haiway requires (`registration.py:124-137`); exactly one variant, tagged by `kind` (FR-9, D-36); a `to_json` and `from_json` round trip of each variant was probed with haiway 0.73.0. |
+
+### Private context states
+
+| State         | Fields                                                          | Bound by                                                                                                     | Read by                                     |
+| ------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------- |
+| serving state | the server it belongs to and its skill entries (TDS-001 FR-131) | the host, before it enters its jobs runtime, so it is in the context every task job runs in (TDS-001 FR-131) | the task job, on every run (FR-68, FR-71)   |
+| `_MCPTaskRun` | none (a marker)                                                 | the job body's per-run scope (FR-11)                                                                         | `MCPServerTasks.cancel_requested()` (FR-60) |
 
 ### Task state on the server
 
-| Job status (haiway)              | Task status | Variant fields                                                 |
-| -------------------------------- | ----------- | -------------------------------------------------------------- |
-| `pending` (not claimed, retried) | `working`   | —                                                              |
-| `claimed`                        | `working`   | —                                                              |
-| `finished`                       | `completed` | `result`: the `CallToolResult` of the tool, `isError` included |
-| `failed`                         | `failed`    | `error`: `-32603` `Internal error`                             |
-| (unknown to the store)           | —           | `tasks/get` answers `-32602`                                   |
+Read from one `JobSummary` (status, `created`, `updated`) and, for `finished`, the job result read
+after it; a settled job never changes outcome (`access.py:390-392`), so the pair is consistent.
 
-The `cancelled` status and expiry depend on [OQ-8](#oq-8--cancellation) and
-[OQ-10](#oq-10--task-ttl-and-expiry). The server never produces `input_required` (non-goal).
+| Job status                                     | Task status | Variant fields                             |
+| ---------------------------------------------- | ----------- | ------------------------------------------ |
+| `pending`, `claimed`                           | `working`   | —                                          |
+| `finished`, result variant completed           | `completed` | `result`: the core handler's result object |
+| `finished`, result variant error               | `failed`    | `error`: its `code`, `message`, `data`     |
+| `failed`                                       | `failed`    | `error`: `-32603` `Internal error`         |
+| `cancelled`                                    | `cancelled` | —                                          |
+| tag not verifying, or job unknown to the store | —           | `-32602` `Unknown task` (FR-16)            |
+
+The server never produces `input_required` (FR-6) and sends `statusMessage` only on `failed`, equal
+to `error.message` (FR-65). Every task it reports carries `ttlMs` `null` (FR-19) and
+`pollIntervalMs` from `poll_interval` (FR-20).
+
+### Handle text
+
+The text block FR-31 returns, with `<server>` the client identifier, `<tool>` the called tool's name
+as sent, `<task>` the task ID and `<status>` the created task's status:
+
+```text
+Task <task> of tool <tool> on MCP server <server> is <status>. Call mcp_task_status with server "<server>", tool "<tool>" and task_id "<task>" to read its status and result, or mcp_task_cancel with server "<server>" and task_id "<task>" to cancel it.
+```
+
+### Lifecycle of the resources
+
+| Resource                         | Created by                                       | Owner                                                        | Released                                                                       |
+| -------------------------------- | ------------------------------------------------ | ------------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| Jobs runtime and its store       | the host (TDS-001 FR-131, FR-133, FR-161)        | the host                                                     | on the host's exit, without a bound claimed by draive (D-54)                   |
+| Job (task data)                  | `Jobs.spawn` in the wrapper (FR-3)               | the job store (D-9)                                          | never by draive; memory store eviction, deployment deletion in Postgres (D-22) |
+| Registered task job              | the import of `draive.mcp`'s tasks module (FR-7) | haiway's process registry                                    | never (haiway has no unregistration)                                           |
+| Task ID on the client            | the server's answer                              | the caller, with the server and the tool's name (D-12, D-20) | the caller's choice                                                            |
+| Task configuration of the bridge | each bridge run (FR-46; TDS-001 FR-160)          | the bridge's server                                          | with the run: its in-memory store and key are dropped                          |
 
 ## Behavior requirements
 
-The requirement list below fixes IDs, titles, sources and the questions each depends on. Statements
-and acceptance criteria are written once the blocking questions are answered; IDs are kept.
+### FR-1 — Server declaration
 
-| ID    | Title                              | Planned content                                                                                                                        | Source                                                     | Blocked by       |
-| ----- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- | ---------------- |
-| FR-1  | Server declaration                 | `io.modelcontextprotocol/tasks: {}` in `server/discover` exactly when tasks are configured.                                            | D-4; [R-1](#references); TDS-001 FR-66                     | OQ-3, OQ-4       |
-| FR-2  | Task tools                         | Which tools run as tasks and how they are named; configuration errors.                                                                 | brief                                                      | OQ-4             |
-| FR-3  | Task creation                      | The `tools/call` wrapper of a task tool spawns the job and returns the task result with status `working` only after the job is stored. | [R-4](#references); TDS-001 FR-70                          | OQ-1, OQ-3, OQ-5 |
-| FR-4  | Non-declaring clients              | A `tools/call` of a task tool from a non-declaring client per OQ-16; `tasks/*` from it get `-32021`.                                   | [R-4](#references); TDS-001 FR-87; RQ-1                    | OQ-16            |
-| FR-5  | Legacy `task` parameter            | A `task` parameter of `tools/call` is ignored.                                                                                         | [R-7](#references)                                         | —                |
-| FR-6  | No input requests in tasks         | A task tool's input-required result is never turned into an `input_required` task.                                                     | D-2; [R-4](#references)                                    | —                |
-| FR-7  | Job registration and names         | The job function of task tools, its registered name and namespacing.                                                                   | D-5; `registration.py:100-110`; `postgres/jobs.py:880-883` | OQ-3             |
-| FR-8  | Job argument                       | The `State` argument: tool name, arguments, the context of OQ-6, owner data of OQ-1.                                                   | D-5; `access.py:148-150`                                   | OQ-1, OQ-6, OQ-7 |
-| FR-9  | Job result                         | The `State` result holding the `CallToolResult` as the core converts it (TDS-001 FR-49, D-18, D-31).                                   | D-3; `access.py:148-150`                                   | —                |
-| FR-10 | Job body                           | Runs the tool through the server's toolbox and returns the `isError` result for a tool failure instead of raising.                     | D-3; C-6; TDS-001 FR-49                                    | OQ-3, OQ-6       |
-| FR-11 | Request context in a task          | What a task-run tool reads of `MCPRequest` and the principal.                                                                          | C-5                                                        | OQ-6             |
-| FR-12 | `tasks/get`                        | The detailed task by the mapping of [Data model](#task-state-on-the-server), `resultType: "complete"`.                                 | [R-4](#references); [R-6](#references)                     | OQ-1             |
-| FR-13 | Task times                         | `createdAt` and `lastUpdatedAt`.                                                                                                       | [R-6](#references); G-1                                    | OQ-1             |
-| FR-14 | Task IDs                           | Unguessable task IDs and their relation to job IDs.                                                                                    | [R-4](#references); G-3                                    | OQ-1             |
-| FR-15 | Task access                        | The authorization check of every task request: bearer task IDs or the task owner.                                                      | [R-4](#references); TDS-001 FR-111; G-2                    | OQ-1, OQ-7       |
-| FR-16 | Unknown tasks                      | `-32602` for an unknown, foreign or expired task ID on `tasks/get`, `tasks/update`, `tasks/cancel`.                                    | [R-4](#references)                                         | OQ-10            |
-| FR-17 | `tasks/update`                     | Every `tasks/update` answers `-32602`, since no task has outstanding input requests.                                                   | [R-4](#references); FR-6                                   | —                |
-| FR-18 | `tasks/cancel`                     | Acknowledgement and what happens to the job.                                                                                           | [R-4](#references); G-4                                    | OQ-1, OQ-8       |
-| FR-19 | Task TTL                           | `ttlMs` reported and expiry behavior.                                                                                                  | [R-6](#references); G-5                                    | OQ-10            |
-| FR-20 | Poll interval                      | `pollIntervalMs` reported.                                                                                                             | [R-6](#references)                                         | OQ-12            |
-| FR-21 | Failed jobs                        | A failed job is a `failed` task with `-32603` `Internal error`, the failure logged by type.                                            | D-3; `types.py:244-259`; TDS-001 FR-147                    | —                |
-| FR-22 | Time limit and retries             | `time_limit` and `retry_limit` of the job.                                                                                             | `access.py:167-191`; A-2                                   | OQ-11            |
-| FR-23 | Restarts and several instances     | Behavior on restart and with instances sharing a store.                                                                                | `access.py:42-47`; `postgres/jobs.py:880-905`; A-3, A-5    | OQ-3             |
-| FR-24 | Jobs runtime                       | Who enters `Jobs.scope`, when, with which context.                                                                                     | D-5; TDS-001 FR-131, FR-137; G-6                           | OQ-3, OQ-5       |
-| FR-25 | Task subscriptions                 | Push of `notifications/tasks` and the `taskIds` filter.                                                                                | [R-4](#references)                                         | OQ-14            |
-| FR-26 | Server metrics and logs            | Task outcomes recorded and logged without payloads.                                                                                    | D-3; TDS-001 FR-72, FR-73                                  | —                |
-| FR-30 | Client declaration                 | The client extension constant, passed in `extensions=`; inactive when the server does not declare (`unsupported="core"`).              | D-4; TDS-001 FR-68, FR-150                                 | —                |
-| FR-31 | Completing a task result           | The completion of `resultType: "task"` polls `tasks/get` until a terminal status.                                                      | [R-4](#references); TDS-001 FR-86                          | OQ-13            |
-| FR-32 | Completed tasks                    | `result` processed as a `tools/call` result (TDS-001 FR-59, FR-60).                                                                    | [R-4](#references); D-3                                    | —                |
-| FR-33 | Failed tasks                       | `error` raised as `MCPProtocolError` with its code.                                                                                    | [R-6](#references); TDS-001 Exceptions                     | —                |
-| FR-34 | Tasks cancelled by the server      | A `cancelled` task the caller did not cancel raises a new `MCPException` subclass.                                                     | [R-1](#references)                                         | —                |
-| FR-35 | Input-required tasks               | An `input_required` task raises `MCPInvalidMessage` and is cancelled, since the client declares no input kinds.                        | D-2; TDS-001 FR-29                                         | —                |
-| FR-36 | Caller cancellation                | Cancelling the caller sends `tasks/cancel`, never `notifications/cancelled`, then propagates.                                          | [R-4](#references); TDS-001 FR-21                          | OQ-9, OQ-13      |
-| FR-37 | Overall bound                      | The bound on waiting for one task and what happens at it.                                                                              | brief                                                      | OQ-13            |
-| FR-38 | Polling failures                   | A failed `tasks/get` (transport, timeout, `-32602`).                                                                                   | brief                                                      | OQ-13            |
-| FR-39 | Poll cadence                       | Honoring `pollIntervalMs`, the interval without one, bounds.                                                                           | [R-6](#references)                                         | OQ-13            |
-| FR-40 | Task handles                       | Whether callers get handles and can resume a task by ID.                                                                               | brief; [R-4](#references) (persist task IDs)               | OQ-9             |
-| FR-41 | Client metrics and logs            | Polls and task outcomes recorded, no payloads.                                                                                         | D-3; TDS-001 FR-72, FR-73                                  | —                |
-| FR-45 | Tasks and the model                | How a remote task reaches the model and what the tools layer gains.                                                                    | D-8                                                        | OQ-2             |
-| FR-46 | Claude Code bridge                 | Tasks on the bridge or not, and its live check.                                                                                        | D-8; A-4                                                   | OQ-15            |
-| FR-50 | Tests                              | Unit tests without network, on `InMemoryJobsStore`; a Postgres test where the repository runs one.                                     | `AGENTS.md`, Testing & CI                                  | —                |
-| FR-51 | Documentation                      | Guide, mkdocs navigation, docstrings.                                                                                                  | `AGENTS.md`, Documentation                                 | —                |
-| FR-52 | Public exports                     | Exports from `draive.mcp`.                                                                                                             | `AGENTS.md`                                                | —                |
-| NFR-1 | Strict typing and `State` rules    | Pyright strict, no `from __future__ import annotations` in `State` modules.                                                            | D-7                                                        | —                |
-| NFR-2 | Type-specific helpers on the class | Public helpers as class or static methods.                                                                                             | D-7                                                        | —                |
-| NFR-3 | No blocking of the event loop      | Polling and spawning are awaited, never slept synchronously.                                                                           | D-7; `AGENTS.md`, Concurrency & Async                      | —                |
+**Statement:** An `MCPServer` MUST declare `"io.modelcontextprotocol/tasks": {}` in
+`server/discover` `capabilities.extensions` exactly when it is constructed with `tasks` not `None`.
 
-FR-27 to FR-29 and FR-42 to FR-44 and FR-47 to FR-49 are reserved for requirements the answers add.
+**Rationale:** Serving is opt-in on the server side (D-4); the configuration is
+`MCPServer(tasks=...)` (TDS-001 FR-156).
+
+**Acceptance:**
+
+1. Given `MCPServer(name="s", tasks=MCPServerTasks(...))`, when a client sends `server/discover`,
+    then `capabilities.extensions` maps `io.modelcontextprotocol/tasks` to `{}`.
+1. Given `MCPServer(name="s")`, then `capabilities.extensions` has no such key.
+
+**Source:** D-4; [R-1](#references); [R-6](#references); TDS-001 FR-66, FR-156.
+
+**Depends on:** TDS-001 FR-156
+
+### FR-2 — Task tools
+
+**Statement:** A server with `tasks` MUST run as a task exactly the `tools/call` requests of a
+declaring client that name a tool whose `execution` is `"task"`, and pass every other `tools/call`
+to the core handler.
+
+**Rationale:** D-16 flags task tools on the tool; the server alone decides ([R-4](#references)).
+Unknown tool names reach the core, which answers them (TDS-001 FR-50).
+
+**Acceptance:**
+
+1. Given a task tool `t`, when a declaring client calls `t`, then the result has `resultType`
+    `"task"`.
+1. Given a tool `i` with `execution` `"inline"`, when a declaring client calls `i`, then the result
+    is complete and `Jobs.query` on the store lists no job.
+1. Given no tool `x`, when a declaring client calls `x`, then the error is `-32602`
+    `Unknown tool: x` and no job is stored.
+
+**Source:** D-16; [R-4](#references), Creation; TDS-001 FR-50, FR-70.
+
+**Depends on:** FR-49, TDS-001 FR-163
+
+### FR-3 — Task creation
+
+**Statement:** For a `tools/call` FR-2 runs as a task, the server MUST answer, only after
+`Jobs.spawn` returned, with `resultType` `"task"`, the task ID of FR-14, status `working`, and
+`createdAt` and `lastUpdatedAt` both equal to the job summary's `created` read after spawning.
+
+**Rationale:** The wrapper spawns on the host's jobs runtime, bound around the request scope (D-46;
+TDS-001 FR-137). `Jobs.spawn` stores the job before returning (`access.py:303`), which meets the
+durability rule ([R-4](#references)); `created` is the store's clock, the one `tasks/get` reports
+(FR-13). A `CreateTaskResult` carries no `result` or `error` ([R-6](#references)), so the created
+task is reported `working` whatever the job did meanwhile, which the initial-status rule allows
+([R-4](#references) at `09781e8`); derived.
+
+**Acceptance:**
+
+1. Given a task tool, when a declaring client calls it, then the result has status `working` and
+    `createdAt` equal to `lastUpdatedAt`, and a `tasks/get` sent right after it answers without
+    error.
+1. Given a task tool sleeping 1 s, then the `tools/call` answer arrives within 0.5 s.
+
+**Source:** [R-4](#references), Durability; [R-6](#references); `access.py:294-344`; D-9.
+
+**Depends on:** FR-14, FR-19, FR-20, TDS-001 FR-137
+
+### FR-4 — Non-declaring clients
+
+**Statement:** A server with `tasks` MUST run a task tool called by a non-declaring client through
+the core handler within the request, and answer that client's `tasks/get`, `tasks/update` and
+`tasks/cancel` with `-32021`.
+
+**Rationale:** D-18 runs task tools synchronously for such clients; the extension forbids a task
+result to them and requires `-32021` for its methods ([R-4](#references)). The derived extension's
+`unsupported="reject"` gives both (TDS-001 FR-87).
+
+**Acceptance:**
+
+1. Given a task tool returning `"ok"`, when a non-declaring client calls it, then the result is
+    complete with the text `ok` and no job is stored.
+1. Given the same client, when it sends `tasks/get`, then the error is `-32021` with
+    `data.requiredCapabilities` `{"extensions": {"io.modelcontextprotocol/tasks": {}}}`.
+
+**Source:** D-18; [R-4](#references), Capability Negotiation, Protocol Errors; TDS-001 FR-14, FR-70,
+FR-87.
+
+**Depends on:** TDS-001 FR-87
+
+### FR-5 — Legacy `task` parameter
+
+**Statement:** The server MUST decide whether a `tools/call` runs as a task without reading a `task`
+member of its params.
+
+**Rationale:** "servers MUST ignore it" ([R-7](#references)).
+
+**Acceptance:**
+
+1. Given an inline tool, when a declaring client calls it with params holding
+    `"task": {"ttl": 1000}`, then the result is complete.
+1. Given a task tool, when called with the same member, then the result is a task as without it.
+
+**Source:** [R-7](#references); [R-4](#references), Creation.
+
+### FR-6 — No input requests in tasks
+
+**Statement:** The server MUST NOT report the task status `input_required`.
+
+**Rationale:** draive declares no input kinds (D-2, TDS-001 D-7) and its server answers no
+`tools/call` with input requests (TDS-001 FR-30 withdrawn).
+
+**Acceptance:**
+
+1. Given task tools that return, raise, run past `time_limit` and are cancelled, then every
+    `tasks/get` answer has status `working`, `completed`, `failed` or `cancelled`.
+
+**Source:** D-2; [R-4](#references), Input.
+
+### FR-7 — Job registration and names
+
+**Statement:** Importing the tasks module of `draive.mcp` MUST register exactly one haiway job,
+named `draive.mcp.tasks`, whose function runs task tools for the server whose serving state its
+runtime's context holds.
+
+**Rationale:** D-47: one static job, with the server name in its argument (FR-8) instead of one job
+name per server; the registry is global to the process and raises `ValueError` for a taken name
+(`access.py:219-220`, `264-270`), which then propagates from the import (code rule 3; derived: the
+import cannot serve tasks without its job). Every runtime that shares a store claims the name
+(`executor.py:280`; `postgres/jobs.py:653-656`), hence one jobs store per MCP server (A-7, FR-71).
+The name is the document's choice of form.
+
+**Acceptance:**
+
+1. Given a server with `tasks` in a host, when a declaring client creates a task, then
+    `Jobs.query(names={"draive.mcp.tasks"}, ...)` lists that job.
+1. Given `draive.mcp` imported, when a test registers another function under `draive.mcp.tasks`,
+    then haiway raises `ValueError`.
+1. Given a fresh interpreter that registers a job named `draive.mcp.tasks` and then imports
+    `draive.mcp`, then the import raises `ValueError`.
+
+**Source:** D-47; `access.py:203-220`, `264-270`; `executor.py:280`; `postgres/jobs.py:653-656`.
+
+### FR-53 — Same-name servers in one process
+
+**Statement:** Two hosts in one process, each with its own `MCPServer` and its own job store, MUST
+each run the tasks of their own server, whatever the two servers' names.
+
+**Rationale:** D-47 registers one job for the process, so no registration conflicts (tests, one
+bridge per run); each runtime runs the job in the context its host entered it in, which holds that
+host's serving state (FR-68; TDS-001 FR-131).
+
+**Acceptance:**
+
+1. Given two hosts in one process with servers both named `s`, each with its own `InMemoryJobsStore`
+    and a tool `t` returning `"1"` in the first and `"2"` in the second, when a task of `t` is
+    created on each, then the first completes with `1` and the second with `2`.
+
+**Source:** D-47; TDS-001 FR-131, FR-161.
+
+**Depends on:** FR-7, FR-68
+
+### FR-71 — Mismatched task runs
+
+**Statement:** A run of the task job MUST return `_MCPTaskError` `-32603` `Internal error` without
+running a tool, and log at error level the job ID, the server name of its argument and the name of
+the serving server or the absence of one, when its runtime's context holds no serving state or the
+serving state of a server whose name differs from the argument's, when the argument holds a
+principal and the serving server has no `authorization`, or when the argument holds no principal and
+the serving server has `authorization`.
+
+**Rationale:** D-47 and D-53: the static job is claimed by every runtime that shares the store
+(`executor.py:280`; `postgres/jobs.py:653-656`), including a host of another MCP server or one
+without a server, which then runs no tool of its own server for a foreign request. The fixed error
+is a server failure, so it takes the code and the message D-40 allows (TDS-001 FR-147; derived), and
+the log tells the deployer which stores are shared (FR-26 keeps task IDs out of it). A principal the
+serving server has no `authorization` for means the hosts sharing the store differ (A-3); failing
+the run keeps the tool from running without the principal its creator had (derived, as FR-29 refuses
+such a principal). The converse, an argument without a principal on a serving server with
+`authorization`, fails the same way (derived choice, D-65, for symmetry): the server's own requests
+always carry a principal (TDS-001 FR-111), so such a run comes from a host of another configuration
+sharing the store, and running it would run the tool without any principal on a server that requires
+one.
+
+**Acceptance:**
+
+1. Given hosts of servers `s` and `t` sharing a store, where the host of `s` spawns only, when a
+    client creates a task on `s` and the host of `t` runs it, then `tasks/get` on `s` reports
+    `failed` with `-32603` `Internal error`, no tool of `t` ran, and a log record names `s` and
+    `t`.
+1. Given a job of `draive.mcp.tasks` spawned with server `s` into the store of a jobs runtime whose
+    context holds no serving state, when the runtime runs it, then its result is the error variant
+    `-32603`.
+1. Given a job argument with principal text spawned into the store of a host whose server `s` has no
+    `authorization`, then the task is `failed` with `-32603` and the tool does not run.
+1. Given a job argument without principal text spawned into the store of a host whose server `s` has
+    `authorization`, then the task is `failed` with `-32603`, the tool does not run, and a log
+    record names `s`.
+
+**Source:** D-40; D-47; D-53; D-65; TDS-001 FR-111, FR-147, D-76; `executor.py:280`;
+`postgres/jobs.py:653-656`.
+
+**Depends on:** FR-7, FR-8, FR-68
+
+### FR-8 — Job argument
+
+**Statement:** The job argument MUST hold exactly the server's name, the `MCPRequest` of the
+`tools/call` and, when a principal is bound for the request, that principal's `to_json` text.
+
+**Rationale:** D-15 rebuilds the request and the principal from the argument; only the argument
+reaches the job (`access.py:303-308`). The server name lets a run check that it runs for the server
+it was spawned for (D-47, FR-71). Holding the principal as text keeps the argument type fixed while
+the principal's class varies with the server's `authorization` (FR-29).
+
+**Acceptance:**
+
+1. Given a store recording `JobSpawn.argument` and a server `s` without `authorization`, when a
+    declaring client calls a task tool, then the argument decodes into server `s`, an `MCPRequest`
+    equal to the request's and a principal of `None`.
+1. Given `authorization` whose `authorizing` returns `P(user="a")` with `principal=P`, then the
+    recorded principal text is `{"user":"a"}`.
+
+**Source:** D-15; D-47; `access.py:316-319`.
+
+**Depends on:** TDS-001 FR-159, FR-162
+
+### FR-29 — Principal of a task
+
+**Statement:** For a `tools/call` of a task tool on a server with `authorization`, the server MUST
+answer with `-32603` `Internal error`, store no job and log the principal's class name at error
+level when the bound principal is not an instance of `authorization.principal` or its `to_json`
+raises.
+
+**Rationale:** The job decodes the principal with `authorization.principal` (FR-11), which D-51 ties
+to `authorizing` at construction, so a missing or mismatched configured class cannot occur (TDS-001
+D-74); the constructor cannot see what `authorizing` returns, so an instance of another class is
+caught here, before a job is stored that could never decode it. Whether a class serializes is found
+where haiway reports it (`state.py:387-388`; code rule 3).
+
+**Acceptance:**
+
+1. Given `principal=P` and `authorizing` returning `Q(...)`, when a declaring client calls a task
+    tool, then the error is `-32603`, no job is stored and a log record names `Q`.
+1. Given `principal=P` and `authorizing` returning `P(user="a")`, then a task is created.
+
+**Source:** D-15; D-51; TDS-001 D-74, FR-111, FR-147.
+
+**Depends on:** TDS-001 FR-111, FR-162
+
+### FR-9 — Job result
+
+**Statement:** The task job MUST return an `_MCPTaskOutcome` holding either `_MCPTaskCompleted` with
+the result object of the core `tools/call` handler or `_MCPTaskError` with the code, message and
+data of the JSON-RPC error it raised, as defined in
+[Job argument and result](#job-argument-and-result-private).
+
+**Rationale:** A tool result, `isError` included, makes a `completed` task, and only a JSON-RPC
+error makes a `failed` one ([R-4](#references)); haiway registers a job only with one `State`
+subclass as its result (`registration.py:124-137`; D-36).
+
+**Acceptance:**
+
+1. Given a tool returning `"ok"`, then `tasks/get` reports `completed` with `result.content`
+    `[{"type": "text", "text": "ok"}]` and `result.isError` `false`.
+1. Given a tool raising `ToolError("bad")`, then `completed` with `isError` `true` and the text
+    `bad`.
+1. Given a worker whose server lacks the tool named in the job, then `failed` with `error.code`
+    `-32602` and `error.message` `Unknown tool: <name>`.
+1. Given a store recording the stored result, then it decodes with `_MCPTaskOutcome.from_json` into
+    the variant whose `kind` matches the task's status.
+
+**Source:** [R-4](#references), Status rules; TDS-001 FR-49, FR-50; D-36; `registration.py:124-137`.
+
+**Depends on:** FR-10
+
+### FR-10 — Job body
+
+**Statement:** The task job MUST run the core `tools/call` handler of its server for the rebuilt
+request and return an `MCPProtocolError` the handler raises as `_MCPTaskError` with its code,
+message and data, and any other `Exception` of the run, a failed decoding of the argument's
+principal included, as `_MCPTaskError` `-32603` `Internal error`, logged by type.
+
+**Rationale:** Raising would make haiway log the exception's message (C-6) and fail the job with a
+type name only; the core already reduces tool failures to `isError` results (TDS-001 FR-49) and
+handler exceptions to `-32603` (TDS-001 FR-147). Only `Exception` is caught: cancellation follows
+FR-69.
+
+**Acceptance:**
+
+1. Given a tool raising `RuntimeError("secret")`, then the task is `completed` with `isError` `true`
+    and the text `Tool exploding call failed with RuntimeError`, and no log record contains
+    `secret`.
+1. Given a core handler raising `MCPProtocolError(-32602, "Unknown tool: x")` in the job, then the
+    task is `failed` with that code and message.
+
+**Source:** TDS-001 FR-49, FR-147; `executor.py:695-703`.
+
+**Depends on:** FR-11, FR-68, TDS-001 FR-164
+
+### FR-11 — Request context in a task
+
+**Statement:** Each run of the task job MUST run the core handler inside one scope, nested in the
+context of the host's jobs runtime, that binds an `MCPRequest` equal to that of the `tools/call`
+that created the task, the principal decoded with the serving server's `authorization.principal`
+when the argument holds one, and `_MCPTaskRun`.
+
+**Rationale:** D-15 and D-38; TDS-001 FR-67 and FR-137 give tools these states in a request, while a
+job sees only its argument and the context its runtime was entered in (`access.py:303-308`), which
+already holds the host's states (D-46; `starlette/context.py:206-218`; TDS-001 FR-131, FR-161) and
+needs them bound no further. A principal the serving server cannot decode is FR-10's; a principal on
+a serving server without `authorization`, and a missing principal on one with it, are FR-71's. The
+marker lets FR-60 tell a task run apart.
+
+**Acceptance:**
+
+1. Given a task tool returning `ctx.state(MCPRequest).client_capabilities.extensions` as text, then
+    the completed result holds the key `io.modelcontextprotocol/tasks`.
+1. Given `principal=P` and `authorizing` returning `P(user="a")`, then a task tool reads
+    `ctx.state(P) == P(user="a")`.
+1. Given a host whose `ServerContext` lists a disposable providing state `X`, then a task tool reads
+    that `X` through `ctx.state(X)`.
+
+**Source:** D-15; D-38; D-46; TDS-001 FR-67, FR-111, FR-131, FR-137; `access.py:303-308`;
+`starlette/context.py:206-218`.
+
+**Depends on:** FR-8, FR-68, TDS-001 FR-131, FR-159
+
+### FR-12 — `tasks/get`
+
+**Statement:** The server MUST answer `tasks/get` for a task FR-16 finds with `resultType`
+`"complete"` and the fields of [Task state on the server](#task-state-on-the-server), taken from one
+job summary and, for a `finished` job, the job result read after that summary.
+
+**Rationale:** [R-4](#references), Methods; reading the outcome after the summary only for a settled
+job keeps the pair consistent (`access.py:390-392`). haiway's failure detail is an exception type
+name, not meant for clients (`types.py:134-163`), so the status message is FR-65's fixed text.
+
+**Acceptance:**
+
+1. Given a running task tool, then `tasks/get` reports `working`.
+1. Given a finished one, then `completed` with its `result`.
+1. Given a cancelled one, then `cancelled` with no `result`.
+1. Given a job that failed past its time limit, then `failed` with `-32603` `Internal error`.
+
+**Source:** [R-4](#references); [R-6](#references); `access.py:346-374`, `483-546`.
+
+**Depends on:** FR-13, FR-16, FR-21
+
+### FR-13 — Task times
+
+**Statement:** The server MUST report `createdAt` as the job summary's `created` and `lastUpdatedAt`
+as its `updated`, as ISO 8601 text in UTC with the offset `+00:00`.
+
+**Rationale:** Both are the store's clock (`types.py:581-582`, `598-604`); G-1 closed.
+
+**Acceptance:**
+
+1. Given a completed task, then `createdAt` and `lastUpdatedAt` end with `+00:00`, parse as ISO
+    8601, and equal the summary's `created` and `updated`.
+
+**Source:** [R-6](#references); `types.py:568-639`.
+
+### FR-14 — Task IDs
+
+**Statement:** The server MUST make the task ID of a job as defined in [Task IDs](#task-ids): the
+unpadded base64url encoding of the job ID's 16 bytes followed by the HMAC-SHA256 under the task key
+of `draive.mcp.tasks.id`, a zero byte, the server name in UTF-8, a zero byte and the job ID's 16
+bytes.
+
+**Rationale:** D-10 and D-47. The 32-byte tag makes the ID unguessable while job IDs are guessable
+and logged (`memory.py:161`; `postgres/jobs.py:460`; `executor.py:532-536`; D-19); the label and the
+server name in the tag input make a tag valid for one server and for this purpose only, now that
+every server shares one job name; RFC 4648 §3.2 allows omitting padding when the referring
+specification says so ([R-20](#references)).
+
+**Acceptance:**
+
+1. Given key `k`, server name `n` and job ID `u`, then the task ID equals the unpadded base64url of
+    `u.bytes + hmac.digest(k, b"draive.mcp.tasks.id\x00" + n.encode() + b"\x00" + u.bytes, "sha256")`
+    and has 64 characters.
+
+**Source:** D-10; D-47; [R-19](#references); [R-20](#references); [R-4](#references), Security.
+
+### FR-15 — Task access
+
+**Statement:** The server MUST give a task request that passes the application's authorization
+(TDS-001 FR-111) and presents a task ID FR-16 finds access to that task, whichever principal created
+it.
+
+**Rationale:** D-10 makes task IDs bearer tokens with no owner binding; the authorization check of
+every request is TDS-001 FR-111 ([R-4](#references), Auth binding).
+
+**Acceptance:**
+
+1. Given `authorizing` mapping token `a` to principal `A` and `b` to `B`, when `A` creates a task
+    and `B` sends `tasks/get` with its ID, then `B` reads the task.
+1. Given the same, when `tasks/get` carries no token, then the response is 401.
+
+**Source:** D-10; [R-4](#references), Security; TDS-001 FR-111.
+
+**Depends on:** FR-16
+
+### FR-16 — Unknown tasks
+
+**Statement:** The server MUST answer `tasks/get`, `tasks/update` and `tasks/cancel` with the same
+error, `-32602` and message `Unknown task`, whenever `taskId` is absent, not a string, not 64
+base64url characters, carries a tag unequal by `hmac.compare_digest` to the tag FR-14 makes for its
+job ID and the server's name, or names a job the store does not hold.
+
+**Rationale:** D-10: a bad or foreign tag answers like an unknown task; one message for all cases
+reveals nothing about which check failed. `compare_digest` avoids "content-based short circuiting"
+([R-19](#references)). The server name inside the tag keeps a task ID made for one server from
+reaching another server's job, also under a shared key (D-47). Tasks do not expire (D-22).
+
+**Acceptance:**
+
+1. Given `taskId` `"x"`, then `-32602` `Unknown task`.
+1. Given a valid task ID with its last character changed, then the same error.
+1. Given a task ID sealed under another key, then the same error.
+1. Given the ID of a job an `InMemoryJobsStore` evicted after 256 later jobs settled, then the same
+    error.
+1. Given a job in the same store and a task ID made for it under the server's key with another
+    server name, then `tasks/cancel` answers the same error and the job is not cancelled.
+
+**Source:** D-10; D-47; [R-4](#references), Protocol Errors; [R-19](#references);
+`memory.py:403-409`.
+
+### FR-27 — Task key
+
+**Statement:** Constructing an `MCPServer` MUST raise `ValueError`, without the key in its message,
+when `tasks.key` holds fewer than 32 bytes.
+
+**Rationale:** RFC 2104: a key of "less than L bytes is strongly discouraged as it would decrease
+the security strength of the function", and L is 32 bytes for SHA-256 ([R-21](#references)); a
+security policy haiway does not enforce, so code rule 3 allows the check. Entropy is A-6.
+
+**Acceptance:**
+
+1. Given a 31-byte key, then the constructor raises `ValueError` whose message does not contain the
+    key.
+1. Given a 32-byte key, then the server is constructed and `repr(tasks)` shows the key as
+    `<redacted>`.
+
+**Source:** D-10; D-57; [R-21](#references); `haiway/types/sensitive.py:17-22`, `53-56`.
+
+**Depends on:** TDS-001 FR-155
+
+### FR-17 — `tasks/update`
+
+**Statement:** The server MUST answer a `tasks/update` for a task FR-16 finds with an empty result,
+ignoring its `inputResponses` and leaving the task unchanged.
+
+**Rationale:** D-39. "On success, the server MUST acknowledge the request with an empty result", and
+a server "SHOULD ignore any `inputResponses` responses mapped to a key that is not currently
+outstanding for the task" ([R-4](#references), per WebExplorer at `09781e8`); a draive task never
+has an outstanding key (FR-6).
+
+**Acceptance:**
+
+1. Given a working task, when `tasks/update` carries its ID and any `inputResponses`, then the
+    result is `{"resultType": "complete"}` with `_meta` only, and the next `tasks/get` reports the
+    same status and `lastUpdatedAt` as before.
+1. Given an unknown task ID, then the answer is FR-16's error.
+
+**Source:** D-39; [R-4](#references), `tasks/update`; FR-6.
+
+**Depends on:** FR-16
+
+### FR-18 — `tasks/cancel`
+
+**Statement:** For a task FR-16 finds, the server MUST call `Jobs.cancel` for its job and answer
+with an empty result, whatever the job's status.
+
+**Rationale:** D-17; the extension requires an empty acknowledgement ([R-4](#references)); haiway
+leaves a settled job unchanged and is idempotent (`access.py:376-415`), and the extension leaves a
+terminal task's cancellation unspecified.
+
+**Acceptance:**
+
+1. Given a working task, when `tasks/cancel` is sent, then the result is empty and the next
+    `tasks/get` reports `cancelled`.
+1. Given a completed task, then the result is empty and `tasks/get` still reports `completed` with
+    its result.
+1. Given a task cancelled already, then a second `tasks/cancel` gets an empty result.
+
+**Source:** D-17; [R-4](#references), Cancellation; `access.py:376-415`.
+
+**Depends on:** FR-16
+
+### FR-28 — Cooperative cancellation
+
+**Statement:** The server MUST leave the running tool of a cancelled task to run to its end or its
+time limit, without cancelling its asyncio task.
+
+**Rationale:** D-17. haiway does not stop the running attempt, discards its late result and lets the
+job read `Jobs.cancel_requested()` through FR-60 (`access.py:384-389`, `417-443`); the documentation
+tells tool authors so (FR-51).
+
+**Acceptance:**
+
+1. Given a task tool that records each of 20 ticks of 10 ms, when its task is cancelled after the
+    5th, then it records all 20 and `tasks/get` reports `cancelled`.
+1. Given a task tool polling `MCPServerTasks.cancel_requested()` every 10 ms, when its task is
+    cancelled, then it reads `True` within 100 ms.
+
+**Source:** D-17; `access.py:376-452`.
+
+### FR-19 — Task TTL
+
+**Statement:** The server MUST send `ttlMs` `null` on every task it reports.
+
+**Rationale:** D-22: tasks are unlimited; a task is answered as long as the store holds its job, and
+an evicted or deleted job answers as unknown (FR-16).
+
+**Acceptance:**
+
+1. Every `CreateTaskResult` and `tasks/get` result of a draive server carries `"ttlMs": null`.
+
+**Source:** D-22; [R-6](#references).
+
+### FR-20 — Poll interval
+
+**Statement:** The server MUST send on every task it reports `pollIntervalMs` equal to
+`tasks.poll_interval` in milliseconds, rounded to the nearest integer.
+
+**Rationale:** D-26 sends the hint on every task; D-31 sets its default to 1.0 s.
+
+**Acceptance:**
+
+1. Given the default configuration, then every `CreateTaskResult` and `tasks/get` result carries
+    `"pollIntervalMs": 1000`.
+1. Given `poll_interval=2.5`, then they carry `2500`.
+
+**Source:** D-26; D-31; [R-6](#references).
+
+### FR-63 — Poll interval range
+
+**Statement:** Constructing an `MCPServer` MUST raise `ValueError` when `tasks.poll_interval` is not
+finite or is below 0.001 seconds.
+
+**Rationale:** `pollIntervalMs` is an integer number of milliseconds ([R-6](#references)), so a
+shorter interval rounds to 0 and tells clients to poll without pause; a draive setting, so the
+constructor checks it as TDS-001's settings are checked (derived).
+
+**Acceptance:**
+
+1. Given `poll_interval` `0.0005`, `-1.0` or `float("inf")`, then the constructor raises
+    `ValueError`; given `0.001`, it constructs and sends `pollIntervalMs` `1`.
+
+**Source:** [R-6](#references); TDS-001 [Settings](TDS-001-mcp-core.md#settings).
+
+**Depends on:** TDS-001 FR-155
+
+### FR-21 — Failed jobs
+
+**Statement:** The server MUST report a job whose status is `failed` as a task with status `failed`
+and `error` `{"code": -32603, "message": "Internal error"}`.
+
+**Rationale:** haiway keeps only an exception type name for a failed job (`types.py:134-163`); the
+failure is a server failure (TDS-001 FR-147).
+
+**Acceptance:**
+
+1. Given a task tool running past the job's time limit, then `tasks/get` reports `failed` with
+    `-32603` `Internal error`.
+
+**Source:** D-3; TDS-001 FR-147; `access.py:228-235`.
+
+### FR-22 — Time limit and retries
+
+**Statement:** The task job MUST be registered without `time_limit`, `retry_limit`, `retry_delay` or
+`retry_catching`, so that haiway's defaults apply: 3600 s per try and no retry.
+
+**Rationale:** D-21. The job body never raises for a handler failure (FR-10), so only a try past its
+time limit, an undecodable argument, a crash or an exception raised by the host's job observability
+preparer fails the job (`access.py:105-106`, `228-255`; `executor.py:684-693`), and FR-21 reports
+it.
+
+**Acceptance:**
+
+1. The `Jobs.register` call of the tasks module passes `name="draive.mcp.tasks"` and no other
+    keyword argument (code inspection).
+
+**Source:** D-21; `access.py:185-292`; A-2. D-70.
+
+### FR-23 — Restarts and several instances
+
+**Statement:** A host of a server with `tasks` whose jobs runtime has a concurrency limit above 0
+MUST run the pending task jobs of its server from its store, whichever host or earlier process
+created them.
+
+**Rationale:** Workers are hosts of the same server sharing a store (A-3); haiway runs any pending
+job of a registered name from the shared store, and gives back tries a stopping runtime interrupted
+(`access.py:51-63`, `98-100`), and the job finds the serving state in the worker's context (FR-68).
+A host spawning only takes `jobs_concurrency_limit=0` (`starlette/context.py:108-111`).
+
+**Acceptance:**
+
+1. Given two hosts of servers `s` sharing a store, a web host with `jobs_concurrency_limit=0` and a
+    worker host with `1` whose lifespan is entered without serving requests, when a client creates
+    a task through the web host, then the worker runs it and `tasks/get` through the web host
+    reports `completed`.
+1. Given a `PostgresJobStore`, when a host's lifespan exits while a task tool runs and a new host of
+    the server is entered on that store, then the tool runs again from the start and the task
+    completes.
+
+**Source:** D-46; `access.py:51-63`, `98-100`; `postgres/jobs.py:647-690`;
+`starlette/context.py:108-111`.
+
+**Depends on:** FR-68, TDS-001 FR-131
+
+### FR-24 — Jobs runtime (withdrawn)
+
+Withdrawn by D-46: the host provides the jobs runtime and binds it around every request (TDS-001
+FR-131, FR-137, FR-161); FR-3 spawns on it.
+
+### FR-58 — Lifespan exit with tasks (withdrawn)
+
+Withdrawn by D-46 and D-54: the host exits its own jobs runtime, and the server claims no bound on
+it (TDS-001 FR-158 withdrawn).
+
+### FR-54 — Claims limited to the server's job name (withdrawn)
+
+Withdrawn by D-46 and D-47: the host's runtime claims every job of its store, and a task run for
+another server fails (FR-71); one jobs store per MCP server (FR-51).
+
+### FR-55 — Task creation failures
+
+**Statement:** When `Jobs.spawn` or the summary read after it fails, the server MUST answer the
+`tools/call` with `-32603` `Internal error`, return no task, and log the failure with the server
+name and exception type only.
+
+**Rationale:** TDS-001 FR-147 and FR-72; `Jobs.spawn` raises `JobContentRejected`, `ValidationError`
+or a store error, and `JobsMissing` when no runtime is bound (`access.py:326-342`), as in a host
+without a jobs runtime or a request whose binding was entered after the runtime began to exit
+(`access.py:468-470`). A job stored before a failed summary read keeps running with no task ID
+delivered (see [Failure modes](#failure-modes)).
+
+**Acceptance:**
+
+1. Given a store whose `record` raises `JobContentRejected`, when a declaring client calls a task
+    tool with argument `"secret-value"`, then the error is `-32603` and no log record contains
+    `secret-value`.
+1. Given a store whose `query` raises `RuntimeError`, then the error is `-32603`.
+1. Given a host context without a jobs runtime, when a declaring client calls a task tool, then the
+    error is `-32603`.
+
+**Source:** TDS-001 FR-72, FR-147; `access.py:326-342`, `468-470`.
+
+### FR-25 — Task subscriptions from non-declaring clients
+
+**Statement:** The derived tasks extension MUST list `taskIds` in its `subscription_members`, so
+that a `subscriptions/listen` whose filter holds `taskIds` from a non-declaring client is answered
+with `-32021`.
+
+**Rationale:** The extension requires `-32021` for such a request ([R-4](#references), Protocol
+Errors), which D-48 keeps; the core answers it for a member an extension with `unsupported="reject"`
+lists (TDS-001 FR-167). A declaring client's subscription is FR-59.
+
+**Acceptance:**
+
+1. Given a non-declaring client, when it sends `subscriptions/listen` with `notifications`
+    `{"taskIds": ["T"]}`, then the error is `-32021`.
+
+**Source:** [R-4](#references); D-48; TDS-001 FR-167.
+
+**Depends on:** TDS-001 FR-167
+
+### FR-59 — Task status notifications
+
+**Statement:** The server MUST acknowledge a declaring client's `subscriptions/listen` whose filter
+holds `taskIds` with `notifications` `{}`, end it at once as TDS-001 FR-25 ends every subscription,
+and send no `notifications/tasks`.
+
+**Rationale:** D-27, polling only, and D-48: the acknowledgement lists the notification types the
+server agrees to honor and omits the others ([R-8](#references), `subscriptions.mdx:61-62`), and a
+server ending a subscription on its own initiative answers it with a completion result before
+closing the stream (`subscriptions.mdx:130-132`; TDS-001 FR-25, FR-26).
+
+**Acceptance:**
+
+1. Given a declaring client subscribing with the `taskIds` of a working task, then the
+    acknowledgement carries `notifications` `{}`, the completion result and
+    `notifications/cancelled` follow and the stream ends, and no `notifications/tasks` is sent.
+
+**Source:** D-27; D-48; [R-4](#references), Push; [R-8](#references), `subscriptions.mdx:61-62`,
+`130-132`; TDS-001 FR-25, FR-26.
+
+**Depends on:** TDS-001 FR-25, FR-26, FR-167
+
+### FR-26 — Server logs
+
+**Statement:** The server's tasks code MUST NOT put a task ID, a task tag, the task key, a tool
+argument, a tool result or a principal into a log record, a metric attribute or an exception
+message, naming a task by its job ID where it names one.
+
+**Rationale:** D-10 and D-19: job IDs appear in haiway's logs and are harmless without the tag; a
+task ID is a bearer token. TDS-001 FR-72 keeps payloads out of logs; FR-73 records `tasks/*` as any
+method (D-22), so no task metric is added.
+
+**Acceptance:**
+
+1. Given a task created with argument `"secret-value"`, a failing tool, a `tasks/get` and a
+    `tasks/cancel`, then no log record contains the task ID, `secret-value` or the key in hex or
+    base64.
+1. Given a job body logging a failure, then the record names the job ID.
+
+**Source:** D-10; D-19; TDS-001 FR-72, FR-73.
+
+### FR-56 — Observability of task runs
+
+**Statement:** Each run of the task job MUST open the scope its tool runs in without an
+observability of its own, so that the tool records through the observability of the try's scope: for
+a `ServerContext` host the observability that `ServerContext` was given, for the tools bridge the
+observability of the agent's captured context.
+
+**Rationale:** D-46: task observability comes from the host. haiway runs each try in
+`ctx.scope(<job name>, kind="consumer")` linked to the scope that spawned the job
+(`executor.py:701`), with the observability its runtime's preparer returns, or without one of its
+own when the runtime has no preparer (`executor.py:683-703`; `context/jobs/access.py:101-108`); a
+scope opened without an observability reuses the current backend
+(`context/observability.py:965-991`), so the scope of this requirement records through the try's. A
+`ServerContext` host's lifespan enters its runtime with a preparer of the observability it was
+given, resolved for each try with `traceparent=None` and `tracestate=None`
+(`starlette/context.py:214-218`, `283-337`), so task runs record through that observability whether
+or not the ASGI server runs inside a `ctx.scope` (haiway 0.73.0,
+[RQ-H-4](#rq-h-4--job-tries-within-the-applications-observability), D-69). The tools bridge enters
+its runtime without a preparer in the agent's captured context (TDS-001 FR-161), so its tries record
+through the agent's observability. The documentation says so (FR-51).
+
+**Acceptance:**
+
+1. Given an agent run under a test observability and a task tool logging through `ctx.log_info` on
+    the bridge, then the test observability receives the record.
+1. Given a `ServerContext(observability=<a test observability T>)` host run by an ASGI server
+    outside any haiway scope or inside
+    `ctx.scope("app", observability=<another test observability>)`, when a task tool logs through
+    `ctx.log_info`, then T receives the record.
+
+**Source:** D-46; D-65; TDS-001 FR-161; `context/observability.py:965-991`;
+`context/jobs/access.py:101-108`; `executor.py:683-703`; `starlette/context.py:214-218`, `283-337`.
+D-66; D-68; D-69.
+
+**Depends on:** FR-11
+
+### FR-57 — Explicit tasks extension (withdrawn)
+
+Withdrawn by D-49: `MCPServer` takes no explicit extensions (TDS-001 D-72), so it derives the only
+tasks extension (TDS-001 FR-156).
+
+### FR-30 — Client declaration
+
+**Statement:** The private `MCPClientExtension` that `MCPTasksClient` carries MUST have identifier
+`io.modelcontextprotocol/tasks`, settings `{}`, `unsupported="core"` and the completion of FR-31 for
+`resultType` `"task"`.
+
+**Rationale:** Declaring is opt-in (D-4): a client declares the extension only when built with
+`extensions=(MCPTasksClient,)` (TDS-001 FR-173, D-55), and the extension type is private (D-49). A
+server not declaring the extension never answers with a task, so the client falls back to the core
+and stops declaring the extension after discovery (TDS-001 FR-150).
+
+**Acceptance:**
+
+1. Given `MCPClient.streamable_http(url=u, extensions=(MCPTasksClient,))` and a server declaring the
+    extension, then every request's `clientCapabilities.extensions` maps
+    `io.modelcontextprotocol/tasks` to `{}`.
+1. Given the same client and a server not declaring the extension, then entering succeeds and the
+    requests after `server/discover` do not declare it.
+
+**Source:** D-4; D-49; D-55; TDS-001 FR-68, FR-86, FR-150, FR-173.
+
+**Depends on:** TDS-001 FR-150, FR-173
+
+### FR-72 — Client wrapper construction
+
+**Statement:** `MCPTasksClient(client)` MUST raise `ValueError`, sending nothing, when `client` was
+not built with `MCPTasksClient` among its `extensions`.
+
+**Rationale:** D-50 and D-55: the wrapper owns its extension declaration, so a wrapper over a client
+lacking it cannot be built; TDS-001 FR-173 gives the wrapper the private check.
+
+**Acceptance:**
+
+1. Given `MCPClient.streamable_http(url=u)`, then `MCPTasksClient(client)` raises `ValueError` and
+    the server receives no request.
+1. Given `MCPClient.streamable_http(url=u, extensions=(MCPTasksClient,))`, then
+    `MCPTasksClient(client)` is built.
+
+**Source:** D-50; D-55; TDS-001 FR-173.
+
+**Depends on:** TDS-001 FR-173
+
+### FR-31 — Completing a task result
+
+**Statement:** The completion of `resultType` `"task"` MUST return, sending no request, a complete
+`tools/call` result with `isError` `false` and one text block holding the
+[Handle text](#handle-text) for the client, the called tool and the task.
+
+**Rationale:** D-11 returns the handle to the model at once; derived from TDS-001 FR-86 and FR-146,
+which route every task result of `MCPClient.request` through the completion. `start` reads the
+created task through the raw-result request instead (FR-73).
+
+**Acceptance:**
+
+1. Given client `srv` and a server answering a call of tool `t` with task `T` `working`, when the
+    remote tool is called, then it returns
+    `Task T of tool t on MCP server srv is working. Call mcp_task_status with server "srv", tool "t" and task_id "T" to read its status and result, or mcp_task_cancel with server "srv" and task_id "T" to cancel it.`
+    and the server receives no `tasks/get`.
+
+**Source:** D-11; TDS-001 FR-86.
+
+**Depends on:** TDS-001 FR-86, FR-165
+
+### FR-45 — Tasks and the model
+
+**Statement:** A remote tool whose call the server answers with a task MUST end with a tool response
+of status `"success"` holding the handle text of FR-31.
+
+**Rationale:** D-11; the model continues its turn with the handle and polls the status tool.
+
+**Acceptance:**
+
+1. Given an agent with a remote task tool and the status tool, when the model calls the task tool,
+    then the `ModelToolResponse` has status `success` and the handle text as content.
+
+**Source:** D-11.
+
+**Depends on:** FR-31
+
+### FR-40 — Task handle API
+
+**Statement:** `MCPTasksClient.start`, `get` and `cancel` MUST each send exactly one request through
+the wrapped client (`tools/call`, `tasks/get`, `tasks/cancel`), besides the retries of
+input-required results that TDS-001 FR-28 makes, and keep no task state between calls.
+
+**Rationale:** D-12: callers start, read and cancel tasks and resume them by the task ID they
+persisted, through any entered client of the same server.
+
+**Acceptance:**
+
+1. Given a server answering a call of `t` with a task, when `start("t", {})` is awaited, then it
+    returns an `MCPTaskCreated` with that task's ID.
+1. Given that ID and a new `MCPClient` built with the extension and entered on the same server, when
+    `get(ID)` is awaited, then it returns the task's current `MCPTask`.
+1. When `cancel(ID)` is awaited, then the server receives one `tasks/cancel` with that ID.
+
+**Source:** D-12; [R-4](#references), Clients.
+
+**Depends on:** FR-73
+
+### FR-73 — Result of `start`
+
+**Statement:** `MCPTasksClient.start` MUST send its `tools/call` through the raw-result request of
+TDS-001 FR-171 and return an `MCPTaskCreated` for `resultType` `"task"`, the output of TDS-001
+FR-166's conversion for `"complete"` or an absent `resultType`, and raise `MCPInvalidMessage` for
+any other `resultType`.
+
+**Rationale:** D-52: `start` decodes `resultType` itself, without the completion of FR-31, which
+would return the handle text. An unrecognized `resultType` is invalid as TDS-001 FR-11 treats it
+(derived); input-required results are retried inside the raw-result request (TDS-001 FR-171).
+
+**Acceptance:**
+
+1. Given a server answering a call of `t` with task `T` `working`, then `start("t", {})` returns an
+    `MCPTaskCreated` with ID `T`, and the server receives no `tasks/get`.
+1. Given a server answering at once with text `ok`, then `start` returns content with the text `ok`;
+    with `isError: true` and text `bad`, it raises the `ToolError` of TDS-001 FR-60.
+1. Given a server answering with `resultType` `"other"`, then `start` raises `MCPInvalidMessage`.
+1. Given two concurrent `start` calls on one client answered with tasks `T1` and `T2`, then each
+    returns its own task.
+
+**Source:** D-52; TDS-001 FR-11, FR-166, FR-171.
+
+**Depends on:** TDS-001 FR-166, FR-171
+
+### FR-48 — Reading a task's result (withdrawn)
+
+Withdrawn by D-52: `MCPTasksClient.result` is dropped; `get` returns the task with its raw `result`
+(FR-40) and `wait` the converted one (FR-62).
+
+### FR-32 — Completed tasks
+
+**Statement:** The status tool and `MCPTasksClient.wait` MUST convert the `result` of a completed
+task with the result conversion of TDS-001 FR-166 for the tool they are given.
+
+**Rationale:** The task's `result` is the result of the underlying `tools/call`
+([R-6](#references)); D-20 gives the tool's name with every read, so the result behaves as a direct
+call's (D-3): `outputSchema` validation when the client's last listing has the tool, `isError` to
+`ToolError`, artifacts of the tool's category (TDS-001 FR-59, FR-60, FR-61, FR-145, D-67).
+
+**Acceptance:**
+
+1. Given a completed task of tool `t` with text `ok`, when the status tool reads it with tool `t`,
+    then it returns `ok`.
+1. Given `isError: true` with text `bad`, then it raises `ToolError` with text
+    `Remote tool t failed: bad`.
+1. Given `t` listed with an `outputSchema` requiring `a` and a result whose `structuredContent` is
+    `{}`, then `MCPInvalidMessage` is raised.
+1. Given `structuredContent` `{"a": 1}`, then the output is an artifact of category `t`.
+
+**Source:** [R-6](#references); D-3; D-20; TDS-001 FR-59, FR-60, FR-166, D-67.
+
+**Depends on:** TDS-001 FR-166
+
+### FR-33 — Failed tasks
+
+**Statement:** The status tool MUST raise `ToolError` with text
+`Remote task failed with error <code>` for a task in status `failed`.
+
+**Rationale:** The failure reaches the model (D-3); a JSON-RPC error's message is not shown, as
+TDS-001 FR-60 keeps protocol errors to their type (derived).
+
+**Acceptance:**
+
+1. Given a failed task with error `-32603`, then the status tool raises `ToolError` with text
+    `Remote task failed with error -32603`.
+
+**Source:** D-3; TDS-001 FR-60.
+
+### FR-34 — Cancelled tasks
+
+**Statement:** The status tool MUST raise `ToolError` with text `Remote task was cancelled` for a
+task in status `cancelled`.
+
+**Rationale:** A cancelled task has no result ([R-6](#references)); the model sees why (D-3).
+
+**Acceptance:**
+
+1. Given a cancelled task, then the status tool raises `ToolError` with that text.
+
+**Source:** D-3; [R-6](#references).
+
+### FR-35 — Input-required tasks
+
+**Statement:** `MCPTasksClient.get` MUST raise `MCPInvalidMessage`, sending nothing further, for a
+task in status `input_required`.
+
+**Rationale:** The client declares no input kinds (D-2), as TDS-001 FR-29 treats undeclared input
+requests.
+
+**Acceptance:**
+
+1. Given a server answering `tasks/get` with `input_required`, then `get` raises `MCPInvalidMessage`
+    and the server receives no further request.
+
+**Source:** D-2; TDS-001 FR-29.
+
+### FR-36 — Caller cancellation (withdrawn)
+
+Withdrawn in round 2: under D-11 the client never polls on its own, so cancelling a caller cancels
+one request, which TDS-001 FR-21 covers; `tasks/cancel` is sent only by `cancel` (FR-40).
+
+### FR-37 — Wait bound
+
+**Statement:** `MCPTasksClient.wait` MUST raise `MCPTimeout` with method `tasks/get` and the given
+`timeout` once `timeout` seconds passed without a terminal status, sending no `tasks/cancel`.
+
+**Rationale:** D-24 adds the helper; D-33 sets the default 3600 s and leaves the task running, as
+haiway's own wait does.
+
+**Acceptance:**
+
+1. Given a task that stays working and `timeout=0.3`, then `wait` raises `MCPTimeout` within 0.3 s
+    plus one poll, and the server receives no `tasks/cancel`.
+1. Given no `timeout`, then the bound is 3600 s (signature).
+
+**Source:** D-24; D-33; `runtime.py:398-447`.
+
+### FR-38 — Failed polls
+
+**Statement:** `MCPTasksClient.wait` MUST end at the first failed `tasks/get` by raising that
+failure, without retrying it and without sending `tasks/cancel`.
+
+**Rationale:** D-34: each request already has its timeout and authentication retry (TDS-001 FR-20,
+FR-123).
+
+**Acceptance:**
+
+1. Given a server answering the second `tasks/get` with HTTP 503, then `wait` raises the
+    `MCPHTTPError` of that answer and sends no third request.
+1. Given a server answering `-32602`, then `wait` raises `MCPProtocolError` with code `-32602`.
+
+**Source:** D-34; TDS-001 FR-20, FR-89, FR-123.
+
+### FR-39 — Poll cadence
+
+**Statement:** Between two `tasks/get` of one task, `MCPTasksClient.wait` MUST sleep the task's last
+`pollIntervalMs` when it is above 0, and 1.0 s otherwise.
+
+**Rationale:** Clients SHOULD honor `pollIntervalMs` ([R-4](#references)); D-32 sets the interval
+without a usable one. The first `tasks/get` is sent at once.
+
+**Acceptance:**
+
+1. Given a task reporting `pollIntervalMs` `200` that completes on the third read, then the reads
+    arrive at about 0 ms, 200 ms and 400 ms (± 50 ms).
+1. Given a task without `pollIntervalMs`, or with `0`, then consecutive reads are 1.0 s (± 0.05 s)
+    apart.
+
+**Source:** D-32; [R-4](#references), Polling.
+
+### FR-62 — Wait outcomes
+
+**Statement:** `MCPTasksClient.wait` MUST end at the first terminal status by returning the result
+FR-32 converts for `completed`, raising `MCPProtocolError` with the task's error code, message and
+data for `failed`, and raising `MCPTaskCancelled` for `cancelled`.
+
+**Rationale:** D-24 and D-12; failures stay typed for applications (TDS-001 FR-71), and no exception
+of TDS-001 means a cancelled task. The mapping lived in `MCPTasksClient.result` until D-52.
+
+**Acceptance:**
+
+1. Given a task completing with text `ok` on the second read, then `wait(ID, tool="t")` returns
+    content with `ok` after two reads.
+1. Given a task failing with error `-32603`, then `wait` raises `MCPProtocolError` with code
+    `-32603`.
+1. Given a task cancelled while waited for, then `wait` raises `MCPTaskCancelled`.
+1. Given `input_required`, then `wait` raises `MCPInvalidMessage` (FR-35).
+
+**Source:** D-12; D-24; D-52; TDS-001 FR-71.
+
+**Depends on:** FR-32, FR-35
+
+### FR-64 — Wait arguments
+
+**Statement:** `MCPTasksClient.wait` MUST raise `ValueError` before sending any request when
+`timeout` is not finite or not above 0.
+
+**Rationale:** A non-positive timeout cannot bound a wait; haiway refuses such intervals in its own
+wait the same way (`runtime.py:436-440`); derived.
+
+**Acceptance:**
+
+1. Given `timeout` `0`, `-1.0` or `float("nan")`, then `ValueError` is raised and nothing is sent.
+
+**Source:** `runtime.py:436-440`.
+
+### FR-66 — Input-required tasks in the status tool
+
+**Statement:** For a task in status `input_required`, the status tool MUST raise `ToolError` with
+text `Remote task is waiting for input this client cannot provide`.
+
+**Rationale:** The model sees why the task cannot go on (D-3, D-44); the client declares no input
+kinds (D-2, FR-35).
+
+**Acceptance:**
+
+1. Given a server answering `tasks/get` with `input_required`, then the status tool raises
+    `ToolError` with that text and sends no further request.
+
+**Source:** D-2; D-3; D-44.
+
+**Depends on:** FR-44
+
+### FR-67 — Created task for `start` (withdrawn)
+
+Withdrawn by D-52: `start` reads the created task through the raw-result request of TDS-001 FR-171
+(FR-73), so neither `_MCPTaskStarting` nor a completion takes part.
+
+### FR-41 — Client logs
+
+**Statement:** The client's tasks code MUST NOT put a task ID, a tool argument or a task result into
+a log record, a metric attribute, an exception message or a `ToolError` text.
+
+**Rationale:** A task ID is a bearer token (D-10); `ToolError` texts are logged by the toolbox
+(`src/draive/tools/toolbox.py:717`). The handle text is a tool result, which is not logged (TDS-001
+FR-72).
+
+**Acceptance:**
+
+1. Given the status tool reading an unknown, a failed and a cancelled task, then no log record and
+    no `ToolError` text contains the task ID.
+
+**Source:** D-10; TDS-001 FR-72.
+
+### FR-42 — Status tool
+
+**Statement:** For a task in status `working`, the status tool MUST return the text
+`Task is working`, followed by ` (<statusMessage>)` when the task has one, then `.`, then
+` Check again in <pollIntervalMs> ms.` when it has that field, after one `tasks/get` through the
+client its `server` argument names.
+
+**Rationale:** D-11: the model polls with this tool; `statusMessage` "MAY be exposed to the end-user
+or model" and clients SHOULD honor `pollIntervalMs` ([R-4](#references)); the parentheses keep a
+status message apart from the sentences around it (D-44).
+
+**Acceptance:**
+
+1. Given a working task without either field, then the tool returns `Task is working.`.
+1. Given `statusMessage` `Indexing` and `pollIntervalMs` `2000`, then it returns
+    `Task is working (Indexing). Check again in 2000 ms.`.
+
+**Source:** D-11; D-44; [R-4](#references), Clients, Polling.
+
+**Depends on:** FR-44
+
+### FR-44 — Tasks tools provider
+
+**Statement:** `MCPTasksClient.tools(*clients)` MUST return a `ToolsProvider` loading the tool
+`mcp_task_status` with the required string parameters `server`, `tool` and `task_id`, and the tool
+`mcp_task_cancel` with the required string parameters `server` and `task_id`, and raise `ValueError`
+for no client or two clients with one identifier.
+
+**Rationale:** D-11, D-20 and D-25; the parameters are those the handle text names (FR-31); routing
+by client identifier keeps a task ID from reaching another server (D-10). Cancelling needs no tool
+name.
+
+**Acceptance:**
+
+1. Given clients `a` and `b`, then the provider loads exactly `mcp_task_status` (parameters
+    `server`, `tool`, `task_id`) and `mcp_task_cancel` (parameters `server`, `task_id`), all
+    required strings.
+1. Given no client, or two clients named `a`, then `tools` raises `ValueError`.
+
+**Source:** D-10; D-11; D-20; D-25.
+
+### FR-47 — Failures of the tasks tools
+
+**Statement:** The status and cancel tools MUST raise `ToolError` with text
+`Unknown MCP server: <server>` for a `server` naming none of their clients, and with text
+`Task is unknown or expired on MCP server <server>` when the server answers `-32602`, letting other
+failures propagate.
+
+**Rationale:** Model-visible failures (D-3) without the task ID (FR-41); `-32602` means an unknown
+task ([R-4](#references)), which an evicted job also is (FR-16).
+
+**Acceptance:**
+
+1. Given `server` `z` and clients `a`, `b`, then each tool raises `ToolError`
+    `Unknown MCP server: z` and nothing is sent.
+1. Given server `a` answering `-32602`, then each tool raises `ToolError`
+    `Task is unknown or expired on MCP server a`.
+
+**Source:** D-3; [R-4](#references), Protocol Errors.
+
+**Depends on:** FR-41
+
+### FR-43 — Cancel tool
+
+**Statement:** The cancel tool MUST send one `tasks/cancel` through the client its `server` argument
+names and return the text `Cancellation requested.`.
+
+**Rationale:** D-25. The extension does not guarantee a transition to `cancelled`
+([R-4](#references)), so the text claims only the request; a draive server reports `cancelled` at
+once (FR-18).
+
+**Acceptance:**
+
+1. Given clients `a` and `b`, when the model calls `mcp_task_cancel` with server `a` and a task ID,
+    then server `a` receives one `tasks/cancel` with that ID, `b` receives nothing, and the tool
+    returns `Cancellation requested.`.
+
+**Source:** D-25; [R-4](#references), Cancellation.
+
+**Depends on:** FR-44
+
+### FR-46 — Claude Code bridge
+
+**Statement:** Once the live check of FR-61 has passed, the tools bridge MUST serve tasks as TDS-001
+FR-160 and FR-161 construct them: a new `MCPServerTasks(key=secrets.token_bytes(32))` for each run,
+task jobs on the run's own jobs runtime over an `InMemoryJobsStore` entered in the context captured
+when the bridge was entered, and `_ClaudeCodeBridgePrincipal` of TDS-001 FR-115 as the principal
+class every task run decodes.
+
+**Rationale:** D-28: an in-memory store and a random key per run, so task IDs die with the run; the
+key meets FR-27. The bridge is its own host (D-46): its runtime's context holds the agent's state
+and observability and the serving state, so task tools see them as the bridge's requests do (TDS-001
+FR-136, FR-161). The principal class is D-59's. Where Claude Code does not declare the extension,
+task tools run synchronously (FR-4).
+
+**Acceptance:**
+
+1. Given an agent with a task tool, when a run starts, then the bridge's `server/discover` declares
+    `io.modelcontextprotocol/tasks`.
+1. Given a task tool reading a state bound around the agent, when a declaring client calls it
+    through the bridge, then the completed task's result holds that state's value.
+1. Given a task tool reading `ctx.state(_ClaudeCodeBridgePrincipal)`, when a declaring client calls
+    it through the bridge, then the completed task's result shows the principal was read.
+1. Given two runs, then a task ID of the first answers `-32602` on the second.
+
+**Source:** D-28; D-46; D-59; TDS-001 FR-82, FR-115, FR-136, FR-160, FR-161.
+
+**Depends on:** FR-61, TDS-001 FR-160, FR-161
+
+### FR-61 — Live check of tasks on the bridge
+
+**Statement:** Before the tasks of FR-46 ship, a live check MUST pass in which a Claude Code run of
+the pinned version, launched as draive launches it, calls a draive task tool through the bridge and
+the model's answer uses the tool's output, with the version, the flags, the environment variables of
+A-4, the path taken (task with `tasks/get` polls, or a synchronous call), whether the input stayed
+open until the task settled, what the bridge did with tasks unsettled at the run's end, and how many
+`subscriptions/listen` requests the bridge received during the run recorded in this document's
+Unverified section.
+
+**Rationale:** D-28, as TDS-002 FR-61; Claude Code takes tasks in draive's
+`-p --input-format stream-json` runs only under conditions draive does not set, and does not follow
+them once input closes ([R-17](#references); A-4, C-4). A draive server ends every subscription at
+once (D-48; TDS-001 FR-25), and a client can resubscribe after a subscription ends, so the check
+watches for Claude Code resubscribing in a loop.
+
+**Acceptance:**
+
+1. The probe's transcript shows the `tools/call` arriving at the bridge, then either `tasks/get`
+    reads up to `completed` or a complete result, and the model's answer holds the tool's output.
+1. The recorded result names the path, the input's state when the task settled, the end of every
+    task left unsettled, and the number of `subscriptions/listen` requests with the run's length in
+    seconds.
+
+**Source:** D-28; D-48; TDS-002 FR-61; A-4; [R-17](#references).
+
+### FR-60 — Cancellation check for tools
+
+**Statement:** `MCPServerTasks.cancel_requested()` MUST return `False` when `_MCPTaskRun` is not
+bound, and otherwise the value of `Jobs.cancel_requested()`, or `True` when that raises
+`JobsMissing`.
+
+**Rationale:** D-29: one check for task tools that also run synchronously (FR-4), where haiway's
+call raises (`access.py:417-452`); the job body binds `_MCPTaskRun` (FR-11), so the helper tells the
+two apart without catching haiway's errors outside a task (code rule 3). Inside a task run haiway
+raises `JobsMissing` only once the runtime running the job closed (`access.py:438-440`, `444-452`),
+when nothing takes the result (D-42).
+
+**Acceptance:**
+
+1. Given a task tool calling it after its task was cancelled, then it returns `True`.
+1. Given the same tool called by a non-declaring client, then it returns `False`.
+1. Given a call outside any scope, then it returns `False`.
+1. Given a task run in which `Jobs.cancel_requested` is replaced by a test double raising
+    `JobsMissing`, then it returns `True`.
+
+**Source:** D-29; D-42; `access.py:417-452`.
+
+**Depends on:** FR-11
+
+### FR-65 — Status message of failed tasks
+
+**Statement:** For a task in status `failed`, the server MUST send `statusMessage` equal to the
+task's `error.message`.
+
+**Rationale:** "The `tasks/get` response SHOULD include a `statusMessage` field with diagnostic
+information about the failure" ([R-4](#references), per WebExplorer at `09781e8`). `error.message`
+is always a fixed text of draive: `Internal error` (FR-10, FR-21) or a message of the core handler
+(TDS-001 FR-50), never exception text (D-40).
+
+**Acceptance:**
+
+1. Given a job failed past its time limit, then `tasks/get` reports `statusMessage`
+    `Internal error`.
+1. Given a worker without the tool, then `statusMessage` `Unknown tool: <name>`.
+1. Given a tool raising `RuntimeError("secret")`, then the task is `completed` without
+    `statusMessage`.
+
+**Source:** D-40; [R-4](#references), Task Execution Errors; TDS-001 FR-50, FR-147.
+
+**Depends on:** FR-10, FR-21
+
+### FR-68 — Serving state for the task job
+
+**Statement:** The task job MUST find the server whose tools it runs, its `authorization.principal`
+and its core `tools/call` handler through the serving state that its runtime's context holds
+(TDS-001 FR-131), and never through a closure or a process-wide registry.
+
+**Rationale:** D-46 and D-47: one job function serves every server of the process (FR-7, FR-53), and
+a host binds its serving state before it enters its jobs runtime, whose jobs run in the context
+copied then (`access.py:303-308`; `starlette/context.py:206-218`; TDS-001 FR-131, FR-161); a
+process-wide map would be shared mutable state (code rule 5).
+
+**Acceptance:**
+
+1. Given a server with tasks in a host, when a declaring client creates a task, then the task job
+    reads the serving state of that server and the task completes (TDS-001 FR-131).
+1. Given FR-53's two hosts, then each task completes with its own server's tool output.
+
+**Source:** D-46; D-47; `access.py:303-308`; `starlette/context.py:206-218`; TDS-001 FR-131.
+
+**Depends on:** TDS-001 FR-131, FR-161, FR-164
+
+### FR-69 — Interrupted runs
+
+**Statement:** The task job body MUST let `asyncio.CancelledError` propagate, catching only
+`Exception`.
+
+**Rationale:** haiway gives back a try cancelled by a stopping runtime, uncounted, for another
+runtime to run (`access.py:51-55`); a body or core handler catching the cancellation would store a
+result for an interrupted run (TDS-001 FR-164).
+
+**Acceptance:**
+
+1. Given a test store recording writes and a task tool sleeping 10 s, when the host's jobs runtime
+    exits while it runs, then the store records no outcome for the job, its status is `pending`,
+    and a `tasks/get` through a host of the server entered again on that store reports `working`.
+
+**Source:** `access.py:51-63`; `executor.py:695-703`.
+
+**Depends on:** TDS-001 FR-164
+
+### FR-70 — Task jobs only in server runtimes (withdrawn)
+
+Withdrawn by D-46: an application's jobs share the host's runtime with the task jobs, and a runtime
+whose context holds no serving state of the job's server fails the task (FR-71).
+
+### FR-49 — Tool execution flag
+
+**Statement:** Every draive tool MUST expose `execution: ToolExecution`, set by
+`tool(..., execution=...)` with the default `"inline"` and replaced by `updating(execution=...)`,
+without changing how `Toolbox` runs it.
+
+**Rationale:** D-16; a `Literal` rather than a `bool`, as code rule 1 asks. The default keeps every
+existing tool inline, since serving tasks is opt-in (D-4; derived). `_ToolFunction` is the only
+implementation of `Tool` (`src/draive/tools/function.py:23-242`).
+
+**Acceptance:**
+
+1. Given `@tool async def f() -> str`, then `f.execution == "inline"`.
+1. Given `@tool(execution="task")`, then `execution == "task"` and `Toolbox.call` returns the same
+    output as for the inline tool.
+1. Given `f.updating(description="d")`, then `execution` is kept; given
+    `f.updating(execution="task")`, then it is `"task"`.
+
+**Source:** D-16; D-4; `src/draive/tools/function.py:129-170`, `268-328`.
+
+### FR-50 — Tests
+
+**Statement:** The change MUST add offline unit tests in flat `tests/test_mcp_tasks_*.py` modules
+and `tests/test_tools_*.py` covering every acceptance criterion of this document except FR-61's live
+check, with server names unique to each test, on `InMemoryJobsStore`, and a Postgres test of FR-23
+where the repository runs one.
+
+**Rationale:** `AGENTS.md`, Testing & CI; TDS-001 NFR-4.
+
+**Acceptance:**
+
+1. `make test` passes; every acceptance criterion except FR-61's maps to a named test.
+
+**Source:** `AGENTS.md`, Testing & CI; D-66; D-69.
+
+### FR-51 — Documentation
+
+**Statement:** The change MUST document, in a guide registered in `mkdocs.yml` and in docstrings,
+how to serve and consume tasks, including that task IDs are bearer tokens, that rotating the task
+key or renaming the server invalidates every open task, that principals and tool arguments are kept
+in clear text in the job store, that a cancelled task's tool keeps running unless it checks
+`MCPServerTasks.cancel_requested()`, that a try interrupted by a runtime stop runs again, that
+handles hold the server, the tool's name and the task ID, that a task keeps the principal captured
+when it was created so a revoked token still acts through the tasks it started, that tasks run on
+the host's jobs runtime with the host's store, concurrency and observability (a `ServerContext` host
+records its task runs through the observability it was given, also when its ASGI server runs inside
+a `ctx.scope`, and the tools bridge through the agent's), that a worker host lists the server among
+its disposables, that every MCP server needs a jobs store of its own because a host of another
+server fails the tasks it claims, and that one `MCPServer` serves per host context.
+
+**Rationale:** `AGENTS.md`, Documentation; D-10, D-15, D-17, D-20, D-29, D-46, D-47, D-53;
+`access.py:51-55`; `executor.py:280`. The observability text is the behavior of haiway 0.73.0
+(FR-56; D-66, D-69).
+
+**Acceptance:**
+
+1. `make docs` builds with `--strict` and the guide holds each listed point.
+
+**Source:** `AGENTS.md`, Documentation; D-10; D-15; D-17; D-20; D-29; D-46; D-47; D-53; D-66; D-69.
+
+**Depends on:** FR-56
+
+### FR-52 — Public exports
+
+**Statement:** The public exports of this change MUST be `MCPServerTasks`, `MCPTasksClient`,
+`MCPTaskStatus`, `MCPTaskCreated`, `MCPTask`, `MCPWorkingTask`, `MCPCompletedTask`, `MCPFailedTask`,
+`MCPCancelledTask` and `MCPTaskCancelled` from `draive.mcp` only, and `ToolExecution` from `draive`.
+
+**Rationale:** D-58: `draive.mcp` imports only with the `mcp` extra (TDS-001 FR-81;
+`src/draive/mcp/__init__.py:1-6`), so `draive` cannot re-export its types; `ToolExecution` belongs
+to the tools, which `draive` exports (`AGENTS.md`, Project Layout). The private job argument and
+result stay unexported (code rule 4).
+
+**Acceptance:**
+
+1. `from draive.mcp import MCPServerTasks, MCPTasksClient, MCPTask` succeeds and
+    `draive.mcp.__all__` lists the ten names.
+1. `from draive import ToolExecution` succeeds, and `draive.__all__` lists none of the ten names.
+
+**Source:** D-58; `AGENTS.md`, Project Layout, Contribution Checklist; TDS-001 FR-81.
+
+### NFR-1 — Strict typing and `State` rules
+
+**Statement:** The new and changed modules MUST pass `make lint` (Ruff, Bandit, Pyright strict) with
+no ignore added and without `from __future__ import annotations` in any module defining `State`.
+
+**Rationale:** D-7; postponed annotations empty `State` fields (TDS-001 NFR-2).
+
+**Acceptance:**
+
+1. `make lint` passes; `rg -n "from __future__ import annotations" src/draive/mcp src/draive/tools`
+    finds nothing.
+
+**Source:** D-7; TDS-001 NFR-1, NFR-2.
+
+### NFR-2 — Type-specific helpers on the class
+
+**Statement:** Public helpers of the task types MUST be class or static methods of those types, with
+private helpers as module functions.
+
+**Rationale:** D-7.
+
+**Acceptance:**
+
+1. `MCPTasksClient.tools` is a static method; no public module-level function is added to
+    `draive.mcp`.
+
+**Source:** D-7; TDS-001 NFR-7.
+
+### NFR-3 — No blocking of the event loop
+
+**Statement:** The tasks code MUST await every store, network and timer operation, and never sleep
+or wait synchronously.
+
+**Rationale:** D-7; `AGENTS.md`, Concurrency & Async. HMAC of 16 bytes is computed inline.
+
+**Acceptance:**
+
+1. `rg -n "time\.sleep|to_thread" src/draive/mcp/tasks` finds nothing.
+
+**Source:** D-7; `AGENTS.md`, Concurrency & Async.
 
 ## Security and failure modes
 
 ### Trust boundaries
 
-| Boundary                   | Trusted side | Rule                                                                                                                             |
-| -------------------------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| Client → `MCPServer` tasks | the server   | Every task request passes `authorizing` and the access rule of OQ-7 (FR-15); task IDs are unguessable (FR-14).                   |
-| Job store                  | the server   | Holds tool arguments and results in clear text (`postgres/jobs.py:880-893`); access to the database is the deployment's.         |
-| Remote task → `MCPClient`  | the client   | A task is not a higher-trust channel ([R-4](#references)); its `result` is validated as any `tools/call` result (TDS-001 FR-59). |
+| Boundary                   | Trusted side | Rule                                                                                                                                                                                                                                                                  |
+| -------------------------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Client → `MCPServer` tasks | the server   | Every task request passes `authorizing` (TDS-001 FR-111) and presents a task ID whose tag verifies under the task key for the server's name (FR-14, FR-15, FR-16). A task ID is a bearer token: whoever holds it and passes authorization reads and cancels the task. |
+| Logs and job queries       | the server   | Job IDs appear in haiway's logs and query results (D-19) and reach no task without the tag; draive never logs task IDs, tags or the key (FR-26, FR-41).                                                                                                               |
+| Job store                  | the server   | Holds tool arguments, results and principals in clear text, `Sensitive` fields included: `Sensitive` redacts `str` and `repr` only (`sensitive.py:17-22`, `53-56`; D-15, D-57); access to the database and its backups is the deployment's (FR-51).                   |
+| Shared job store           | the server   | Every runtime sharing a store claims task jobs (`executor.py:280`); a host of another server, or of none, fails them without running a tool (FR-71); one jobs store per MCP server (A-7, FR-51).                                                                      |
+| Task key                   | the server   | Supplied by the application as `Sensitive` bytes of at least 32 bytes (FR-27) and high entropy (A-6); its leak lets anyone who reads job IDs forge task IDs; rotating it invalidates every open task (FR-51).                                                         |
+| Remote task → `MCPClient`  | the client   | A task is not a higher-trust channel ([R-4](#references)); its `result` is converted as any `tools/call` result (FR-32).                                                                                                                                              |
+| Model context              | the client   | The handle text puts a bearer task ID into the conversation (FR-31); whoever can read the conversation and call the server can reach the task (FR-51).                                                                                                                |
 
 ### Failure modes
 
-| Failure                                                                                                          | What happens                                                                            | Requirement  |
-| ---------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ------------ |
-| Tool raises inside a task                                                                                        | `completed` task whose `result` has `isError: true`.                                    | FR-10        |
-| Job fails (time limit, decode, crash, type)                                                                      | `failed` task, `-32603` `Internal error`.                                               | FR-21        |
-| Server crashes while the job runs                                                                                | Task `working` until the claim's deadline, then retried or failed.                      | FR-22, FR-23 |
-| Job store unavailable when creating                                                                              | `tools/call` answers `-32603`; no task is returned.                                     | FR-3         |
-| Store rejects the argument (`JobContentRejected` from `Jobs.spawn`, for example an escaped `\u0000` in Postgres) | Nothing stored (`access.py:266-267`); `tools/call` answers `-32603`.                    | FR-3, FR-8   |
-| Store rejects the result                                                                                         | The job fails with detail `JobContentRejected` (`executor.py:231-245`): `failed` task.  | FR-9, FR-21  |
-| Store fails a release                                                                                            | The job stays claimed until its deadline, then counts as a try (`executor.py:247-255`). | FR-22, FR-23 |
-| Unknown, foreign or expired task ID                                                                              | `-32602`.                                                                               | FR-16        |
-| Remote task `failed`                                                                                             | `MCPProtocolError` with the task's error code.                                          | FR-33        |
-| Remote task `cancelled` by the server                                                                            | New `MCPException` subclass.                                                            | FR-34        |
-| Remote task `input_required`                                                                                     | `MCPInvalidMessage`; `tasks/cancel` sent.                                               | FR-35        |
-| Caller cancelled while polling                                                                                   | `tasks/cancel` sent; cancellation propagates.                                           | FR-36        |
+| Failure                                                                                                                                         | What happens                                                                                                                                         | Requirement                |
+| ----------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
+| Tool raises inside a task                                                                                                                       | `completed` task whose `result` has `isError: true`.                                                                                                 | FR-9, FR-10                |
+| Core handler raises a JSON-RPC error inside the job (unknown tool on a worker)                                                                  | `failed` task with that error.                                                                                                                       | FR-9, FR-10                |
+| Job fails (time limit, argument decode, result rejected by the store)                                                                           | `failed` task, `-32603` `Internal error`.                                                                                                            | FR-21                      |
+| A host of another server, or one without a serving state, runs the job, or the argument's principal does not match the server's `authorization` | `failed` task, `-32603` `Internal error`, no tool run, the server names logged.                                                                      | FR-71                      |
+| Server crashes while the job runs                                                                                                               | Task `working` until the claim's deadline, then retried or failed (A-2).                                                                             | FR-22, FR-23               |
+| The host's jobs runtime exits while the job runs                                                                                                | The try is cancelled and given back uncounted, the task stays `working`, and another runtime runs the tool again from the start (`access.py:51-55`). | FR-23, FR-69               |
+| A task tool ignores cancellation when the host exits                                                                                            | The host's exit waits for it without a bound (`access.py:57-59`); draive claims no bound (D-54).                                                     | FR-28                      |
+| Job store unavailable, no jobs runtime bound, or argument rejected, when creating                                                               | `tools/call` answers `-32603`; no task is returned.                                                                                                  | FR-55                      |
+| Summary read fails after the job was stored, or the request is cancelled then                                                                   | `-32603` or no answer; the job runs to its end with no task ID delivered, and its result stays in the store unread.                                  | FR-55                      |
+| Principal of another class than `authorization.principal`, or not serializable                                                                  | `-32603`; no job.                                                                                                                                    | FR-29                      |
+| Unknown, malformed, foreign-key, evicted or other-server task ID                                                                                | `-32602` `Unknown task`.                                                                                                                             | FR-16                      |
+| Task key rotated or server renamed                                                                                                              | Every open task answers `-32602`; their jobs run on, their results unreachable.                                                                      | FR-16, FR-51               |
+| Task cancelled while its tool runs                                                                                                              | Task `cancelled` at once; the tool runs on unless it checks `MCPServerTasks.cancel_requested()`; its late result is discarded.                       | FR-18, FR-28, FR-60        |
+| Two `MCPServer`s in one host context                                                                                                            | The shadowed server's endpoint answers 503 (TDS-001 FR-114); the other serves its tasks.                                                             | FR-51                      |
+| Remote task `failed` or `cancelled`                                                                                                             | The status tool raises a model-visible `ToolError`; `get` returns the variant; `wait` raises.                                                        | FR-33, FR-34, FR-40, FR-62 |
+| Remote task `input_required`                                                                                                                    | `get` raises `MCPInvalidMessage`; the status tool raises a model-visible `ToolError`.                                                                | FR-35, FR-66               |
+| `wait` reaches its timeout                                                                                                                      | `MCPTimeout`; the task keeps running (D-33).                                                                                                         | FR-37                      |
+| A `tasks/get` fails inside `wait`                                                                                                               | The failure is raised at once; the task keeps running (D-34).                                                                                        | FR-38                      |
+| Status tool names an unknown server or task                                                                                                     | Model-visible `ToolError` without the task ID.                                                                                                       | FR-47                      |
+| `MCPTasksClient` over a client built without the extension                                                                                      | `ValueError` at construction.                                                                                                                        | FR-72                      |
 
 ## Compatibility and migration
 
-The project is pre-release (D-6): no compatibility guard. The changed public surface (the
-`MCPServer` parameter of RQ-2, the client extension, any task handle) and the callers to migrate are
-listed once the blocking questions are answered. At the grounded commit no draive code uses haiway
-jobs (per CodeExplorer), so no existing job data needs migrating; a Postgres deployment installs the
-job schema with `migrate_postgres_jobs` (`postgres/jobs.py:536-560`). Rollback is reverting the
-change; settled jobs left in a Postgres store are inert rows.
+The project is pre-release (D-6): no compatibility guard.
+
+- Public surface added: `ToolExecution`, `Tool.execution`, the `execution` parameter of `tool(...)`
+    and `updating(...)` (FR-49); `MCPServerTasks` and `MCPServer(tasks=...)` (TDS-001 FR-155,
+    FR-156); `MCPTasksClient` and the task types, from `draive.mcp` only (FR-52). Adding `execution`
+    to the `Tool` protocol breaks a `Tool` implemented outside draive; inside draive `_ToolFunction`
+    is the only one (`src/draive/tools/function.py:23-242`), so no caller migrates.
+- No draive code uses haiway jobs at the grounded commit (see
+    [The current system](#the-current-system)), so no job data migrates. A Postgres deployment
+    installs the job schema with `migrate_postgres_jobs` (`postgres/jobs.py:295`); haiway 0.70.0
+    made custom job stores implement `cancel` (D-19), which draive has none of.
+- Importing `draive.mcp` registers the job `draive.mcp.tasks` in the process (FR-7); an application
+    registering that name itself fails at the import.
+- A deployment serving tasks from two MCP servers gives each its own jobs store (A-7, FR-71).
+- The Claude Code bridge serves tasks with an in-memory store and a key per run (FR-46); nothing of
+    a run's tasks survives it.
+- Rotating `MCPServerTasks.key` or renaming the server invalidates every open task (FR-16): a
+    deployment drains tasks before either.
+- Rollback is reverting the change; settled jobs left in a Postgres store are inert rows, and
+    pending ones of `draive.mcp.tasks` are claimed by no runtime.
 
 ## Coverage
 
-Preliminary. Columns as in [TDS-001 Coverage](TDS-001-mcp-core.md#coverage): **N** normal path;
-**In** input classes; **Err** errors; **Conc** concurrency; **Int** interruption and restart; **St**
-states; **Lim** limits; **Sec** security; **Cfg** configuration; **Obs** observability; **Mig**
+Columns as in [TDS-001 Coverage](TDS-001-mcp-core.md#coverage): **N** normal path; **In** input
+classes; **Err** errors; **Conc** concurrency; **Int** interruption and restart; **St** states;
+**Lim** limits; **Sec** security; **Cfg** configuration; **Obs** observability; **Mig**
 compatibility and migration; **Life** resource lifecycle. "DM" refers to [Data model](#data-model).
 
-| Row                    | N            | In                | Err                                | Conc                                     | Int                                  | St                         | Lim                         | Sec                         | Cfg             | Obs                       | Mig                        | Life                           |
-| ---------------------- | ------------ | ----------------- | ---------------------------------- | ---------------------------------------- | ------------------------------------ | -------------------------- | --------------------------- | --------------------------- | --------------- | ------------------------- | -------------------------- | ------------------------------ |
-| Server declaration     | FR-1         | FR-2              | FR-2                               | N/A: fixed at construction               | N/A: stateless per request           | N/A: no state              | N/A: constant `{}`          | FR-1 (opt-in, D-4)          | OQ-3, OQ-4      | FR-26                     | FR-51                      | N/A: allocates nothing         |
-| Client declaration     | FR-30        | N/A: no input     | FR-30 (server not declaring)       | N/A: constant                            | N/A: per request                     | N/A: no state              | N/A: constant `{}`          | FR-30 (opt-in, D-4)         | FR-30           | N/A: nothing to report    | FR-51                      | N/A: allocates nothing         |
-| Task creation          | FR-3         | FR-5, FR-8        | FR-3                               | FR-3 (one job per call)                  | FR-3 (stored before answering)       | DM server state            | FR-8 (store content limits) | FR-14, FR-15                | OQ-4            | FR-26                     | N/A: new                   | FR-24                          |
-| Non-declaring client   | FR-4         | FR-4              | FR-4                               | N/A: no task created                     | TDS-001 FR-22                        | N/A: no task               | N/A: no task                | FR-4                        | OQ-16           | FR-26                     | N/A: new                   | N/A: no job                    |
-| Job argument           | FR-8         | FR-8              | FR-8 (`JobContentRejected`)        | N/A: immutable once stored               | FR-23 (survives restart in Postgres) | N/A: immutable             | FR-8                        | OQ-6 (secrets in the store) | N/A: no setting | N/A: never logged (FR-26) | N/A: new                   | FR-24 (owned by the job store) |
-| Job result             | FR-9         | FR-9              | FR-9 (`JobContentRejected`), FR-21 | N/A: written once by the claiming runner | FR-23                                | DM server state            | FR-9                        | FR-15                       | N/A: no setting | N/A: never logged (FR-26) | N/A: new                   | OQ-10 (retention)              |
-| Job execution          | FR-10        | FR-8              | FR-10, FR-21                       | FR-23 (claims)                           | FR-22, FR-23                         | DM server state            | FR-22                       | FR-11                       | OQ-11           | FR-26                     | N/A: new                   | FR-24                          |
-| Jobs runtime and store | FR-24        | OQ-3              | OQ-3                               | OQ-5                                     | FR-23                                | OQ-3                       | OQ-3 (concurrency limit)    | N/A: no caller input        | OQ-3            | FR-26                     | FR-51 (Postgres migration) | OQ-3                           |
-| Task IDs and access    | FR-14, FR-15 | FR-16             | FR-16                              | N/A: IDs made once at creation           | FR-23                                | N/A: no state of their own | N/A: fixed length           | FR-14, FR-15                | OQ-7            | FR-26                     | N/A: new                   | OQ-1                           |
-| `tasks/get`            | FR-12, FR-13 | FR-16             | FR-16                              | N/A: read-only                           | FR-23                                | FR-12                      | FR-20                       | FR-15                       | OQ-12           | FR-26                     | N/A: new                   | N/A: reads only                |
-| `tasks/update`         | FR-17        | FR-17             | FR-17                              | N/A: always rejected                     | N/A: always rejected                 | FR-6                       | N/A: always rejected        | FR-15                       | N/A: no setting | FR-26                     | N/A: new                   | N/A: allocates nothing         |
-| `tasks/cancel`         | FR-18        | FR-16             | FR-16                              | OQ-8                                     | OQ-8                                 | OQ-8                       | N/A: one task per call      | FR-15                       | N/A: no setting | FR-26                     | N/A: new                   | OQ-8                           |
-| TTL and expiry         | FR-19        | N/A: server value | FR-16                              | N/A: computed per read                   | OQ-10                                | OQ-10                      | OQ-10                       | N/A: no caller input        | OQ-10           | FR-26                     | N/A: new                   | OQ-10                          |
-| Task subscriptions     | FR-25        | OQ-14             | FR-4 (non-declaring), OQ-14        | OQ-14                                    | OQ-14                                | OQ-14                      | OQ-14                       | FR-15                       | OQ-14           | FR-26                     | N/A: new                   | OQ-14                          |
-| Client completion      | FR-31, FR-32 | FR-35             | FR-33, FR-34, FR-38                | TDS-001 NFR-5                            | FR-36, OQ-9                          | DM wire types              | FR-37, FR-39                | FR-32                       | FR-30, OQ-13    | FR-41                     | N/A: new                   | FR-36                          |
-| Task handles           | OQ-9         | OQ-9              | OQ-9                               | OQ-9                                     | OQ-9                                 | OQ-9                       | OQ-9                        | OQ-9                        | OQ-9            | OQ-9                      | OQ-9                       | OQ-9                           |
-| Model-facing behavior  | OQ-2         | OQ-2              | OQ-2                               | OQ-2                                     | OQ-2                                 | OQ-2                       | OQ-2                        | OQ-2                        | OQ-2            | OQ-2                      | OQ-2                       | OQ-2                           |
-| Claude Code bridge     | OQ-15        | OQ-15             | OQ-15                              | N/A: one bridge per run                  | OQ-15                                | OQ-15                      | OQ-15                       | OQ-15                       | OQ-15           | OQ-15                     | OQ-15                      | OQ-15                          |
-
-Cells naming an open question, or a requirement it blocks, are completed with the answers.
+| Row                    | N                                    | In                                                 | Err                                                                                             | Conc                                      | Int                                                     | St                                              | Lim                                                                 | Sec                                   | Cfg                                         | Obs                                       | Mig                                           | Life                                            |
+| ---------------------- | ------------------------------------ | -------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------- | ------------------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------- | ------------------------------------------- | ----------------------------------------- | --------------------------------------------- | ----------------------------------------------- |
+| Server declaration     | FR-1                                 | N/A: no input; derived from `tasks` (D-49)         | N/A: no explicit extension to reject (FR-57 withdrawn)                                          | N/A: fixed at construction                | N/A: stateless per request                              | N/A: no state                                   | N/A: constant `{}`                                                  | FR-1 (opt-in, D-4)                    | FR-1                                        | FR-26                                     | FR-51                                         | N/A: allocates nothing                          |
+| Tool flag              | FR-49                                | FR-49 (both values, default)                       | N/A: a `Literal` Pyright checks (NFR-1)                                                         | N/A: immutable tool                       | N/A: no state                                           | N/A: no state                                   | N/A: two values                                                     | N/A: no trust boundary                | FR-49                                       | N/A: nothing to report                    | FR-49 (default keeps behavior)                | N/A: attribute of the tool                      |
+| Task creation          | FR-2, FR-3                           | FR-5, FR-8                                         | FR-29, FR-55                                                                                    | FR-3 (one job per call)                   | FR-55 (orphan job)                                      | DM server state                                 | FR-55 (store content limits)                                        | FR-14, FR-15, FR-29                   | FR-27, FR-63                                | FR-26                                     | N/A: new                                      | DM lifecycle (the store owns the job)           |
+| Non-declaring client   | FR-4                                 | FR-4                                               | FR-4                                                                                            | N/A: no task                              | TDS-001 FR-22                                           | N/A: no task                                    | N/A: no task                                                        | FR-4                                  | N/A: no setting                             | FR-26                                     | N/A: new                                      | N/A: no job                                     |
+| Job registration       | FR-7                                 | N/A: no caller input; registered at import         | FR-7 (name taken)                                                                               | FR-53 (two hosts in one process)          | N/A: registered for the process                         | N/A: registered or not                          | N/A: one job for the process                                        | N/A: no caller input                  | FR-22                                       | N/A: nothing to report                    | FR-7 (taken name at import), FR-51            | FR-7 (never unregistered, DM lifecycle)         |
+| Job argument           | FR-8                                 | FR-8, FR-29                                        | FR-29, FR-55, FR-71                                                                             | N/A: immutable once stored                | FR-23                                                   | N/A: immutable                                  | FR-55                                                               | FR-26, FR-51 (clear text)             | FR-29                                       | FR-26                                     | TDS-001 FR-159                                | DM lifecycle (the store owns it)                |
+| Job result             | FR-9, FR-65                          | FR-9                                               | FR-10, FR-21                                                                                    | N/A: written once by the claiming runner  | FR-23                                                   | DM server state, D-36                           | FR-21 (result rejected)                                             | FR-26                                 | N/A: no setting                             | FR-26                                     | N/A: new                                      | DM lifecycle (store retention, D-22)            |
+| Job execution          | FR-10, FR-11, FR-68                  | FR-11, FR-71                                       | FR-10, FR-21, FR-71                                                                             | FR-23, FR-53, FR-71                       | FR-23, FR-28, FR-69                                     | DM server state                                 | FR-22                                                               | FR-11, FR-71                          | FR-22                                       | FR-56                                     | N/A: new                                      | DM lifecycle (runtime and store are the host's) |
+| Host jobs runtime      | FR-3, FR-68 (TDS-001 FR-131, FR-137) | N/A: settings of the host, checked by haiway (C-9) | FR-55 (no runtime bound)                                                                        | FR-23 (shared store), FR-71               | FR-23, FR-60, FR-69                                     | DM private context states (serving state)       | N/A: concurrency is the host's (D-46)                               | FR-71 (shared store)                  | N/A: the host's settings (TDS-001 Settings) | FR-56 (RQ-H-4 for a `ServerContext` host) | FR-51 (Postgres schema, one store per server) | DM lifecycle (TDS-001 FR-131, FR-161)           |
+| Task key               | FR-27                                | FR-27 (31 and 32 bytes)                            | FR-27                                                                                           | N/A: read-only                            | N/A: draive persists no key                             | N/A: no state                                   | FR-27                                                               | FR-27, FR-26, A-6                     | FR-27                                       | FR-26                                     | FR-51 (rotation)                              | DM `MCPServerTasks` (application owns)          |
+| Task IDs and access    | FR-14, FR-15                         | FR-16                                              | FR-16                                                                                           | N/A: computed per call                    | FR-23 (valid across restarts)                           | N/A: no state of their own                      | N/A: fixed 64 characters                                            | FR-15, FR-16, FR-14 (D-47)            | FR-27                                       | FR-26                                     | FR-51 (rotation, renaming)                    | N/A: derived per call                           |
+| `tasks/get`            | FR-12, FR-13                         | FR-16                                              | FR-16                                                                                           | FR-12 (consistent read)                   | FR-23                                                   | FR-12                                           | FR-20                                                               | FR-15                                 | FR-20 (D-31)                                | FR-26                                     | N/A: new                                      | N/A: reads only                                 |
+| `tasks/update`         | FR-17                                | FR-17 (`inputResponses` ignored)                   | FR-16                                                                                           | N/A: changes nothing                      | N/A: changes nothing                                    | FR-17 (task unchanged), FR-6                    | N/A: `inputResponses` ignored; message size is TDS-001's            | FR-15                                 | N/A: no setting                             | FR-26                                     | N/A: new                                      | N/A: allocates nothing                          |
+| `tasks/cancel`         | FR-18                                | FR-16                                              | FR-16                                                                                           | FR-18 (idempotent, fenced by the store)   | FR-28                                                   | FR-18                                           | N/A: one task per call                                              | FR-15, FR-16 (server name in the tag) | N/A: no setting                             | FR-26                                     | N/A: new                                      | FR-18                                           |
+| TTL and expiry         | FR-19                                | N/A: server value                                  | FR-16 (evicted job)                                                                             | N/A: constant                             | N/A: constant                                           | N/A: constant `null`                            | N/A: unlimited (D-22)                                               | N/A: no caller input                  | N/A: no setting (D-22)                      | N/A: nothing to report                    | N/A: new                                      | DM lifecycle (store retention)                  |
+| Task subscriptions     | FR-59                                | FR-59 (`taskIds`)                                  | FR-25                                                                                           | N/A: nothing pushed, ended at once (D-48) | FR-61 (resubscribing client)                            | N/A: no notification state (TDS-001 FR-25)      | N/A: no agreed task ID                                              | FR-25                                 | N/A: no setting (D-27)                      | FR-26                                     | N/A: new                                      | N/A: no stream held (TDS-001 FR-25)             |
+| Client declaration     | FR-30                                | N/A: no input                                      | FR-30 (server without the extension)                                                            | N/A: constant                             | N/A: per request                                        | N/A: no state                                   | N/A: constant `{}`                                                  | FR-30 (opt-in, D-4)                   | FR-30                                       | N/A: nothing to report                    | FR-51                                         | N/A: allocates nothing                          |
+| Client wrapper         | FR-72                                | FR-72 (client with or without the extension)       | FR-72                                                                                           | N/A: immutable wrapper                    | N/A: keeps nothing                                      | N/A: no state of its own (TDS-001 Client state) | N/A: one client                                                     | N/A: no trust boundary                | FR-72 (`extensions`)                        | N/A: nothing to report                    | FR-51                                         | FR-72 (the caller owns the client)              |
+| Task completion        | FR-31, FR-45                         | FR-31 (any initial status)                         | TDS-001 FR-11                                                                                   | N/A: sends no request                     | N/A: keeps nothing                                      | DM wire types                                   | N/A: one text block                                                 | FR-41, FR-51                          | FR-30                                       | FR-41                                     | N/A: new                                      | N/A: allocates nothing                          |
+| Handle API             | FR-40, FR-73                         | FR-35, FR-40, FR-73                                | FR-35, FR-40, FR-73                                                                             | TDS-001 NFR-5, FR-73 (concurrent starts)  | FR-40 (stateless resume)                                | DM wire types                                   | FR-37 (`wait`)                                                      | FR-41                                 | N/A: no setting                             | FR-41                                     | N/A: new                                      | FR-40 (caller owns client and IDs)              |
+| Result conversion      | FR-32                                | FR-32 (listed tool or not)                         | FR-32, FR-62                                                                                    | N/A: one conversion per read              | FR-40 (stateless resume)                                | DM wire types                                   | N/A: result as received                                             | FR-32                                 | N/A: no setting                             | FR-41                                     | N/A: new                                      | N/A: allocates nothing                          |
+| Status tool            | FR-42, FR-44                         | FR-44, FR-47                                       | FR-33, FR-34, FR-47, FR-66                                                                      | TDS-001 NFR-5                             | N/A: one request per call                               | DM wire types                                   | N/A: one tool                                                       | FR-41, FR-44 (routing)                | N/A: no setting                             | FR-41                                     | N/A: new                                      | N/A: the provider holds clients only            |
+| Cancel tool            | FR-43                                | FR-44, FR-47                                       | FR-47                                                                                           | TDS-001 NFR-5                             | N/A: one request per call                               | FR-18 (server side)                             | N/A: one tool                                                       | FR-41, FR-44 (routing)                | N/A: no setting                             | FR-41                                     | N/A: new                                      | N/A: the provider holds clients only            |
+| Wait helper            | FR-62                                | FR-64                                              | FR-38, FR-62                                                                                    | TDS-001 NFR-5                             | FR-37 (caller's cancellation ends only the wait), FR-38 | FR-62                                           | FR-37, FR-39                                                        | FR-41                                 | FR-37, FR-39 (D-32, D-33)                   | FR-41                                     | N/A: new                                      | N/A: holds nothing between reads                |
+| Claude Code bridge     | FR-46                                | N/A: the agent's tools                             | FR-4 (no declaration), FR-61                                                                    | N/A: one host per run (TDS-001 FR-161)    | FR-46 (tasks end with the run)                          | FR-46                                           | N/A: haiway defaults of the bridge's runtime (TDS-001 FR-161), D-31 | FR-46 (key per run), TDS-001 FR-115   | FR-46                                       | FR-46, FR-56 (agent's observability)      | FR-61 (live check)                            | FR-46, DM lifecycle                             |
+| Poll interval          | FR-20                                | FR-63                                              | FR-63                                                                                           | N/A: constant per server                  | N/A: constant                                           | N/A: no state                                   | FR-63                                                               | N/A: no caller input                  | FR-20, FR-63 (D-31)                         | N/A: nothing to report                    | N/A: new                                      | N/A: allocates nothing                          |
+| Task run observability | FR-56                                | N/A: no setting (D-46)                             | FR-10 (failures logged by type); FR-22, FR-21 (a host preparer that raises fails the try, D-70) | N/A: one backend per host                 | N/A: per run                                            | N/A: no state                                   | N/A: no limit                                                       | FR-26                                 | N/A: the host's (D-46)                      | FR-56                                     | FR-51 (haiway 0.73.0 pinned, D-69)            | N/A: allocates nothing                          |
+| Early-stop helper      | FR-60                                | N/A: no input                                      | FR-60 (outside a task, `JobsMissing`)                                                           | N/A: one read                             | FR-60 (closed runtime raises `JobsMissing`)             | FR-28                                           | N/A: one read                                                       | N/A: no caller input                  | N/A: no setting                             | N/A: nothing to report                    | N/A: new                                      | N/A: allocates nothing                          |
 
 ## Open questions
 
-OQ-1 to OQ-9 are blocking; OQ-10 to OQ-16 are not, and their requirements are written with the
-recommended or first option marked as open. Ask OQ-7 with or before OQ-1 (its "Bearer task IDs"
-option removes G-2 from OQ-1), OQ-1 before OQ-5 and OQ-8, OQ-3 before OQ-5 (one answer of OQ-3 voids
-OQ-5), and OQ-2 before OQ-9.
+No question is open. OQ-1 to OQ-9 and OQ-16 are resolved by D-9 to D-18 (round 1), OQ-10 to OQ-15
+and OQ-17 to OQ-21 by D-20 to D-30 (round 2), with the defaults the user left open set by the main
+agent as D-31 to D-34. The decisions of 2026-12-14 (D-46 to D-64) raised no new question. Each
+question is kept below as asked, as the record of the decision; their "Why it matters" lines name
+the requirements as they stood when asked.
 
 ### OQ-1 — Closing the gaps of haiway jobs
+
+**Resolved:** [D-9](#decisions).
 
 - **Header:** Jobs gaps
 - **Question:** haiway 0.68.1 jobs have no owner field, no per-job time lookup, no cancellation and
@@ -542,24 +2309,20 @@ OQ-5), and OQ-2 before OQ-9.
         migration) holding per task the owner key, the job ID, the creation and update times and a
         cancel request; the job store keeps execution and outcome; two stores to deploy and keep
         consistent, linked by the job ID.
-- **Recommendation:** Extend haiway first: every gap is a missing capability of the job store
-    (`haiway/context/jobs/runtime.py:98-111`, `store.py:82-136`, `types.py:40`), and draive task
-    records would keep a second copy of each task's lifecycle beside the job it describes. A task ID
-    sealing the job ID, owner and creation time with a server secret, without any store, was
-    considered and left out: it has no source for `lastUpdatedAt` of a failed task (`JobError`
-    carries no time, `types.py:90-108`).
+- **Recommendation:** Extend haiway first: every gap is a missing capability of the job store, and
+    draive task records would keep a second copy of each task's lifecycle beside the job it
+    describes.
 
 ### OQ-2 — How a task reaches the model
+
+**Resolved:** [D-11](#decisions).
 
 - **Header:** Model view
 - **Question:** When a model calls a remote MCP tool whose server answers with a task, should the
     tool call block until the task ends, return a handle the model polls with a tool, or deliver the
     result on a later turn?
 - **Why it matters:** Blocking. Decides FR-40, FR-45 and whether `src/draive/tools/` changes. Today
-    every tool request is answered within the same `Toolbox.handle` call and generation iteration
-    (`src/draive/tools/toolbox.py:288-322`; `src/draive/agents/agent.py:289-300`), and
-    `ModelToolResponse` has no pending state (per CodeExplorer:
-    `src/draive/models/types.py:523-588`).
+    every tool request is answered within the same `Toolbox.handle` call and generation iteration.
 - **Options:**
     - **Block until done** — the remote tool awaits the task inside its call; the model sees one tool
         response as for a synchronous tool; no tools-layer change; the turn waits up to the bound of
@@ -569,19 +2332,19 @@ OQ-5), and OQ-2 before OQ-9.
         polling; handles live per client entering (OQ-9).
     - **Deferred result** — the tool answers "started" and the result is added to the context on a
         later turn; needs a new pending state of tool responses, storage of pending results per
-        conversation and changes to every generation loop that calls `Toolbox.handle` (agents,
-        completion, steps, realtime; per CodeExplorer).
+        conversation and changes to every generation loop that calls `Toolbox.handle`.
 - **Recommendation:** none; the choice is a product decision.
 
 ### OQ-3 — Jobs runtime and job names
+
+**Resolved:** [D-13](#decisions).
 
 - **Header:** Runtime
 - **Question:** Who enters haiway's `Jobs.scope` for a server's task tools, and how are job names
     chosen, given the process-wide registry and names unique per database?
 - **Why it matters:** Blocking. Decides RQ-2, RQ-3, FR-7, FR-23, FR-24. A name registered twice
-    raises `ValueError` (`registration.py:100-110`), so two `MCPServer`s of one name in one process
-    (tests, the bridge per run) cannot each register; a job runs in the context copied when
-    `Jobs.scope` was entered (`access.py:239-244`), so the server's tools must be in that context.
+    raises `ValueError`, so two `MCPServer`s of one name in one process cannot each register; a job
+    runs in the context copied when `Jobs.scope` was entered.
 - **Options:**
     - **Server lifespan owns it** — `MCPServer` takes the job store and a concurrency limit; entering
         its lifespan enters the disposables, then `Jobs.scope` with the tools in context; the job name
@@ -589,16 +2352,18 @@ OQ-5), and OQ-2 before OQ-9.
         web instance spawn only, for worker instances constructed with the same server.
     - **Application owns it** — the application enters `Jobs.scope` itself around its host and
         registers the server's job function, which `MCPServer` exposes; the server only spawns and
-        reads; the application binds the tools the job body needs before entering the scope.
+        reads.
 - **Recommendation:** none; both are sound and differ in who owns the runtime.
 
 ### OQ-4 — Which tools run as tasks
+
+**Resolved:** [D-16](#decisions).
 
 - **Header:** Task tools
 - **Question:** Which tools of a tasks-enabled `MCPServer` run as tasks for a declaring client:
     every tool, tools named in the server's task configuration, or tools flagged on the tool itself?
 - **Why it matters:** Blocking. Decides FR-2, RQ-2 and the tool interface. The extension has no
-    per-tool `taskSupport`, so the server alone decides ([R-4](#references), [R-6](#references)).
+    per-tool `taskSupport`, so the server alone decides.
 - **Options:**
     - **Every tool** — enabling tasks makes every tool a task tool for a declaring client; short tools
         pay a job store write and at least one poll.
@@ -610,28 +2375,26 @@ OQ-5), and OQ-2 before OQ-9.
 
 ### OQ-5 — Reaching the jobs runtime from requests
 
+**Resolved:** [D-14](#decisions).
+
 - **Header:** Spawn path
 - **Question:** If the server lifespan enters `Jobs.scope` (OQ-3), request handlers do not run in
     the context where it bound the runtime; how should the `tools/call` wrapper spawn and read jobs?
 - **Why it matters:** Blocking (feasibility of FR-3, FR-12, FR-24) when OQ-3 picks "Server lifespan
-    owns it"; void when the application enters `Jobs.scope` around its host before the listener
-    starts, since request tasks then inherit the runtime (inferred, see [Unverified](#unverified)).
-    haiway binds the runtime as a context variable in the scope's context (`access.py:78`);
-    `JobsRuntime.binding()` exists but `JobsRuntime` is not exported (`runtime.py:119-127`;
-    `context/jobs/__init__.py:48-89`); TDS-001 opens request scopes with the lifespan's states, not
-    in the lifespan's context (TDS-001 FR-137), and runs each bridge call in the context captured at
-    bridge entry (TDS-001 FR-136). Ask after OQ-1 and OQ-3.
+    owns it". haiway 0.68.1 bound the runtime as a context variable and did not export a way to bind
+    it elsewhere.
 - **Options:**
     - **Public haiway binding** — haiway exports a way to bind an entered runtime in another scope
         (with OQ-1 "Extend haiway first"); the request scope binds it.
     - **haiway internal** — draive imports `JobsRuntime` from `haiway.context.jobs.runtime` and uses
-        `current()` and `binding()`; works on 0.68.1 and breaks silently when haiway changes them.
+        `current()` and `binding()`; breaks silently when haiway changes them.
     - **Lifespan spawner task** — a task started in the runtime's context serves spawn and read
-        requests from handlers through a bounded queue; public API only; one extra hop per request and
-        a queue bound to choose.
+        requests from handlers through a bounded queue; one extra hop per request.
 - **Recommendation:** none until OQ-1 is answered; with "Extend haiway first", the first option.
 
 ### OQ-6 — Request context inside a task
+
+**Resolved:** [D-15](#decisions).
 
 - **Header:** Task context
 - **Question:** A task-run tool runs in a job and sees neither `ctx.state(MCPRequest)` (TDS-001
@@ -642,13 +2405,14 @@ OQ-5), and OQ-2 before OQ-9.
     - **Rebuild both** — the argument carries the `MCPRequest` and the principal; `authorizing` must
         return a serializable `State` when tasks are enabled; a principal holding secrets puts them in
         the job store in clear text.
-    - **Request only** — the argument carries the `MCPRequest` (protocol data); the principal is not
-        available to task-run tools; RQ-4 amends TDS-001 FR-67 and FR-137 for them.
-    - **Neither** — task-run tools see neither; RQ-4 amends TDS-001 FR-67 and FR-137; tools that need
-        them are not task tools.
+    - **Request only** — the argument carries the `MCPRequest`; the principal is not available to
+        task-run tools.
+    - **Neither** — task-run tools see neither; tools that need them are not task tools.
 - **Recommendation:** none.
 
 ### OQ-7 — Access to a task
+
+**Resolved:** [D-10](#decisions) (re-asked on 2026-12-11 after the haiway maintainer's note, D-19).
 
 - **Header:** Task access
 - **Question:** Should a draive server let only the principal that created a task read and cancel
@@ -656,195 +2420,435 @@ OQ-5), and OQ-2 before OQ-9.
     `State` returned by `authorizing`?
 - **Why it matters:** Blocking. Decides FR-14, FR-15 and the server configuration. The extension
     requires "authentication and authorization checks on each task-related request" and allows task
-    IDs as bearer tokens, without binding a task to its creator (C-7). With binding, OQ-1 decides
-    where the key is kept.
+    IDs as bearer tokens, without binding a task to its creator.
 - **Options:**
     - **Bearer task IDs** — any request that passes `authorizing` and holds the unguessable task ID
-        reaches the task; no owner key is kept, so G-2 needs no answer; a leaked task ID exposes the
-        task's result to any authorized caller.
+        reaches the task; a leaked task ID exposes the task's result to any authorized caller.
     - **Owner by application function** — the task configuration takes a function from the principal
-        (or `None` without `authorizing`) to a string key, kept with the task and compared on every
-        task request; a foreign task answers as unknown (`-32602`).
-    - **Owner by principal JSON** — the key is the SHA-256 of the principal's JSON, no setting; a
-        principal with a field that changes between requests (an expiry, a token) locks its creator
-        out of the task.
+        to a string key, kept with the task and compared on every task request; a foreign task answers
+        as unknown (`-32602`).
+    - **Owner by principal JSON** — the key is the SHA-256 of the principal's JSON; a principal with a
+        field that changes between requests locks its creator out of the task.
 - **Recommendation:** none.
 
 ### OQ-8 — Cancellation
+
+**Resolved:** [D-17](#decisions).
 
 - **Header:** Cancel
 - **Question:** What should `tasks/cancel` do to the job of a task: only acknowledge, or stop the
     work and make the task `cancelled`?
 - **Why it matters:** Blocking. Decides FR-18 and the `cancelled` row of the state mapping. The
-    extension requires only an acknowledgement ([R-4](#references)); haiway has no cancel (G-4). Ask
-    after OQ-1.
+    extension requires only an acknowledgement.
 - **Options:**
     - **Acknowledge only** — the task runs on to `completed` or `failed`; `cancelled` is never
         reported by a draive server.
     - **Stop the work** — a pending job never runs and a running one is cancelled, the task becomes
-        `cancelled`; needs the cancel capability of OQ-1's first or second option.
+        `cancelled`; needs the cancel capability of OQ-1.
 - **Recommendation:** none.
 
 ### OQ-9 — Task handles on the client
+
+**Resolved:** [D-12](#decisions).
 
 - **Header:** Handles
 - **Question:** Should `MCPClient` expose task handles to callers (start a task tool call, read its
     status, cancel it, resume it by task ID after a restart), or only the final result of a tool
     call?
 - **Why it matters:** Blocking for the client interface (FR-40). Clients "SHOULD persist task IDs to
-    durable storage so that polling can resume after a crash or restart" ([R-4](#references)). Ask
-    after OQ-2: its second and third options need handles.
+    durable storage so that polling can resume after a crash or restart".
 - **Options:**
     - **No handles** — a tool call returns its final result; task IDs live in memory and are lost when
-        the process ends, against the extension's SHOULD.
+        the process ends.
     - **Handle API** — `MCPClient` gains calls to start a tool call as a task, read and cancel it by
         task ID, and resume it after a restart; persisting task IDs is the caller's.
 - **Recommendation:** none.
 
 ### OQ-10 — Task TTL and expiry
 
+**Resolved:** [D-22](#decisions).
+
 - **Header:** Task TTL
-- **Question:** What `ttlMs` should a draive server report, and what should it answer for a task
-    older than it?
-- **Why it matters:** Not blocking. Decides FR-16, FR-19. Postgres never deletes jobs and the memory
-    store forgets all but the last 256 settled jobs (G-5).
+- **Question:** When a draive MCP server runs a tool as a background task, every task report must
+    say how long the server keeps the task (`ttlMs`). haiway 0.72's job stores still never expire
+    jobs: Postgres keeps every row until the deployment deletes it, and the in-memory store forgets
+    all but the 256 most recently finished jobs. What lifetime should a draive server report, and
+    what should it answer for an older task?
+- **Why it matters:** Not blocking. Decides FR-19 and the expired case of FR-16 (`memory.py:43`,
+    `399-409`; `postgres/jobs.py:659-661`).
 - **Options:**
-    - **Unlimited** — `ttlMs` `null`; a task is answered as long as the store holds its job.
-    - **Server setting** — a TTL setting with a default to choose; past it, `tasks/get`,
-        `tasks/update` and `tasks/cancel` answer `-32602` "Task has expired"; rows stay until the
-        deployment deletes them.
-- **Recommendation:** none.
+    - **Unlimited** — report `ttlMs: null`; a task is answered as long as the store holds its job;
+        with the in-memory store an old task disappears after 256 later ones finish and is answered as
+        unknown; no new setting.
+    - **Server setting** — a TTL setting of the task configuration, default to choose; past it every
+        task request answers "unknown" (`-32602`) although the row stays; the cutoff compares the
+        store's creation time with the server's clock, so clock skew moves it; rows still need the
+        deployment's cleanup.
+    - **Setting plus haiway deletion** — as the server setting, and haiway gains deletion of settled
+        jobs older than a bound (a new "Required from haiway" item), so deployments stop deleting rows
+        themselves; ships after that haiway release.
+- **Recommendation:** none; a trade-off between retention and storage.
+- **Blocks:** FR-16 (expired case), FR-19.
 
 ### OQ-11 — Execution limits
 
+**Resolved:** [D-21](#decisions).
+
 - **Header:** Limits
-- **Question:** What time limit per try and how many retries should the job of a task tool get?
-- **Why it matters:** Not blocking. Decides FR-22 and A-2. A crashed try keeps the task `working`
-    until its deadline (`access.py:167-180`); a retried tool call repeats its side effects.
+- **Question:** A task tool runs as a haiway job with a time limit per try (default one hour) and a
+    number of retries (default none). The limits belong to one job per server, so they cannot differ
+    per tool. A crashed run keeps the task "working" until its limit passes, and each retry, like
+    each run a server restart interrupts, repeats the tool's side effects. Which limits should a
+    task job get?
+- **Why it matters:** Not blocking. Decides FR-22 and A-2 (`access.py:228-255`,
+    `registration.py:44-82`).
 - **Options:**
-    - **haiway defaults** — 3600 s per try, no retry (`access.py:115-116`).
-    - **Server settings** — `time_limit` and `retry_limit` settings of the task configuration, with
-        defaults to choose.
-    - **Per tool** — limits per task tool, falling back to server settings.
+    - **haiway defaults** — 3600 s per try, no retry, no setting; a crashed task stays `working` up to
+        an hour.
+    - **Server settings** — `time_limit` and `retry_limit` of the task configuration, with defaults to
+        choose; two same-name servers in one process have to agree, since the first registration of
+        the job wins and the second lifespan entering raises `ValueError` when they differ.
 - **Recommendation:** none.
+- **Blocks:** FR-22.
 
 ### OQ-12 — Poll interval of the server
 
+**Resolved:** [D-26 and D-31](#decisions).
+
 - **Header:** Poll hint
-- **Question:** Should a draive server send `pollIntervalMs`, and with which value?
-- **Why it matters:** Not blocking. Decides FR-20.
+- **Question:** A task report may suggest how often the client should check it again
+    (`pollIntervalMs`), and Claude Code polls once per interval. Should a draive server send this
+    hint, and with which value?
+- **Why it matters:** Not blocking. Decides FR-20 and the hint in the status tool's text (FR-42).
 - **Options:**
-    - **Omit** — clients choose their own cadence.
-    - **Server setting** — a setting with a default to choose, sent on every task.
+    - **Omit** — clients choose their own cadence; the model gets no hint when to check again.
+    - **Server setting** — a setting of the task configuration with a default to choose, sent on every
+        task.
 - **Recommendation:** none.
+- **Blocks:** FR-20.
 
-### OQ-13 — Client polling bounds
+### OQ-13 — Waiting for a task on the client
 
-- **Header:** Client poll
-- **Question:** How long should `MCPClient` wait for one task, how often should it poll when the
-    server sends no `pollIntervalMs`, and what should a failed poll do?
-- **Why it matters:** Not blocking. Decides FR-31, FR-36 to FR-39.
+**Resolved:** [D-24 and D-32 to D-34](#decisions).
+
+- **Header:** Client wait
+- **Question:** With the answer "handle and status tool", draive's MCP client never waits for a task
+    on its own: the model polls through the status tool and applications call `get`. Should the
+    client's task API also offer a helper that waits until a task ends, and with which bounds?
+- **Why it matters:** Not blocking. Decides FR-37 to FR-39 (re-evaluated in round 2; round 1 asked
+    for polling bounds of a blocking call).
 - **Options:**
-    - **No overall bound** — wait until a terminal status or the caller's cancellation; a default
-        interval to choose when none is sent; a failed `tasks/get` fails the call.
-    - **Task timeout setting** — `MCPClient.streamable_http(task_timeout=...)` with a default to
-        choose; at it, `tasks/cancel` is sent and `MCPTimeout` raised; a default interval to choose; a
-        failed `tasks/get` is retried a number of times to choose before failing.
+    - **No wait helper** — applications loop over `get` themselves; FR-37 to FR-39 are withdrawn.
+    - **Wait helper** — `wait(task_id, *, timeout)` polls `tasks/get` at the server's `pollIntervalMs`
+        or a default interval to choose, fails at a timeout to choose, and handles a failed poll by a
+        rule to choose (fail at once or retry a number of times).
 - **Recommendation:** none.
+- **Blocks:** FR-37, FR-38, FR-39.
 
 ### OQ-14 — Pushed task notifications
 
+**Resolved:** [D-27](#decisions).
+
 - **Header:** Push
-- **Question:** Should a draive server push `notifications/tasks` on `subscriptions/listen` and the
-    client listen for them, or should both rely on polling?
-- **Why it matters:** Not blocking. Decides FR-25. Pushing is optional ([R-4](#references)).
+- **Question:** A server may push task status changes over a subscription instead of only answering
+    polls. haiway jobs offer no change notification, so a push would itself poll the job store per
+    subscribed task. Should a draive server push, or should both sides rely on polling?
+- **Why it matters:** Not blocking. Decides FR-59 and the scope of RQ-10.
 - **Options:**
-    - **Polling only** — the server pushes nothing, acknowledges a `taskIds` subscription with an
-        empty list of agreed task IDs (inferred from "if any", [R-4](#references)), and the client
-        polls.
-    - **Server push** — the server polls its job store per subscribed task and pushes status changes;
-        the client listens instead of polling.
-- **Recommendation:** Polling only: haiway jobs offer polling only
-    (`haiway/context/jobs/runtime.py:151-156`), so a push would itself poll the store.
+    - **Polling only** — the server acknowledges a `taskIds` subscription with an empty list of agreed
+        task IDs and pushes nothing; clients poll.
+    - **Server push** — the server reads its store per subscribed task at an interval and pushes
+        changes; one store read per task per interval; the status tool still polls.
+- **Recommendation:** Polling only: haiway 0.72 has no change notification ("Nothing polls the store
+    for it", `access.py:390`; `Job.wait` polls, `runtime.py:398-447`), so a push adds store reads
+    without beating polling at the same interval.
+- **Blocks:** FR-59.
 
 ### OQ-15 — Tasks over the Claude Code bridge
 
+**Resolved:** [D-28](#decisions).
+
 - **Header:** Bridge
-- **Question:** Should the Claude Code tools bridge serve draive tools as tasks to Claude Code?
-- **Why it matters:** Not blocking. Decides FR-46, RQ-5. Claude Code's task support is a public beta
-    whose declaration of the extension is unverified (A-4, C-4); Codex does not use `draive.mcp`.
+- **Question:** When draive runs Claude Code, draive tools reach it through a local MCP server, the
+    tools bridge. Claude Code's documentation says it declares task support and polls tasks, but a
+    third-party source says non-interactive runs, the way draive runs it, get no MCP tasks. Should
+    the bridge run task tools as tasks for Claude Code?
+- **Why it matters:** Not blocking. Decides FR-46 and RQ-5 (A-4, C-4).
 - **Options:**
-    - **Not on the bridge** — the bridge's server enables no tasks; Claude Code waits on each tool
-        call as today.
-    - **Serve tasks** — the bridge's server enables tasks with an in-memory store per run; a live
-        check of the pinned Claude Code passes before this ships, as TDS-002 FR-61.
+    - **Not on the bridge** — the bridge serves no tasks; Claude Code waits on every tool call as
+        today; no live check.
+    - **Serve tasks** — the bridge's server gets a task configuration with an in-memory store and a
+        random key per run; a live check of the pinned Claude Code passes before this ships, as for
+        skills (TDS-002 FR-61); where Claude Code does not declare tasks, task tools run synchronously
+        (D-18).
 - **Recommendation:** none.
+- **Blocks:** FR-46, RQ-5.
 
 ### OQ-16 — Task tools called by non-declaring clients
+
+**Resolved:** [D-18](#decisions).
 
 - **Header:** Fallback
 - **Question:** When a client that does not declare the Tasks extension calls a task tool, should
     the server run it synchronously or reject the call?
 - **Why it matters:** Not blocking. Decides FR-4. The server "MUST NOT return CreateTaskResult" to
-    such a client, and returns `-32021` when it is "unable to service" the request without a task
-    ([R-4](#references), Capability Negotiation); both options comply.
+    such a client, and returns `-32021` when it is "unable to service" the request without a task;
+    both options comply.
 - **Options:**
     - **Run synchronously** — the tool runs in the request as without tasks.
-    - **Reject** — `-32021` naming the extension; a task tool is only for declaring clients. Needs a
-        TDS-001 change: with `unsupported="core"` the `tools/call` wrapper is inactive for a
-        non-declaring client (TDS-001 FR-87), so it cannot answer; the wrapper would run for every
-        client and decide itself (an RQ added with this answer).
+    - **Reject** — `-32021` naming the extension; a task tool is only for declaring clients.
 - **Recommendation:** none.
+
+### OQ-17 — Stopping early outside a task
+
+**Resolved:** [D-29](#decisions).
+
+- **Header:** Early stop
+- **Question:** A cancelled task's tool keeps running unless it asks haiway whether it was cancelled
+    (`Jobs.cancel_requested()`). The same tool also runs directly for clients without task support,
+    and there that call raises an error instead of answering. Should draive offer its own check that
+    answers "not cancelled" outside a task?
+- **Why it matters:** Not blocking. Decides what FR-51 documents and whether the public surface
+    grows (`access.py:417-452`).
+- **Options:**
+    - **Document only** — tool authors call `Jobs.cancel_requested()` and catch `JobsMissing` and
+        `RuntimeError`; no new API.
+    - **draive helper** — a static method of `MCPServerTasks` returning `False` outside a task and
+        haiway's answer inside; one more public member to keep.
+- **Recommendation:** none.
+- **Blocks:** FR-51 (cancellation paragraph).
+
+### OQ-18 — Observability of task runs
+
+**Resolved:** [D-23](#decisions).
+
+- **Header:** Task logs
+- **Question:** A task tool runs in a background job, not inside the HTTP request, so it does not
+    record through the observability given to the server's web application (each application may
+    have its own). Left as is, its logs go to a Python logger named after the job. Where should task
+    runs record their logs and metrics?
+- **Why it matters:** Not blocking. Decides FR-56 (`access.py:202-205`; `executor.py:672-703`;
+    TDS-001 D-55).
+- **Options:**
+    - **Default logger** — no setting; logs go to the logger `draive.mcp.tasks/<server name>`; traces
+        link to the request that created the task, which haiway does already.
+    - **Server setting** — the task configuration takes an observability, in the forms `asgi(...)`
+        takes, used for every task run of the server.
+- **Recommendation:** none.
+- **Blocks:** FR-56.
+
+### OQ-19 — Default concurrency limit
+
+**Resolved:** [D-30](#decisions).
+
+- **Header:** Concurrency
+- **Question:** The task configuration says how many task jobs one server instance runs at once,
+    where 0 means the instance only creates tasks and separate workers run them. Should the setting
+    have a default?
+- **Why it matters:** Not blocking. Decides the signature of `MCPServerTasks`.
+- **Options:**
+    - **Required** — every server states it; no silent choice.
+    - **Default 2** — haiway's own default (`access.py:34`); servers run two tasks at once unless told
+        otherwise.
+- **Recommendation:** none.
+- **Blocks:** `MCPServerTasks.concurrency_limit`.
+
+### OQ-20 — Cancel tool for the model
+
+**Resolved:** [D-25](#decisions).
+
+- **Header:** Cancel tool
+- **Question:** The model checks remote tasks with a status tool. Should it also get a tool that
+    cancels a remote task? Cancelling cannot be undone: the task reports "cancelled" at once and its
+    result is discarded, though the remote tool may still finish its side effects.
+- **Why it matters:** Not blocking. Decides FR-43 (D-11 leaves it to a question if it is a product
+    call).
+- **Options:**
+    - **No cancel tool** — only applications cancel, through `MCPTasksClient.cancel`.
+    - **Cancel tool** — `mcp_task_cancel` with `server` and `task_id` in the same provider; the model
+        can stop work it started, or any task whose ID it saw.
+- **Recommendation:** none.
+- **Blocks:** FR-43.
+
+### OQ-21 — Tool of a resumed task
+
+**Resolved:** [D-20](#decisions).
+
+- **Header:** Task tool
+- **Question:** When a remote task finishes, its result has to become model content the way a direct
+    remote tool result does: checked against the tool's declared output format and, for structured
+    output, labelled with the tool's name. A task's result does not say which tool made it, and
+    resuming a task "by task ID" alone loses the tool's name. Should a task handle carry the tool's
+    name besides the task ID?
+- **Why it matters:** Blocking for the client's result conversion: decides the parameters of the
+    status tool (FR-44), the handle text, `MCPTasksClient.result` (FR-48) and FR-32 (C-7).
+- **Options:**
+    - **Task ID and tool name (Recommended)** — the handle text names the tool, the status tool takes
+        `server`, `tool` and `task_id`, `result` takes the tool's name, and persisted handles keep
+        both; task results are checked and labelled exactly like direct results.
+    - **Task ID only** — task results skip the output-format check and structured output gets a fixed
+        label; handles stay one ID, but a tool's result behaves differently when it came through a
+        task.
+- **Recommendation:** Task ID and tool name: TDS-001 FR-59 and D-32 then apply unchanged, and the
+    completion already receives the tool's name in the sent request (TDS-001
+    [Extensions](TDS-001-mcp-core.md#extensions), `MCPSentRequest`).
+- **Blocks:** FR-32, FR-48, FR-44 (parameters), [Handle text](#handle-text).
 
 ## Unverified
 
-- Every statement attributed to [R-1](#references) to [R-12](#references) and [R-16](#references) is
-    per WebExplorer; quotes came from fetches capped at short fragments, and the schema field list
-    from a summarized fetch of `schema.json`. They are re-checked against the raw files before the
-    requirement statements are written.
-- A second, targeted fetch of `specification/2026-07-28/tasks.md` and `schema.ts` at `cc9aaac`
-    confirmed the quotes on errors, non-declaring clients, security, polling, cancellation and
-    notifications, again through a summarizer capping quotes at about 125 characters; no section was
-    copied byte for byte. Commit `7b8e2bd` ("restore auth binding requirement", 2026-08-20) changed
-    only `specification/draft/tasks.md`, while the fetched `2026-07-28` file holds the same "Auth
-    binding" bullet; when it entered that file was not checked.
-- That request tasks inherit a `Jobs.scope` the application entered around its host before the
-    listener started (OQ-5) is inferred from asyncio copying the current context into the callbacks
-    and tasks it creates and from uvicorn creating request tasks without an explicit context
-    (`.venv/lib/python3.15/site-packages/uvicorn/protocols/http/h11_impl.py:248-254`, cited by
-    TDS-001); it was not run.
-- An empty list of agreed task IDs for a server that does not push (OQ-14) is inferred from "if
-    any"; the extension does not say it.
-- Claude Code's support of the extension (A-4) and Codex's (no source found).
-- C-2: the `2026-07-28` specification file changed after its lock commit.
-- Code facts marked "per CodeExplorer" were not re-opened here.
+- Statements attributed to [R-1](#references) to [R-12](#references), [R-16](#references) to
+    [R-18](#references) are per WebExplorer; quotes came from fetches through a summarizer that caps
+    quotes at about 125 characters, so no section was copied byte for byte, and the schema fields of
+    `Task` and `CreateTaskResult` were summarized, not quoted. They are re-checked against the raw
+    files at `09781e8` before code is written.
+- RFC 2104, RFC 4648 and the Python `hmac` documentation ([R-19](#references) to
+    [R-21](#references)) were read through WebExplorer on 2026-12-11; the RFC 4648 alphabet change
+    (`-` for `+`, `_` for `/`) was read from its Table 2 as summarized, not verbatim.
+- Claude Code's behavior with tasks in the runs draive starts (A-4, C-4): the live check of FR-61
+    has not run; its result is recorded here when it does. The conditions of A-4 and the quotes of
+    C-4 are from `https://code.claude.com/docs/en/mcp` and
+    `https://code.claude.com/docs/en/headless` as summarized by WebExplorer on 2026-12-11 (only the
+    first 100 000 of about 191 000 characters of the MCP page were read). The date Claude Code's
+    documentation added tasks, and its changelog between 2026-11-06 and 2026-11-24, were not read.
+- The `taskIds` member of the `subscriptions/listen` filter (FR-25, FR-59) was read only as
+    summarized ([R-4](#references), per WebExplorer on 2026-12-11), not from the schema. The lines
+    of the subscriptions page cited in FR-59 were read from a copy of the raw file at
+    `modelcontextprotocol/modelcontextprotocol` commit e913a6032fb7dcb9862ddf25953f07cbc6f2c563
+    fetched by the SubtaskManager on 2026-12-14.
+- The `tasks/update` rules of FR-17 and the `statusMessage` rule of FR-65 were read from
+    `specification/2026-07-28/tasks.md` at `09781e8` as summarized by WebExplorer on 2026-12-11.
+- That the stored job result of a `tools/call` is the object the core handler returns, without
+    `resultType`, is the form this document chooses for `CompletedTask.result`; whether peers expect
+    `resultType` inside `result` was not found in the sources read.
+- Every draive citation was opened at 7bc4353 in round 5 (D-60). Every haiway citation was
+    re-grounded at haiway 0.73.0 in round 6 (D-70) by a diff against 0.72.0: the lines of files the
+    diff shows unchanged were carried over, and the moved and changed lines were opened.
+- That a runtime claims the task jobs of its store whatever its context holds (FR-71) is read from
+    `executor.py:280`, not run; the main agent's probe for D-47 ran one module-level job for two
+    concurrent servers on haiway 0.72.0, and its record was not read here.
+- That task runs of a `ServerContext` host record through the observability it was given, also
+    inside a `ctx.scope` (FR-56, RQ-H-4), is read from `starlette/context.py:214-218`, `283-337`,
+    `context/jobs/access.py:101-108`, `executor.py:683-703` and `context/observability.py:965-1008`,
+    and probed on haiway 0.73.0 with `Logger` observabilities only; an `Observability` instance and
+    an `ObservabilityPreparing` were not run.
 
 ## Traceability
 
-Each planned requirement's source and blocking questions are in the table of
-[Behavior requirements](#behavior-requirements); the full table with acceptance counts follows the
-answers. D-1 to D-8 trace to the brief.
+Each requirement with its source, the number of its acceptance criteria and what it depends on. D-1
+to D-8 trace to the brief, D-9 to D-30 to the user's answers and notes of 2026-12-07 and 2026-12-11,
+D-31 to D-34 to the main agent's defaults, D-35 to its record of implied choices, D-36 to D-45 to
+its triage of the review of version 0.3, D-46 to D-65 to the decisions of 2026-12-14 (the user's,
+the SubtaskManager's and the main agent's review triage), D-66 to the user's answer of 2026-12-14
+D-67 to the main agent's triage of the user's answer to TDS-001 OQ-35, D-68 to the main agent's
+review triage of 2026-12-14 and D-69 and D-70 to the main agent's brief of 2026-12-14 (haiway
+0.73.0).
+
+| ID                                                                | Title                                               | Source                                                                                                                                                                                | Acceptance | Depends on                          |
+| ----------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | ----------------------------------- |
+| [FR-1](#fr-1--server-declaration)                                 | Server declaration                                  | D-4; [R-1](#references); [R-6](#references); TDS-001 FR-66, FR-156.                                                                                                                   | 2          | TDS-001 FR-156                      |
+| [FR-2](#fr-2--task-tools)                                         | Task tools                                          | D-16; [R-4](#references), Creation; TDS-001 FR-50, FR-70.                                                                                                                             | 3          | FR-49, TDS-001 FR-163               |
+| [FR-3](#fr-3--task-creation)                                      | Task creation                                       | [R-4](#references), Durability; [R-6](#references); `access.py:294-344`; D-9.                                                                                                         | 2          | FR-14, FR-19, FR-20, TDS-001 FR-137 |
+| [FR-4](#fr-4--non-declaring-clients)                              | Non-declaring clients                               | D-18; [R-4](#references), Capability Negotiation, Protocol Errors; TDS-001 FR-14, FR-70, FR-87.                                                                                       | 2          | TDS-001 FR-87                       |
+| [FR-5](#fr-5--legacy-task-parameter)                              | Legacy `task` parameter                             | [R-7](#references); [R-4](#references), Creation.                                                                                                                                     | 2          | —                                   |
+| [FR-6](#fr-6--no-input-requests-in-tasks)                         | No input requests in tasks                          | D-2; [R-4](#references), Input.                                                                                                                                                       | 1          | —                                   |
+| [FR-7](#fr-7--job-registration-and-names)                         | Job registration and names                          | D-47; `access.py:203-220`, `264-270`; `executor.py:280`; `postgres/jobs.py:653-656`.                                                                                                  | 3          | —                                   |
+| [FR-8](#fr-8--job-argument)                                       | Job argument                                        | D-15; D-47; `access.py:316-319`.                                                                                                                                                      | 2          | TDS-001 FR-159, FR-162              |
+| [FR-9](#fr-9--job-result)                                         | Job result                                          | [R-4](#references), Status rules; TDS-001 FR-49, FR-50; D-36; `registration.py:124-137`.                                                                                              | 4          | FR-10                               |
+| [FR-10](#fr-10--job-body)                                         | Job body                                            | TDS-001 FR-49, FR-147; `executor.py:695-703`.                                                                                                                                         | 2          | FR-11, FR-68, TDS-001 FR-164        |
+| [FR-11](#fr-11--request-context-in-a-task)                        | Request context in a task                           | D-15; D-38; D-46; TDS-001 FR-67, FR-111, FR-131, FR-137; `access.py:303-308`; `starlette/context.py:206-218`.                                                                         | 3          | FR-8, FR-68, TDS-001 FR-131, FR-159 |
+| [FR-12](#fr-12--tasksget)                                         | `tasks/get`                                         | [R-4](#references); [R-6](#references); `access.py:346-374`, `483-546`.                                                                                                               | 4          | FR-13, FR-16, FR-21                 |
+| [FR-13](#fr-13--task-times)                                       | Task times                                          | [R-6](#references); `types.py:568-639`.                                                                                                                                               | 1          | —                                   |
+| [FR-14](#fr-14--task-ids)                                         | Task IDs                                            | D-10; D-47; [R-19](#references); [R-20](#references); [R-4](#references), Security.                                                                                                   | 1          | —                                   |
+| [FR-15](#fr-15--task-access)                                      | Task access                                         | D-10; [R-4](#references), Security; TDS-001 FR-111.                                                                                                                                   | 2          | FR-16                               |
+| [FR-16](#fr-16--unknown-tasks)                                    | Unknown tasks                                       | D-10; D-47; [R-4](#references), Protocol Errors; [R-19](#references); `memory.py:403-409`.                                                                                            | 5          | —                                   |
+| [FR-17](#fr-17--tasksupdate)                                      | `tasks/update`                                      | D-39; [R-4](#references), `tasks/update`; FR-6.                                                                                                                                       | 2          | FR-16                               |
+| [FR-18](#fr-18--taskscancel)                                      | `tasks/cancel`                                      | D-17; [R-4](#references), Cancellation; `access.py:376-415`.                                                                                                                          | 3          | FR-16                               |
+| [FR-19](#fr-19--task-ttl)                                         | Task TTL                                            | D-22; [R-6](#references).                                                                                                                                                             | 1          | —                                   |
+| [FR-20](#fr-20--poll-interval)                                    | Poll interval                                       | D-26; D-31; [R-6](#references).                                                                                                                                                       | 2          | —                                   |
+| [FR-21](#fr-21--failed-jobs)                                      | Failed jobs                                         | D-3; TDS-001 FR-147; `access.py:228-235`.                                                                                                                                             | 1          | —                                   |
+| [FR-22](#fr-22--time-limit-and-retries)                           | Time limit and retries                              | D-21; `access.py:185-292`; A-2. D-70.                                                                                                                                                 | 1          | —                                   |
+| [FR-23](#fr-23--restarts-and-several-instances)                   | Restarts and several instances                      | D-46; `access.py:51-63`, `98-100`; `postgres/jobs.py:647-690`; `starlette/context.py:108-111`.                                                                                        | 2          | FR-68, TDS-001 FR-131               |
+| [FR-24](#fr-24--jobs-runtime-withdrawn)                           | Jobs runtime (withdrawn)                            | —                                                                                                                                                                                     | —          | —                                   |
+| [FR-25](#fr-25--task-subscriptions-from-non-declaring-clients)    | Task subscriptions from non-declaring clients       | [R-4](#references); D-48; TDS-001 FR-167.                                                                                                                                             | 1          | TDS-001 FR-167                      |
+| [FR-26](#fr-26--server-logs)                                      | Server logs                                         | D-10; D-19; TDS-001 FR-72, FR-73.                                                                                                                                                     | 2          | —                                   |
+| [FR-27](#fr-27--task-key)                                         | Task key                                            | D-10; D-57; [R-21](#references); `haiway/types/sensitive.py:17-22`, `53-56`.                                                                                                          | 2          | TDS-001 FR-155                      |
+| [FR-28](#fr-28--cooperative-cancellation)                         | Cooperative cancellation                            | D-17; `access.py:376-452`.                                                                                                                                                            | 2          | —                                   |
+| [FR-29](#fr-29--principal-of-a-task)                              | Principal of a task                                 | D-15; D-51; TDS-001 D-74, FR-111, FR-147.                                                                                                                                             | 2          | TDS-001 FR-111, FR-162              |
+| [FR-30](#fr-30--client-declaration)                               | Client declaration                                  | D-4; D-49; D-55; TDS-001 FR-68, FR-86, FR-150, FR-173.                                                                                                                                | 2          | TDS-001 FR-150, FR-173              |
+| [FR-31](#fr-31--completing-a-task-result)                         | Completing a task result                            | D-11; TDS-001 FR-86.                                                                                                                                                                  | 1          | TDS-001 FR-86, FR-165               |
+| [FR-32](#fr-32--completed-tasks)                                  | Completed tasks                                     | [R-6](#references); D-3; D-20; TDS-001 FR-59, FR-60, FR-166, D-67.                                                                                                                    | 4          | TDS-001 FR-166                      |
+| [FR-33](#fr-33--failed-tasks)                                     | Failed tasks                                        | D-3; TDS-001 FR-60.                                                                                                                                                                   | 1          | —                                   |
+| [FR-34](#fr-34--cancelled-tasks)                                  | Cancelled tasks                                     | D-3; [R-6](#references).                                                                                                                                                              | 1          | —                                   |
+| [FR-35](#fr-35--input-required-tasks)                             | Input-required tasks                                | D-2; TDS-001 FR-29.                                                                                                                                                                   | 1          | —                                   |
+| [FR-36](#fr-36--caller-cancellation-withdrawn)                    | Caller cancellation (withdrawn)                     | —                                                                                                                                                                                     | —          | —                                   |
+| [FR-37](#fr-37--wait-bound)                                       | Wait bound                                          | D-24; D-33; `runtime.py:398-447`.                                                                                                                                                     | 2          | —                                   |
+| [FR-38](#fr-38--failed-polls)                                     | Failed polls                                        | D-34; TDS-001 FR-20, FR-89, FR-123.                                                                                                                                                   | 2          | —                                   |
+| [FR-39](#fr-39--poll-cadence)                                     | Poll cadence                                        | D-32; [R-4](#references), Polling.                                                                                                                                                    | 2          | —                                   |
+| [FR-40](#fr-40--task-handle-api)                                  | Task handle API                                     | D-12; [R-4](#references), Clients.                                                                                                                                                    | 3          | FR-73                               |
+| [FR-41](#fr-41--client-logs)                                      | Client logs                                         | D-10; TDS-001 FR-72.                                                                                                                                                                  | 1          | —                                   |
+| [FR-42](#fr-42--status-tool)                                      | Status tool                                         | D-11; D-44; [R-4](#references), Clients, Polling.                                                                                                                                     | 2          | FR-44                               |
+| [FR-43](#fr-43--cancel-tool)                                      | Cancel tool                                         | D-25; [R-4](#references), Cancellation.                                                                                                                                               | 1          | FR-44                               |
+| [FR-44](#fr-44--tasks-tools-provider)                             | Tasks tools provider                                | D-10; D-11; D-20; D-25.                                                                                                                                                               | 2          | —                                   |
+| [FR-45](#fr-45--tasks-and-the-model)                              | Tasks and the model                                 | D-11.                                                                                                                                                                                 | 1          | FR-31                               |
+| [FR-46](#fr-46--claude-code-bridge)                               | Claude Code bridge                                  | D-28; D-46; D-59; TDS-001 FR-82, FR-115, FR-136, FR-160, FR-161.                                                                                                                      | 4          | FR-61, TDS-001 FR-160, FR-161       |
+| [FR-47](#fr-47--failures-of-the-tasks-tools)                      | Failures of the tasks tools                         | D-3; [R-4](#references), Protocol Errors.                                                                                                                                             | 2          | FR-41                               |
+| [FR-48](#fr-48--reading-a-tasks-result-withdrawn)                 | Reading a task's result (withdrawn)                 | —                                                                                                                                                                                     | —          | —                                   |
+| [FR-49](#fr-49--tool-execution-flag)                              | Tool execution flag                                 | D-16; D-4; `src/draive/tools/function.py:129-170`, `268-328`.                                                                                                                         | 3          | —                                   |
+| [FR-50](#fr-50--tests)                                            | Tests                                               | `AGENTS.md`, Testing & CI; D-66; D-69.                                                                                                                                                | 1          | —                                   |
+| [FR-51](#fr-51--documentation)                                    | Documentation                                       | `AGENTS.md`, Documentation; D-10; D-15; D-17; D-20; D-29; D-46; D-47; D-53; D-66; D-69.                                                                                               | 1          | FR-56                               |
+| [FR-52](#fr-52--public-exports)                                   | Public exports                                      | D-58; `AGENTS.md`, Project Layout, Contribution Checklist; TDS-001 FR-81.                                                                                                             | 2          | —                                   |
+| [FR-53](#fr-53--same-name-servers-in-one-process)                 | Same-name servers in one process                    | D-47; TDS-001 FR-131, FR-161.                                                                                                                                                         | 1          | FR-7, FR-68                         |
+| [FR-54](#fr-54--claims-limited-to-the-servers-job-name-withdrawn) | Claims limited to the server's job name (withdrawn) | —                                                                                                                                                                                     | —          | —                                   |
+| [FR-55](#fr-55--task-creation-failures)                           | Task creation failures                              | TDS-001 FR-72, FR-147; `access.py:326-342`, `468-470`.                                                                                                                                | 3          | —                                   |
+| [FR-56](#fr-56--observability-of-task-runs)                       | Observability of task runs                          | D-46; D-65; TDS-001 FR-161; `context/observability.py:965-991`; `context/jobs/access.py:101-108`; `executor.py:683-703`; `starlette/context.py:214-218`, `283-337`. D-66; D-68; D-69. | 2          | FR-11                               |
+| [FR-57](#fr-57--explicit-tasks-extension-withdrawn)               | Explicit tasks extension (withdrawn)                | —                                                                                                                                                                                     | —          | —                                   |
+| [FR-58](#fr-58--lifespan-exit-with-tasks-withdrawn)               | Lifespan exit with tasks (withdrawn)                | —                                                                                                                                                                                     | —          | —                                   |
+| [FR-59](#fr-59--task-status-notifications)                        | Task status notifications                           | D-27; D-48; [R-4](#references), Push; [R-8](#references), `subscriptions.mdx:61-62`, `130-132`; TDS-001 FR-25, FR-26.                                                                 | 1          | TDS-001 FR-25, FR-26, FR-167        |
+| [FR-60](#fr-60--cancellation-check-for-tools)                     | Cancellation check for tools                        | D-29; D-42; `access.py:417-452`.                                                                                                                                                      | 4          | FR-11                               |
+| [FR-61](#fr-61--live-check-of-tasks-on-the-bridge)                | Live check of tasks on the bridge                   | D-28; D-48; TDS-002 FR-61; A-4; [R-17](#references).                                                                                                                                  | 2          | —                                   |
+| [FR-62](#fr-62--wait-outcomes)                                    | Wait outcomes                                       | D-12; D-24; D-52; TDS-001 FR-71.                                                                                                                                                      | 4          | FR-32, FR-35                        |
+| [FR-63](#fr-63--poll-interval-range)                              | Poll interval range                                 | [R-6](#references); TDS-001 [Settings](TDS-001-mcp-core.md#settings).                                                                                                                 | 1          | TDS-001 FR-155                      |
+| [FR-64](#fr-64--wait-arguments)                                   | Wait arguments                                      | `runtime.py:436-440`.                                                                                                                                                                 | 1          | —                                   |
+| [FR-65](#fr-65--status-message-of-failed-tasks)                   | Status message of failed tasks                      | D-40; [R-4](#references), Task Execution Errors; TDS-001 FR-50, FR-147.                                                                                                               | 3          | FR-10, FR-21                        |
+| [FR-66](#fr-66--input-required-tasks-in-the-status-tool)          | Input-required tasks in the status tool             | D-2; D-3; D-44.                                                                                                                                                                       | 1          | FR-44                               |
+| [FR-67](#fr-67--created-task-for-start-withdrawn)                 | Created task for `start` (withdrawn)                | —                                                                                                                                                                                     | —          | —                                   |
+| [FR-68](#fr-68--serving-state-for-the-task-job)                   | Serving state for the task job                      | D-46; D-47; `access.py:303-308`; `starlette/context.py:206-218`; TDS-001 FR-131.                                                                                                      | 2          | TDS-001 FR-131, FR-161, FR-164      |
+| [FR-69](#fr-69--interrupted-runs)                                 | Interrupted runs                                    | `access.py:51-63`; `executor.py:695-703`.                                                                                                                                             | 1          | TDS-001 FR-164                      |
+| [FR-70](#fr-70--task-jobs-only-in-server-runtimes-withdrawn)      | Task jobs only in server runtimes (withdrawn)       | —                                                                                                                                                                                     | —          | —                                   |
+| [FR-71](#fr-71--mismatched-task-runs)                             | Mismatched task runs                                | D-40; D-47; D-53; D-65; TDS-001 FR-111, FR-147, D-76; `executor.py:280`; `postgres/jobs.py:653-656`.                                                                                  | 4          | FR-7, FR-8, FR-68                   |
+| [FR-72](#fr-72--client-wrapper-construction)                      | Client wrapper construction                         | D-50; D-55; TDS-001 FR-173.                                                                                                                                                           | 2          | TDS-001 FR-173                      |
+| [FR-73](#fr-73--result-of-start)                                  | Result of `start`                                   | D-52; TDS-001 FR-11, FR-166, FR-171.                                                                                                                                                  | 4          | TDS-001 FR-166, FR-171              |
+| [NFR-1](#nfr-1--strict-typing-and-state-rules)                    | Strict typing and `State` rules                     | D-7; TDS-001 NFR-1, NFR-2.                                                                                                                                                            | 1          | —                                   |
+| [NFR-2](#nfr-2--type-specific-helpers-on-the-class)               | Type-specific helpers on the class                  | D-7; TDS-001 NFR-7.                                                                                                                                                                   | 1          | —                                   |
+| [NFR-3](#nfr-3--no-blocking-of-the-event-loop)                    | No blocking of the event loop                       | D-7; `AGENTS.md`, Concurrency & Async.                                                                                                                                                | 1          | —                                   |
 
 ## References
 
-Web sources were fetched on 2026-12-07 (per WebExplorer). `ext-tasks` files were read at main,
-commit `cc9aaac1047a9440b07486e38f37060bbebeef4c` (2026-11-04, "v0.2.3").
+Web sources were fetched on 2026-12-07 and, for R-3, R-4, R-17 to R-21, on 2026-12-11 (per
+WebExplorer). `ext-tasks` files were read at tag `v0.2.3`, commit
+`cc9aaac1047a9440b07486e38f37060bbebeef4c` (2026-11-04), and the specification at `main`, commit
+`09781e83a0ff0367b7df591ceb21ad9562d0e229` (2026-12-07).
 
-| ID   | Source                                                                                                                             |
-| ---- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| R-1  | MCP Tasks extension overview, `https://modelcontextprotocol.io/extensions/tasks/overview.md` (TDS-001 R-13)                        |
-| R-2  | MCP extensions overview, `https://modelcontextprotocol.io/extensions/overview.md`                                                  |
-| R-3  | `ext-tasks` README, `github.com/modelcontextprotocol/ext-tasks`, commit `cc9aaac`                                                  |
-| R-4  | `ext-tasks` specification, `specification/2026-07-28/tasks.md` and `specification/draft/tasks.md`, commit `cc9aaac`                |
-| R-5  | Reserved.                                                                                                                          |
-| R-6  | `ext-tasks` schema, `schema/2026-07-28/schema.ts` and `schema.json`, commit `cc9aaac`                                              |
-| R-7  | SEP-2663 Tasks Extension, `https://modelcontextprotocol.io/seps/2663-tasks-extension.md` (Final, created 2026-04-27)               |
-| R-8  | MCP 2026-07-28 Subscriptions, `https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions.md`           |
-| R-9  | MCP 2026-07-28 Multi round-trip requests, `https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr.md`        |
-| R-10 | Claude Code MCP tasks announcement, `https://claude.com/changelog/claude-code-mcp-tasks` (2026-11-06)                              |
-| R-11 | MCP extensions client matrix, `https://modelcontextprotocol.io/extensions/client-matrix.md` (undated)                              |
-| R-12 | MCP conformance suite, `src/scenarios/server/tasks/`, `github.com/modelcontextprotocol/conformance`, commit `96a6f94` (2026-11-10) |
-| R-13 | [TDS-001](TDS-001-mcp-core.md), version 0.8 or later                                                                               |
-| R-14 | [TDS-002](TDS-002-mcp-skills.md), version 0.3                                                                                      |
-| R-15 | haiway 0.68.1, `.venv/lib/python3.15/site-packages/haiway/context/jobs/` and `haiway/postgres/jobs.py`                             |
-| R-16 | Codex MCP documentation, `https://learn.chatgpt.com/docs/extend/mcp.md?surface=cli` (undated; no mention of tasks)                 |
+| ID   | Source                                                                                                                                                                                                                                                                       |
+| ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| R-1  | MCP Tasks extension overview, `https://modelcontextprotocol.io/extensions/tasks/overview.md` (TDS-001 R-13)                                                                                                                                                                  |
+| R-2  | MCP extensions overview, `https://modelcontextprotocol.io/extensions/overview.md`                                                                                                                                                                                            |
+| R-3  | `ext-tasks` README and history, `github.com/modelcontextprotocol/ext-tasks`, commits `cc9aaac` and `09781e8`                                                                                                                                                                 |
+| R-4  | `ext-tasks` specification, `specification/2026-07-28/tasks.md` and `specification/draft/tasks.md`, commits `cc9aaac` and `09781e8`                                                                                                                                           |
+| R-5  | Reserved.                                                                                                                                                                                                                                                                    |
+| R-6  | `ext-tasks` schema, `schema/2026-07-28/schema.ts` and `schema.json`, commit `cc9aaac` (unchanged at `09781e8`)                                                                                                                                                               |
+| R-7  | SEP-2663 Tasks Extension, `https://modelcontextprotocol.io/seps/2663-tasks-extension.md` (Final, created 2026-04-27)                                                                                                                                                         |
+| R-8  | MCP 2026-07-28 Subscriptions, `https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions.md`; line numbers from `docs/specification/2026-07-28/basic/patterns/subscriptions.mdx` at `modelcontextprotocol/modelcontextprotocol` commit `e913a60` |
+| R-9  | MCP 2026-07-28 Multi round-trip requests, `https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr.md`                                                                                                                                                  |
+| R-10 | Claude Code MCP tasks announcement, `https://claude.com/changelog/claude-code-mcp-tasks` (2026-11-06)                                                                                                                                                                        |
+| R-11 | MCP extensions client matrix, `https://modelcontextprotocol.io/extensions/client-matrix.md` (undated)                                                                                                                                                                        |
+| R-12 | MCP conformance suite, `src/scenarios/server/tasks/`, `github.com/modelcontextprotocol/conformance`, commit `96a6f94` (2026-11-10)                                                                                                                                           |
+| R-13 | [TDS-001](TDS-001-mcp-core.md), version 0.12                                                                                                                                                                                                                                 |
+| R-14 | [TDS-002](TDS-002-mcp-skills.md)                                                                                                                                                                                                                                             |
+| R-15 | haiway 0.73.0, `.venv/lib/python3.15/site-packages/haiway/context/jobs/`, `haiway/starlette/`, `haiway/postgres/jobs.py`, `haiway/types/sensitive.py`                                                                                                                        |
+| R-16 | Codex MCP documentation, `https://learn.chatgpt.com/docs/extend/mcp.md?surface=cli` (undated; no mention of tasks)                                                                                                                                                           |
+| R-17 | Claude Code MCP documentation, `https://code.claude.com/docs/en/mcp` (undated, fetched 2026-12-11)                                                                                                                                                                           |
+| R-18 | "Claude Code MCP tasks and elicitations", `https://flaviocopes.com/claude-code-mcp-tasks-elicitations.md` (updated 2026-11-04)                                                                                                                                               |
+| R-19 | Python `hmac` documentation, `https://docs.python.org/3/library/hmac.html` (Python 3.15.3), `compare_digest` and `digest`                                                                                                                                                    |
+| R-20 | RFC 4648, The Base16, Base32, and Base64 Data Encodings, §3.2 and §5, `https://www.rfc-editor.org/rfc/rfc4648` (October 2006)                                                                                                                                                |
+| R-21 | RFC 2104, HMAC: Keyed-Hashing for Message Authentication, §3, `https://www.rfc-editor.org/rfc/rfc2104` (February 1997)                                                                                                                                                       |

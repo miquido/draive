@@ -10,4 +10,4 @@ header, sections, requirement format and status values.
 | -------------------------------- | ---------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | [TDS-001](TDS-001-mcp-core.md)   | MCP core   | proposed | From-scratch Model Context Protocol types, transports, client and server replacing the `mcp` SDK.                                              |
 | [TDS-002](TDS-002-mcp-skills.md) | MCP skills | proposed | The `io.modelcontextprotocol/skills` extension on the MCP core: serving draive skills and consuming remote skills.                             |
-| [TDS-003](TDS-003-mcp-tasks.md)  | MCP tasks  | draft    | The `io.modelcontextprotocol/tasks` extension on the MCP core and haiway durable jobs: serving draive tools as tasks and driving remote tasks. |
+| [TDS-003](TDS-003-mcp-tasks.md)  | MCP tasks  | proposed | The `io.modelcontextprotocol/tasks` extension on the MCP core and haiway durable jobs: serving draive tools as tasks and driving remote tasks. |
