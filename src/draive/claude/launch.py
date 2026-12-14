@@ -72,7 +72,7 @@ _SANDBOX_TOOLS: Final[Sequence[tuple[str, str]]] = (("bwrap", "bubblewrap"), ("s
 # characters and fails the run on a longer one
 _MAX_INITIALIZE_REQUEST: Final[int] = 268_435_456
 
-# the only file of a launch, written by the run to its private directory - read by the CLI into
+# the only file of ``files``, written by the run to its private directory - read by the CLI into
 # every ``Bash`` command to hide inherited credentials and give sandboxed commands a home of
 # their own while the process keeps its one
 _SHELL_ENVIRONMENT_FILE: Final[str] = "shell-environment.sh"
@@ -122,7 +122,8 @@ class ClaudeCodeLaunch(State):
         Directories of the run - the working directory of the process and the launch directory
         of its files, which is private to the run and never readable by its sandbox.
     environment
-        Environment of the process without the credential descriptor, which the run adds.
+        Environment of the process without the credential descriptor of a key or a token, which
+        the run adds.
         Values such as telemetry headers can be sensitive, it is never a part of the
         representation.
     prompt
@@ -156,7 +157,9 @@ class ClaudeCodeLaunch(State):
     output_schema
         JSON Schema of the structured output, sent within the same message.
     credential
-        The only credential of the run, handed over through a file descriptor.
+        The only credential of the run. A key or a token is handed over through a file
+        descriptor, the access token of a login is read by the process from the credentials file
+        the run prepared within its configuration directory - this is its value at the start.
     timeout
         Configured limit of the call in seconds, the one reported when it is exceeded.
     budget
@@ -310,7 +313,8 @@ class ClaudeCodeLaunch(State):
             When account connectors are enabled and the credential can not use them, the
             configuration of connectors or ``CLAUDE.md`` can not work, or the sandbox can not
             start for its tools missing, or the initialize request exceeds the limit of Claude
-            Code.
+            Code, or with ``ClaudeCodeSandbox`` a path the configuration allows the run lies
+            within the private directory of the runs - see ``prepare_settings``.
         ValueError
             When ``tools_server`` is given and the configured MCP servers use the ``draive`` name.
         """
@@ -323,7 +327,6 @@ class ClaudeCodeLaunch(State):
             base_url=base_url,
             trace_context=trace_context,
             resource_attributes=resource_attributes,
-            credential=credential,
         )
         cls.verify_sandbox(config, environment)
         launch: Self = cls(
@@ -463,6 +466,15 @@ class ClaudeCodeLaunch(State):
         -------
         Mapping[str, BasicValue]
             The settings, ``verbose`` is always set.
+
+        Raises
+        ------
+        ClaudeCodeUnavailable
+            When the commands of ``Bash`` are sandboxed and the configured working directory or
+            a path the configuration allows - the additional, plugin, ``allowed_reads`` and
+            ``allowed_writes`` ones and those of ``permissions`` and ``sandbox.filesystem`` of the
+            settings - is the private directory of the runs or lies within it in any spelling.
+            It holds the launch directories with the credentials of local logins.
         """
         return settings_value(config, workspace, tools_server)
 
@@ -568,7 +580,6 @@ class ClaudeCodeLaunch(State):
         trace_context: Mapping[str, str] | None = None,
         resource_attributes: Mapping[str, str] | None = None,
         parent: Mapping[str, str] | None = None,
-        credential: ClaudeCodeResolvedCredential | Missing = Missing,
     ) -> Mapping[str, str]:
         """Prepare the environment of the process, nothing is taken from the parent besides a few
         connectivity variables.
@@ -587,8 +598,6 @@ class ClaudeCodeLaunch(State):
             Resource attributes of the exported telemetry in addition to the configured ones.
         parent
             Environment inherited from, the one of the process by default.
-        credential
-            The credential of the run, an access token declares its scopes within the environment.
 
         Returns
         -------
@@ -621,7 +630,6 @@ class ClaudeCodeLaunch(State):
         if base_url:
             environment["ANTHROPIC_BASE_URL"] = base_url
 
-        environment.update(_credential_environment(credential))
         environment.update(derived_connectors(config, None).environment)
         environment.update(derived_claude_md(config, workspace).environment)
 
@@ -888,23 +896,6 @@ def _session_arguments(
             # a resumed session keeps the system prompt of its first request, which makes it
             # ignore instructions which changed since
             return ("--resume", identifier, "--system-prompt-snapshot", "off")
-
-
-def _credential_environment(
-    credential: ClaudeCodeResolvedCredential | Missing,
-    /,
-) -> Mapping[str, str]:
-    if credential is Missing:
-        return {}
-
-    match credential:
-        case ClaudeCodeAccessToken(scopes=scopes):
-            # a token handed over this way is assumed to have the inference scopes only, scopes
-            # are not secret
-            return {"CLAUDE_CODE_OAUTH_SCOPES": " ".join(scopes)}
-
-        case ClaudeCodeApiKey() | ClaudeCodeOAuthToken():
-            return {}
 
 
 def _telemetry_environment(

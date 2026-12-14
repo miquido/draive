@@ -247,6 +247,32 @@ async def test_fork_copies_and_rebases_the_session(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dangling", [True, False])
+async def test_fork_skips_the_link_to_the_credentials_file_of_a_run(
+    tmp_path: Path,
+    dangling: bool,
+) -> None:
+    state = tmp_path / "state"
+    thread, source = await _stored(state)
+    target = tmp_path / "launch" / ".credentials.json"
+    target.parent.mkdir()
+    if not dangling:
+        target.write_text('{"claudeAiOauth": {"accessToken": "sk-ant-oat01-never-copied"}}')
+
+    link = source.directory / "claude" / ".credentials.json"
+    link.symlink_to(target)
+    sessions = _sessions(state)
+    into = uuid4()
+
+    await sessions.fork(AGENT, thread, into=into)
+
+    copied = sessions.root(AGENT, into).directory / "claude" / ".credentials.json"
+    assert not os.path.lexists(copied)
+    assert (sessions.root(AGENT, into).directory / "claude" / ".claude.json").is_file()
+    assert link.is_symlink()  # the source is untouched
+
+
+@pytest.mark.asyncio
 async def test_fork_rebases_the_records_of_the_transcript_and_keeps_the_history(
     tmp_path: Path,
 ) -> None:

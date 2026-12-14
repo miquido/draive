@@ -24,7 +24,7 @@ classifiers = [
 ]
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["numpy~=2.5", "haiway~=0.72.0", "pyyaml~=6.0"]
+dependencies = ["numpy~=2.5", "haiway~=0.73.0", "pyyaml~=6.0"]
 
 [project.urls]
 Homepage = "https://miquido.com"
@@ -33,16 +33,16 @@ Repository = "https://github.com/miquido/draive.git"
 [project.optional-dependencies]
 cohere = ["cohere~=7.3"]
 cohere_bedrock = ["cohere~=7.3", "boto3~=1.44"]
-openai = ["openai~=3.63"]
-openai_realtime = ["openai[realtime]~=3.63"]
-anthropic = ["anthropic~=2.17"]
-anthropic_bedrock = ["anthropic[bedrock]~=2.17"]
+openai = ["openai~=3.68"]
+openai_realtime = ["openai[realtime]~=3.68"]
+anthropic = ["anthropic~=2.20"]
+anthropic_bedrock = ["anthropic[bedrock]~=2.20"]
 mistral = ["mistralai~=3.11"]
-gemini = ["google-genai~=3.7.0"]
+gemini = ["google-genai~=3.9.0"]
 ollama = ["ollama~=0.6.5"]
 bedrock = ["boto3~=1.44"]
 aws = ["boto3~=1.44"]
-vllm = ["openai~=3.63"]
+vllm = ["openai~=3.68"]
 mcp = ["mcp~=2.3", "httpx2~=2.18"]
 opentelemetry = [
   "haiway[opentelemetry]",
@@ -53,7 +53,7 @@ opentelemetry = [
 httpx = ["haiway[httpx]"]
 systemone = ["haiway[httpx]"]
 starlette = ["haiway[starlette]", "starlette~=1.10"]
-fastapi = ["haiway[fastapi]", "fastapi~=0.165", "starlette~=1.10"]
+fastapi = ["haiway[fastapi]", "fastapi~=0.168", "starlette~=1.10"]
 postgres = ["haiway[postgres]", "asyncpg"]
 rabbitmq = ["haiway[rabbitmq]", "pika"]
 qdrant = ["qdrant-client~=1.20"]
@@ -86,7 +86,7 @@ docs = [
 ]
 
 [tool.uv]
-required-version = "==0.13.12"
+required-version = "==0.13.15"
 default-groups = "all"
 
 [tool.pytest.ini_options]

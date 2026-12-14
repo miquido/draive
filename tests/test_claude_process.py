@@ -8,6 +8,7 @@ import sys
 import time
 from collections.abc import AsyncGenerator, Generator
 from contextlib import aclosing, asynccontextmanager, suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from haiway.attributes import ValidationError
 from haiway.helpers import processes as haiway_processes
 
 from draive.claude import (
+    ClaudeCodeAccessToken,
     ClaudeCodeConfig,
     ClaudeCodeEnded,
     ClaudeCodeFailure,
@@ -44,7 +46,7 @@ from draive.claude import (
 from draive.claude import process as process_module
 from draive.claude.permissions import DENIED_WITHOUT_HANDLER
 from draive.claude.process import run_process
-from draive.claude.workspace import ClaudeCodeWorkspace
+from draive.claude.workspace import CREDENTIALS_FILE, ClaudeCodeWorkspace
 from tests._claude_cli import (
     SECRET,
     alive,
@@ -223,6 +225,85 @@ async def test_oauth_tokens_use_their_own_descriptor(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_runs_without_a_credential_have_no_descriptor(tmp_path: Path) -> None:
     await _events(launch_for(write_fake_claude(tmp_path), tmp_path, credential=Missing))
+
+    recorded = _recorded(tmp_path)
+    assert recorded["key"] is None
+    assert recorded["variable"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("link", [None, "elsewhere"])
+async def test_an_access_token_without_the_credentials_link_of_the_run_never_starts(
+    tmp_path: Path,
+    link: str | None,
+) -> None:
+    token = ClaudeCodeAccessToken(
+        value="sk-ant-oat01-access",
+        scopes=("user:inference",),
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace:
+        configuration = Path(workspace.config_directory)
+        configuration.mkdir(parents=True, exist_ok=True)
+        if link is not None:  # i.e. left by an earlier run, or the file of the user
+            (configuration / CREDENTIALS_FILE).symlink_to(tmp_path / link)
+
+        with pytest.raises(ClaudeCodeUnavailable) as raised:
+            await _events(
+                launch_for(
+                    write_fake_claude(tmp_path), tmp_path, credential=token, workspace=workspace
+                )
+            )
+
+        assert list(workspace.launch.path.iterdir()) == []  # nothing of the launch is written
+
+    assert "claude_code_agent" in str(raised.value)
+    assert token.value not in str(raised.value)
+    assert not (tmp_path / "record.json").exists()
+    assert _runs(tmp_path) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+async def test_an_unreadable_credentials_link_never_starts(tmp_path: Path) -> None:
+    token = ClaudeCodeAccessToken(
+        value="sk-ant-oat01-access",
+        scopes=("user:inference",),
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace:
+        configuration = Path(workspace.config_directory)
+        configuration.mkdir(parents=True, exist_ok=True)
+        configuration.chmod(0)
+        try:
+            with pytest.raises(ClaudeCodeUnavailable, match="credentials link") as raised:
+                await _events(
+                    launch_for(
+                        write_fake_claude(tmp_path), tmp_path, credential=token, workspace=workspace
+                    )
+                )
+
+        finally:
+            configuration.chmod(0o700)
+
+    assert str(configuration) not in str(raised.value)
+    assert not (tmp_path / "record.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_an_access_token_with_the_credentials_link_of_the_run_starts(tmp_path: Path) -> None:
+    token = ClaudeCodeAccessToken(
+        value="sk-ant-oat01-access",
+        scopes=("user:inference",),
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace:
+        configuration = Path(workspace.config_directory)
+        configuration.mkdir(parents=True, exist_ok=True)
+        (configuration / CREDENTIALS_FILE).symlink_to(workspace.launch.path / CREDENTIALS_FILE)
+        await _events(
+            launch_for(write_fake_claude(tmp_path), tmp_path, credential=token, workspace=workspace)
+        )
 
     recorded = _recorded(tmp_path)
     assert recorded["key"] is None

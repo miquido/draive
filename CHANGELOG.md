@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.127.0
+
+### Added
+
+- Logins kept in the macOS keychain are supported by `ClaudeCodeLocalLogin`.
+- `draive` re-exports `JobObservabilityPreparing` of haiway 0.73.0.
+
+### Changed
+
+- **Breaking:** `ClaudeCodeLocalLogin` of `draive.claude` no longer lets draive renew the login. Each
+    run reads the login from where Claude Code stores it - the keychain on
+    macOS, `<config directory>/.credentials.json` elsewhere - and writes the access token, its
+    expiry and its scopes, never the refresh token, to a credentials file (mode `0600`) in its
+    private launch directory, linked as `.credentials.json` of the run's configuration directory. While
+    the run lasts the stored login is read again every 15 seconds, and at once when the API rejects
+    the token (a retry with HTTP 401), and the file is rewritten atomically when the token, its expiry or
+    its scopes changed.
+    Claude Code (verified with 2.1.346) reads it before every request, so a login renewed meanwhile by the user's own
+    Claude Code (`claude /login`, or on its own when it is used) is picked up without restarting the run.
+- **Breaking:** a `ClaudeCodeLocalLogin` whose token has expired fails with
+    `ClaudeCodeLoginUnusable` when entering the `ClaudeCode` scope and when a run starts, and a run
+    whose token expires and is not renewed in time fails with `ClaudeCodeAuthenticationFailed`.
+- **Breaking:** `ClaudeCodeLocalLogin.config_directory` is `str | None = None`, where `None` is the
+    directory the Claude Code of the user uses by default (`CLAUDE_CONFIG_DIR` of the environment,
+    else `~/.claude`). On macOS it selects the keychain item the way Claude Code names it:
+    `Claude Code-credentials` without a directory and without `CLAUDE_CONFIG_DIR`, otherwise
+    `Claude Code-credentials-<first 8 hex digits of the SHA-256 of the directory string>` -
+    `config_directory` after `~` expansion, `CLAUDE_CONFIG_DIR` as it is set - so an explicit
+    `"~/.claude"` does not select the default item. An empty `config_directory` is refused. The directory of
+    the login is never readable by the file tools nor by the sandboxed `Bash` of the run - `Bash` under
+    `ClaudeCodeNoSandbox` runs unconfined and can reach the stored login, the keychain on macOS too.
+- The file tools `Read` and `Edit` are denied on the `.credentials.json` of the run's configuration
+    directory, and forked sessions never copy its link, which is removed when the run ends.
+- **Breaking:** with `ClaudeCodeSandbox` a run fails with `ClaudeCodeUnavailable` before Claude Code
+    starts when its configured working directory or a path it allows (additional and plugin
+    directories, `allowed_reads`, `allowed_writes`, `permissions.additionalDirectories` and
+    `sandbox.filesystem.allowRead`/`allowWrite` of the settings) is the private directory of the runs
+    (`/tmp/drv-<uid>`, in any spelling, the `/System/Volumes/Data` one of macOS included) or lies
+    within it, or is a glob pattern which may match a path there (`/tmp/drv-*`, `/tmp/**`; any
+    syntax but `*` and `?` is taken to match) - it holds the launch directories with the credentials
+    files. Ancestors such as `/tmp` stay allowed, the private directory and the home stay hidden
+    within them. A configured path with a NUL byte fails with `ClaudeCodeUnavailable` instead of `ValueError`.
+- Development uses uv 0.13.15.
+- Dependencies updated: draive requires haiway 0.73.0, the `openai`, `openai_realtime` and `vllm`
+    extras require OpenAI 3.68, `anthropic` and `anthropic_bedrock` Anthropic 2.20, `gemini`
+    google-genai 3.9.0 and `fastapi` FastAPI 0.168; no major version changed. With haiway 0.73.0
+    the job tries run by `ServerContext` of `draive.starlette` and `draive.fastapi` record through
+    the application's `observability`, as its requests do; without one they log through the root
+    logger instead of a logger named after the job.
+
+### Removed
+
+- **Breaking:** `ClaudeCodeResolving` and `ClaudeCodeRunner.resolving` of `draive.claude`. Only runs
+    of `claude_code_agent` support a `ClaudeCodeLocalLogin`, a launch of your own
+    (`ClaudeCodeLaunch` with `runner.running`) takes a key or a token only - `run_process` refuses
+    the access token of a login with `ClaudeCodeUnavailable` before Claude Code starts, unless the
+    configuration directory of the run links its own credentials file.
+- **Breaking:** the refresh of a local login - `refresh_margin`, its cooldown and lock, the use of
+    `claude auth status`, `DEFAULT_LOGIN_DIRECTORY`, the `CLAUDE_CODE_OAUTH_SCOPES` variable of the
+    process and `ClaudeCodeAccessToken.descriptor`. Leaving the `ClaudeCode` scope no longer waits
+    for refreshes.
+
 ## 0.126.1
 
 ### Fixed

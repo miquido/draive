@@ -23,7 +23,7 @@ from draive.claude.exceptions import (
     ClaudeCodeSessionMissing,
     ClaudeCodeUnavailable,
 )
-from draive.claude.workspace import ClaudeCodeWorkspace
+from draive.claude.workspace import CREDENTIALS_FILE, ClaudeCodeWorkspace
 from draive.utils._files import write_atomic
 from draive.utils._sessions import (
     SessionFailures,
@@ -542,7 +542,11 @@ class ClaudeCodeSessions(State):
                 usable=lambda place, _: ClaudeCodeWorkspace.has_transcript(
                     ClaudeCodeWorkspace.configuration_of(place.root), place.identifier
                 ),
-                skipped=lambda place, path: False,
+                # the link to the credentials file of a run with a local login, every run
+                # links its own one - it is never followed nor copied
+                skipped=lambda place, path: (
+                    path == ClaudeCodeWorkspace.configuration_of(place.root) / CREDENTIALS_FILE
+                ),
                 adapt=_rebase,
             )
         )

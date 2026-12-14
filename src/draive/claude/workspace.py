@@ -19,7 +19,17 @@ from draive.claude.config import ClaudeCodeConfig
 from draive.claude.exceptions import ClaudeCodeUnavailable
 from draive.utils._tasks import completed
 
-__all__ = ("ClaudeCodeWorkspace",)
+__all__ = (
+    "CREDENTIALS_FILE",
+    "LAUNCH_PREFIX",
+    "ClaudeCodeWorkspace",
+)
+
+# the file Claude Code reads its login from within its configuration directory - a run with a
+# local login links it to the file of the same name within its launch directory
+CREDENTIALS_FILE: Final[str] = ".credentials.json"
+# name prefix of the launch directories, all of them within the private directory of the user
+LAUNCH_PREFIX: Final[str] = "launch-"
 
 _CLAUDE_TEMPORARY: Final[str] = "/claude-"
 _TEMPORARY_LIMIT: Final[int] = 44  # of Claude Code, longer paths are not used
@@ -50,7 +60,8 @@ class ClaudeCodeWorkspace(State):
     directory
         Working directory of the process.
     launch
-        Directory of the files handed to the process, its only owner - removed with the scope of
+        Directory of the files handed to the process - the files of the launch and the
+        credentials file of a local login - and their only owner, removed with the scope of
         ``prepare``. It is private to the run, within the private directory of the user which
         the sandbox hides and never allows, outside of the root.
     runs
@@ -108,7 +119,7 @@ class ClaudeCodeWorkspace(State):
             When the configured working directory does not exist.
         """
         if session is not None:
-            async with private_temporary("launch-", _PREPARATION_FAILED) as launch:
+            async with private_temporary(LAUNCH_PREFIX, _PREPARATION_FAILED) as launch:
                 prepared_session: ClaudeCodeWorkspace = await _prepared(
                     session.directory, config.directory, runs=session.runs, launch=launch
                 )
@@ -126,7 +137,7 @@ class ClaudeCodeWorkspace(State):
 
         async with (
             private_temporary("run-", _PREPARATION_FAILED) as root,
-            private_temporary("launch-", _PREPARATION_FAILED) as launch,
+            private_temporary(LAUNCH_PREFIX, _PREPARATION_FAILED) as launch,
         ):
             with unavailable_on_os_error(_PREPARATION_FAILED):
                 # waited for also when cancelled - a thread still creating within the root would

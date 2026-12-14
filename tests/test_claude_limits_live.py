@@ -439,7 +439,10 @@ async def test_the_permission_mode_is_the_one_requested(
 async def test_an_edit_rule_never_makes_a_protected_directory_writable_to_commands(
     stub: Stub,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # the login of the test directory - on macOS it would be looked up in the keychain
+    monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: False)
     # Claude Code applies the allow rules of its settings to the sandbox of `Bash` as well
     login = tmp_path / "login"
     extra = tmp_path / "extra"

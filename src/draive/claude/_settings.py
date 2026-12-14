@@ -3,6 +3,7 @@ import os
 import pwd
 import sys
 from collections.abc import Iterable, Mapping, Sequence
+from fnmatch import fnmatchcase
 from functools import cache
 from os.path import join, normpath, realpath
 from typing import Any, Final, NamedTuple, cast
@@ -25,8 +26,9 @@ from draive.claude.config import (
     ClaudeCodeSandbox,
     ClaudeCodeSkipAdditionalClaudeMd,
 )
+from draive.claude.exceptions import ClaudeCodeUnavailable
 from draive.claude.tools import TOOLS_SERVER_KEY, TOOLS_SERVER_RULE
-from draive.claude.workspace import ClaudeCodeWorkspace
+from draive.claude.workspace import CREDENTIALS_FILE, LAUNCH_PREFIX, ClaudeCodeWorkspace
 
 __all__ = (
     "BUILTIN_PLUGIN_PREFIX",
@@ -85,6 +87,10 @@ _BUILTIN_PLUGINS: Final[Sequence[str]] = (
 # the rules of the file tools hiding what the sandbox hides from commands, the ones of ``Edit``
 # apply to every tool which changes files
 _FILE_TOOL_RULES: Final[tuple[str, ...]] = ("Read", "Edit")
+# the root of the firmlinks of macOS, case folded
+_DATA_VOLUME: Final[str] = "/system/volumes/data"
+# characters of glob syntax besides `*` and `?`, of any glob engine of the sandbox
+_OTHER_GLOB_SYNTAX: Final[str] = "[]\\(){}"
 
 
 def builtin_key(
@@ -231,7 +237,12 @@ def spellings(
     # path within the target of a link of the root is spelled through that link as well, Claude
     # Code checks the paths of commands, i.e. their redirections, as `/tmp/...` and not as
     # `/private/tmp/...`
-    real: str = realpath(path)
+    try:
+        real: str = realpath(path)
+
+    except ValueError as exc:  # a NUL byte or a character the file system can not encode
+        raise ClaudeCodeUnavailable(f"path {path!r} is not a valid path") from exc
+
     aliases: list[str] = []
     for link, target in _root_links():
         for spelling in (path, real):
@@ -416,13 +427,41 @@ def read_scopes(
     permissions = cast(Mapping[str, BasicValue], config.settings.get("permissions", {}))
     configured_sandbox = cast(Mapping[str, BasicValue], config.settings.get("sandbox", {}))
     filesystem = cast(Mapping[str, BasicValue], configured_sandbox.get("filesystem", {}))
-    own: list[str] = [
+    configured: tuple[str, ...] = (
         *config.additional_directories,
         *cast(Sequence[str], permissions.get("additionalDirectories", ())),
         *cast(Sequence[str], filesystem.get("allowRead", ())),
         *cast(Sequence[str], filesystem.get("allowWrite", ())),
         *sandbox.allowed_writes,
         *config.plugin_directories,  # read only, nothing makes them writable
+    )
+    # the private directory of the user holds the launch directories with the credentials files
+    # of local logins, an allowed path at or within it would open them to the run - it is never
+    # given by the configuration, in any spelling or case, which the rules of the file tools and
+    # the file systems of macOS ignore. Only the own directories of the run lie within it
+    private: tuple[str, ...] = tuple(
+        normpath(spelling).casefold() for spelling in spellings(str(parent_path()))
+    )
+    if not is_linux():
+        # the data volume of macOS spells the system a second way, no link resolves it -
+        # `/System/Volumes/Data/private/tmp` is `/private/tmp`
+        private = (*private, *(_DATA_VOLUME + root for root in private))
+
+    for path in (
+        *configured,
+        *sandbox.allowed_reads,
+        *(() if config.directory is Missing else (config.directory,)),
+    ):
+        for spelling in spellings(path):
+            folded: str = normpath(spelling).casefold()
+            if any(_reaches(folded, root) for root in private):
+                raise ClaudeCodeUnavailable(
+                    f"allowed path '{path}' is or may match a path within the private directory"
+                    " of the runs, which holds their credentials and is never readable by a run"
+                )
+
+    own: list[str] = [
+        *configured,
         workspace.directory,
         workspace.home,
         workspace.shell_home,
@@ -455,6 +494,30 @@ def read_scopes(
             )
         ),
     )
+
+
+def _reaches(
+    pattern: str,
+    root: str,
+    /,
+) -> bool:
+    # whether a path the pattern matches can be the root or lie within it - the sandbox expands
+    # glob patterns of allowed paths, and a match is allowed within a denied root. Only `*` and
+    # `?` are matched here, any other syntax - `**`, classes, escapes, braces, extended globs -
+    # may match anything, a class even a separator
+    segments: list[str] = pattern.split(os.sep)
+    for index, name in enumerate(root.split(os.sep)):
+        if index == len(segments):
+            return False  # an ancestor of the root
+
+        segment: str = segments[index]
+        if "**" in segment or any(char in segment for char in _OTHER_GLOB_SYNTAX):
+            return True
+
+        if not fnmatchcase(name, segment):
+            return False
+
+    return True
 
 
 def credential_variables(
@@ -645,13 +708,21 @@ def file_tool_denials(
     # Code turns into the denied paths of the sandbox of ``Bash`` too, nor as arguments
     denied: Sequence[str]
     allowed: Sequence[str]
+    launches: Sequence[str]  # patterns of launch directories which are not within ``denied``
     match config.sandbox:
         case ClaudeCodeSandbox() as sandbox:
             denied, allowed = read_scopes(config, sandbox, workspace)
+            launches = ()  # within the private directory of the user, which is denied
 
         case ClaudeCodeNoSandbox():  # only what is never for the run
             denied = all_spellings(workspace.protected)
             allowed = ()
+            # the launch directories of every run, which hold the credentials files of local
+            # logins - the private directory of the user holds the readable roots of the runs too
+            launches = tuple(
+                f"{file_pattern(spelling)}/{LAUNCH_PREFIX}*"
+                for spelling in all_spellings((str(parent_path()),))
+            )
 
     return (
         *(
@@ -663,8 +734,22 @@ def file_tool_denials(
             for tool in _FILE_TOOL_RULES
         ),
         *(
+            f"{tool}({pattern}{suffix})"
+            for pattern in launches
+            for suffix in ("", "/**")
+            for tool in _FILE_TOOL_RULES
+        ),
+        *(
             f"Edit({file_pattern(spelling)})"
             for spelling in all_spellings(project_settings(config, workspace))
+        ),
+        # the credentials of the run within its own configuration directory, which is readable -
+        # a link to its launch directory with a local login, which is denied already
+        *(
+            f"{tool}({file_pattern(join(spelling, CREDENTIALS_FILE))})"
+            # of the directory, the link itself is never followed
+            for spelling in spellings(workspace.config_directory)
+            for tool in _FILE_TOOL_RULES
         ),
     )
 

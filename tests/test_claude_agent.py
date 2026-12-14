@@ -4,6 +4,7 @@ import os
 import sys
 import time
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -23,6 +24,7 @@ from draive import (
 )
 from draive.claude import (
     ClaudeCode,
+    ClaudeCodeAccessToken,
     ClaudeCodeApiKey,
     ClaudeCodeAuthenticationFailed,
     ClaudeCodeCompacted,
@@ -52,7 +54,6 @@ from draive.claude import (
     ClaudeCodeUsage,
     claude_code_agent,
 )
-from draive.claude.credentials import ClaudeCodeCredential, ClaudeCodeResolvedCredential
 from draive.claude.events import ClaudeCodeEvent, parse_events
 from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.workspace import ClaudeCodeWorkspace
@@ -307,6 +308,7 @@ async def test_a_failed_server_named_draive_without_tools_only_warns(
     ],
 )
 async def test_the_directory_of_a_login_is_protected_from_the_run(
+    monkeypatch: pytest.MonkeyPatch,
     directory: str,
     protected: str,
 ) -> None:
@@ -314,21 +316,19 @@ async def test_the_directory_of_a_login_is_protected_from_the_run(
 
     async def running(launch: ClaudeCodeLaunch) -> AsyncGenerator[ClaudeCodeEvent]:
         launches.append(launch)
-        yield ClaudeCodeStarted(session_id="s", api_key_source="ANTHROPIC_API_KEY")
+        yield ClaudeCodeStarted(session_id="s", api_key_source="none")
 
-    async def resolving(
-        _: ClaudeCodeCredential,
-        /,
-        *,
-        binary: str,
-    ) -> ClaudeCodeResolvedCredential:
-        return ClaudeCodeApiKey(value=SECRET)
+    async def stored(_: ClaudeCodeLocalLogin, /) -> ClaudeCodeAccessToken:
+        return ClaudeCodeAccessToken(
+            value=SECRET, scopes=(), expires_at=datetime.now(UTC) + timedelta(hours=1)
+        )
 
+    monkeypatch.setattr("draive.claude.login._stored", stored)
     login = ClaudeCodeLocalLogin(config_directory=directory)
     async with ctx.scope(
         "test",
         ClaudeCodeConfig(tools=("Read", "Bash")),
-        ClaudeCodeRunner(binary="/fake", running=running, credential=login, resolving=resolving),
+        ClaudeCodeRunner(binary="/fake", running=running, credential=login),
     ):
         with pytest.raises(ClaudeCodeUnfinished):  # the runner ends without a result
             await _call(claude_code_agent("coder"))

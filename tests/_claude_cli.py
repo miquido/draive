@@ -44,6 +44,10 @@ variable = next(
     None,
 )
 key = os.read(int(os.environ[variable]), 4096).decode() if variable else None
+# a local login is handed over as the credentials file of the configuration directory
+credentials_path = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR", "."), ".credentials.json")
+credentials_link = os.readlink(credentials_path) if os.path.islink(credentials_path) else None
+credentials = open(credentials_path).read() if os.path.exists(credentials_path) else None
 arguments = sys.argv[1:]
 initialize = None
 if "--await-initialize" in arguments:
@@ -238,6 +242,8 @@ if record:
                 "line": line,
                 "key": key,
                 "variable": variable,
+                "credentials_link": credentials_link,
+                "credentials": credentials,
                 "directory": os.getcwd(),
                 "text": text,
             }},

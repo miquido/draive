@@ -1,6 +1,5 @@
 import os
 import shutil
-import weakref
 from collections.abc import Iterable
 from types import TracebackType
 from typing import Final, final
@@ -13,7 +12,7 @@ from draive.claude.credentials import (
     ClaudeCodeLocalLogin,
     ClaudeCodeOAuthToken,
 )
-from draive.claude.login import ClaudeCodeLogins
+from draive.claude.login import ClaudeCodeLoginFile
 from draive.claude.permissions import ClaudeCodePermissionHandling
 from draive.claude.process import run_process
 from draive.claude.types import ClaudeCodeRunner, ClaudeCodeUnavailable
@@ -35,10 +34,10 @@ class ClaudeCode:
     Runs always authenticate with the credential, and are stopped if Claude Code reports to
     authenticate in any other way. By default they never use the login of the user - its
     session, keychain and configuration are out of reach of the isolated process. With
-    ``ClaudeCodeLocalLogin`` draive reads only a short-lived access token from the credentials
-    file of the login, refreshing it under a lock through Claude Code itself, and the run still
-    gets a private home and configuration - never the directory of the login nor its refresh
-    token. Without a credential entering the scope fails.
+    ``ClaudeCodeLocalLogin`` every run reads only the short-lived access token of the login and
+    gets it within a credentials file of its own, rewritten while the run lasts when the login
+    is renewed - never the directory of the login nor its refresh token. draive never renews
+    the login itself. Without a credential entering the scope fails.
 
     Parameters
     ----------
@@ -74,8 +73,8 @@ class ClaudeCode:
     ValueError
         When the kind of the credential does not match its value.
     ClaudeCodeUnavailable
-        When entering the scope and the executable, the credential or the credentials file of
-        a local login is missing.
+        When entering the scope and the executable or the credential is missing -
+        ``ClaudeCodeLoginUnusable`` when a local login is missing, unreadable or expired.
     """
 
     __slots__ = (
@@ -83,7 +82,6 @@ class ClaudeCode:
         "_binary",
         "_credential",
         "_handling",
-        "_logins",
     )
 
     def __init__(
@@ -101,10 +99,6 @@ class ClaudeCode:
         self._binary: str | None = binary
         self._base_url: str | None = base_url
         self._handling: ClaudeCodePermissionHandling | None = handling
-        # one per entry, made in its context so what its refreshes report reaches its scope - exits
-        # can not be told apart (haiway enters and exits from different tasks), so each exit waits
-        # for the refreshes of every live entry; an entry is gone once its runner is released
-        self._logins: weakref.WeakSet[ClaudeCodeLogins] = weakref.WeakSet()
 
     def __repr__(self) -> str:
         return "ClaudeCode()"  # nothing of the credential
@@ -113,16 +107,12 @@ class ClaudeCode:
         credential: ClaudeCodeCredential = self._credential or _environment_credential()
         _verify_kind(credential, custom_endpoint=bool(self._base_url))
         if isinstance(credential, ClaudeCodeLocalLogin):
-            await ClaudeCodeLogins.verify(
-                credential
-            )  # fails at startup, the token is resolved per run
+            # fails at startup, the token is read again for each run
+            await ClaudeCodeLoginFile.verify(credential)
 
         binary: str = _resolved_binary(self._binary)
-        logins: ClaudeCodeLogins = ClaudeCodeLogins()
-        self._logins.add(logins)
         return (
             ClaudeCodeRunner(
-                resolving=logins.resolve,
                 binary=binary,
                 running=run_process,
                 credential=credential,
@@ -137,10 +127,7 @@ class ClaudeCode:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        # runs release their processes on their own, refreshes of a login are waited for - one
-        # cut off by the end of the event loop could lose the rotated refresh token
-        for logins in tuple(self._logins):
-            await logins.drain()
+        pass  # runs release their processes and credentials files on their own
 
 
 def _environment_credential() -> ClaudeCodeCredential:
