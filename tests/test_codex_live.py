@@ -2,7 +2,6 @@ import asyncio
 import json
 import os
 import shutil
-import sys
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
@@ -30,7 +29,6 @@ from draive.codex import (
     CodexProjectContext,
     CodexProjectInstructions,
     CodexSessions,
-    CodexStdioMCPServer,
     CodexTrustedProject,
     codex_agent,
 )
@@ -574,72 +572,6 @@ async def test_commentary_phase_is_progress_not_answer(tmp_path: Path) -> None:
     assert "".join(c.text for c in chunks if isinstance(c, TextContent)) == "SMOKE_OK"
     notes = [c for c in chunks if isinstance(c, ProcessingEvent) and c.event == "codex.commentary"]
     assert [note.meta["text"] for note in notes] == ["PROGRESS_NOTE"]
-
-
-async def test_stdio_mcp_servers_are_configured_and_start_failures_reported(
-    tmp_path: Path,
-) -> None:
-    server = Path(__file__).with_name("_codex_mcp_server.py")
-    async with (
-        live_provider() as provider,
-        ctx.scope(
-            "smoke",
-            disposables=(Codex(credential=CodexApiKey(value="smoke-not-real")),),
-        ),
-    ):
-        config = codex_config(tmp_path, provider).updating(
-            mcp_servers={
-                "good": CodexStdioMCPServer(command=sys.executable, arguments=(str(server),)),
-                "broken": CodexStdioMCPServer(command=str(tmp_path / "missing-binary")),
-            }
-        )
-        agent = codex_agent("smoke", config=config)
-        chunks = [chunk async for chunk in agent.call(input="SMOKE_PROMPT")]
-    # MCP tools are deferred behind tool search, advertised only when a server is configured
-    assert {"functions.list_mcp_resources", "tool_search"} <= advertised_names(provider.requests[0])
-    failed = [
-        chunk
-        for chunk in chunks
-        if isinstance(chunk, ProcessingEvent) and chunk.event == "codex.mcp_server"
-    ]
-    assert {str(event.meta["name"]) for event in failed} == {"broken"}
-
-
-async def test_stdio_mcp_server_environment_holds_only_its_own_secrets(tmp_path: Path) -> None:
-    server = Path(__file__).with_name("_codex_mcp_server.py")
-    environments = {"first": tmp_path / "first.json", "second": tmp_path / "second.json"}
-    async with (
-        live_provider() as provider,
-        ctx.scope(
-            "smoke",
-            disposables=(Codex(credential=CodexApiKey(value="smoke-not-real")),),
-        ),
-    ):
-        config = codex_config(tmp_path, provider).updating(
-            mcp_servers={
-                "first": CodexStdioMCPServer(
-                    command=sys.executable,
-                    arguments=(str(server), str(environments["first"])),
-                    secrets={"KEY": "first-secret"},
-                ),
-                "second": CodexStdioMCPServer(
-                    command=sys.executable,
-                    arguments=(str(server), str(environments["second"])),
-                    secrets={"KEY": "second-secret"},
-                ),
-                "remote": CodexHTTPMCPServer(url="http://127.0.0.1:9/mcp", bearer_token="tok"),
-            }
-        )
-        await run(config)
-    first = json.loads(environments["first"].read_text())
-    second = json.loads(environments["second"].read_text())
-    assert {k: v for k, v in first.items() if k.startswith("DRAIVE_MCP_")} == {
-        "DRAIVE_MCP_0_KEY": "first-secret"
-    }
-    assert {k: v for k, v in second.items() if k.startswith("DRAIVE_MCP_")} == {
-        "DRAIVE_MCP_1_KEY": "second-secret"
-    }
-    assert "smoke-not-real" not in json.dumps([first, second])
 
 
 async def test_http_mcp_server_receives_the_bearer_token_from_the_environment(

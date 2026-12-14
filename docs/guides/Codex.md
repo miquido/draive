@@ -549,31 +549,17 @@ and logs record only their type. Native MCP servers are configured through
 ## MCP servers
 
 `CodexConfig.mcp_servers` maps a server name (letters, digits, `_` and `-`) to a
-`CodexStdioMCPServer` (a local process speaking over its standard streams) or a `CodexHTTPMCPServer`
-(streamable HTTP, `http` or `https` URL only). Both accept `startup_timeout` and `tool_timeout` in
-seconds (finite, positive), and `enabled_tools` and `disabled_tools` lists.
+`CodexHTTPMCPServer` (streamable HTTP, `http` or `https` URL only). Servers accept `startup_timeout`
+and `tool_timeout` in seconds (finite, positive), and `enabled_tools` and `disabled_tools` lists.
 
 ```python
 from draive import ctx
-from draive.codex import (
-    Codex,
-    CodexConfig,
-    CodexHTTPMCPServer,
-    CodexStdioMCPServer,
-    codex_agent,
-)
+from draive.codex import Codex, CodexConfig, CodexHTTPMCPServer, codex_agent
 
 
 async def research(token: str) -> None:
     config = CodexConfig(
         mcp_servers={
-            "files": CodexStdioMCPServer(
-                command="/usr/local/bin/files-mcp",
-                arguments=("--root", "/srv/docs"),
-                environment={"MODE": "readonly"},
-                directory="/srv/docs",
-                startup_timeout=20,
-            ),
             "tracker": CodexHTTPMCPServer(
                 url="https://tracker.example.com/mcp",
                 bearer_token=token,
@@ -587,35 +573,23 @@ async def research(token: str) -> None:
 ```
 
 The servers are written to the private `config.toml` Draive stages for the run, as the Codex keys
-`mcp_servers.<name>.command`, `args`, `env`, `cwd` (stdio), `url`, `bearer_token_env_var`,
-`http_headers` (HTTP), `startup_timeout_sec`, `tool_timeout_sec`, `enabled_tools` and
-`disabled_tools`. Static `headers` and the stdio `environment` are stored in that file, so keep
-secrets out of them; an `Authorization` header is rejected, `bearer_token` is the only
-authentication channel of an HTTP server.
+`mcp_servers.<name>.url`, `bearer_token_env_var`, `http_headers`, `startup_timeout_sec`,
+`tool_timeout_sec`, `enabled_tools` and `disabled_tools`. Static `headers` are stored in that file,
+so keep secrets out of them; an `Authorization` header is rejected, `bearer_token` is the only
+authentication channel of a server.
 
-Secrets travel through the environment of the app-server instead. The `bearer_token` of an HTTP
-server is passed in `DRAIVE_MCP_<index>_TOKEN` (the index is the position of the server in
-`mcp_servers`), which the staged file only references. The `secrets` of a stdio server, a mapping of
-valid variable names to values, are passed as `DRAIVE_MCP_<index>_<NAME>` and the staged file lists
-them in the `env_vars` allow list of the server. Codex cannot rename variables, so the server
-receives them under these `DRAIVE_MCP_` names, and no other secret of another server or the
-credentials of Draive; a server which expects `API_KEY` has to be started through a wrapper which
-maps it. The secrets are excluded from representations and from the environment of commands, and
-redacted from the error output and from the `codex.mcp_server` events. They are not excluded from
-`CodexConfig.to_mapping()` and `to_json()`: Haiway marks them as sensitive for rendering only, so do
-not persist a serialized configuration which holds them. The `DRAIVE_MCP_` prefix is reserved in
-`CodexConfig.environment`, and `settings` cannot contain `mcp_servers`. Codex 0.173.0 ignores
-`mcp_servers` (and `shell_environment_policy`) inside `profiles`, reporting them as unrecognized
-settings. A `CodexTrustedProject` lets Codex load `.codex/config.toml` of the project itself, which
-can add MCP servers outside of the handling described here. Codex defers MCP tools behind its tool
-search, and a server which fails to start is reported as a `codex.mcp_server` event.
-
-MCP stdio servers are not confined by the native command sandbox of `CodexConfig.sandbox`. The Codex
-documentation does not say how they are executed with regard to the sandbox, and in a live run with
-codex-cli 0.173.0 on macOS under the default read-only sandbox a stdio server wrote a file outside
-of the workspace. Treat a configured server as running with the permissions of the Codex process,
-and confine it yourself where that matters. Servers started by Codex are not covered by the
-`network_access` setting either.
+Secrets travel through the environment of the app-server instead. The `bearer_token` of a server is
+passed in `DRAIVE_MCP_<index>_TOKEN` (the index is the position of the server in `mcp_servers`),
+which the staged file only references. The tokens are excluded from representations and from the
+environment of commands, and redacted from the error output and from the `codex.mcp_server` events.
+They are not excluded from `CodexConfig.to_mapping()` and `to_json()`: Haiway marks them as
+sensitive for rendering only, so do not persist a serialized configuration which holds them. The
+`DRAIVE_MCP_` prefix is reserved in `CodexConfig.environment`, and `settings` cannot contain
+`mcp_servers`. Codex 0.173.0 ignores `mcp_servers` (and `shell_environment_policy`) inside
+`profiles`, reporting them as unrecognized settings. A `CodexTrustedProject` lets Codex load
+`.codex/config.toml` of the project itself, which can add MCP servers outside of the handling
+described here. Codex defers MCP tools behind its tool search, and a server which fails to start is
+reported as a `codex.mcp_server` event.
 
 ## Threads, output and stopping
 

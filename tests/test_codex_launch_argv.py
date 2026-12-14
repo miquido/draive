@@ -14,7 +14,7 @@ from draive.codex import (
     Codex,
     CodexApiKey,
     CodexConfig,
-    CodexStdioMCPServer,
+    CodexHTTPMCPServer,
     codex_agent,
 )
 from tests._codex_agent_cli import write_fake_agent_codex
@@ -39,8 +39,8 @@ async def test_settings_never_reach_the_command_line_of_codex(tmp_path: Path) ->
         environment={"SCENARIO": "text", "EVENT_LOG": str(tmp_path / "events")},
         settings={"custom": {"nested": [f"{_SENTINEL}-settings"] * 500}},
         mcp_servers={
-            "docs": CodexStdioMCPServer(
-                command=f"{_SENTINEL}-command", arguments=(f"{_SENTINEL}-argument",) * 500
+            "docs": CodexHTTPMCPServer(
+                url=f"https://{_SENTINEL}.example/mcp", headers={"X-Sentinel": _SENTINEL * 500}
             )
         },
         thread_options={"model": f"{_SENTINEL}-thread"},
@@ -60,4 +60,4 @@ async def test_settings_never_reach_the_command_line_of_codex(tmp_path: Path) ->
     # the settings are in the staged configuration the process read when it started
     staged = tomllib.loads(_events(tmp_path)[0]["config"])
     assert staged["custom"]["nested"] == [f"{_SENTINEL}-settings"] * 500
-    assert staged["mcp_servers"]["docs"]["command"] == f"{_SENTINEL}-command"
+    assert staged["mcp_servers"]["docs"]["url"] == f"https://{_SENTINEL}.example/mcp"
