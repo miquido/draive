@@ -20,6 +20,9 @@ from draive.mcp.extensions import (
 from draive.mcp.server import (
     MCPServer,
 )
+from draive.mcp.skills.client import (
+    MCPSkillsClient,
+)
 from draive.mcp.types import (
     MCP_DEFAULT_MESSAGE_LIMIT,
     MCP_META_CLIENT_CAPABILITIES,
@@ -148,6 +151,7 @@ __all__ = (
     "MCPServerCapabilities",
     "MCPServerDescription",
     "MCPServerNotification",
+    "MCPSkillsClient",
     "MCPSubscriptionFilter",
     "MCPSubscriptionsAcknowledgedNotification",
     "MCPTextContent",

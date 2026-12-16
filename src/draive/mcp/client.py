@@ -44,6 +44,8 @@ from draive.mcp.extensions import (
     MCPExtensionClient,
     MCPResultCompletion,
     MCPSentRequest,
+    expiry,
+    loggable,
 )
 from draive.mcp.http import MCPHTTPTransport, transport_owned
 from draive.mcp.peer import NO_HEADERS, MCPPeer
@@ -109,8 +111,6 @@ _DEFAULT_PAGINATION_LIMIT: Final[int] = 32
 _PAGINATION_TOKEN_PREFIX: Final[str] = "mcp:"  # nosec: B105
 _AGGREGATE: Final[str] = "mcp_aggregate"
 _DEFAULT_MIME_TYPE: Final[str] = "application/octet-stream"
-# characters of a received text a log line holds at most
-_LOGGED_TEXT_LIMIT: Final[int] = 128
 
 
 # --- client state (Data model, Client state) ---
@@ -770,7 +770,7 @@ class MCPClient:
                     method="tools/list",
                     server=self._identifier,
                 )
-                expiries.append(_expiry(page.ttl_ms))
+                expiries.append(expiry(page.ttl_ms))
                 listed.extend(page.tools)
                 # a cursor requested before means the server cycles (FR-19)
                 if page.next_cursor is Missing or page.next_cursor in requested:
@@ -791,8 +791,8 @@ class MCPClient:
                 ctx.log_warning(
                     "MCP client %s skipped the tool %s: %s",
                     self._identifier,
-                    _loggable(tool.name),
-                    _loggable(str(exc)),
+                    loggable(tool.name),
+                    loggable(str(exc)),
                 )
                 continue
 
@@ -1029,7 +1029,7 @@ class MCPClient:
             method="resources/list",
             server=self._identifier,
         )
-        expires: int = _expiry(page.ttl_ms)
+        expires: int = expiry(page.ttl_ms)
         match self._state:
             case _Open() as current:
                 now: int = monotonic_ns()
@@ -1738,14 +1738,6 @@ async def _listing_deadline(
         raise MCPTimeout(method=method, timeout=limit, server=server) from exc
 
 
-def _expiry(
-    ttl_ms: int | Missing,
-    /,
-) -> int:
-    # in integer nanoseconds, exact for any ttlMs; an absent one is 0, a result never reused
-    return monotonic_ns() + (0 if ttl_ms is Missing else ttl_ms) * 1_000_000
-
-
 def _content_part(
     block: MCPContentBlock,
     /,
@@ -1823,16 +1815,6 @@ def _unscoped(
     /,
 ) -> str:
     return uri  # links of error results are kept as the server sent them
-
-
-def _loggable(
-    text: str,
-    /,
-) -> str:
-    # text a server or a caller controls, cut so it can not flood a log, its line ends and
-    # other unprintable characters escaped as in a literal so it can not forge log lines
-    escaped: str = repr(text[:_LOGGED_TEXT_LIMIT])[1:-1]
-    return escaped if len(text) <= _LOGGED_TEXT_LIMIT else f"{escaped}..."
 
 
 def _encode_identifier(
@@ -2169,7 +2151,7 @@ class MCPClients:
             None if identifier is None else self._aggregated().resources.get(identifier)
         )
         if source is None:
-            ctx.log_warning("Requested resource (%s) from unknown source", _loggable(uri))
+            ctx.log_warning("Requested resource (%s) from unknown source", loggable(uri))
             return None
 
         return await source.resource_fetch(uri, **extra)

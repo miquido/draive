@@ -2,12 +2,12 @@ from base64 import b64decode
 from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from time import monotonic_ns
-from typing import Annotated, ClassVar, Final, Literal, final
+from typing import Annotated, Any, ClassVar, Final, Literal, final
 
 from haiway import Alias, BasicValue, Meta, Missing, State, ValidationError, ctx
 
 from draive.mcp.client import MCPClient
-from draive.mcp.extensions import MCPClientExtension
+from draive.mcp.extensions import MCPClientExtension, expiry, loggable
 from draive.mcp.skills.types import (
     MCP_SKILLS_EXTENSION,
     MCPDirectoryReadResult,
@@ -30,23 +30,27 @@ from draive.mcp.types import (
 )
 from draive.resources import ResourceContent
 from draive.skills.types import (
+    DYNAMIC_READ_LIMIT,
     ParsedSkillFile,
     Skill,
+    SkillException,
     SkillLoading,
     SkillLoadingFailed,
     SkillResource,
     SkillResourceMissing,
     SkillUnavailable,
     SkillVerificationFailed,
+    is_textual_mime_type,
 )
+from draive.tools import Tool, ToolError, ToolsProvider, tool
 
 __all__ = ("MCPSkillsClient",)
 
 _SKILL_FILE: Final[str] = "SKILL.md"
 # frontmatter keys a skill keeps in its meta besides the metadata map, as from_directory does
 _OPTIONAL_FRONTMATTER: Final[tuple[str, ...]] = ("license", "compatibility", "allowed-tools")
-# characters of a received text a log line holds at most
-_LOGGED_TEXT_LIMIT: Final[int] = 128
+# skills a search returns at most (FR-56)
+_SEARCH_LIMIT: Final[int] = 20
 
 
 @final
@@ -199,7 +203,7 @@ class MCPSkillsClient:
         MCPInvalidMessage
             When a ``skills/list`` result is invalid.
         """
-        return tuple(remote.skill for remote in await self._listed())
+        return tuple(remote.skill for remote in await self.__mcp_listed__())
 
     async def skill(
         self,
@@ -232,11 +236,67 @@ class MCPSkillsClient:
         MCPInvalidMessage
             When the ``skills/get`` result is invalid.
         """
-        return (await self._remote_skill(uri)).skill
+        return (await self.__mcp_skill__(uri)).skill
+
+    @staticmethod
+    def tools(
+        *clients: MCPSkillsClient,
+        skills_limit: int = 100,
+    ) -> ToolsProvider:
+        """The skills tools of one or more servers.
+
+        ``load()`` of the provider returns ``read_skill``, whose description lists the first
+        ``skills_limit`` skills of the clients, ``read_skill_resource`` and, when more skills
+        exist, ``search_skills``. Each call of ``tools`` returns a provider with its own
+        activation registry, which lives as long as the provider: ``read_skill_resource``
+        reads only files of skills ``read_skill`` activated through it. A client whose
+        skills can not be listed is left out with a warning. Failures reach the model as
+        ``ToolError`` naming the server and the URI.
+
+        Parameters
+        ----------
+        *clients
+            The wrapped clients, entered by their owners; at least one, with distinct
+            identifiers.
+        skills_limit
+            How many skills the description of ``read_skill`` lists.
+
+        Returns
+        -------
+        ToolsProvider
+            The provider of the tools.
+
+        Raises
+        ------
+        ValueError
+            When given no client, two clients with one identifier or a ``skills_limit``
+            below 1.
+
+        Examples
+        --------
+        >>> skills = MCPSkillsClient(client)
+        >>> async with ctx.scope("app", disposables=(client,)):
+        ...     tools = await MCPSkillsClient.tools(skills).load()
+        """
+        if not clients:
+            raise ValueError("MCPSkillsClient.tools needs at least one client")
+
+        if skills_limit < 1:
+            raise ValueError("MCPSkillsClient.tools needs a skills_limit of at least 1")
+
+        identified: dict[str, MCPSkillsClient] = {}
+        for client in clients:
+            identifier: str = client._client.identifier
+            if identifier in identified:
+                raise ValueError(f"Duplicate MCP client identifier: {identifier}")
+
+            identified[identifier] = client
+
+        return ToolsProvider(loading=_SkillsTools(identified, skills_limit).load)
 
     # --- private to draive.mcp: used by the skills tools ---
 
-    async def _listed(self) -> Sequence[_RemoteSkill]:
+    async def __mcp_listed__(self) -> Sequence[_RemoteSkill]:
         if self._settings() is None:
             return ()  # no request of an undeclared extension (FR-21, FR-22)
 
@@ -269,7 +329,7 @@ class MCPSkillsClient:
                 ),
                 method="skills/list",
             )
-            expiries.append(_expiry(page.ttl_ms))
+            expiries.append(expiry(page.ttl_ms))
             for value in page.skills:
                 try:
                     skills.append(self._remote(value))
@@ -288,7 +348,7 @@ class MCPSkillsClient:
         # a listing is as fresh as its stalest page (FR-24)
         return _Listing(skills=tuple(skills), expires=min(expiries))
 
-    async def _remote_skill(
+    async def __mcp_skill__(
         self,
         uri: str,
         /,
@@ -323,7 +383,7 @@ class MCPSkillsClient:
             self._log_invalid(got.skill, exc)
             raise SkillUnavailable(uri, source=source, reason="invalid") from exc
 
-        expires: int = _expiry(got.ttl_ms)
+        expires: int = expiry(got.ttl_ms)
         now: int = monotonic_ns()
         if invalidations == self._invalidations and now < expires:
             # stale results are dropped on the way, so only reusable ones are kept
@@ -358,7 +418,7 @@ class MCPSkillsClient:
             case _:
                 return None  # none, or stale
 
-    async def _resource_at(
+    async def __mcp_resource_at__(
         self,
         remote: _RemoteSkill,
         uri: str,
@@ -705,7 +765,7 @@ class MCPSkillsClient:
         ctx.log_warning(
             "MCP skills client %s: skill %s failed %s verification",
             self._client.identifier,
-            _loggable(entry.uri),
+            loggable(entry.uri),
             reason,
         )
         # refreshed on the next use, the failed read is not retried (FR-45, D-31)
@@ -767,9 +827,351 @@ class MCPSkillsClient:
         ctx.log_warning(
             "MCP skills client %s skipped the invalid skill entry %s: %s",
             self._client.identifier,
-            _loggable(uri) if isinstance(uri, str) else "without a URI",
+            loggable(uri) if isinstance(uri, str) else "without a URI",
             exc,  # the rule violated, never a value
         )
+
+
+@final
+class _CatalogSkill(State):
+    """A listed skill of a server, with the name the catalog shows for it (FR-30)."""
+
+    server: str
+    remote: _RemoteSkill
+    name: str
+
+    @property
+    def line(self) -> str:
+        description: str = " ".join(self.remote.skill.description.split())
+        return f"- {self.name}: {description} (server {self.server}, URI {self.remote.entry.uri})"
+
+
+@final
+class _Activation:
+    """A skill activated by ``read_skill`` and the bytes read through it, counted for a dynamic
+    skill (FR-62, FR-67); owned by one provider."""
+
+    __slots__ = ("read", "remote")
+
+    def __init__(
+        self,
+        remote: _RemoteSkill,
+        read: int,
+        /,
+    ) -> None:
+        self.remote: _RemoteSkill = remote
+        self.read: int = read
+
+
+@final
+class _SkillsTools:
+    """The tools of one provider returned by ``MCPSkillsClient.tools``, and its registry."""
+
+    __slots__ = ("_activations", "_clients", "_limit")
+
+    def __init__(
+        self,
+        clients: Mapping[str, MCPSkillsClient],
+        limit: int,
+        /,
+    ) -> None:
+        self._clients: Mapping[str, MCPSkillsClient] = clients
+        self._limit: int = limit
+        # by server and SKILL.md URI, replaced in one step by each successful read_skill (FR-62)
+        self._activations: dict[tuple[str, str], _Activation] = {}
+
+    async def load(
+        self,
+        **extra: Any,
+    ) -> Sequence[Tool]:
+        catalog: Sequence[_CatalogSkill] = await self._catalog()
+        lines: list[str] = [skill.line for skill in catalog[: self._limit]]
+        more: int = len(catalog) - self._limit
+        if more > 0:
+            lines.append(
+                f"More skills exist ({more} not listed above), find them with search_skills."
+            )
+
+        description: str = "\n".join(
+            (
+                "Read the instructions of a skill by the server and the URI shown below."
+                " Read a skill before reading its files with read_skill_resource.",
+                "Skills:",
+                *lines,
+            )
+        )
+        tools: list[Tool] = [self._read_skill_tool(description), self._read_skill_resource_tool()]
+        if more > 0:
+            tools.append(self._search_skills_tool())
+
+        return tools
+
+    def _read_skill_tool(
+        self,
+        description: str,
+        /,
+    ) -> Tool:
+        @tool(
+            name="read_skill",
+            description=description,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "Server of the skill"},
+                    "uri": {"type": "string", "description": "URI of the skill's SKILL.md"},
+                },
+                "required": ("server", "uri"),
+                "additionalProperties": False,
+            },
+        )
+        async def read_skill(
+            server: str,
+            uri: str,
+        ) -> str:
+            return await self._read_skill(server, uri)
+
+        return read_skill
+
+    def _read_skill_resource_tool(self) -> Tool:
+        @tool(
+            name="read_skill_resource",
+            description="Read a file or list a directory of a skill read with read_skill, by the"
+            " server of the skill and the URI of the file, as the skill refers to it.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "Server of the skill"},
+                    "uri": {"type": "string", "description": "URI of the file or directory"},
+                },
+                "required": ("server", "uri"),
+                "additionalProperties": False,
+            },
+        )
+        async def read_skill_resource(
+            server: str,
+            uri: str,
+        ) -> str | ResourceContent:
+            return await self._read_skill_resource(server, uri)
+
+        return read_skill_resource
+
+    def _search_skills_tool(self) -> Tool:
+        @tool(
+            name="search_skills",
+            description=f"Search the skills of all servers by words of their name or"
+            f" description, at most {_SEARCH_LIMIT} are returned.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Words to search for"},
+                },
+                "required": ("query",),
+                "additionalProperties": False,
+            },
+        )
+        async def search_skills(
+            query: str,
+        ) -> str:
+            return await self._search(query)
+
+        return search_skills
+
+    async def _catalog(self) -> Sequence[_CatalogSkill]:
+        listed: list[tuple[str, _RemoteSkill]] = []
+        for server, client in self._clients.items():
+            try:
+                listed.extend((server, remote) for remote in await client.__mcp_listed__())
+
+            # one unavailable server does not take down the others (FR-65)
+            except MCPException as exc:
+                ctx.log_warning(
+                    "MCP skills tools skipped client %s: %s",
+                    server,
+                    type(exc).__name__,
+                )
+
+        servers: dict[str, set[str]] = {}
+        for server, remote in listed:
+            servers.setdefault(remote.skill.name, set()).add(server)
+
+        return tuple(
+            _CatalogSkill(
+                server=server,
+                remote=remote,
+                # prefixed exactly when a skill of another client has the name (FR-30)
+                name=remote.skill.name
+                if servers[remote.skill.name] == {server}
+                else f"{server}_{remote.skill.name}",
+            )
+            for server, remote in listed
+        )
+
+    def _client(
+        self,
+        server: str,
+        /,
+    ) -> MCPSkillsClient:
+        client: MCPSkillsClient | None = self._clients.get(server)
+        if client is None:
+            raise ToolError(
+                f"Unknown skill server `{server}`, the servers are: {', '.join(self._clients)}"
+            )
+
+        return client
+
+    async def _read_skill(
+        self,
+        server: str,
+        uri: str,
+        /,
+    ) -> str:
+        client: MCPSkillsClient = self._client(server)
+        remote: _RemoteSkill
+        content: ResourceContent
+        instructions: str
+        try:
+            remote = await client.__mcp_skill__(uri)
+            # the verified SKILL.md, its size counted for a dynamic skill below
+            content = await remote.skill.resource(_SKILL_FILE)
+            instructions = ParsedSkillFile.from_file(
+                content.to_bytes().decode("utf-8")
+            ).instructions
+
+        except (SkillException, MCPException) as exc:
+            raise ToolError(
+                f"Reading skill `{uri}` of server `{server}` failed: {_failure(exc)}"
+            ) from exc
+
+        # one step, no await since the skill was read
+        self._activations[server, uri] = _Activation(
+            remote,
+            len(content.to_bytes()) if remote.skill.resources == "dynamic" else 0,
+        )
+        return (
+            f"Skill {remote.skill.name} from server {server}, base URI {remote.directory};"
+            f" resolve relative references against the base URI.\n\n{instructions}"
+        )
+
+    async def _read_skill_resource(
+        self,
+        server: str,
+        uri: str,
+        /,
+    ) -> str | ResourceContent:
+        client: MCPSkillsClient = self._client(server)
+        # the activation found now is the one the whole call uses (FR-62)
+        activation: _Activation = self._activation(server, uri)
+        read: _SkillRead
+        try:
+            read = await client.__mcp_resource_at__(activation.remote, uri)
+
+        except (SkillException, MCPException) as exc:
+            raise ToolError(
+                f"Reading `{uri}` of server `{server}` failed: {_failure(exc)}"
+            ) from exc
+
+        match read:
+            case _Directory(children=children):  # counts no bytes (FR-69)
+                return "\n".join(
+                    (
+                        f"Directory {uri}:",
+                        *(
+                            f"- {child.uri}"
+                            if child.mime_type is Missing
+                            else f"- {child.uri} ({child.mime_type})"
+                            for child in children
+                        ),
+                    )
+                )
+
+            case _DirectoryUnavailable():
+                return f"Listing the directory {uri} is not available on server `{server}`"
+
+            case ResourceContent() as content:
+                data: bytes = content.to_bytes()
+                if activation.remote.skill.resources == "dynamic":
+                    # no await between the check and the update, concurrent reads count together
+                    activation.read += len(data)
+                    if activation.read > DYNAMIC_READ_LIMIT:
+                        raise ToolError(
+                            f"Reading `{uri}` of server `{server}` failed: size verification"
+                            f" failed, the reads of the skill exceeded {DYNAMIC_READ_LIMIT} bytes"
+                        )
+
+                if is_textual_mime_type(content.mime_type):
+                    try:
+                        return data.decode("utf-8")
+
+                    except UnicodeDecodeError:
+                        pass
+
+                return content
+
+    def _activation(
+        self,
+        server: str,
+        uri: str,
+        /,
+    ) -> _Activation:
+        covering: list[_Activation] = [
+            activation
+            for (activated, _), activation in self._activations.items()
+            if activated == server and activation.remote.covers(uri)
+        ]
+        if not covering:
+            raise ToolError(
+                f"`{uri}` of server `{server}` is no file of a skill read in this session,"
+                " call read_skill for the skill first"
+            )
+
+        # the innermost skill when roots are nested
+        return max(covering, key=lambda activation: len(activation.remote.directory))
+
+    async def _search(
+        self,
+        query: str,
+        /,
+    ) -> str:
+        tokens: Sequence[str] = query.casefold().split()
+        if not tokens:
+            raise ToolError("Searching skills needs a query with at least one word")
+
+        matches: list[tuple[int, _CatalogSkill]] = []
+        for skill in await self._catalog():
+            name: str = skill.remote.skill.name.casefold()
+            description: str = skill.remote.skill.description.casefold()
+            if all(token in name or token in description for token in tokens):
+                matches.append((sum(token in name for token in tokens), skill))
+
+        if not matches:
+            return "No skill matches."
+
+        matches.sort(
+            key=lambda match: (-match[0], match[1].name, match[1].server, match[1].remote.entry.uri)
+        )
+        return "\n".join(skill.line for _, skill in matches[:_SEARCH_LIMIT])
+
+
+def _failure(
+    exc: SkillException | MCPException,
+    /,
+) -> str:
+    # the class of the failure, never a received value or a file content (FR-36)
+    match exc:
+        case SkillUnavailable():
+            return f"the skill is unavailable ({exc.reason})"
+
+        case SkillResourceMissing():
+            return "the resource is missing"
+
+        case SkillVerificationFailed():
+            return f"{exc.reason} verification failed"
+
+        case SkillLoadingFailed():
+            return "loading failed"
+
+        case _:
+            return type(exc).__name__
 
 
 def _name(
@@ -779,14 +1181,6 @@ def _name(
     # the URI stands in for a name only for entries skill_entry would refuse
     name: BasicValue = entry.frontmatter.get("name")
     return name if isinstance(name, str) else entry.uri
-
-
-def _expiry(
-    ttl_ms: int | Missing,
-    /,
-) -> int:
-    # in integer nanoseconds; an absent ttlMs is 0, a result never reused (FR-24)
-    return monotonic_ns() + (0 if ttl_ms is Missing else ttl_ms) * 1_000_000
 
 
 def _same(
@@ -839,13 +1233,3 @@ def _skill_resources(
             raise ValueError("Skill entry lists a file at no relative path") from exc
 
     return resources
-
-
-def _loggable(
-    text: str,
-    /,
-) -> str:
-    # text a server controls, cut so it can not flood a log, its line ends and other
-    # unprintable characters escaped as in a literal so it can not forge log lines
-    escaped: str = repr(text[:_LOGGED_TEXT_LIMIT])[1:-1]
-    return escaped if len(text) <= _LOGGED_TEXT_LIMIT else f"{escaped}..."

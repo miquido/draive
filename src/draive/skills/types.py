@@ -687,14 +687,14 @@ class Skill(State):
             if self.resources == "dynamic":
                 # no await between the check and the update, concurrent calls count together
                 read_bytes += len(data)
-                if read_bytes > _DYNAMIC_READ_LIMIT:
+                if read_bytes > DYNAMIC_READ_LIMIT:
                     raise ToolError(
                         f"Reading resource `{normalized_path}` of skill `{self.name}` failed: "
                         f"size verification failed, reads of this tool exceeded "
-                        f"{_DYNAMIC_READ_LIMIT} bytes"
+                        f"{DYNAMIC_READ_LIMIT} bytes"
                     )
 
-            if _is_textual_mime_type(content.mime_type):
+            if is_textual_mime_type(content.mime_type):
                 try:
                     return data.decode("utf-8")
 
@@ -706,7 +706,7 @@ class Skill(State):
         return load_resource
 
 
-_DYNAMIC_READ_LIMIT: int = 16_777_216  # 16 MiB
+DYNAMIC_READ_LIMIT: int = 16_777_216  # 16 MiB
 
 
 def _resource_missing(
@@ -880,7 +880,7 @@ def _unterminated(line: str) -> str:
     return line.splitlines()[0]
 
 
-def _is_textual_mime_type(mime_type: str) -> bool:
+def is_textual_mime_type(mime_type: str) -> bool:
     normalized: str = mime_type.partition(";")[0].lower()
     return (
         normalized.startswith("text/")

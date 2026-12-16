@@ -1174,11 +1174,11 @@ async def test_skill_verifies_against_the_entry_it_was_built_from() -> None:
 
 
 async def _remote(skills: MCPSkillsClient, uri: str) -> _RemoteSkill:
-    return await skills._remote_skill(uri)  # pyright: ignore[reportPrivateUsage]
+    return await skills.__mcp_skill__(uri)
 
 
 async def _at(skills: MCPSkillsClient, remote: _RemoteSkill, uri: str) -> Any:
-    return await skills._resource_at(remote, uri)  # pyright: ignore[reportPrivateUsage]
+    return await skills.__mcp_resource_at__(remote, uri)
 
 
 def _children(read: Any) -> list[tuple[str, str]]:
