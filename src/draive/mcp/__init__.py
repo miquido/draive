@@ -23,6 +23,20 @@ from draive.mcp.server import (
 from draive.mcp.skills.client import (
     MCPSkillsClient,
 )
+from draive.mcp.tasks.client import (
+    MCPTasksClient,
+)
+from draive.mcp.tasks.types import (
+    MCPCancelledTask,
+    MCPCompletedTask,
+    MCPFailedTask,
+    MCPServerTasks,
+    MCPTask,
+    MCPTaskCancelled,
+    MCPTaskCreated,
+    MCPTaskStatus,
+    MCPWorkingTask,
+)
 from draive.mcp.types import (
     MCP_DEFAULT_MESSAGE_LIMIT,
     MCP_META_CLIENT_CAPABILITIES,
@@ -111,16 +125,19 @@ __all__ = (
     "MCPBlobResourceContents",
     "MCPCallToolResult",
     "MCPCancelledNotification",
+    "MCPCancelledTask",
     "MCPClient",
     "MCPClientAuthentication",
     "MCPClientCapabilities",
     "MCPClients",
+    "MCPCompletedTask",
     "MCPConnectionError",
     "MCPContentBlock",
     "MCPEmbeddedResource",
     "MCPError",
     "MCPErrorMessage",
     "MCPException",
+    "MCPFailedTask",
     "MCPHTTPError",
     "MCPImageContent",
     "MCPImplementation",
@@ -151,9 +168,15 @@ __all__ = (
     "MCPServerCapabilities",
     "MCPServerDescription",
     "MCPServerNotification",
+    "MCPServerTasks",
     "MCPSkillsClient",
     "MCPSubscriptionFilter",
     "MCPSubscriptionsAcknowledgedNotification",
+    "MCPTask",
+    "MCPTaskCancelled",
+    "MCPTaskCreated",
+    "MCPTaskStatus",
+    "MCPTasksClient",
     "MCPTextContent",
     "MCPTextResourceContents",
     "MCPTimeout",
@@ -162,4 +185,5 @@ __all__ = (
     "MCPToolsListChangedNotification",
     "MCPUnaddressedErrorMessage",
     "MCPUnknownNotification",
+    "MCPWorkingTask",
 )

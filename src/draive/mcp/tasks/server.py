@@ -18,6 +18,7 @@ from haiway import (
 
 from draive.mcp.extensions import MCPRequest, MCPServerExtension, MCPServing, loggable
 from draive.mcp.tasks.types import (
+    MCP_TASKS_EXTENSION,
     MCPCancelledTask,
     MCPCompletedTask,
     MCPFailedTask,
@@ -33,7 +34,6 @@ from draive.tools import Tool
 
 __all__ = ("tasks_extension",)
 
-_TASKS_EXTENSION: Final[str] = "io.modelcontextprotocol/tasks"
 _INTERNAL_ERROR_MESSAGE: Final[str] = "Internal error"
 
 
@@ -156,7 +156,7 @@ def tasks_extension(
     task methods and for ``taskIds`` subscriptions (TDS-003 FR-4, FR-25).
     """
     return MCPServerExtension(
-        identifier=_TASKS_EXTENSION,
+        identifier=MCP_TASKS_EXTENSION,
         settings={},
         unsupported="reject",
         methods={

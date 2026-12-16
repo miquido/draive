@@ -12,6 +12,7 @@ from haiway import Alias, BasicValue, Jobs, JobsMissing, Missing, Sensitive, Sta
 from draive.mcp.types import MCPError, MCPException
 
 __all__ = (
+    "MCP_TASKS_EXTENSION",
     "MCPCancelledTask",
     "MCPCompletedTask",
     "MCPFailedTask",
@@ -28,6 +29,8 @@ __all__ = (
     "verify_task_id",
 )
 
+# identifier of the extension, private to draive.mcp (TDS-003 D-49)
+MCP_TASKS_EXTENSION: Final[str] = "io.modelcontextprotocol/tasks"
 # the purpose label of the task tag input, zero byte included (TDS-003 Task IDs, D-47)
 _TASK_TAG_LABEL: Final[bytes] = b"draive.mcp.tasks.id\x00"
 # 48 bytes of job ID and tag in unpadded base64url; checked explicitly since base64 decoding
