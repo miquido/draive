@@ -504,6 +504,9 @@ async def test_read_skill_resource_of_a_path_leaving_the_root_asks_for_read_skil
             "skill://a//x.md",
             "skill://a/x/..",
             "skill://a/",
+            "skill://a/%2e%2e/b/x.md",
+            "skill://a/..%2fb/x.md",
+            "skill://a/%2E/x.md",
         ):
             assert "read_skill" in await _failed(
                 tools["read_skill_resource"], server="docs", uri=uri

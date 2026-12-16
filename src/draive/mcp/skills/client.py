@@ -4,6 +4,7 @@ from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from time import monotonic_ns
 from typing import Annotated, Any, ClassVar, Final, Literal, final
+from urllib.parse import unquote
 
 from haiway import Alias, BasicValue, Meta, Missing, State, ValidationError, ctx
 
@@ -88,14 +89,18 @@ class _RemoteSkill(State):
     ) -> bool:
         """Whether ``uri`` is the root directory of the skill or a normalized path below it.
 
-        A path with an empty, ``.`` or ``..`` segment is not covered: it must not escape the
-        root on a server normalizing it (FR-47), as no listed file has one (FR-52).
+        A path with an empty, ``.`` or ``..`` segment, also once percent-decoded, or with an
+        encoded ``/`` is not covered: it must not escape the root on a server normalizing it
+        (FR-47), as no listed file has one (FR-52).
         """
         if uri == self.directory:
             return True
 
         path: str = uri.removeprefix(f"{self.directory}/")
-        return path != uri and all(segment not in ("", ".", "..") for segment in path.split("/"))
+        return path != uri and all(
+            segment not in ("", ".", "..") and "/" not in segment
+            for segment in (unquote(segment) for segment in path.split("/"))
+        )
 
 
 @final
