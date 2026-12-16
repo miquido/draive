@@ -606,6 +606,10 @@ class MCPSkillsClient:
                     path: str,
                     /,
                 ) -> ResourceContent:
+                    if path == _SKILL_FILE:
+                        content, _ = await self._skill_file(entry, name)
+                        return content
+
                     # the skill requests only the paths it lists (FR-44)
                     return await self._verified(entry, name, files[path])
 
@@ -617,11 +621,11 @@ class MCPSkillsClient:
                     path: str,
                     /,
                 ) -> ResourceContent:
-                    content: ResourceContent = await self._read(entry, name, f"{root}{path}")
                     if path == _SKILL_FILE:
-                        self._check_frontmatter(entry, name, content)
+                        content, _ = await self._skill_file(entry, name)
+                        return content
 
-                    return content  # unverified otherwise (FR-28)
+                    return await self._read(entry, name, f"{root}{path}")  # unverified (FR-28)
 
                 return self._built(received, "dynamic", load_dynamic)
 
@@ -666,6 +670,40 @@ class MCPSkillsClient:
 
     # --- reading and verifying files ---
 
+    async def __mcp_skill_file__(
+        self,
+        remote: _RemoteSkill,
+        /,
+    ) -> tuple[ResourceContent, ParsedSkillFile]:
+        """Read the ``SKILL.md`` of ``remote`` as the skill reads it, with the parse that
+        verified it.
+
+        Raises what reading the skill raises.
+        """
+        return await self._skill_file(remote.entry, remote.skill.name)
+
+    async def _skill_file(
+        self,
+        entry: MCPSkillEntry,
+        name: str,
+        /,
+    ) -> tuple[ResourceContent, ParsedSkillFile]:
+        content: ResourceContent
+        match entry:
+            case MCPSkillManifest():
+                content = await self._verified(
+                    entry,
+                    name,
+                    # every entry lists its SKILL.md (FR-52)
+                    next(file for file in entry.resources if file.uri == entry.uri),
+                )
+
+            case MCPDynamicSkillManifest():
+                content = await self._read(entry, name, entry.uri)
+
+        # also of a cached file: another entry may hold the same file with another frontmatter
+        return content, self._check_frontmatter(entry, name, content)
+
     async def _verified(
         self,
         entry: MCPSkillManifest,
@@ -687,12 +725,9 @@ class MCPSkillsClient:
             if f"sha256:{sha256(data).hexdigest()}" != file.digest:
                 raise self._verification_failed(entry, name, "digest")
 
-        # also from the cache: another entry may hold the same file with another frontmatter
-        if file.uri == entry.uri:
-            self._check_frontmatter(entry, name, content)
-
         # verified bytes only (FR-55), none kept when a verification failure came while the
-        # file was read (FR-45)
+        # file was read (FR-45); a SKILL.md whose frontmatter fails next is dropped with the
+        # files of its skill (FR-27)
         if invalidations == self._invalidations:
             self._files[key] = content
 
@@ -781,17 +816,20 @@ class MCPSkillsClient:
         name: str,
         content: ResourceContent,
         /,
-    ) -> None:
+    ) -> ParsedSkillFile:
         values: Mapping[str, BasicValue]
+        parsed: ParsedSkillFile
         try:  # parsed as the server parses it (FR-10, FR-27)
-            values, _ = ParsedSkillFile.with_values(content.to_bytes())
+            values, parsed = ParsedSkillFile.with_values(content.to_bytes())
 
-        # no JSON value, no frontmatter at all, or one nested deeper than the parser recurses
-        except (ValueError, RecursionError) as exc:
+        # no JSON value, or no frontmatter at all
+        except ValueError as exc:
             raise self._verification_failed(entry, name, "frontmatter") from exc
 
         if not _same(values, entry.frontmatter):
             raise self._verification_failed(entry, name, "frontmatter")
+
+        return parsed
 
     def _verification_failed(
         self,
@@ -1067,10 +1105,11 @@ class _SkillsTools:
         client: MCPSkillsClient = self._client(server)
         remote: _RemoteSkill
         content: ResourceContent
+        parsed: ParsedSkillFile
         try:
             remote = await client.__mcp_skill__(uri)
-            # the verified SKILL.md, counted for a dynamic skill below
-            content = await remote.skill.resource(_SKILL_FILE)
+            # the verified SKILL.md and its parse, counted for a dynamic skill below
+            content, parsed = await client.__mcp_skill_file__(remote)
 
         except (SkillException, MCPException) as exc:
             raise ToolError(
@@ -1078,15 +1117,12 @@ class _SkillsTools:
             ) from exc
 
         reads: SkillReads = SkillReads()
-        # verified, so it parses
-        instructions: str = ParsedSkillFile.from_file(
-            reads.counted(remote.skill, content).decode("utf-8")
-        ).instructions
+        reads.counted(remote.skill, content)
         # one step, no await since the skill was read
         self._activations[server, uri] = _Activation(remote, reads)
         return (
             f"Skill {remote.skill.name} from server {server}, base URI {remote.directory};"
-            f" resolve relative references against the base URI.\n\n{instructions}"
+            f" resolve relative references against the base URI.\n\n{parsed.instructions}"
         )
 
     async def _read_skill_resource(

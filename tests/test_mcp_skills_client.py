@@ -1061,6 +1061,33 @@ async def test_too_deeply_nested_frontmatter_fails_verification_and_refreshes() 
 
 
 @pytest.mark.asyncio
+async def test_frontmatter_nested_deeply_within_the_limit_fails_verification_at_once() -> None:
+    # flow lists 300 deep took PyYAML seconds within the size limit
+    skill_file: bytes = _skill_file(
+        "a", "x: [" + ("[" * 300 + "a," * 350 + "a" + "]" * 300 + ",") * 48 + "a]"
+    )
+    server = _Server(
+        _Skills(
+            listing=[_entry("a", skill_file=skill_file)],
+            files={"skill://a/SKILL.md": skill_file},
+            ttl_ms=60_000,
+        )
+    )
+    async with _client(server) as skills:
+        (skill,) = await skills.skills()
+        started: float = time.monotonic()
+        with pytest.raises(SkillVerificationFailed) as raised:
+            await skill.instructions()
+
+        elapsed: float = time.monotonic() - started
+        await skills.skills()
+
+    assert raised.value.reason == "frontmatter"
+    assert elapsed < 1.0
+    assert len(server.sent("skills/list")) == 2
+
+
+@pytest.mark.asyncio
 async def test_alias_bomb_frontmatter_fails_verification_at_once_and_refreshes() -> None:
     skill_file: bytes = _skill_file("a", *_alias_bomb())
     server = _Server(

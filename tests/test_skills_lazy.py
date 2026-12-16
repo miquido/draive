@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import logging
+import tracemalloc
 from collections.abc import Mapping, MutableSequence
 from pathlib import Path
 from typing import Literal
@@ -464,6 +465,22 @@ async def test_skill_from_directory_normalizes_breaks_and_drops_the_last_one(
     async with ctx.scope("test"):
         skill = await Skill.from_directory(root)
         assert await skill.instructions() == instructions
+
+
+def test_skill_file_of_tiny_lines_is_parsed_in_bounded_memory() -> None:
+    # 16 MiB of two-byte lines took about 0.5 GB split into lines before its frontmatter was
+    # sized; now about three times the file
+    skill_file: bytes = b"---\nname: a\ndescription: A.\n---\n" + b"a\n" * 8_388_608
+    tracemalloc.start()
+    try:
+        _, parsed = ParsedSkillFile.with_values(skill_file)
+        _, peak = tracemalloc.get_traced_memory()
+
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 4 * len(skill_file)
+    assert parsed.instructions == "a\n" * 8_388_607 + "a"
 
 
 @pytest.mark.asyncio

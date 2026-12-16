@@ -142,8 +142,9 @@ class MCPServer:
     ValueError
         When ``message_limit`` is below 1024, a ``challenge`` parameter of ``authorization``
         is invalid (FR-111), a ``Resource`` holds content other than ``ResourceContent``,
-        two skills share a name, a skill file URI (``skill://<name>/<path>``) is the URI of a
-        resource, or a skill is dynamic.
+        two skills share a name, a skill description holds a control character other than
+        whitespace, a skill file URI (``skill://<name>/<path>``) is the URI of a resource or
+        holds a control, space or bidirectional character, or a skill is dynamic.
 
     Examples
     --------

@@ -870,7 +870,7 @@ class ParsedSkillFile(State):
         cls,
         content: str,
     ) -> ParsedSkillFile:
-        source, body = _split_skill_file(content)
+        source, body = _split_skill_file(content, window=len(content))
         return _parsed_skill_file(_loaded_frontmatter(source), body)
 
     @classmethod
@@ -883,12 +883,18 @@ class ParsedSkillFile(State):
         frontmatter, with every key, to JSON values (TDS-002 D-30, FR-10, FR-27).
 
         Raises ``ValueError`` as ``from_file`` does, for content that is no UTF-8, for a
-        frontmatter larger than 64 KiB, which is no mapping or holds a value without a JSON
-        value, and for a frontmatter holding a YAML anchor or alias.
+        frontmatter larger than 64 KiB, which is no mapping, nests nodes deeper than 8 or
+        holds a value without a JSON value, and for a frontmatter holding a YAML anchor or
+        alias. The closing line is searched only within the characters a frontmatter of 64 KiB
+        can take, the rest of the file is not read before the frontmatter is refused.
         """
-        source, body = _split_skill_file(content.decode("utf-8"))
         # refused before parsing: YAML parses at about 2 s per MB on the event loop (TDS-002
-        # FR-10, FR-27)
+        # FR-10, FR-27); the closing line is searched as far as a frontmatter of the limit
+        # reaches: two characters a byte at most (`\r\n`), its last break, a closing line of five
+        source, body = _split_skill_file(
+            content.decode("utf-8"),
+            window=2 * _FRONTMATTER_LIMIT + 7,
+        )
         if len(source.encode("utf-8")) > _FRONTMATTER_LIMIT:
             raise ValueError(f"SKILL.md frontmatter is larger than {_FRONTMATTER_LIMIT} bytes")
 
@@ -902,27 +908,44 @@ class ParsedSkillFile(State):
     instructions: ModelInstructions
 
 
+# the line breaks of `str.splitlines`, `\r\n` being one
+_LINE_BREAKS: Final[str] = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+_OPENING_LINE: Final[re.Pattern[str]] = re.compile(f"---(?:\r\n|[{_LINE_BREAKS}]|\\Z)")
+_CLOSING_LINE: Final[re.Pattern[str]] = re.compile(
+    f"(?<=[{_LINE_BREAKS}])---(?:\r\n|[{_LINE_BREAKS}]|\\Z)"
+)
+
+
 def _split_skill_file(
     content: str,
     /,
-) -> tuple[str, Sequence[str]]:
-    # the YAML between the `---` lines and the lines of the body
+    *,
+    window: int,
+) -> tuple[str, str]:
+    # the YAML between the `---` lines and the body, the closing line searched within `window`
+    # characters after the opening one, so a longer file is not read further
     content = content.removeprefix("﻿")
     if not content:
         raise ValueError("SKILL.md is empty")
 
-    lines: Sequence[str] = content.splitlines(keepends=True)
-    if not lines or _unterminated(lines[0]) != "---":
+    opening: re.Match[str] | None = _OPENING_LINE.match(content)
+    if opening is None:
         raise ValueError("SKILL.md frontmatter is missing")
 
-    closing: int | None = next(
-        (index for index, line in enumerate(lines) if index and _unterminated(line) == "---"),
-        None,
+    # a match the window cuts short closes a frontmatter too long for it, which the caller
+    # refuses by its size
+    closing: re.Match[str] | None = _CLOSING_LINE.search(
+        content,
+        opening.end(),
+        opening.end() + window,
     )
     if closing is None:
         raise ValueError("SKILL.md frontmatter is not closed")
 
-    return "\n".join(_unterminated(line) for line in lines[1:closing]), lines[closing + 1 :]
+    return (
+        _unterminated(content[opening.end() : closing.start()]),
+        _unterminated(content[closing.end() :]),
+    )
 
 
 # bytes of the UTF-8 frontmatter text between the `---` lines, line breaks as `\n` and
@@ -930,17 +953,37 @@ def _split_skill_file(
 _FRONTMATTER_LIMIT: Final[int] = 65_536  # 64 KiB
 
 
+# nodes a frontmatter ``ParsedSkillFile.with_values`` parses nests at most, its root mapping
+# the first: Agent Skills take 3, a string of the `metadata` map; PyYAML takes seconds for
+# flow collections nested hundreds deep within the size limit (TDS-002 FR-10, FR-27)
+_FRONTMATTER_DEPTH: Final[int] = 8
+
+
 class _UnaliasedLoader(yaml.SafeLoader):
     """A ``SafeLoader`` refusing every anchor and alias while composing, before any value is
     constructed: nested aliases expand exponentially once mapped to JSON values (TDS-002
-    FR-10, FR-27)."""
+    FR-10, FR-27); and refusing a node nested deeper than ``_FRONTMATTER_DEPTH`` before it is
+    read."""
+
+    def __init__(
+        self,
+        stream: str,
+    ) -> None:
+        super().__init__(stream)
+        # the nodes being composed, of this loader alone
+        self._depth: int = 0
 
     def compose_node(
         self,
         parent: yaml.Node | None,
         index: int,
     ) -> yaml.Node | None:
+        if self._depth == _FRONTMATTER_DEPTH:
+            raise ValueError(f"SKILL.md frontmatter nests nodes deeper than {_FRONTMATTER_DEPTH}")
+
+        self._depth += 1
         node: yaml.Node | None = super().compose_node(parent, index)
+        self._depth -= 1
         # an anchor is kept from its node on, before any node completes, so the node of the
         # first anchor or of its first child fails; an alias without one is malformed
         if self.anchors:
@@ -985,7 +1028,7 @@ def _unaliased_frontmatter(
 
 def _parsed_skill_file(
     frontmatter: Any,
-    body: Sequence[str],
+    body: str,
     /,
 ) -> ParsedSkillFile:
     try:
@@ -1004,9 +1047,7 @@ def _parsed_skill_file(
 
     return ParsedSkillFile(
         frontmatter=parsed_frontmatter,
-        # line breaks of any form become `\n`, the break ending the last line is no part of
-        # the instructions (TDS-002 FR-49)
-        instructions="\n".join(_unterminated(line) for line in body),
+        instructions=body,
     )
 
 
@@ -1097,8 +1138,14 @@ def _normalize_path(path: str) -> str:
     return str(normalized_path)
 
 
-def _unterminated(line: str) -> str:
-    return line.splitlines()[0]
+def _unterminated(text: str) -> str:
+    # line breaks of any form become `\n`, the break ending the last line is no part of the
+    # text (TDS-002 FR-49); `\r\n` first, as one break
+    text = text.replace("\r\n", "\n")
+    for line_break in _LINE_BREAKS:
+        text = text.replace(line_break, "\n")
+
+    return text.removesuffix("\n")
 
 
 def _is_textual_mime_type(mime_type: str) -> bool:

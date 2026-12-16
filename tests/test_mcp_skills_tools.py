@@ -6,6 +6,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import pytest
+import yaml
 from haiway import ctx
 
 import draive.mcp
@@ -200,6 +201,28 @@ async def test_read_skill_returns_the_base_uri_and_the_body() -> None:
         " resolve relative references against the base URI.\n\n"
     )
     assert response.endswith("Body of a.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", [_entry("a"), _dynamic("a")])
+async def test_read_skill_parses_the_frontmatter_once(
+    entry: Mapping[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parses: list[yaml.SafeLoader] = []
+    parse = yaml.SafeLoader.get_single_data
+
+    def counted(self: yaml.SafeLoader) -> Any:
+        parses.append(self)
+        return parse(self)
+
+    monkeypatch.setattr(yaml.SafeLoader, "get_single_data", counted)
+    server = _Server(_Skills(listing=[entry], files=_files("a")))
+    async with _loaded(server) as tools:
+        response: str = await _text(tools["read_skill"], server="docs", uri=_A)
+
+    assert response.endswith("Body of a.")
+    assert len(parses) == 1
 
 
 @pytest.mark.asyncio

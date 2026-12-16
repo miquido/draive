@@ -19,6 +19,7 @@ __all__ = (
     "MCPSkillFile",
     "MCPSkillManifest",
     "check_directory_child",
+    "is_skill_description",
     "is_skill_uri",
     "skill_entry",
 )
@@ -205,8 +206,7 @@ def _checked_frontmatter(
     except ValidationError as exc:
         raise ValueError(f"Skill entry frontmatter is invalid: {exc}") from exc
 
-    # whitespace aside, which the catalog collapses: a folded description ends in a line break
-    if _CONTROL.search("".join(description.split())) is not None:
+    if not is_skill_description(description):
         raise ValueError("Skill entry frontmatter description holds a control character")
 
     return name, description
@@ -240,6 +240,19 @@ def is_skill_uri(
     """Whether ``uri`` holds no control, space, separator or bidirectional character, as
     every skill URI a server sends and a client accepts (TDS-002 FR-15, FR-52)."""
     return _NOT_IN_SKILL_URI.search(uri) is None
+
+
+def is_skill_description(
+    description: str,
+    /,
+) -> bool:
+    """Whether ``description`` holds no control character but whitespace, as every skill
+    description a server serves and a client accepts (TDS-002 D-72, OQ-26).
+
+    Whitespace is left aside since the catalog collapses it, and a folded description ends in
+    a line break.
+    """
+    return _CONTROL.search("".join(description.split())) is None
 
 
 def check_directory_child(

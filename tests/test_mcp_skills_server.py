@@ -1,5 +1,6 @@
 import logging
 import sys
+import time
 import unicodedata
 from base64 import b64decode
 from collections.abc import AsyncIterator, Mapping, MutableSequence
@@ -505,6 +506,71 @@ async def test_frontmatter_at_the_limit_is_served() -> None:
     )
 
 
+def _crlf_breaks(count: int) -> bytes:
+    # SKILL.md whose frontmatter is `count` line breaks, `\r\n` each, the most characters a
+    # frontmatter of `count` bytes takes
+    return b"---\r\n" + b"\r\n" * count + b"\r\n---\r\nBody.\r\n"
+
+
+def test_frontmatter_of_the_limit_in_crlf_breaks_is_parsed() -> None:
+    # sized and parsed: no mapping, a frontmatter of breaks only
+    with pytest.raises(ValueError, match="not a mapping"):
+        ParsedSkillFile.with_values(_crlf_breaks(_FRONTMATTER_LIMIT))
+
+
+def test_frontmatter_over_the_limit_in_crlf_breaks_is_refused_unparsed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def parsed(self: _UnaliasedLoader) -> Any:
+        raise AssertionError("the frontmatter was parsed")
+
+    monkeypatch.setattr(_UnaliasedLoader, "get_single_data", parsed)
+    # its closing line ends past the characters searched, the match cut short at their end
+    with pytest.raises(ValueError, match="larger than"):
+        ParsedSkillFile.with_values(_crlf_breaks(_FRONTMATTER_LIMIT + 1))
+    # one break more and no closing line is found within them
+    with pytest.raises(ValueError, match="not closed"):
+        ParsedSkillFile.with_values(_crlf_breaks(_FRONTMATTER_LIMIT + 2))
+
+
+def _nested(prefix: str, unit: str, suffix: str) -> bytes:
+    # SKILL.md of skill n, its frontmatter repeating `unit` between `prefix` and `suffix` as
+    # often as the size limit allows
+    head: str = f"name: n\ndescription: The n skill.\n{prefix}"
+    room: int = _FRONTMATTER_LIMIT - len(head) - len(suffix)
+    return f"---\n{head}{unit * (room // len(unit))}{suffix}\n---\nBody.\n".encode()
+
+
+@pytest.mark.parametrize(
+    "skill_file",
+    [
+        # flow lists 300 deep took PyYAML seconds within the size limit
+        _nested("x: [", "[" * 300 + "a," * 350 + "a" + "]" * 300 + ",", "a]"),
+        _nested("x: [", "{k: " * 300 + "v" + "}" * 300 + ", ", "a]"),
+        _nested("x: [", "[{k: " * 150 + "v" + "}]" * 150 + ", ", "a]"),
+        _nested("x:\n", "".join(" " * i + "-\n" for i in range(300)) + " " * 300 + "- a\n", ""),
+        _nested("x:\n", "".join(" " * i + f"k{i}:\n" for i in range(1, 9)) + " " * 9 + "v\n", ""),
+    ],
+)
+def test_frontmatter_nested_too_deeply_is_refused_at_once(skill_file: bytes) -> None:
+    started: float = time.monotonic()
+    with pytest.raises(ValueError, match="nests nodes deeper than 8"):
+        ParsedSkillFile.with_values(skill_file)
+
+    assert time.monotonic() - started < 1.0
+
+
+def test_frontmatter_nesting_eight_nodes_is_parsed() -> None:
+    # the root mapping, the key's six lists and the string within them
+    values, _ = ParsedSkillFile.with_values(_skill_file("n", "x: [[[[[[a]]]]]]"))
+    assert values["x"] == (((((("a",),),),),),)
+
+
+def test_frontmatter_nesting_nine_nodes_is_refused() -> None:
+    with pytest.raises(ValueError, match="nests nodes deeper than 8"):
+        ParsedSkillFile.with_values(_skill_file("n", "x: [[[[[[[a]]]]]]]"))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "skill_file",
@@ -730,6 +796,31 @@ def test_skill_file_with_a_character_no_skill_uri_holds_is_refused(path: str) ->
     # its clients would refuse the whole entry (FR-52)
     with pytest.raises(ValueError, match="Skill a has a file path"):
         MCPServer(name="s", skills=[_skill("a", files={path: b"x"})])
+
+
+@pytest.mark.parametrize("description", ["x\x1b[2J", "a\x00b", "a\x7fb", "a\x9bb", "a\x1b"])
+def test_skill_with_a_control_character_in_its_description_is_refused(description: str) -> None:
+    # its clients would refuse the whole entry (FR-52, D-72)
+    skill: Skill = Skill.of("a", description=description, instructions="Use a.")
+    with pytest.raises(ValueError, match="Skill a has a description with a control character"):
+        MCPServer(name="s", skills=[skill])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("description", ["The\ta\r\nskill.\x85", "a\x1cb\x0bc\n"])
+async def test_skill_with_whitespace_controls_in_its_description_is_served(
+    description: str,
+) -> None:
+    server = MCPServer(
+        name="s",
+        skills=[Skill.of("a", description=description, instructions="Use a.")],
+    )
+    async with ctx.scope("test"):
+        serving = await server.__aenter__()
+
+    assert isinstance(serving, MCPServing)
+    (entry,) = serving.skills.entries
+    assert skill_entry(entry.to_basic_object()).description == description
 
 
 @pytest.mark.asyncio

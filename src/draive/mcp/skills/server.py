@@ -21,6 +21,7 @@ from draive.mcp.skills.types import (
     MCPServedSkills,
     MCPSkillFile,
     MCPSkillManifest,
+    is_skill_description,
     is_skill_uri,
 )
 from draive.mcp.types import (
@@ -59,7 +60,8 @@ def skill_files(
     """The files of the skills a server serves, by URI with their skill and path, checked
     against the URIs of its exact resources.
 
-    Raises ``ValueError`` for two skills with one name, a skill file at the URI of an exact
+    Raises ``ValueError`` for two skills with one name, a skill description with a control
+    character other than whitespace (TDS-002 D-72), a skill file at the URI of an exact
     resource or with a character no skill URI holds (TDS-002 FR-15) and a dynamic skill
     (TDS-002 FR-14).
     """
@@ -70,6 +72,9 @@ def skill_files(
             raise ValueError(f"Two skills are named {skill.name}")
 
         names.add(skill.name)
+        if not is_skill_description(skill.description):  # one its clients would refuse (FR-52)
+            raise ValueError(f"Skill {skill.name} has a description with a control character")
+
         match skill.resources:
             case "dynamic":  # nothing to publish a digest of, so never served (TDS-002 FR-14)
                 raise ValueError(
@@ -324,7 +329,6 @@ def _frontmatter(
 
         return frontmatter
 
-    # decoding failures and frontmatter nested too deeply for the parser included; no value
-    # in the message
-    except (ValueError, RecursionError) as exc:
+    # decoding failures included; no value in the message
+    except ValueError as exc:
         raise ValueError(f"Skill {skill.name} has an invalid SKILL.md frontmatter") from exc
