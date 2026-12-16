@@ -2755,6 +2755,21 @@ the requirements as they stood when asked.
     `context/jobs/access.py:101-108`, `executor.py:683-703` and `context/observability.py:965-1008`,
     and probed on haiway 0.73.0 with `Logger` observabilities only; an `Observability` instance and
     an `ObservabilityPreparing` were not run.
+- Real-store run of 2026-12-16 (plan step 5.4; the user's answer to the plan's Q-4 of 2026-12-14:
+    one run, no live test file): FR-23 (1), FR-23 (2), FR-71 (1) and FR-69 (1) passed on haiway's
+    `PostgresJobStore` (haiway 0.73.1, asyncpg 0.32.0) at draive commit 82ba71d, three runs, each
+    check passing in all three. The server was PostgreSQL 17.12 (`postgres:17` image), not 16, the
+    version haiway names as its verified minimum, because only that image was present locally; 16 was
+    not run. Hosts were `ServerContext` applications under uvicorn on loopback, each with its own
+    store and pool on one database, all in one process; separate OS processes and a process crash, as
+    opposed to a lifespan exit, were not run. Observed: (1) the worker host ran the task created
+    through the spawn-only web host and `tasks/get` on the web host reported `completed`; (2) the try
+    cut by the host's exit was given back (row `pending`, attempt `returned`) and a new host ran the
+    tool again from the start to `completed`; (3) a host of another server failed the task with
+    `-32603` `Internal error`, ran no tool and logged both server names; (4) after the runtime exited
+    during a 10 s tool the row stayed `pending` without a result and `tasks/get` through a re-entered
+    spawn-only host reported `working`. FR-69's "no outcome" was read from the `haiway_jobs.result`
+    column and the attempts table, not from recorded store writes.
 
 ## Traceability
 
