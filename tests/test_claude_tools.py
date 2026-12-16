@@ -24,11 +24,19 @@ from draive.claude.tools import (
 )
 from draive.mcp.client import MCPClient
 from draive.mcp.server import MCPServer
-from draive.mcp.types import MCP_META_CLIENT_CAPABILITIES, MCP_META_PROTOCOL_VERSION, MCPHTTPError
+from draive.mcp.tasks.client import MCPTasksClient
+from draive.mcp.tasks.types import MCPTaskCreated
+from draive.mcp.types import (
+    MCP_META_CLIENT_CAPABILITIES,
+    MCP_META_PROTOCOL_VERSION,
+    MCPHTTPError,
+    MCPProtocolError,
+)
 from draive.resources import ResourceContent
 from draive.skills import Skill
 from draive.tools import Toolbox
 from tests._mcp_http import HTTPResult, request
+from tests.test_mcp_tasks_job import Recorder
 
 
 class _Marker(State):
@@ -45,6 +53,17 @@ async def read_principal() -> str:
     principal = ctx.state(_ClaudeCodeBridgePrincipal)
     assert _ClaudeCodeBridgePrincipal.from_json(principal.to_json()) == principal
     return principal.to_json()
+
+
+@tool(description="Read the marker of the agent in a task.", execution="task")
+async def read_marker_task() -> str:
+    ctx.log_info("read_marker_task was called")
+    return ctx.state(_Marker).value
+
+
+@tool(description="Read the principal of the call in a task.", execution="task")
+async def read_principal_task() -> str:
+    return ctx.state(_ClaudeCodeBridgePrincipal).to_json()
 
 
 @tool(description="Always fails.")
@@ -121,6 +140,15 @@ def _client(bridge: ClaudeCodeToolsBridge, *, authorized: bool = True) -> MCPCli
         url=_url(bridge),
         headers={"Authorization": _authorization(bridge)} if authorized else {},
         request_timeout=30,
+    )
+
+
+def _declaring(bridge: ClaudeCodeToolsBridge) -> MCPClient:
+    return MCPClient.streamable_http(
+        url=_url(bridge),
+        headers={"Authorization": _authorization(bridge)},
+        request_timeout=30,
+        extensions=(MCPTasksClient,),
     )
 
 
@@ -288,6 +316,63 @@ async def test_skills_are_served_without_tools() -> None:
     assert isinstance(discovered.json, Mapping)
     capabilities = discovered.json["result"]["capabilities"]
     assert "io.modelcontextprotocol/skills" in capabilities["extensions"]
+
+
+@pytest.mark.asyncio
+async def test_the_bridge_declares_the_tasks_extension() -> None:
+    async with ctx.scope("test"):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker_task), grace=1.0) as bridge:
+            discovered = await _post(
+                _url(bridge), "server/discover", authorization=_authorization(bridge)
+            )
+
+    assert discovered.status == 200
+    assert isinstance(discovered.json, Mapping)
+    capabilities = discovered.json["result"]["capabilities"]
+    assert "io.modelcontextprotocol/tasks" in capabilities["extensions"]
+
+
+@pytest.mark.asyncio
+async def test_task_tools_run_as_tasks_within_the_context_of_the_agent() -> None:
+    recorder = Recorder()
+    async with ctx.scope(
+        "test", _Marker(value="from the agent"), observability=recorder.observability()
+    ):
+        async with ClaudeCodeToolsBridge.serve(
+            Toolbox.of(read_marker_task, read_principal_task), grace=1.0
+        ) as bridge:
+            client = _declaring(bridge)
+            async with client:
+                tasks = MCPTasksClient(client)
+                marker = await tasks.start("read_marker_task", {})
+                principal = await tasks.start("read_principal_task", {})
+                assert isinstance(marker, MCPTaskCreated)
+                assert isinstance(principal, MCPTaskCreated)
+                marked = await tasks.wait(marker.task_id, "read_marker_task", timeout=30)
+                assert marked.to_str() == "from the agent"
+                read = await tasks.wait(principal.task_id, "read_principal_task", timeout=30)
+                assert read.to_str() == "{}"
+
+    # the task run records through the observability of the agent (TDS-003 FR-56)
+    assert "read_marker_task was called" in recorder.logs
+
+
+@pytest.mark.asyncio
+async def test_a_task_of_one_run_is_unknown_to_another() -> None:
+    async with ctx.scope("test", _Marker(value="from the agent")):
+        async with (
+            ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker_task), grace=1.0) as first,
+            ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker_task), grace=1.0) as second,
+        ):
+            first_client = _declaring(first)
+            second_client = _declaring(second)
+            async with first_client, second_client:
+                created = await MCPTasksClient(first_client).start("read_marker_task", {})
+                assert isinstance(created, MCPTaskCreated)
+                with pytest.raises(MCPProtocolError) as unknown:
+                    await MCPTasksClient(second_client).get(created.task_id)
+
+    assert unknown.value.code == -32602
 
 
 @pytest.mark.asyncio

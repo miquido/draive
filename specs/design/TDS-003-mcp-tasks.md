@@ -2770,6 +2770,23 @@ the requirements as they stood when asked.
     during a 10 s tool the row stayed `pending` without a result and `tasks/get` through a re-entered
     spawn-only host reported `working`. FR-69's "no outcome" was read from the `haiway_jobs.result`
     column and the attempts table, not from recorded store writes.
+- Live check of FR-61 of 2026-12-16 (plan step 5.5), run on the working tree at 90ff909 with the
+    bridge's per-run `MCPServerTasks` (FR-46), three runs: Claude Code 2.1.349 on macOS with the local
+    login, model `sonnet`, launched by draive with `-p --input-format stream-json --output-format
+    stream-json --setting-sources '' --await-initialize --initialize-
+    fields=settings,disallowedTools,additionalDirectories --strict-mcp-config --no-chrome
+    --permission-prompt-tool stdio --model sonnet --tools '' --disable-slash-commands --no-session-
+    persistence`; the three variables of A-4 were unset in the launched process. Path: a synchronous
+    call. Claude Code declared `io.modelcontextprotocol/tasks` in the client capabilities of
+    `server/discover` and `tools/list` but sent `tools/call` with capabilities holding only
+    `elicitation` and `roots`, so the server ran the task tool within the request (FR-4): a complete
+    result after about 4 s, no `resultType` `task`, no `tasks/*` request. The input was still open
+    when the call settled (tool end 6.50 s, result and end of input 7.90 s in the third run); no task
+    was created, so none was left unsettled. The bridge received no `subscriptions/listen` request;
+    runs lasted 8.9 s, 10.0 s and 9.9 s. The model's answer held the tool's output exactly in the
+    second run and its digits without the leading letter in the third; the first run did not separate
+    the answer from the tool result. The task path itself (`tasks/get` polls, unsettled tasks at the
+    run's end) was not reached, and runs with the A-4 variables set were not run.
 
 ## Traceability
 

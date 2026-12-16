@@ -1,6 +1,7 @@
 import asyncio
 import contextvars
 import hmac
+import secrets
 import socket
 from collections.abc import AsyncGenerator, Generator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
@@ -16,6 +17,7 @@ from uvicorn.server import ServerState
 from draive.claude.exceptions import ClaudeCodeUnavailable
 from draive.claude.tools import TOOLS_SERVER_KEY
 from draive.mcp.server import MCPServer
+from draive.mcp.tasks.types import MCPServerTasks
 from draive.mcp.types import MCPServerAuthorization
 from draive.skills import Skill
 from draive.tools import Toolbox
@@ -64,6 +66,8 @@ async def bridged(
         name=TOOLS_SERVER_KEY,
         tools=toolbox,
         skills=skills,
+        # a new key per run, the task IDs of a run are refused by every other (TDS-003 D-28)
+        tasks=MCPServerTasks(key=secrets.token_bytes(32)),
         authorization=MCPServerAuthorization(
             authorizing=authorizing,
             principal=_ClaudeCodeBridgePrincipal,
