@@ -1,0 +1,851 @@
+from base64 import b64decode
+from collections.abc import Mapping, Sequence
+from hashlib import sha256
+from time import monotonic_ns
+from typing import Annotated, ClassVar, Final, Literal, final
+
+from haiway import Alias, BasicValue, Meta, Missing, State, ValidationError, ctx
+
+from draive.mcp.client import MCPClient
+from draive.mcp.extensions import MCPClientExtension
+from draive.mcp.skills.types import (
+    MCP_SKILLS_EXTENSION,
+    MCPDirectoryReadResult,
+    MCPDynamicSkillManifest,
+    MCPSkillEntry,
+    MCPSkillFile,
+    MCPSkillManifest,
+    frontmatter_values,
+    skill_entry,
+)
+from draive.mcp.types import (
+    INVALID_PARAMS,
+    MCPBlobResourceContents,
+    MCPException,
+    MCPInvalidMessage,
+    MCPProtocolError,
+    MCPReadResourceResult,
+    MCPResource,
+    MCPTextResourceContents,
+)
+from draive.resources import ResourceContent
+from draive.skills.types import (
+    ParsedSkillFile,
+    Skill,
+    SkillLoading,
+    SkillLoadingFailed,
+    SkillResource,
+    SkillResourceMissing,
+    SkillUnavailable,
+    SkillVerificationFailed,
+)
+
+__all__ = ("MCPSkillsClient",)
+
+_SKILL_FILE: Final[str] = "SKILL.md"
+# frontmatter keys a skill keeps in its meta besides the metadata map, as from_directory does
+_OPTIONAL_FRONTMATTER: Final[tuple[str, ...]] = ("license", "compatibility", "allowed-tools")
+# characters of a received text a log line holds at most
+_LOGGED_TEXT_LIMIT: Final[int] = 128
+
+
+@final
+class _SkillsPage(State):
+    """A ``skills/list`` result, its entries decoded one by one (TDS-002 FR-52)."""
+
+    skills: Sequence[BasicValue]
+    next_cursor: Annotated[str | Missing, Alias("nextCursor")] = Missing
+    ttl_ms: Annotated[int | Missing, Alias("ttlMs")] = Missing
+
+
+@final
+class _SkillGot(State):
+    """A ``skills/get`` result, its entry decoded on its own (TDS-002 FR-52)."""
+
+    skill: BasicValue
+    ttl_ms: Annotated[int | Missing, Alias("ttlMs")] = Missing
+
+
+@final
+class _RemoteSkill(State):
+    """A skill of the server with the entry it was built from and verifies against (FR-46)."""
+
+    skill: Skill
+    entry: MCPSkillEntry
+
+    @property
+    def directory(self) -> str:
+        """URI of the skill's root directory, without a trailing slash."""
+        return self.entry.uri.removesuffix(f"/{_SKILL_FILE}")
+
+    def covers(
+        self,
+        uri: str,
+        /,
+    ) -> bool:
+        """Whether ``uri`` is the root directory of the skill or below it."""
+        return uri == self.directory or uri.startswith(f"{self.directory}/")
+
+
+@final
+class _Listing(State):
+    """A complete listing, reusable until ``expires``, a monotonic_ns (FR-24)."""
+
+    skills: Sequence[_RemoteSkill]
+    expires: int
+
+
+@final
+class _Got(State):
+    """A ``skills/get`` result, reusable until ``expires``, a monotonic_ns (FR-24)."""
+
+    remote: _RemoteSkill
+    expires: int
+
+
+@final
+class _Directory(State):
+    """The children of a directory of a skill, child directories with ``inode/directory``."""
+
+    children: Sequence[MCPResource]
+
+
+@final
+class _DirectoryUnavailable(State):
+    """The server reads no directories (FR-31)."""
+
+
+type _SkillRead = ResourceContent | _Directory | _DirectoryUnavailable
+
+
+@final
+class MCPSkillsClient:
+    """The skills of an MCP server, through the Beta skills extension.
+
+    The extension (``io.modelcontextprotocol/skills``) is opt-in: the wrapped client declares
+    it only when built with ``extensions=(MCPSkillsClient,)``. Skills are lazy: listing or
+    getting them reads no file, and every file read is verified against the entry the skill
+    was built from, by size and SHA-256 digest and, for ``SKILL.md``, by frontmatter. The
+    wrapper keeps the listing and the entries for their ``ttlMs`` and every verified file for
+    as long as it lives; a verification failure drops what it keeps of that skill.
+
+    Examples
+    --------
+    >>> client = MCPClient.streamable_http("docs", url=url, extensions=(MCPSkillsClient,))
+    >>> skills = MCPSkillsClient(client)
+    >>> async with ctx.scope("app", disposables=(client,)):
+    ...     for skill in await skills.skills():
+    ...         print(skill.name, skill.description)
+    """
+
+    __MCP_CLIENT_EXTENSION__: ClassVar[MCPClientExtension] = MCPClientExtension(
+        identifier=MCP_SKILLS_EXTENSION,
+        settings={},
+        unsupported="core",
+        result_types={},
+    )
+
+    __slots__ = ("_client", "_entries", "_files", "_invalidations", "_listing")
+
+    def __init__(
+        self,
+        client: MCPClient,
+        /,
+    ) -> None:
+        """Wrap a client built with the extension; sends nothing.
+
+        Parameters
+        ----------
+        client
+            The client, owned by the caller, who enters and exits it.
+
+        Raises
+        ------
+        ValueError
+            When ``client`` was not built with ``MCPSkillsClient`` in ``extensions``.
+        """
+        if not client.__mcp_carries__(MCPSkillsClient):
+            raise ValueError(
+                "MCPSkillsClient needs a client built with extensions=(MCPSkillsClient,)"
+            )
+
+        self._client: MCPClient = client
+        # the last complete listing while it may be reused, None otherwise (FR-24)
+        self._listing: _Listing | None = None
+        # skills/get results by requested URI, only those that may be reused (FR-24)
+        self._entries: dict[str, _Got] = {}
+        # verified file contents by URI and digest (FR-55)
+        self._files: dict[tuple[str, str], ResourceContent] = {}
+        # verification failures so far: a result requested before one is not kept (FR-45)
+        self._invalidations: int = 0
+
+    async def skills(self) -> Sequence[Skill]:
+        """List the skills of the server as lazy skills, reading no file.
+
+        The listing follows ``nextCursor`` until it is absent or repeats and is reused while
+        the smallest ``ttlMs`` of its pages has not passed. Invalid entries are skipped
+        with a warning.
+
+        Returns
+        -------
+        Sequence[Skill]
+            One skill per valid entry in the order received; empty when the server does not
+            declare the extension, or declares a ``revision`` of it.
+
+        Raises
+        ------
+        MCPException
+            When the client is not entered, or any failure of ``MCPClient.request``.
+        MCPInvalidMessage
+            When a ``skills/list`` result is invalid.
+        """
+        return tuple(remote.skill for remote in await self._listed())
+
+    async def skill(
+        self,
+        uri: str,
+        /,
+    ) -> Skill:
+        """Get one skill by the URI of its ``SKILL.md``, listed or not, reading no file.
+
+        A skill of a listing or ``skills/get`` result whose ``ttlMs`` has not passed is
+        reused; otherwise ``skills/get`` is sent.
+
+        Parameters
+        ----------
+        uri
+            The URI of the skill's ``SKILL.md``.
+
+        Returns
+        -------
+        Skill
+            The lazy skill.
+
+        Raises
+        ------
+        SkillUnavailable
+            With reason ``"unsupported"`` when the server does not declare the extension
+            (nothing is sent), ``"not_served"`` when it answers ``-32602`` and ``"invalid"``
+            for an invalid entry.
+        MCPException
+            When the client is not entered, or any other failure of ``MCPClient.request``.
+        MCPInvalidMessage
+            When the ``skills/get`` result is invalid.
+        """
+        return (await self._remote_skill(uri)).skill
+
+    # --- private to draive.mcp: used by the skills tools ---
+
+    async def _listed(self) -> Sequence[_RemoteSkill]:
+        if self._settings() is None:
+            return ()  # no request of an undeclared extension (FR-21, FR-22)
+
+        match self._listing:
+            case _Listing(skills=skills, expires=expires) if monotonic_ns() < expires:
+                return skills
+
+            case _:
+                pass  # none, or stale
+
+        invalidations: int = self._invalidations
+        listing: _Listing = await self._listing_requested()
+        # none kept when a verification failure came while it was requested (FR-45)
+        if invalidations == self._invalidations:
+            self._listing = listing if monotonic_ns() < listing.expires else None
+
+        return listing.skills
+
+    async def _listing_requested(self) -> _Listing:
+        skills: list[_RemoteSkill] = []
+        expiries: list[int] = []
+        cursor: str | None = None
+        requested: set[str | None] = {cursor}
+        while True:
+            page: _SkillsPage = self._decoded(
+                _SkillsPage,
+                await self._client.request(
+                    "skills/list",
+                    {} if cursor is None else {"cursor": cursor},
+                ),
+                method="skills/list",
+            )
+            expiries.append(_expiry(page.ttl_ms))
+            for value in page.skills:
+                try:
+                    skills.append(self._remote(value))
+
+                # one invalid entry does not hide the others (FR-52)
+                except ValueError as exc:
+                    self._log_invalid(value, exc)
+
+            # a cursor requested before means the server cycles (FR-23)
+            if page.next_cursor is Missing or page.next_cursor in requested:
+                break
+
+            cursor = page.next_cursor
+            requested.add(cursor)
+
+        # a listing is as fresh as its stalest page (FR-24)
+        return _Listing(skills=tuple(skills), expires=min(expiries))
+
+    async def _remote_skill(
+        self,
+        uri: str,
+        /,
+    ) -> _RemoteSkill:
+        source: str = f"{self._client.identifier} {uri}"
+        if self._settings() is None:  # nothing is sent (FR-21)
+            raise SkillUnavailable(uri, source=source, reason="unsupported")
+
+        cached: _RemoteSkill | None = self._cached(uri)
+        if cached is not None:
+            return cached
+
+        invalidations: int = self._invalidations
+        result: Mapping[str, BasicValue]
+        try:
+            result = await self._client.request("skills/get", {"uri": uri})
+
+        except MCPProtocolError as exc:
+            if exc.code == INVALID_PARAMS:  # the server serves no such skill (FR-43)
+                raise SkillUnavailable(uri, source=source, reason="not_served") from exc
+
+            raise
+
+        got: _SkillGot = self._decoded(_SkillGot, result, method="skills/get")
+        remote: _RemoteSkill
+        try:
+            remote = self._remote(got.skill)
+            if remote.entry.uri != uri:  # identity is the server and the URI (FR-30)
+                raise ValueError("Skill entry URI differs from the requested URI")
+
+        except ValueError as exc:
+            self._log_invalid(got.skill, exc)
+            raise SkillUnavailable(uri, source=source, reason="invalid") from exc
+
+        expires: int = _expiry(got.ttl_ms)
+        now: int = monotonic_ns()
+        if invalidations == self._invalidations and now < expires:
+            # stale results are dropped on the way, so only reusable ones are kept
+            self._entries = {
+                key: kept
+                for key, kept in self._entries.items()
+                if now < kept.expires and key != uri
+            }
+            self._entries[uri] = _Got(remote=remote, expires=expires)
+
+        return remote
+
+    def _cached(
+        self,
+        uri: str,
+        /,
+    ) -> _RemoteSkill | None:
+        # a reusable skills/get result, or the entry of a reusable listing, which is
+        # complete (FR-24); None when there is neither
+        now: int = monotonic_ns()
+        match self._entries.get(uri):
+            case _Got(remote=remote, expires=expires) if now < expires:
+                return remote
+
+            case _:
+                pass  # none, or stale
+
+        match self._listing:
+            case _Listing(skills=skills, expires=expires) if now < expires:
+                return next((remote for remote in skills if remote.entry.uri == uri), None)
+
+            case _:
+                return None  # none, or stale
+
+    async def _resource_at(
+        self,
+        remote: _RemoteSkill,
+        uri: str,
+        /,
+    ) -> _SkillRead:
+        """Read the file or the directory at ``uri`` of ``remote`` (FR-31, FR-44, FR-69).
+
+        A file of a skill with a file list is read through the skill, a directory above its
+        files is listed filtered to them; any other URI fails verification as unlisted. A
+        URI of a dynamic skill is read as a file first and, when the server answers
+        ``-32602`` and reads directories, listed unfiltered.
+
+        Raises ``ValueError`` when ``remote`` does not cover ``uri``, and what reading the
+        skill raises.
+        """
+        if not remote.covers(uri):
+            raise ValueError("The URI is outside of the skill")
+
+        match remote.entry:
+            case MCPSkillManifest() as entry:
+                return await self._listed_resource_at(remote, entry, uri)
+
+            case MCPDynamicSkillManifest() as entry:
+                return await self._dynamic_resource_at(remote, entry, uri)
+
+    async def _listed_resource_at(
+        self,
+        remote: _RemoteSkill,
+        entry: MCPSkillManifest,
+        uri: str,
+        /,
+    ) -> _SkillRead:
+        root: str = f"{remote.directory}/"
+        directories: set[str] = {remote.directory}
+        for file in entry.resources:
+            path: str = file.uri.removeprefix(root)
+            if file.uri == uri:
+                return await remote.skill.resource(path)
+
+            *segments, _ = path.split("/")
+            directories.update(
+                root + "/".join(segments[:index]) for index in range(1, len(segments) + 1)
+            )
+
+        if uri not in directories:  # a read of an unlisted file (FR-44)
+            raise self._verification_failed(entry, "unlisted")
+
+        match await self._directory(remote, uri):
+            case _Directory(children=children):
+                listed: set[str] = directories | {file.uri for file in entry.resources}
+                # a live listing does not extend the held entry (FR-31)
+                return _Directory(
+                    children=tuple(child for child in children if child.uri in listed)
+                )
+
+            case _DirectoryUnavailable() as unavailable:
+                return unavailable
+
+    async def _dynamic_resource_at(
+        self,
+        remote: _RemoteSkill,
+        entry: MCPDynamicSkillManifest,
+        uri: str,
+        /,
+    ) -> _SkillRead:
+        if uri == entry.uri:  # through the skill, verifying the frontmatter (FR-27)
+            return await remote.skill.resource(_SKILL_FILE)
+
+        try:
+            return await self._read(entry, uri)
+
+        except SkillResourceMissing:
+            # no file there, perhaps a directory (FR-69); missing on a server reading no
+            # directories
+            match await self._directory(remote, uri):
+                case _Directory() as directory:
+                    return directory
+
+                case _DirectoryUnavailable():
+                    raise
+
+    async def _directory(
+        self,
+        remote: _RemoteSkill,
+        uri: str,
+        /,
+    ) -> _Directory | _DirectoryUnavailable:
+        settings: Mapping[str, BasicValue] | None
+        try:
+            settings = self._settings()
+
+        except MCPException as exc:  # not entered, as a request would fail
+            raise self._read_failed(remote.entry, uri, exc) from exc
+
+        if settings is None or settings.get("directoryRead") is not True:
+            return _DirectoryUnavailable()  # no directory read is sent (FR-31)
+
+        children: list[MCPResource] = []
+        cursor: str | None = None
+        requested: set[str | None] = {cursor}
+        while True:
+            page: MCPDirectoryReadResult
+            try:
+                page = self._decoded(
+                    MCPDirectoryReadResult,
+                    await self._client.request(
+                        "resources/directory/read",
+                        {"uri": uri} if cursor is None else {"uri": uri, "cursor": cursor},
+                    ),
+                    method="resources/directory/read",
+                )
+
+            except MCPException as exc:
+                raise self._read_failed(remote.entry, uri, exc) from exc
+
+            children.extend(page.resources)
+            # a cursor requested before means the server cycles (FR-64)
+            if page.next_cursor is Missing or page.next_cursor in requested:
+                break
+
+            cursor = page.next_cursor
+            requested.add(cursor)
+
+        return _Directory(children=tuple(children))
+
+    # --- building skills ---
+
+    def _remote(
+        self,
+        value: BasicValue,
+        /,
+    ) -> _RemoteSkill:
+        # raises ValueError naming the violated rule, never a received value (FR-52)
+        if not isinstance(value, Mapping):
+            raise ValueError("Skill entry is no object")
+
+        entry: MCPSkillEntry = skill_entry(value)
+        root: str = entry.uri.removesuffix(_SKILL_FILE)  # keeps the slash ending the root
+        match entry:
+            case MCPSkillManifest():
+                files: Mapping[str, MCPSkillFile] = {
+                    file.uri.removeprefix(root): file for file in entry.resources
+                }
+
+                async def load_listed(
+                    path: str,
+                    /,
+                ) -> ResourceContent:
+                    # the skill requests only the paths it lists (FR-44)
+                    return await self._verified(entry, files[path])
+
+                return self._built(entry, _skill_resources(files), load_listed)
+
+            case MCPDynamicSkillManifest():
+
+                async def load_dynamic(
+                    path: str,
+                    /,
+                ) -> ResourceContent:
+                    content: ResourceContent = await self._read(entry, f"{root}{path}")
+                    if path == _SKILL_FILE:
+                        self._check_frontmatter(entry, content)
+
+                    return content  # unverified otherwise (FR-28)
+
+                return self._built(entry, "dynamic", load_dynamic)
+
+    def _built(
+        self,
+        entry: MCPSkillEntry,
+        resources: Mapping[str, SkillResource] | Literal["dynamic"],
+        loading: SkillLoading,
+        /,
+    ) -> _RemoteSkill:
+        name: str
+        description: str
+        match entry.frontmatter:
+            case {"name": str() as name, "description": str() as description}:
+                pass
+
+            case _:  # checked by skill_entry
+                raise ValueError("Skill entry frontmatter has no string name or description")
+
+        def unlisted(
+            skill: str,
+            /,
+            *,
+            source: str,
+            path: str,
+        ) -> SkillVerificationFailed:
+            # a read of a file the held entry does not list (FR-44); a dynamic skill lists
+            # no files, so it never asks
+            return self._verification_failed(entry, "unlisted")
+
+        metadata: BasicValue = entry.frontmatter.get("metadata")
+        return _RemoteSkill(
+            skill=Skill(
+                name=name,
+                description=description,
+                resources=resources,
+                meta=Meta.of(
+                    {
+                        # the values the local format allows, which are strings
+                        **(
+                            {key: item for key, item in metadata.items() if isinstance(item, str)}
+                            if isinstance(metadata, Mapping)
+                            else {}
+                        ),
+                        **{
+                            key: entry.frontmatter[key]
+                            for key in _OPTIONAL_FRONTMATTER
+                            if isinstance(entry.frontmatter.get(key), str)
+                        },
+                        "mcp_server": self._client.identifier,
+                        "skill_uri": entry.uri,
+                    }
+                ),
+                _loading=loading,
+                _source=f"{self._client.identifier} {entry.uri}",
+                _unlisted=unlisted,
+            ),
+            entry=entry,
+        )
+
+    # --- reading and verifying files ---
+
+    async def _verified(
+        self,
+        entry: MCPSkillManifest,
+        file: MCPSkillFile,
+        /,
+    ) -> ResourceContent:
+        key: tuple[str, str] = (file.uri, file.digest)
+        content: ResourceContent | None = self._files.get(key)
+        if content is None:
+            content = await self._read(entry, file.uri)
+            data: bytes = content.to_bytes()
+            # the size first, the digest is not computed for a file of another size (FR-26)
+            if len(data) != file.size:
+                raise self._verification_failed(entry, "size")
+
+            # inline on the event loop, a deliberate exception (NFR-2, D-22)
+            if f"sha256:{sha256(data).hexdigest()}" != file.digest:
+                raise self._verification_failed(entry, "digest")
+
+        # also from the cache: another entry may hold the same file with another frontmatter
+        if file.uri == entry.uri:
+            self._check_frontmatter(entry, content)
+
+        self._files[key] = content  # verified bytes only (FR-55)
+        return content
+
+    async def _read(
+        self,
+        entry: MCPSkillEntry,
+        uri: str,
+        /,
+    ) -> ResourceContent:
+        contents: MCPReadResourceResult
+        try:
+            contents = self._decoded(
+                MCPReadResourceResult,
+                # the URI as the server sent it, never scoped by the client identifier
+                await self._client.request("resources/read", {"uri": uri}),
+                method="resources/read",
+            )
+            match contents.contents:
+                case [MCPTextResourceContents(text=text, mime_type=mime_type)]:
+                    # the bytes of a text are its UTF-8 encoding (FR-26, D-13)
+                    return ResourceContent.of(
+                        text.encode(),
+                        mime_type="text/plain" if mime_type is Missing else mime_type,
+                    )
+
+                case [MCPBlobResourceContents(blob=blob, mime_type=mime_type)]:
+                    data: bytes
+                    try:
+                        data = b64decode(blob, validate=True)
+
+                    # not chained: the exception may quote the received data
+                    except ValueError:
+                        raise MCPInvalidMessage(
+                            "MCP server answered resources/read with an invalid blob",
+                            server=self._client.identifier,
+                        ) from None
+
+                    return ResourceContent.of(
+                        data,
+                        mime_type="application/octet-stream" if mime_type is Missing else mime_type,
+                    )
+
+                case _:
+                    raise MCPInvalidMessage(
+                        "MCP server answered resources/read of a skill file with other than"
+                        " one content",
+                        server=self._client.identifier,
+                    )
+
+        except MCPException as exc:
+            raise self._read_failed(entry, uri, exc) from exc
+
+    def _read_failed(
+        self,
+        entry: MCPSkillEntry,
+        uri: str,
+        exc: MCPException,
+        /,
+    ) -> SkillResourceMissing | SkillLoadingFailed:
+        name: str = _name(entry)
+        if isinstance(exc, MCPProtocolError) and exc.code == INVALID_PARAMS:
+            # an unknown file or directory (FR-34, FR-69)
+            return SkillResourceMissing(
+                name,
+                path=uri.removeprefix(entry.uri.removesuffix(_SKILL_FILE)),
+            )
+
+        return SkillLoadingFailed(name, source=f"{self._client.identifier} {uri}")
+
+    def _check_frontmatter(
+        self,
+        entry: MCPSkillEntry,
+        content: ResourceContent,
+        /,
+    ) -> None:
+        values: Mapping[str, BasicValue]
+        try:  # parsed as the server parses it (FR-10, FR-27)
+            values = frontmatter_values(
+                ParsedSkillFile.from_file(content.to_bytes().decode("utf-8")).frontmatter_source
+            )
+
+        except ValueError as exc:  # no JSON value, or no frontmatter at all
+            raise self._verification_failed(entry, "frontmatter") from exc
+
+        if not _same(values, entry.frontmatter):
+            raise self._verification_failed(entry, "frontmatter")
+
+    def _verification_failed(
+        self,
+        entry: MCPSkillEntry,
+        reason: Literal["digest", "size", "frontmatter", "unlisted"],
+        /,
+    ) -> SkillVerificationFailed:
+        # no content and no frontmatter value but the name (FR-39)
+        ctx.log_warning(
+            "MCP skills client %s: skill %s failed %s verification",
+            self._client.identifier,
+            _loggable(entry.uri),
+            reason,
+        )
+        # refreshed on the next use, the failed read is not retried (FR-45, D-31)
+        self._invalidations += 1
+        self._listing = None
+        self._entries.pop(entry.uri, None)
+        root: str = entry.uri.removesuffix(_SKILL_FILE)
+        self._files = {
+            key: content for key, content in self._files.items() if not key[0].startswith(root)
+        }
+        return SkillVerificationFailed(
+            _name(entry),
+            source=f"{self._client.identifier} {entry.uri}",
+            reason=reason,
+        )
+
+    # --- helpers ---
+
+    def _settings(self) -> Mapping[str, BasicValue] | None:
+        # raises when the client is not entered, before any cache is read (FR-21); None
+        # when the server does not declare the extension, or a revision of it (FR-22)
+        declared: Mapping[str, Mapping[str, BasicValue]] | Missing = (
+            self._client.description.capabilities.extensions
+        )
+        if declared is Missing:
+            return None
+
+        settings: Mapping[str, BasicValue] | None = declared.get(MCP_SKILLS_EXTENSION)
+        if settings is None or "revision" in settings:
+            return None
+
+        return settings
+
+    def _decoded[Result: State](
+        self,
+        kind: type[Result],
+        result: Mapping[str, BasicValue],
+        /,
+        *,
+        method: str,
+    ) -> Result:
+        try:
+            return kind.from_mapping(result, ignore_extra=True)
+
+        # not chained: the exception may quote the received data
+        except TypeError, ValueError, ValidationError:
+            raise MCPInvalidMessage(
+                f"MCP server answered {method} with an invalid result",
+                server=self._client.identifier,
+            ) from None
+
+    def _log_invalid(
+        self,
+        value: BasicValue,
+        exc: ValueError,
+        /,
+    ) -> None:
+        uri: BasicValue = value.get("uri") if isinstance(value, Mapping) else None
+        ctx.log_warning(
+            "MCP skills client %s skipped the invalid skill entry %s: %s",
+            self._client.identifier,
+            _loggable(uri) if isinstance(uri, str) else "without a URI",
+            exc,  # the rule violated, never a value
+        )
+
+
+def _name(
+    entry: MCPSkillEntry,
+    /,
+) -> str:
+    # the URI stands in for a name only for entries skill_entry would refuse
+    name: BasicValue = entry.frontmatter.get("name")
+    return name if isinstance(name, str) else entry.uri
+
+
+def _expiry(
+    ttl_ms: int | Missing,
+    /,
+) -> int:
+    # in integer nanoseconds; an absent ttlMs is 0, a result never reused (FR-24)
+    return monotonic_ns() + (0 if ttl_ms is Missing else ttl_ms) * 1_000_000
+
+
+def _same(
+    left: BasicValue,
+    right: BasicValue,
+    /,
+) -> bool:
+    # equality of JSON values (Frontmatter values): one JSON type and equal content, numbers
+    # by value, booleans only to booleans
+    match left:
+        case bool():
+            return isinstance(right, bool) and left == right
+
+        case int() | float():
+            return isinstance(right, int | float) and not isinstance(right, bool) and left == right
+
+        case str():
+            return isinstance(right, str) and left == right
+
+        case None:
+            return right is None
+
+        case Mapping():
+            return (
+                isinstance(right, Mapping)
+                and left.keys() == right.keys()
+                and all(_same(value, right[key]) for key, value in left.items())
+            )
+
+        case Sequence():
+            return (
+                isinstance(right, Sequence)
+                and not isinstance(right, str)
+                and len(left) == len(right)
+                and all(_same(item, other) for item, other in zip(left, right, strict=True))
+            )
+
+
+def _skill_resources(
+    files: Mapping[str, MCPSkillFile],
+    /,
+) -> Mapping[str, SkillResource]:
+    resources: dict[str, SkillResource] = {}
+    for path in files:
+        try:
+            resources[path] = SkillResource(path=path)
+
+        # a URI under the root which is no normalized relative path, such as one with `..`
+        except (ValueError, ValidationError) as exc:
+            raise ValueError("Skill entry lists a file at no relative path") from exc
+
+    return resources
+
+
+def _loggable(
+    text: str,
+    /,
+) -> str:
+    # text a server controls, cut so it can not flood a log, its line ends and other
+    # unprintable characters escaped as in a literal so it can not forge log lines
+    escaped: str = repr(text[:_LOGGED_TEXT_LIMIT])[1:-1]
+    return escaped if len(text) <= _LOGGED_TEXT_LIMIT else f"{escaped}..."
