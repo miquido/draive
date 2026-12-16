@@ -49,6 +49,8 @@ from draive.mcp.skills.server import (
     skill_file_contents,
     skill_files,
 )
+from draive.mcp.tasks.server import tasks_extension
+from draive.mcp.tasks.types import MCPServerTasks, check_tasks
 from draive.mcp.types import (
     INVALID_PARAMS,
     MCP_DEFAULT_MESSAGE_LIMIT,
@@ -127,6 +129,11 @@ class MCPServer:
         once to prepare their entries; it raises what a skill's loader raises, and
         ``ValueError`` for a ``SKILL.md`` whose frontmatter is invalid or differs from its
         skill.
+    tasks
+        Tasks the server serves through the MCP Tasks extension, which it declares exactly
+        when given: a declaring client's call of a tool whose ``execution`` is ``"task"``
+        runs as a task on the host's jobs runtime, any other client's runs in the request.
+        ``None`` serves no tasks.
     authorization
         Authorization of the requests (FR-111), ``None`` to serve without authorization.
     allowed_origins
@@ -144,7 +151,9 @@ class MCPServer:
         is invalid (FR-111), a ``Resource`` holds content other than ``ResourceContent``,
         two skills share a name, a skill description holds a control character other than
         whitespace, a skill file URI (``skill://<name>/<path>``) is the URI of a resource or
-        holds a control, space or bidirectional character, or a skill is dynamic.
+        holds a control, space or bidirectional character, a skill is dynamic, the
+        ``tasks`` key holds fewer than 32 bytes, or the ``tasks`` poll interval is not
+        finite or is below 0.001 seconds.
 
     Examples
     --------
@@ -185,6 +194,7 @@ class MCPServer:
         resources: Iterable[ResourceTemplate[...] | Resource] = (),
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
         skills: Iterable[Skill] = (),
+        tasks: MCPServerTasks | None = None,
         authorization: MCPServerAuthorization | None = None,
         allowed_origins: Collection[str] = (),
         message_limit: int = MCP_DEFAULT_MESSAGE_LIMIT,
@@ -240,9 +250,13 @@ class MCPServer:
                 else {}
             ),
         }
-        # the derived extensions (FR-153, D-72)
+        if tasks is not None:
+            check_tasks(tasks)  # TDS-003 FR-27, FR-63
+
+        # the derived extensions (FR-153, FR-156, D-72)
         self._extensions: Sequence[MCPServerExtension] = (
-            (SKILLS_EXTENSION,) if self._skill_files else ()
+            *((SKILLS_EXTENSION,) if self._skill_files else ()),
+            *((tasks_extension(tasks),) if tasks is not None else ()),
         )
         self._authorization: MCPServerAuthorization | None = authorization
         self._allowed_origins: Collection[str] = tuple(allowed_origins)
