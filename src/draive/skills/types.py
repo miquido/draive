@@ -2,7 +2,7 @@ import mimetypes
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any, Literal, Protocol, Self, cast, final
+from typing import Annotated, Any, Final, Literal, Protocol, Self, cast, final
 
 import yaml
 from haiway import (
@@ -706,7 +706,7 @@ class Skill(State):
         return load_resource
 
 
-DYNAMIC_READ_LIMIT: int = 16_777_216  # 16 MiB
+DYNAMIC_READ_LIMIT: Final[int] = 16_777_216  # 16 MiB
 
 
 def _resource_missing(

@@ -652,6 +652,7 @@ class MCPSkillsClient:
         /,
     ) -> ResourceContent:
         key: tuple[str, str] = (file.uri, file.digest)
+        invalidations: int = self._invalidations
         content: ResourceContent | None = self._files.get(key)
         if content is None:
             content = await self._read(entry, file.uri)
@@ -668,7 +669,11 @@ class MCPSkillsClient:
         if file.uri == entry.uri:
             self._check_frontmatter(entry, content)
 
-        self._files[key] = content  # verified bytes only (FR-55)
+        # verified bytes only (FR-55), none kept when a verification failure came while the
+        # file was read (FR-45)
+        if invalidations == self._invalidations:
+            self._files[key] = content
+
         return content
 
     async def _read(

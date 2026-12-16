@@ -25,6 +25,7 @@ from draive.claude.tools import (
 from draive.mcp.client import MCPClient
 from draive.mcp.server import MCPServer
 from draive.mcp.types import MCP_META_CLIENT_CAPABILITIES, MCP_META_PROTOCOL_VERSION, MCPHTTPError
+from draive.resources import ResourceContent
 from draive.skills import Skill
 from draive.tools import Toolbox
 from tests._mcp_http import HTTPResult, request
@@ -830,6 +831,73 @@ async def test_a_cancelled_start_completes_and_closes_the_port(
     assert not entered
     (port,) = _bound_ports
     assert await _refused("127.0.0.1", port)
+
+
+def _slow_skill(loading: list[str]) -> Skill:
+    async def slow(path: str, /) -> ResourceContent:
+        loading.append("started")
+        try:
+            await asyncio.sleep(5)
+
+        except asyncio.CancelledError:
+            loading.append("cancelled")
+            raise
+
+        pytest.fail("the loader was not interrupted")
+
+    return Skill.of("slow", description="Slow.", instructions="Use.").updating(_loading=slow)
+
+
+@pytest.mark.asyncio
+async def test_the_budget_of_the_run_interrupts_preparing_the_skills(
+    _bound_ports: list[int],
+) -> None:
+    loading: list[str] = []
+    async with ctx.scope("test"):
+        others = asyncio.all_tasks()
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.3):
+                async with ClaudeCodeToolsBridge.serve(
+                    Toolbox.of(read_marker), skills=[_slow_skill(loading)], grace=1.0
+                ):
+                    pytest.fail("served without prepared skills")
+
+        assert time.monotonic() - started < 2
+        assert asyncio.all_tasks() == others
+
+    assert loading == ["started", "cancelled"]
+    assert not _bound_ports  # no listener was ever made
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_interrupts_preparing_the_skills(
+    _bound_ports: list[int],
+) -> None:
+    loading: list[str] = []
+
+    async def entering() -> None:
+        async with ClaudeCodeToolsBridge.serve(
+            Toolbox.of(read_marker), skills=[_slow_skill(loading)], grace=1.0
+        ):
+            pytest.fail("served without prepared skills")
+
+    async with ctx.scope("test"):
+        others = asyncio.all_tasks()
+        task = asyncio.create_task(entering())
+        while not loading:
+            await asyncio.sleep(0.01)
+
+        started = time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+
+        assert time.monotonic() - started < 1
+        assert asyncio.all_tasks() == others
+
+    assert loading == ["started", "cancelled"]
+    assert not _bound_ports
 
 
 @pytest.mark.asyncio

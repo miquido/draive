@@ -1150,6 +1150,43 @@ async def test_listing_requested_before_a_verification_failure_is_not_kept() -> 
     assert len(server.sent("skills/list")) == 2
 
 
+@pytest.mark.asyncio
+async def test_file_read_before_a_verification_failure_is_not_kept() -> None:
+    gate = asyncio.Event()
+
+    class Gated(_Skills):
+        async def __call__(self, method: str, params: Mapping[str, Any]) -> _Answer:
+            if method == "resources/read" and params["uri"] == "skill://a/a.md":
+                await gate.wait()
+
+            return await super().__call__(method, params)
+
+    server = _Server(
+        Gated(
+            listing=[_entry("a", {"a.md": b"a", "b.md": b"b"})],
+            files=_files("a", {"a.md": b"a", "b.md": b"bad"}),
+        )
+    )
+    async with _client(server) as skills:
+        (skill,) = await skills.skills()
+        reading = asyncio.create_task(skill.resource("a.md"))
+        while not server.sent("resources/read"):
+            await asyncio.sleep(0.01)
+
+        with pytest.raises(SkillVerificationFailed):
+            await skill.resource("b.md")
+
+        gate.set()
+        await reading
+        await skill.resource("a.md")
+
+    assert server.sent("resources/read") == [
+        {"uri": "skill://a/a.md"},
+        {"uri": "skill://a/b.md"},
+        {"uri": "skill://a/a.md"},
+    ]
+
+
 # --- FR-46: entry held by a skill ---
 
 

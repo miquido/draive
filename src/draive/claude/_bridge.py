@@ -3,7 +3,7 @@ import contextvars
 import hmac
 import socket
 from collections.abc import AsyncGenerator, Generator, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from typing import Any, Final, cast, final
 
 import h11
@@ -69,21 +69,33 @@ async def bridged(
             principal=_ClaudeCodeBridgePrincipal,
         ),
     )
-    listening: asyncio.Future[_BridgeServer] = asyncio.get_running_loop().create_future()
-    # the host is built within a copy of the context entering the bridge, the one of the agent
-    host: asyncio.Task[None] = asyncio.create_task(
-        _hosted(server, listening, grace=grace),
-        context=contextvars.copy_context(),
-    )
-    listener: _BridgeServer = await _started(host, listening)
-    try:
-        yield f"http://{_HOST}:{listener.port}{_PATH}"
+    async with AsyncExitStack() as entered:
+        serving: State
+        try:
+            # entered here and not in the host, whose start is not interrupted, so that
+            # cancellation and the budget of the run reach the loaders of the skills
+            serving = await entered.enter_async_context(server)
 
-    finally:
-        # uvicorn closes the listener, waits for the calls in flight at most the grace and
-        # cancels the rest, then the host is exited
-        listener.should_exit = True
-        await completed(host)
+        except Exception as exc:
+            raise ClaudeCodeUnavailable(
+                "the draive tools server of Claude Code failed to prepare its skills"
+            ) from exc
+
+        listening: asyncio.Future[_BridgeServer] = asyncio.get_running_loop().create_future()
+        # the host is built within a copy of the context entering the bridge, the one of the agent
+        host: asyncio.Task[None] = asyncio.create_task(
+            _hosted(server, serving, listening, grace=grace),
+            context=contextvars.copy_context(),
+        )
+        listener: _BridgeServer = await _started(host, listening)
+        try:
+            yield f"http://{_HOST}:{listener.port}{_PATH}"
+
+        finally:
+            # uvicorn closes the listener, waits for the calls in flight at most the grace and
+            # cancels the rest, then the jobs runtime is exited, the server after it
+            listener.should_exit = True
+            await completed(host)
 
 
 async def _started(
@@ -125,34 +137,34 @@ async def _started(
 
 async def _hosted(
     server: MCPServer,
+    serving: State,
     listening: asyncio.Future[_BridgeServer],
     /,
     *,
     grace: float,
 ) -> None:
     try:
-        async with server as serving:
-            with ctx.updating(serving):
-                async with Jobs.scope(store=InMemoryJobsStore()):
-                    # closed by the shutdown of uvicorn, here on every other exit
-                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as bound:
-                        bound.bind((_HOST, 0))
-                        await _BridgeServer(
-                            _BridgeConfig(
-                                _BridgeApplication(server.endpoint, contextvars.copy_context()),
-                                http=_BridgeProtocol,
-                                # an upgraded connection would leave the deadlines
-                                ws="none",
-                                log_config=None,
-                                access_log=False,
-                                lifespan="off",
-                                # annotated as int, read only by asyncio.timeout - which
-                                # takes the float (uvicorn/server.py:296, 0.56)
-                                timeout_graceful_shutdown=cast(int, grace),
-                            ),
-                            listening=listening,
-                            port=bound.getsockname()[1],
-                        ).serve(sockets=[bound])
+        with ctx.updating(serving):
+            async with Jobs.scope(store=InMemoryJobsStore()):
+                # closed by the shutdown of uvicorn, here on every other exit
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as bound:
+                    bound.bind((_HOST, 0))
+                    await _BridgeServer(
+                        _BridgeConfig(
+                            _BridgeApplication(server.endpoint, contextvars.copy_context()),
+                            http=_BridgeProtocol,
+                            # an upgraded connection would leave the deadlines
+                            ws="none",
+                            log_config=None,
+                            access_log=False,
+                            lifespan="off",
+                            # annotated as int, read only by asyncio.timeout - which
+                            # takes the float (uvicorn/server.py:296, 0.56)
+                            timeout_graceful_shutdown=cast(int, grace),
+                        ),
+                        listening=listening,
+                        port=bound.getsockname()[1],
+                    ).serve(sockets=[bound])
 
     # uvicorn exits the process on some failures of its startup, which is to end the run only -
     # out of a task asyncio would raise it out of the event loop
