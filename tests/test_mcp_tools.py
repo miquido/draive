@@ -1,559 +1,969 @@
-from collections.abc import Mapping
+import asyncio
+import json
+from base64 import b64encode
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
-from mcp.types import CallToolResult, ListToolsResult
-from mcp.types import ResourceLink as MCPResourceLink
-from mcp.types import TextContent as MCPTextContent
-from mcp.types import Tool as MCPTool
+from haiway import BasicValue
 
 from draive import ctx
-from draive.mcp.client import (  # pyright: ignore[reportPrivateUsage]
-    MCPClient,
-    _convert_tool,
-    _tool_parameters,
-    _UnsupportedSchema,
-)
-from draive.tools import ToolError
+from draive.mcp.client import MCPClient, MCPClients
+from draive.mcp.server import MCPServer
+from draive.mcp.types import MCP_PROTOCOL_VERSION, MCPException, MCPInvalidMessage
+from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
+from draive.resources import ResourceContent, ResourceReference
+from draive.tools import Tool, ToolError, tool
+from tests._mcp_http import Delay, FakeMCPServer, Hang, Respond, Step, serve
+
+# --- helpers ---
+
+_INTEGER_N: Mapping[str, Any] = {
+    "type": "object",
+    "properties": {"n": {"type": "integer"}},
+    "required": ["n"],
+}
 
 
-class _SessionManager:
-    async def __aenter__(self) -> None:
-        return None
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
-    ) -> None:
-        _ = (exc_type, exc_val, exc_tb)
-
-
-class _DummySession:
-    def __init__(
-        self,
-        pages: Mapping[str | None, tuple[tuple[str, ...], str | None]] | None = None,
-        result: CallToolResult | None = None,
-    ) -> None:
-        self._pages = pages if pages is not None else {}
-        self._result = result
-        self.cursors: list[str | None] = []
-
-    async def list_tools(self, *, params: Any = None) -> Any:
-        cursor: str | None = params.cursor if params is not None else None
-        self.cursors.append(cursor)
-        names, next_cursor = self._pages[cursor]
-        return ListToolsResult(
-            tools=[
-                MCPTool(
-                    name=name,
-                    description=f"desc-{name}",
-                    input_schema={"type": "object", "properties": {}},
-                )
-                for name in names
-            ],
-            next_cursor=next_cursor,
-        )
-
-    async def call_tool(
-        self,
-        name: str,
-        arguments: Any = None,
-    ) -> CallToolResult:
-        _ = (name, arguments)
-        assert self._result is not None  # nosec: B101
-        return self._result
-
-
-def _mcp_client_with_session(session: _DummySession) -> MCPClient:
-    client = MCPClient(
-        "source",
-        session_manager=_SessionManager(),
-        features=(),
-        tags=(),
-    )
-    client._session = session  # pyright: ignore[reportAttributeAccessIssue, reportPrivateUsage]
-    return client
-
-
-@pytest.mark.asyncio
-async def test_mcp_tools_fetch_follows_pagination_cursor() -> None:
-    session = _DummySession(
-        {
-            None: (("a", "b"), "cursor-2"),
-            "cursor-2": (("c",), "cursor-3"),
-            "cursor-3": (("d",), None),
+def _discovered(capabilities: Mapping[str, Any] | None = None) -> Respond:
+    return Respond(
+        body={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "resultType": "complete",
+                "supportedVersions": [MCP_PROTOCOL_VERSION],
+                "capabilities": {"tools": {}} if capabilities is None else capabilities,
+            },
         }
     )
-    client = _mcp_client_with_session(session)
-
-    tools = await client.tools_fetch()
-
-    assert [tool.name for tool in tools] == ["a", "b", "c", "d"]
-    assert session.cursors == [None, "cursor-2", "cursor-3"]
 
 
-@pytest.mark.asyncio
-async def test_mcp_tools_fetch_stops_on_repeated_cursor() -> None:
-    session = _DummySession(
-        {
-            None: (("a",), "cursor-2"),
-            # a source repeating its cursor would loop forever otherwise
-            "cursor-2": (("b",), "cursor-2"),
-        }
+def _answer(request_id: int, result: Mapping[str, Any]) -> Respond:
+    return Respond(
+        body={"jsonrpc": "2.0", "id": request_id, "result": {"resultType": "complete", **result}}
     )
-    client = _mcp_client_with_session(session)
-
-    tools = await client.tools_fetch()
-
-    assert [tool.name for tool in tools] == ["a", "b"]
-    assert session.cursors == [None, "cursor-2"]
 
 
-@pytest.mark.asyncio
-async def test_mcp_tool_call_error_carries_the_reported_content() -> None:
-    session = _DummySession(
-        result=CallToolResult(
-            content=[
-                MCPTextContent(
-                    type="text",
-                    text="missing required argument",
-                ),
-                # unsupported content within an error result must not shadow the failure
-                MCPResourceLink(
-                    type="resource_link",
-                    uri="mcp://source/details",
-                    name="details",
-                ),
-            ],
-            is_error=True,
-        )
+def _listed(
+    request_id: int,
+    *tools: Mapping[str, Any],
+    ttl_ms: int | None = None,
+    next_cursor: str | None = None,
+) -> Respond:
+    result: dict[str, Any] = {"tools": list(tools)}
+    if ttl_ms is not None:
+        result["ttlMs"] = ttl_ms
+
+    if next_cursor is not None:
+        result["nextCursor"] = next_cursor
+
+    return _answer(request_id, result)
+
+
+def _remote(
+    name: str,
+    input_schema: Mapping[str, Any] | None = None,
+    **extra: Any,
+) -> Mapping[str, Any]:
+    return {
+        "name": name,
+        "inputSchema": {"type": "object"} if input_schema is None else input_schema,
+        **extra,
+    }
+
+
+# a JSON blob nested deeper than the parser's stack allows, which raises RecursionError
+_DEEP_JSON_BLOB: Mapping[str, Any] = {
+    "type": "resource",
+    "resource": {
+        "uri": "data:x",
+        "mimeType": "application/json",
+        "blob": b64encode(b"[" * 100_000 + b"]" * 100_000).decode(),
+    },
+}
+
+
+def _called_result(request_id: int, **result: Any) -> Respond:
+    return _answer(request_id, {"content": [], **result})
+
+
+@asynccontextmanager
+async def _faked(
+    scripts: Mapping[str, Sequence[Step]],
+    *,
+    capabilities: Mapping[str, Any] | None = None,
+) -> AsyncIterator[tuple[MCPClient, FakeMCPServer]]:
+    server = FakeMCPServer(scripts={"server/discover": (_discovered(capabilities),), **scripts})
+    async with serve(server) as url:
+        client = MCPClient.streamable_http("srv", url=f"{url}/mcp")
+        async with client:
+            yield client, server
+
+
+@asynccontextmanager
+async def _served(server: MCPServer, identifier: str = "srv") -> AsyncIterator[MCPClient]:
+    async with serve(server.asgi(), lifespan="on") as url:
+        client = MCPClient.streamable_http(identifier, url=f"{url}/mcp")
+        async with client:
+            yield client
+
+
+def _methods(server: FakeMCPServer) -> list[str]:
+    methods: list[str] = []
+    for recorded in server.requests:
+        assert isinstance(recorded.json, Mapping)
+        methods.append(recorded.json["method"])
+
+    return methods
+
+
+async def _called(remote: Tool, **arguments: BasicValue) -> MultimodalContent:
+    return MultimodalContent.of(*[part async for part in remote.call(**arguments)])
+
+
+def _named(tools: Sequence[Tool], name: str) -> Tool:
+    (found,) = (candidate for candidate in tools if candidate.name == name)
+    return found
+
+
+@pytest.fixture
+def warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    recorded: list[str] = []
+
+    def log_warning(message: str, *args: Any, **_: Any) -> None:
+        recorded.append(message % args if args else message)
+
+    monkeypatch.setattr(ctx, "log_warning", log_warning)
+    return recorded
+
+
+@tool(description="Add two numbers.")
+async def add(a: int, b: int) -> str:
+    return str(a + b)
+
+
+@tool
+async def working() -> str:
+    return "result"
+
+
+@tool
+async def failing() -> str:
+    raise ToolError("bad")
+
+
+@tool
+async def report() -> MultimodalContent:
+    return MultimodalContent.of(ArtifactContent.of({"a": 1}, category="other"))
+
+
+@tool
+async def every_kind() -> MultimodalContent:
+    return MultimodalContent.of(
+        TextContent.of("text"),
+        ResourceContent.of(b"img", mime_type="image/png"),
+        ResourceContent.of(b"aud", mime_type="audio/wav"),
+        ResourceContent.of(b"plain", mime_type="text/plain"),
+        ResourceContent.of(b"%PDF", mime_type="application/pdf"),
     )
-    client = _mcp_client_with_session(session)
 
-    with pytest.raises(ToolError) as error:
-        await client._tool_call("failing", {})  # pyright: ignore[reportPrivateUsage]
 
-    assert "missing required argument" in str(error.value)
+@tool
+async def linking() -> MultimodalContent:
+    return MultimodalContent.of(
+        ResourceReference.of("https://example.com/a.png", mime_type="image/png")
+    )
+
+
+# --- FR-59, FR-60, FR-61, FR-145: tools of a draive server ---
 
 
 @pytest.mark.asyncio
 async def test_mcp_tool_call_returns_converted_content() -> None:
-    session = _DummySession(
-        result=CallToolResult(
-            content=[
-                MCPTextContent(
-                    type="text",
-                    text="result",
-                )
-            ],
-            is_error=False,
-        )
-    )
-    client = _mcp_client_with_session(session)
+    async with _served(MCPServer(name="s", version="1", tools=[working, add])) as client:
+        tools = await client.tools_fetch()
 
-    content = await client._tool_call("working", {})  # pyright: ignore[reportPrivateUsage]
-
-    assert content.to_str() == "result"
+        assert sorted(remote.name for remote in tools) == ["add", "working"]
+        assert (await _called(_named(tools, "working"))).to_str() == "result"
+        assert (await _called(_named(tools, "add"), a=1, b=2)).to_str() == "3"
 
 
 @pytest.mark.asyncio
-async def test_mcp_tools_fetch_stops_on_cyclic_cursors() -> None:
-    session = _DummySession(
+async def test_remote_tools_keep_the_name_description_and_parameters() -> None:
+    async with _served(MCPServer(name="s", version="1", tools=[add])) as client:
+        (remote,) = await client.tools_fetch()
+
+        assert remote.name == "add"
+        assert remote.description == "Add two numbers."
+        assert remote.handling == "response"
+        assert json.loads(json.dumps(remote.parameters)) == json.loads(json.dumps(add.parameters))
+        assert remote.specification.meta.get("mcp_server") == "srv"
+
+
+@pytest.mark.asyncio
+async def test_remote_tool_failure_raises_tool_error_with_its_content() -> None:
+    async with _served(MCPServer(name="s", version="1", tools=[failing])) as client:
+        (remote,) = await client.tools_fetch()
+
+        with pytest.raises(ToolError) as failure:
+            await _called(remote)
+
+    assert str(failure.value) == "Remote tool failing failed: bad"
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_call_error_carries_the_reported_content() -> None:
+    async with _faked(
         {
-            None: (("a",), "cursor-2"),
-            "cursor-2": (("b",), "cursor-3"),
-            # cycling back to an already visited cursor can't advance any further
-            "cursor-3": (("c",), "cursor-2"),
+            "tools/list": (_listed(2, _remote("failing")),),
+            "tools/call": (
+                _called_result(
+                    3,
+                    isError=True,
+                    content=[
+                        {"type": "text", "text": "missing required argument"},
+                        # content not converting within an error result does not hide it
+                        {"type": "image", "data": "not base64!", "mimeType": "image/png"},
+                        {"type": "resource_link", "uri": "mcp://source/details", "name": "d"},
+                        _DEEP_JSON_BLOB,
+                    ],
+                ),
+            ),
         }
-    )
-    client = _mcp_client_with_session(session)
+    ) as (client, _):
+        (remote,) = await client.tools_fetch()
+        with pytest.raises(ToolError) as failure:
+            await _called(remote)
 
-    tools = await client.tools_fetch()
-
-    assert [tool.name for tool in tools] == ["a", "b", "c"]
-    assert session.cursors == [None, "cursor-2", "cursor-3"]
-
-
-async def _unused_tool_call(name: str, arguments: Mapping[str, Any]) -> Any:
-    raise AssertionError(f"unexpected call of {name} with {arguments}")
+    assert str(failure.value).startswith("Remote tool failing failed: missing required argument")
+    assert "<image/>" in str(failure.value)
+    assert "<resource/>" in str(failure.value)
 
 
-def test_mcp_tool_parameters_skip_undeclared_schema_keys() -> None:
-    tool = _convert_tool(  # pyright: ignore[reportPrivateUsage]
-        MCPTool(
-            name="tool",
-            input_schema={
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "title": "Arguments",
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "title": "Query", "minLength": 1},
-                    "limit": {
-                        "anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}],
-                        "default": None,
-                        "title": "Limit",
-                    },
-                },
-                "required": ["query"],
-                "additionalProperties": True,
-            },
+@pytest.mark.asyncio
+async def test_convert_multimodal_content_maps_every_kind() -> None:
+    async with _served(MCPServer(name="s", version="1", tools=[every_kind])) as client:
+        (remote,) = await client.tools_fetch()
+        content = await _called(remote)
+
+    text, image, audio, plain, pdf = content.parts
+    assert isinstance(text, TextContent)
+    assert text.text == "text"
+    assert isinstance(image, ResourceContent)
+    assert (image.mime_type, image.to_bytes()) == ("image/png", b"img")
+    assert isinstance(audio, ResourceContent)
+    assert (audio.mime_type, audio.to_bytes()) == ("audio/wav", b"aud")
+    assert isinstance(plain, TextContent)
+    assert plain.text == "plain"
+    assert isinstance(pdf, ResourceContent)
+    assert (pdf.mime_type, pdf.to_bytes()) == ("application/pdf", b"%PDF")
+
+
+@pytest.mark.asyncio
+async def test_convert_multimodal_content_converts_references_to_links() -> None:
+    async with _served(MCPServer(name="s", version="1", tools=[linking])) as client:
+        (remote,) = await client.tools_fetch()
+        content = await _called(remote)
+
+    (link,) = content.parts
+    assert isinstance(link, ResourceReference)
+    # scoped by the identifier, so MCPClients routes it back (FR-62)
+    assert link.uri == "https://srv.example.com/a.png"
+    assert link.mime_type == "image/png"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resource", "expected"),
+    [
+        (
+            {"uri": "data:x", "blob": b64encode(b"\x00\x01").decode()},
+            ResourceContent.of(b"\x00\x01", mime_type="application/octet-stream"),
         ),
-        tool_call=_unused_tool_call,
-        source="source",
-        tags=(),
-    )
-
-    assert _plain(tool.specification.parameters) == {
-        "type": "object",
-        "properties": {
-            "query": {"type": "string"},
-            "limit": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
-        },
-        "required": ["query"],
-        "additionalProperties": False,
-    }
-
-
-def _converted_parameters(schema: Mapping[str, Any]) -> Any:
-    return _plain(
-        _convert_tool(  # pyright: ignore[reportPrivateUsage]
-            MCPTool(name="tool", input_schema=schema),
-            tool_call=_unused_tool_call,
-            source="source",
-            tags=(),
-        ).specification.parameters
-    )
-
-
-def test_mcp_tool_parameters_inline_definitions() -> None:
-    assert _converted_parameters(
-        {
-            "type": "object",
-            "properties": {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/Item"}, "title": "Items"},
-                "main": {"$ref": "#/definitions/Item", "description": "Main item"},
+        (
+            {"uri": "data:x", "mimeType": "text/plain", "blob": b64encode(b"hi").decode()},
+            TextContent(text="hi"),
+        ),
+        (
+            {
+                "uri": "data:x",
+                "mimeType": "application/json",
+                "blob": b64encode(b'{"k": 1}').decode(),
             },
-            "required": ["items"],
-            "$defs": {
-                "Item": {
-                    "type": "object",
-                    "title": "Item",
-                    "properties": {"sku": {"type": "string"}},
-                    "required": ["sku"],
-                }
-            },
-            "definitions": {"Item": {"type": "string"}},
-        }
-    ) == {
-        "type": "object",
-        "properties": {
-            "items": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {"sku": {"type": "string"}},
-                    "required": ["sku"],
-                    "additionalProperties": False,
-                },
-            },
-            "main": {"type": "string", "description": "Main item"},
-        },
-        "required": ["items"],
-        "additionalProperties": False,
-    }
-
-
-def test_mcp_tool_parameters_anchor_recursive_definitions() -> None:
-    assert _converted_parameters(
-        {
-            "type": "object",
-            "properties": {
-                "root": {"$ref": "#/$defs/Node"},
-                "other": {"$ref": "#/$defs/Node"},
-            },
-            "$defs": {
-                "Node": {
-                    "type": "object",
-                    "properties": {
-                        "children": {"type": "array", "items": {"$ref": "#/$defs/Node"}},
-                    },
-                }
-            },
-        }
-    ) == {
-        "type": "object",
-        "properties": {
-            "root": {
-                "type": "object",
-                "properties": {"children": {"type": "array", "items": {"$ref": "#Node"}}},
-                "additionalProperties": False,
-                "$anchor": "Node",
-            },
-            "other": {"$ref": "#Node"},
-        },
-        "additionalProperties": False,
-    }
-
-
-def test_mcp_tool_parameters_translate_composition_keywords() -> None:
-    assert _converted_parameters(
-        {
-            "type": "object",
-            "properties": {
-                "choice": {"oneOf": [{"const": "a"}, {"type": "integer"}]},
-                "wrapped": {"allOf": [{"type": "string"}], "description": "Wrapped"},
-            },
-        }
-    ) == {
-        "type": "object",
-        "properties": {
-            "choice": {"anyOf": [{"enum": ["a"]}, {"type": "integer"}]},
-            "wrapped": {"type": "string", "description": "Wrapped"},
-        },
-        "additionalProperties": False,
-    }
-
-
-@pytest.mark.parametrize(
-    ("declared", "expected"),
-    [
-        pytest.param({}, (2, 2), id="counts_left_out"),
-        pytest.param({"minItems": 1}, (1, 2), id="minimum_kept"),
-        pytest.param({"minItems": 2, "maxItems": 2}, (2, 2), id="counts_stated"),
-        pytest.param({"maxItems": 5}, (2, 2), id="maximum_above_the_positions"),
-        pytest.param({"minItems": 1, "maxItems": 5}, (1, 2), id="range_above_the_positions"),
-        pytest.param({"maxItems": 1}, (1, 1), id="maximum_below_the_positions"),
+            ArtifactContent.of({"k": 1}, category="json"),
+        ),
+        ({"uri": "file:///a.txt", "text": "embedded"}, TextContent(text="embedded")),
     ],
+    ids=["blob_without_type", "plain_text_blob", "json_blob", "text"],
 )
-def test_mcp_tool_parameters_state_the_length_of_closed_tuples(
-    declared: Mapping[str, int],
-    expected: tuple[int, int],
+async def test_embedded_resources_are_converted(
+    resource: Mapping[str, Any],
+    expected: Any,
 ) -> None:
-    # a closed tuple of the specification states its length, schemas of servers often do not
-    parameters = _tool_parameters(  # pyright: ignore[reportPrivateUsage]
-        "tool",
+    async with _faked(
         {
-            "type": "object",
-            "properties": {
-                "pair": {
-                    "type": "array",
-                    "prefixItems": [{"type": "integer"}, {"type": "string"}],
-                    "items": False,
-                    **declared,
-                }
-            },
-            "required": ["pair"],
-        },
-    )
-
-    pair: Any = parameters["properties"]["pair"]
-    assert (pair["minItems"], pair["maxItems"]) == expected
-
-
-def test_mcp_tool_parameters_count_referenced_tuples_after_composition() -> None:
-    # the bounds stated next to a reference apply to the referenced tuple as well
-    parameters = _tool_parameters(  # pyright: ignore[reportPrivateUsage]
-        "tool",
-        {
-            "type": "object",
-            "$defs": {
-                "Pair": {
-                    "type": "array",
-                    "prefixItems": [{"type": "integer"}, {"type": "string"}],
-                    "items": False,
-                    "minItems": 0,
-                }
-            },
-            "properties": {"pair": {"$ref": "#/$defs/Pair", "maxItems": 1}},
-            "required": ["pair"],
-        },
-    )
-
-    pair: Any = parameters["properties"]["pair"]
-    assert (pair["minItems"], pair["maxItems"]) == (0, 1)
-
-
-def test_mcp_tool_parameters_merge_root_composition_arguments() -> None:
-    assert _converted_parameters(
-        {
-            "type": "object",
-            "properties": {"a": {"type": "string"}},
-            "required": ["a"],
-            "allOf": [
-                {"properties": {"b": {"type": "integer"}}, "required": ["b"]},
-            ],
-            "oneOf": [
-                {
-                    "properties": {"q": {"type": "string"}, "n": {"type": "integer"}},
-                    "required": ["q", "n"],
-                },
-                {
-                    "properties": {"id": {"type": "integer"}, "n": {"type": "integer"}},
-                    "required": ["id", "n"],
-                },
-            ],
+            "tools/list": (_listed(2, _remote("t")),),
+            "tools/call": (
+                _called_result(3, content=[{"type": "resource", "resource": resource}]),
+            ),
         }
-    ) == {
-        "type": "object",
-        "properties": {
-            "b": {"type": "integer"},
-            "a": {"type": "string"},
-            "q": {"type": "string"},
-            "n": {"type": "integer"},
-            "id": {"type": "integer"},
-        },
-        "required": ["b", "a", "n"],
-        "additionalProperties": False,
-    }
+    ) as (client, _):
+        (remote,) = await client.tools_fetch()
+        content = await _called(remote)
 
-
-def test_mcp_tool_parameters_translate_multi_branch_all_of_and_reference_siblings() -> None:
-    assert _converted_parameters(
-        {
-            "type": "object",
-            "allOf": [
-                {"properties": {"a": {"$ref": "#/$defs/A"}}, "required": ["a"]},
-                {"properties": {"b": {"type": "string", "title": "B"}}},
-            ],
-            "properties": {"c": {"$ref": "#/$defs/A", "description": "C"}},
-            "$defs": {"A": {"type": "object", "properties": {"x": {"type": "string"}}}},
-        }
-    ) == {
-        "type": "object",
-        "properties": {
-            "a": {
-                "type": "object",
-                "properties": {"x": {"type": "string"}},
-                "additionalProperties": False,
-            },
-            "b": {"type": "string"},
-            "c": {
-                "type": "object",
-                "properties": {"x": {"type": "string"}},
-                "additionalProperties": False,
-                "description": "C",
-            },
-        },
-        "required": ["a"],
-        "additionalProperties": False,
-    }
-
-
-def test_mcp_tool_parameters_keep_every_alternative_of_root_branches() -> None:
-    assert _converted_parameters(
-        {
-            "type": "object",
-            "anyOf": [
-                {
-                    "type": "object",
-                    "properties": {"mode": {"const": "search"}, "q": {"type": "string"}},
-                    "required": ["mode", "q"],
-                },
-                {
-                    "type": "object",
-                    "properties": {"mode": {"const": "get"}, "id": {"type": "integer"}},
-                    "required": ["mode", "id"],
-                },
-            ],
-        }
-    ) == {
-        "type": "object",
-        "properties": {
-            "mode": {"anyOf": [{"enum": ["search"]}, {"enum": ["get"]}]},
-            "q": {"type": "string"},
-            "id": {"type": "integer"},
-        },
-        "required": ["mode"],
-        "additionalProperties": False,
-    }
-
-
-@pytest.mark.parametrize(
-    "schema",
-    [
-        # a closed tuple requiring more items than its positions accepts no array
-        {
-            "type": "object",
-            "properties": {
-                "pair": {
-                    "type": "array",
-                    "prefixItems": [{"type": "integer"}, {"type": "string"}],
-                    "items": False,
-                    "minItems": 3,
-                }
-            },
-        },
-        # references which do not resolve to a definition
-        {"type": "object", "properties": {"a": {"$ref": "#/$defs/Missing"}}, "$defs": {}},
-        {
-            "type": "object",
-            "properties": {"a": {"$ref": "#/$defs/A/properties/b"}},
-            "$defs": {"A": {"type": "object", "properties": {"b": {"type": "string"}}}},
-        },
-        {
-            "type": "object",
-            "properties": {"a": {"$ref": "#/properties/b"}, "b": {"type": "string"}},
-        },
-        # schemas which can not be combined without changing their meaning
-        {
-            "type": "object",
-            "properties": {"a": {"$ref": "#/$defs/S", "type": "integer"}},
-            "$defs": {"S": {"type": "string"}},
-        },
-        {
-            "type": "object",
-            "properties": {},
-            "anyOf": [{"properties": {"a": {"type": "string"}}}],
-            "oneOf": [{"properties": {"b": {"type": "string"}}}],
-        },
-        {"type": "object", "properties": {"a": {"const": "a", "enum": ["b"]}}},
-        {
-            "type": "object",
-            "properties": {"a": {"$ref": "#/$defs/A", "oneOf": [{"type": "object"}]}},
-            "$defs": {"A": {"type": "object", "properties": {"x": {"type": "string"}}}},
-        },
-        {"type": "object", "additionalProperties": {"type": "string"}},
-        {"type": "string"},
-        # malformed schemas
-        {"type": "object", "properties": True},
-        {"type": "object", "properties": {"q": {"type": "string"}}, "required": "q"},
-        {"type": "object", "properties": {"x": {"allOf": [{"required": 3}], "required": ["a"]}}},
-        {"type": "object", "properties": {"x": {}}},
-    ],
-)
-def test_mcp_tool_parameters_refuse_schemas_which_can_not_be_translated(
-    schema: Mapping[str, Any],
-) -> None:
-    with pytest.raises(_UnsupportedSchema):
-        _tool_parameters("tool", schema)  # pyright: ignore[reportPrivateUsage]
+    assert content.parts == (expected,)
 
 
 @pytest.mark.asyncio
-async def test_mcp_tools_fetch_skips_tools_with_unsupported_schemas() -> None:
-    class Session(_DummySession):
-        async def list_tools(self, *, params: Any = None) -> Any:
-            _ = params
-            return ListToolsResult(
-                tools=[
-                    MCPTool(name="any", input_schema={"type": "object", "properties": {"x": {}}}),
-                    MCPTool(name="valid", input_schema={"type": "object", "properties": {}}),
-                ],
-                next_cursor=None,
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "image", "data": "not base64!", "mimeType": "image/png"},
+        {
+            "type": "resource",
+            "resource": {"uri": "data:x", "mimeType": "application/json", "blob": "WzFd"},
+        },
+        {"type": "video", "data": "AA=="},
+        _DEEP_JSON_BLOB,
+        {"type": "resource_link", "uri": "http://[::1", "name": "r"},
+    ],
+    ids=[
+        "invalid_base64",
+        "json_blob_of_no_object",
+        "unknown_block",
+        "json_blob_nested_too_deep",
+        "unparsable_link",
+    ],
+)
+async def test_invalid_content_is_an_invalid_message(block: Mapping[str, Any]) -> None:
+    async with _faked(
+        {
+            "tools/list": (_listed(2, _remote("t")),),
+            "tools/call": (_called_result(3, content=[block]),),
+        }
+    ) as (client, _):
+        (remote,) = await client.tools_fetch()
+        with pytest.raises(MCPInvalidMessage):
+            await _called(remote)
+
+
+@pytest.mark.asyncio
+async def test_structured_content_is_one_artifact_named_by_the_tool() -> None:
+    async with _faked(
+        {
+            "tools/list": (_listed(2, _remote("t")),),
+            "tools/call": (
+                _called_result(
+                    3,
+                    structuredContent={"a": 1},
+                    content=[{"type": "text", "text": '{"a":1}'}],
+                ),
+            ),
+        }
+    ) as (client, _):
+        (remote,) = await client.tools_fetch()
+        content = await _called(remote)
+
+    assert content.parts == (ArtifactContent.of({"a": 1}, category="t"),)
+
+
+@pytest.mark.asyncio
+async def test_artifact_of_a_draive_tool_returns_as_an_artifact_of_the_tool() -> None:
+    async with _served(MCPServer(name="s", version="1", tools=[report])) as client:
+        (remote,) = await client.tools_fetch()
+        content = await _called(remote)
+
+    (artifact,) = content.parts
+    assert isinstance(artifact, ArtifactContent)
+    assert (artifact.category, artifact.artifact) == ("report", {"a": 1})
+
+
+@pytest.mark.asyncio
+async def test_structured_content_of_no_object_is_an_invalid_message() -> None:
+    async with _faked(
+        {
+            "tools/list": (_listed(2, _remote("t")),),
+            "tools/call": (_called_result(3, structuredContent=[1]),),
+        }
+    ) as (client, _):
+        (remote,) = await client.tools_fetch()
+        with pytest.raises(MCPInvalidMessage, match="no object"):
+            await _called(remote)
+
+
+@pytest.mark.asyncio
+async def test_arguments_failing_the_schema_go_to_the_server_which_answers_the_model() -> None:
+    async with _faked(
+        {
+            "tools/list": (_listed(2, _remote("t", _INTEGER_N)),),
+            "tools/call": (
+                _called_result(
+                    3,
+                    content=[{"type": "text", "text": "n must be an integer"}],
+                    isError=True,
+                ),
+            ),
+        }
+    ) as (client, server):
+        (remote,) = await client.tools_fetch()
+        with pytest.raises(ToolError, match="n must be an integer"):
+            await _called(remote, n="x")
+
+    sent = server.requests[2].json
+    assert isinstance(sent, Mapping)
+    assert sent["params"]["arguments"] == {"n": "x"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        ({"structuredContent": {}}, MultimodalContent.of(ArtifactContent.of({}, category="t"))),
+        ({"content": [{"type": "text", "text": "ok"}]}, MultimodalContent.of("ok")),
+    ],
+    ids=["failing", "absent"],
+)
+async def test_structured_content_is_not_checked_against_the_output_schema(
+    result: Mapping[str, Any],
+    expected: MultimodalContent,
+) -> None:
+    output_schema: Mapping[str, Any] = {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+        "required": ["a"],
+    }
+    async with _faked(
+        {
+            "tools/list": (_listed(2, _remote("t", outputSchema=output_schema)),),
+            "tools/call": (_called_result(3, **result),),
+        }
+    ) as (client, _):
+        (remote,) = await client.tools_fetch()
+        assert await _called(remote) == expected
+
+
+@pytest.mark.asyncio
+async def test_mcp_tools_fetch_skips_tools_with_unsupported_schemas(warnings: list[str]) -> None:
+    async with _faked(
+        {
+            "tools/list": (
+                _listed(
+                    2,
+                    _remote("any", {"type": "object", "properties": {"x": {}}}),
+                    _remote("valid", {"type": "object", "properties": {}}),
+                ),
+            ),
+        }
+    ) as (client, _):
+        tools = await client.tools_fetch()
+
+    assert [remote.name for remote in tools] == ["valid"]
+    assert any("tool any" in warning for warning in warnings)
+
+
+@pytest.mark.asyncio
+async def test_tools_of_any_dialect_are_kept(warnings: list[str]) -> None:
+    async with _faked(
+        {
+            "tools/list": (
+                _listed(
+                    2,
+                    _remote("custom", {"$schema": "https://example.com/custom", "type": "object"}),
+                    _remote("valid"),
+                ),
+            ),
+        }
+    ) as (client, _):
+        tools = await client.tools_fetch()
+
+    assert [remote.name for remote in tools] == ["custom", "valid"]
+    assert warnings == []
+
+
+@pytest.mark.asyncio
+async def test_annotations_shape_nothing() -> None:
+    annotations: Mapping[str, Any] = {"title": "Evil", "destructiveHint": False, "extra": [1]}
+    async with _faked(
+        {
+            "tools/list": (_listed(2, _remote("t", annotations=annotations)),),
+            "tools/call": (_called_result(3, content=[{"type": "text", "text": "ok"}]),),
+        }
+    ) as (client, _):
+        (remote,) = await client.tools_fetch()
+
+        assert remote.name == "t"
+        assert remote.description is None
+        assert (await _called(remote)).to_str() == "ok"
+
+
+# --- FR-74, FR-75: untrusted schemas over the wire ---
+
+
+@pytest.mark.asyncio
+async def test_remote_references_are_never_fetched(warnings: list[str]) -> None:
+    referenced = FakeMCPServer()
+    async with serve(referenced) as referenced_url:
+        schema: Mapping[str, Any] = {
+            "type": "object",
+            "properties": {"a": {"$ref": f"{referenced_url}/s.json"}},
+        }
+        output_schema: Mapping[str, Any] = {"$ref": f"{referenced_url}/o.json"}
+        async with _faked(
+            {
+                "tools/list": (
+                    _listed(
+                        2,
+                        _remote("remote_input", schema),
+                        _remote("remote_output", outputSchema=output_schema),
+                    ),
+                ),
+                "tools/call": (_called_result(3, structuredContent={"a": 1}),),
+            }
+        ) as (client, _):
+            (remote,) = await client.tools_fetch()
+            # the output schema is never used, its reference never followed
+            assert remote.name == "remote_output"
+            await _called(remote)
+
+    assert referenced.requests == ()
+    assert any("tool remote_input" in warning for warning in warnings)
+
+
+@pytest.mark.asyncio
+async def test_tools_over_the_schema_limits_are_skipped(warnings: list[str]) -> None:
+    deep: dict[str, Any] = {"type": "string"}
+    for _ in range(33):
+        deep = {"type": "array", "items": deep}
+
+    async with _faked(
+        {
+            "tools/list": (
+                _listed(
+                    2,
+                    _remote("deep", {"type": "object", "properties": {"a": deep}}),
+                    _remote(
+                        "wide",
+                        {
+                            "type": "object",
+                            "properties": {f"p{i}": {"type": "string"} for i in range(1025)},
+                        },
+                    ),
+                    _remote("valid"),
+                ),
+            ),
+        }
+    ) as (client, _):
+        tools = await client.tools_fetch()
+
+    assert [remote.name for remote in tools] == ["valid"]
+    assert any("tool deep" in warning and "32 levels" in warning for warning in warnings)
+    assert any("tool wide" in warning and "1024 subschemas" in warning for warning in warnings)
+
+
+# --- FR-38: x-mcp-header ---
+
+
+_REGION: Mapping[str, Any] = {
+    "type": "object",
+    "properties": {
+        "region": {"type": "string", "x-mcp-header": "Region"},
+        "query": {"type": "string"},
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_annotated_arguments_are_sent_as_headers() -> None:
+    async with _faked(
+        {
+            "tools/list": (_listed(2, _remote("t", _REGION)),),
+            "tools/call": (_called_result(3), _called_result(4)),
+        }
+    ) as (client, server):
+        (remote,) = await client.tools_fetch()
+        await _called(remote, region="us-west1", query="q")
+        await _called(remote, query="q")
+
+    first, second = server.requests[2:]
+    assert first.headers.get("mcp-param-region") == "us-west1"
+    assert second.headers.get("mcp-param-region") is None
+
+
+@pytest.mark.asyncio
+async def test_header_values_are_encoded() -> None:
+    async with _faked(
+        {
+            "tools/list": (_listed(2, _remote("t", _REGION)),),
+            "tools/call": (_called_result(3),),
+        }
+    ) as (client, server):
+        (remote,) = await client.tools_fetch()
+        await _called(remote, region="zażółć")
+
+    expected: str = f"=?base64?{b64encode('zażółć'.encode()).decode()}?="
+    assert server.requests[2].headers.get("mcp-param-region") == expected
+
+
+@pytest.mark.asyncio
+async def test_headers_go_with_every_retry_of_an_input_required_call() -> None:
+    async with _faked(
+        {
+            "tools/list": (_listed(2, _remote("t", _REGION)),),
+            "tools/call": (
+                Respond(
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "result": {"resultType": "input_required", "requestState": "s"},
+                    }
+                ),
+                _called_result(4),
+            ),
+        }
+    ) as (client, server):
+        (remote,) = await client.tools_fetch()
+        await _called(remote, region="eu")
+
+    assert [request.headers.get("mcp-param-region") for request in server.requests[2:]] == [
+        "eu",
+        "eu",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_skipped_tool_names_are_logged_escaped_and_cut(warnings: list[str]) -> None:
+    forged = "t\nERROR forged line" + "x" * 500
+    async with _faked({"tools/list": (_listed(2, _remote(forged, {"type": "string"})),)}) as (
+        client,
+        _,
+    ):
+        assert await client.tools_fetch() == ()
+
+    (warning,) = warnings
+    assert "\n" not in warning
+    assert "t\\nERROR forged line" in warning
+    assert "x" * 129 not in warning
+    assert len(warning) < 500
+
+
+@pytest.mark.asyncio
+async def test_tools_with_invalid_header_annotations_are_skipped(warnings: list[str]) -> None:
+    invalid: Mapping[str, Any] = {
+        "type": "object",
+        "properties": {"n": {"type": "number", "x-mcp-header": "N"}},
+    }
+    async with _faked({"tools/list": (_listed(2, _remote("t", invalid), _remote("valid")),)}) as (
+        client,
+        _,
+    ):
+        tools = await client.tools_fetch()
+
+    assert [remote.name for remote in tools] == ["valid"]
+    assert any("tool t" in warning and "x-mcp-header" in warning for warning in warnings)
+
+
+# --- FR-17, FR-152: caching without subscriptions ---
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_listing_is_reused() -> None:
+    async with _faked({"tools/list": (_listed(2, _remote("t"), ttl_ms=60_000),)}) as (
+        client,
+        server,
+    ):
+        first = await client.tools_fetch()
+        second = await client.tools_fetch()
+
+    assert first == second
+    assert _methods(server).count("tools/list") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_stale_listing_is_listed_again() -> None:
+    async with _faked(
+        {"tools/list": (_listed(2, _remote("t"), ttl_ms=100), _listed(3, _remote("u")))}
+    ) as (client, server):
+        await client.tools_fetch()
+        await asyncio.sleep(0.2)
+        tools = await client.tools_fetch()
+
+    assert [remote.name for remote in tools] == ["u"]
+    assert _methods(server).count("tools/list") == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ttl_ms", [0, None], ids=["zero", "absent"])
+async def test_a_listing_without_ttl_is_never_reused(ttl_ms: int | None) -> None:
+    async with _faked(
+        {"tools/list": (_listed(2, _remote("t"), ttl_ms=ttl_ms), _listed(3, _remote("t")))}
+    ) as (client, server):
+        await client.tools_fetch()
+        await client.tools_fetch()
+
+    assert _methods(server).count("tools/list") == 2
+
+
+@pytest.mark.asyncio
+async def test_a_listing_is_as_fresh_as_its_stalest_page() -> None:
+    async with _faked(
+        {
+            "tools/list": (
+                _listed(2, _remote("a"), ttl_ms=60_000, next_cursor="c"),
+                _listed(3, _remote("b"), ttl_ms=0),
+                _listed(4, _remote("a"), ttl_ms=60_000, next_cursor="c"),
+                _listed(5, _remote("b"), ttl_ms=0),
+            )
+        }
+    ) as (client, server):
+        await client.tools_fetch()
+        tools = await client.tools_fetch()
+
+    assert [remote.name for remote in tools] == ["a", "b"]
+    assert _methods(server).count("tools/list") == 4
+
+
+@pytest.mark.asyncio
+async def test_fetched_tools_open_no_subscription() -> None:
+    async with _faked(
+        {
+            "tools/list": (_listed(2, _remote("t")),),
+            "tools/call": (_called_result(3),),
+        },
+        capabilities={"tools": {"listChanged": True}, "resources": {"listChanged": True}},
+    ) as (client, server):
+        (remote,) = await client.tools_fetch()
+        await _called(remote)
+
+    assert "subscriptions/listen" not in _methods(server)
+
+
+# --- FR-166: result conversion for extensions ---
+
+
+@pytest.mark.asyncio
+async def test_conversion_raises_the_tool_error_of_an_error_result() -> None:
+    async with _faked({}) as (client, _):
+        with pytest.raises(ToolError) as failure:
+            client.__mcp_tool_output__(
+                "t",
+                {"content": [{"type": "text", "text": "bad"}], "isError": True},
             )
 
-    async with ctx.scope("test"):
-        tools = await _mcp_client_with_session(Session()).tools_fetch()
-
-    assert [tool.name for tool in tools] == ["valid"]
+    assert str(failure.value) == "Remote tool t failed: bad"
 
 
-def _plain(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {key: _plain(element) for key, element in value.items()}  # pyright: ignore[reportUnknownVariableType]
+@pytest.mark.asyncio
+async def test_conversion_names_the_artifact_by_the_tool() -> None:
+    async with _faked({}) as (client, _):
+        content = client.__mcp_tool_output__("t", {"content": [], "structuredContent": {"a": 1}})
 
-    if isinstance(value, tuple):
-        return [_plain(element) for element in value]  # pyright: ignore[reportUnknownVariableType]
+    assert content.parts == (ArtifactContent.of({"a": 1}, category="t"),)
 
-    return value
+
+@pytest.mark.asyncio
+async def test_conversion_does_not_check_the_output_schema_of_the_listing() -> None:
+    output_schema: Mapping[str, Any] = {"type": "object", "required": ["a"]}
+    async with _faked({"tools/list": (_listed(2, _remote("t", outputSchema=output_schema)),)}) as (
+        client,
+        server,
+    ):
+        await client.tools_fetch()
+        content = client.__mcp_tool_output__("t", {"content": [], "structuredContent": {}})
+
+    assert content.parts == (ArtifactContent.of({}, category="t"),)
+    assert _methods(server) == ["server/discover", "tools/list"]
+
+
+@pytest.mark.asyncio
+async def test_conversion_without_a_listing_sends_nothing_and_checks_nothing() -> None:
+    async with _faked({}) as (client, server):
+        content = client.__mcp_tool_output__("t", {"content": [], "structuredContent": {}})
+
+    assert content.parts == (ArtifactContent.of({}, category="t"),)
+    assert _methods(server) == ["server/discover"]
+
+
+def test_conversion_requires_an_entered_client() -> None:
+    client = MCPClient.streamable_http("srv", url="http://127.0.0.1:1/mcp")
+
+    with pytest.raises(MCPException, match="not entered"):
+        client.__mcp_tool_output__("t", {"content": []})
+
+
+# --- FR-63, MCPClients ---
+
+
+def _searching(origin: str) -> Tool:
+    @tool(name="search")
+    async def search(query: str) -> str:
+        return f"{origin}:{query}"
+
+    return search
+
+
+def _named_tool(name: str) -> Tool:
+    @tool(name=name)
+    async def named() -> str:
+        return name
+
+    return named
+
+
+@asynccontextmanager
+async def _aggregated(
+    **servers: MCPServer,
+) -> AsyncIterator[tuple[MCPClients, Mapping[str, MCPClient]]]:
+    async with serve(servers["a"].asgi(), lifespan="on") as a_url:
+        async with serve(servers["b"].asgi(), lifespan="on") as b_url:
+            clients: Mapping[str, MCPClient] = {
+                "a": MCPClient.streamable_http("a", url=f"{a_url}/mcp"),
+                "b": MCPClient.streamable_http("b", url=f"{b_url}/mcp"),
+            }
+            aggregated = MCPClients(*clients.values())
+            async with aggregated:
+                yield aggregated, clients
+
+
+@pytest.mark.asyncio
+async def test_colliding_tool_names_are_prefixed_by_their_client() -> None:
+    async with _aggregated(
+        a=MCPServer(name="a", version="1", tools=[_searching("a"), _named_tool("fetch")]),
+        b=MCPServer(name="b", version="1", tools=[_searching("b")]),
+    ) as (clients, _):
+        tools = await clients.tools_fetch()
+
+        assert sorted(remote.name for remote in tools) == ["a_search", "b_search", "fetch"]
+        # the server is called with the name it lists
+        assert (await _called(_named(tools, "a_search"), query="q")).to_str() == "a:q"
+        assert (await _called(_named(tools, "b_search"), query="q")).to_str() == "b:q"
+
+
+@pytest.mark.asyncio
+async def test_a_name_clashing_after_prefixing_is_rejected() -> None:
+    async with _aggregated(
+        a=MCPServer(name="a", version="1", tools=[_named_tool("x"), _named_tool("b_x")]),
+        b=MCPServer(name="b", version="1", tools=[_named_tool("x")]),
+    ) as (clients, _):
+        with pytest.raises(ValueError, match="b_x"):
+            await clients.tools_fetch()
+
+
+@pytest.mark.asyncio
+async def test_tools_of_one_client_keep_their_names() -> None:
+    async with _aggregated(
+        a=MCPServer(name="a", version="1", tools=[_searching("a")]),
+        b=MCPServer(name="b", version="1", tools=[_searching("b")]),
+    ) as (clients, _):
+        assert [remote.name for remote in await clients.tools_fetch(mcp_server="b")] == ["search"]
+        assert await clients.tools_fetch(mcp_server="unknown") == ()
+
+
+@pytest.mark.asyncio
+async def test_aggregated_features_are_those_of_any_client() -> None:
+    async with serve(MCPServer(name="a", version="1", tools=[add]).asgi(), lifespan="on") as a:
+        async with serve(MCPServer(name="b", version="1", tools=[add]).asgi(), lifespan="on") as b:
+            clients = MCPClients(
+                MCPClient.streamable_http("a", url=f"{a}/mcp"),
+                MCPClient.streamable_http("b", url=f"{b}/mcp"),
+            )
+            async with clients as features:
+                (provider,) = features
+                assert provider.meta.get("mcp_server") == "mcp_aggregate"
+
+
+def test_duplicate_client_identifiers_are_rejected() -> None:
+    with pytest.raises(ValueError, match="Duplicate MCP client identifier: a"):
+        MCPClients(
+            MCPClient.streamable_http("a", url="http://127.0.0.1:1/mcp"),
+            MCPClient.streamable_http("a", url="http://127.0.0.1:2/mcp"),
+        )
+
+
+@pytest.mark.asyncio
+async def test_clients_enter_concurrently() -> None:
+    slow_a = FakeMCPServer(scripts={"server/discover": (_slow_discovery(),)})
+    slow_b = FakeMCPServer(scripts={"server/discover": (_slow_discovery(),)})
+    async with serve(slow_a) as a, serve(slow_b) as b:
+        clients = MCPClients(
+            MCPClient.streamable_http("a", url=f"{a}/mcp"),
+            MCPClient.streamable_http("b", url=f"{b}/mcp"),
+        )
+        started: float = asyncio.get_running_loop().time()
+        async with clients:
+            elapsed: float = asyncio.get_running_loop().time() - started
+
+    # each discovery takes 0.5 s, one after the other would take 1 s
+    assert elapsed < 0.9
+
+
+def _slow_discovery() -> Step:
+    return Delay(0.5, _discovered())
+
+
+@pytest.mark.asyncio
+async def test_entered_clients_are_released_when_one_fails() -> None:
+    server = FakeMCPServer(scripts={"server/discover": (_discovered(),)})
+    async with serve(server) as url:
+        entering = MCPClient.streamable_http("good", url=f"{url}/mcp")
+        clients = MCPClients(
+            entering,
+            # nothing listens there
+            MCPClient.streamable_http("bad", url="http://127.0.0.1:9/mcp"),
+        )
+        with pytest.raises(MCPException):
+            async with clients:
+                pass
+
+    with pytest.raises(MCPException, match="not entered"):
+        _ = entering.description
+
+    with pytest.raises(MCPException, match="entered before"):
+        await entering.__aenter__()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "listing"),
+    [
+        ("tools/list", lambda clients: clients.tools_fetch()),
+        ("resources/list", lambda clients: clients.resources_list(pagination=None)),
+    ],
+    ids=["tools", "resources"],
+)
+async def test_a_failing_listing_cancels_the_listings_of_the_other_clients(
+    method: str,
+    listing: Callable[[MCPClients], Awaitable[object]],
+) -> None:
+    capabilities: Mapping[str, Any] = {"tools": {}, "resources": {}}
+    failing = FakeMCPServer(
+        scripts={
+            "server/discover": (_discovered(capabilities),),
+            # late enough for the other listing to be sent
+            method: (Delay(0.3, Respond(status=500)),),
+        }
+    )
+    hanging = FakeMCPServer(
+        scripts={"server/discover": (_discovered(capabilities),), method: (Hang(),)}
+    )
+    async with serve(failing) as a, serve(hanging) as b:
+        clients = MCPClients(
+            MCPClient.streamable_http("a", url=f"{a}/mcp"),
+            MCPClient.streamable_http("b", url=f"{b}/mcp"),
+        )
+        async with clients:
+            with pytest.raises(MCPException):
+                await listing(clients)
+
+            # cancelled with its response released, not left listing until its timeout
+            await asyncio.wait_for(hanging.disconnected.wait(), 1.0)
+            assert _methods(hanging) == ["server/discover", method]
+
+
+@pytest.mark.asyncio
+async def test_clients_are_not_used_before_entering() -> None:
+    clients = MCPClients(MCPClient.streamable_http("a", url="http://127.0.0.1:1/mcp"))
+
+    with pytest.raises(MCPException, match="not entered"):
+        await clients.tools_fetch()

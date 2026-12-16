@@ -1,21 +1,14 @@
-import asyncio
-import contextvars
-import os
 import re
-import sys
+from base64 import urlsafe_b64encode
 from collections.abc import AsyncGenerator, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from typing import TYPE_CHECKING, Final, Self, final
+from contextlib import asynccontextmanager
+from secrets import token_bytes
+from typing import Final, Self, final
 
-from haiway import BasicValue, TemporaryDirectory, ctx
+from haiway import BasicValue
 
-from draive.claude._storage import private_temporary
 from draive.claude.exceptions import ClaudeCodeUnavailable
 from draive.tools import Toolbox
-from draive.utils._tasks import completed, supervised
-
-if TYPE_CHECKING:
-    from draive.mcp import MCPServer
 
 __all__ = (
     "TOOLS_SERVER_KEY",
@@ -29,36 +22,27 @@ TOOLS_SERVER_RULE: Final[str] = f"mcp__{TOOLS_SERVER_KEY}"
 _TOOL_PREFIX: Final[str] = f"{TOOLS_SERVER_RULE}__"
 _NAME_LIMIT: Final[int] = 128  # Claude Code silently drops the tools with longer names
 _NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]+")
-_SOCKET_LIMIT: Final[int] = 100  # AF_UNIX paths are limited to ~104 bytes on macOS
-_LINE_LIMIT: Final[int] = 64 * 1024 * 1024  # tool results can be big
-_CLOSE_LIMIT: Final[float] = 1.0  # flushing a closed connection, aborted after it
-_RELAY: Final[str] = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_mcp_relay.py")
 
 
 @final
 class ClaudeCodeToolsBridge:
     """Serves draive tools to a single Claude Code run as an MCP server.
 
-    Claude Code starts stdio MCP servers as its own child processes, while the tools live in
-    the process of the agent. The bridge listens on a private Unix socket and a small relay
-    script, started by Claude Code, connects its stdio to it.
+    Claude Code connects MCP servers of its own, while the tools live in the process of the
+    agent. The bridge serves them over HTTP on loopback, within the context of the agent, and
+    Claude Code reaches it with the bearer token of the run.
     """
 
-    __slots__ = ("_connections", "_grace", "_socket", "_stopping", "_writers")
+    __slots__ = ("_token", "_url")
 
     def __init__(
         self,
-        directory: str,
+        url: str,
+        token: str,
         /,
-        *,
-        grace: float,
     ) -> None:
-        self._grace: Final[float] = grace
-        self._socket: Final[str] = os.path.join(directory, "mcp.sock")
-        self._connections: Final[set[asyncio.Task[None]]] = set()
-        self._stopping: bool = False
-        # writers of the accepted connections, also of handlers which never started
-        self._writers: Final[set[asyncio.StreamWriter]] = set()
+        self._url: Final[str] = url
+        self._token: Final[str] = token
 
     @staticmethod
     def verify(
@@ -109,210 +93,40 @@ class ClaudeCodeToolsBridge:
     ) -> AsyncGenerator[Self]:
         """Serve tools until the context exits, within the current context.
 
-        Calls in flight are cancelled when the context exits. The exit waits for them at most
-        the grace, the ones which are still cleaning up then are left to a background task which
-        reports their failures by type.
+        The tools are served over HTTP on a loopback port the operating system assigns, to the
+        holder of a token made for the run only. When the context exits the port is closed, calls
+        in flight are given the grace to complete and the ones still running then are cancelled.
 
         Parameters
         ----------
         toolbox
             Tools to be served.
         grace
-            Time the exit waits for the cancelled calls, in seconds - nothing when zero.
+            Time the exit waits for the calls in flight, in seconds.
 
         Raises
         ------
         ClaudeCodeUnavailable
-            When the ``mcp`` extra is not installed or the socket path is too long.
+            When the ``mcp`` extra is not installed or the server fails to start.
         """
         try:
-            from draive.mcp import MCPServer
+            from draive.claude._bridge import bridged
 
         except ImportError as exc:
             raise ClaudeCodeUnavailable(
                 "draive tools of Claude Code need the mcp extra, install draive[mcp]"
             ) from exc
 
-        server: MCPServer = MCPServer(name=TOOLS_SERVER_KEY, tools=toolbox)
-        # removed by its scope once the bridge is torn down
-        async with AsyncExitStack() as stack:
-            # within the directory of the user which the sandbox of the runs hides
-            directory: TemporaryDirectory = await stack.enter_async_context(
-                private_temporary(
-                    "mcp-",
-                    "Claude Code could not prepare the directory of its tools",
-                )
-            )
-            bridge: Self = cls(str(directory.path), grace=grace)
-            listening: asyncio.Server | None = None
-            try:
-                if len(os.fsencode(bridge._socket)) > _SOCKET_LIMIT:
-                    raise ClaudeCodeUnavailable(
-                        f"the socket path of draive tools is too long: {bridge._socket}"
-                    )
-
-                # tools see the state of the agent - every connection runs within a copy of the
-                # context entering the bridge, not whichever asyncio gives its callbacks
-                context: contextvars.Context = contextvars.copy_context()
-                listening = await asyncio.start_unix_server(
-                    lambda reader, writer: bridge._connected(server, reader, writer, context),
-                    path=bridge._socket,
-                    limit=_LINE_LIMIT,
-                )
-                yield bridge
-
-            finally:
-                await completed(asyncio.create_task(bridge._teardown(listening)))
+        # 256 bits, never an argument nor a part of a file - only within the initialize request
+        token: str = urlsafe_b64encode(token_bytes(32)).rstrip(b"=").decode()
+        async with bridged(toolbox, token, grace=grace) as url:
+            yield cls(url, token)
 
     @property
     def mcp_server(self) -> Mapping[str, BasicValue]:
-        """MCP server entry of Claude Code, a relay process connected to the bridge."""
+        """MCP server entry of Claude Code, the HTTP endpoint of the bridge with its token."""
         return {
-            "command": sys.executable,
-            "args": ["-I", _RELAY, self._socket],
+            "type": "http",
+            "url": self._url,
+            "headers": {"Authorization": f"Bearer {self._token}"},
         }
-
-    async def _teardown(
-        self,
-        listening: asyncio.Server | None,
-        /,
-    ) -> None:
-        # a connection accepted meanwhile is delivered later, it is closed instead of served
-        self._stopping = True
-        if listening is not None:
-            listening.close()
-
-        connections: list[asyncio.Task[None]] = list(self._connections)
-        for connection in connections:
-            connection.cancel()
-
-        # the transports are owned here, a handler cancelled before its first step never
-        # closes its own and the listener would wait for it
-        for writer in tuple(self._writers):
-            writer.transport.abort()
-
-        if connections and self._grace > 0:
-            await asyncio.wait(connections, timeout=self._grace)
-
-        # a call which does not finish its cleanup is not to hold the run any longer
-        for connection in connections:
-            if connection.done():
-                if not connection.cancelled():
-                    connection.exception()  # retrieved, the connection reported it
-
-            else:
-                # the message can carry what the tool handled, the type only
-                supervised(
-                    connection,
-                    failure="Claude Code tools connection failed during cleanup",
-                )
-
-        if listening is not None:
-            with suppress(Exception):
-                await asyncio.wait_for(listening.wait_closed(), _CLOSE_LIMIT)
-
-    def _connected(
-        self,
-        server: MCPServer,
-        reader: asyncio.StreamReader,
-        writer: asyncio.StreamWriter,
-        context: contextvars.Context,
-        /,
-    ) -> None:
-        if self._stopping:
-            writer.close()
-            return
-
-        self._writers.add(writer)
-        task: asyncio.Task[None] = asyncio.create_task(
-            self._handle(server, reader, writer),
-            context=context.copy(),
-        )
-        self._connections.add(task)
-        task.add_done_callback(self._connections.discard)
-
-    async def _handle(
-        self,
-        server: MCPServer,
-        reader: asyncio.StreamReader,
-        writer: asyncio.StreamWriter,
-        /,
-    ) -> None:
-        try:
-            await _serve_connection(server, reader, writer)
-
-        except* ConnectionError:
-            pass  # the relay ended with its run, nothing waits for the answers
-
-        except* Exception as exc:
-            # the message can carry what the tool handled, the types only
-            failures: str = ", ".join(type(error).__name__ for error in exc.exceptions)
-            ctx.log_error(f"Claude Code tools connection failed with {failures}")
-
-        finally:
-            self._writers.discard(writer)
-            writer.close()
-            try:
-                # a relay which stopped reading would hold the flush, and the teardown, forever
-                await asyncio.wait_for(writer.wait_closed(), _CLOSE_LIMIT)
-
-            except Exception:
-                writer.transport.abort()
-
-
-async def _serve_connection(
-    server: MCPServer,
-    reader: asyncio.StreamReader,
-    writer: asyncio.StreamWriter,
-    /,
-) -> None:
-    # the transport of mcp.server.stdio.stdio_server over a socket
-    import anyio
-    import anyio.lowlevel
-    import mcp_types as types
-    from mcp.shared.message import SessionMessage
-
-    # public memory streams, as the stdio client of mcp uses - tools run within the context of
-    # the connection, which is the one of the agent
-    read_stream_writer, read_stream = anyio.create_memory_object_stream[SessionMessage | Exception](
-        0
-    )
-    write_stream, write_stream_reader = anyio.create_memory_object_stream[SessionMessage](0)
-
-    async def inbound() -> None:
-        try:
-            async with read_stream_writer:
-                async for line in reader:
-                    try:
-                        message = types.jsonrpc_message_adapter.validate_json(line, by_name=False)
-
-                    except Exception as exc:
-                        await read_stream_writer.send(exc)
-                        continue
-
-                    await read_stream_writer.send(SessionMessage(message))
-
-        except anyio.ClosedResourceError:
-            await anyio.lowlevel.checkpoint()
-
-    async def outbound() -> None:
-        try:
-            async with write_stream_reader:
-                async for session_message in write_stream_reader:
-                    writer.write(
-                        session_message.message.model_dump_json(
-                            by_alias=True,
-                            exclude_unset=True,
-                        ).encode()
-                        + b"\n"
-                    )
-                    await writer.drain()
-
-        except anyio.ClosedResourceError:
-            await anyio.lowlevel.checkpoint()
-
-    async with anyio.create_task_group() as tasks:
-        tasks.start_soon(inbound)
-        tasks.start_soon(outbound)
-        await server.run(read_stream, write_stream)
-        tasks.cancel_scope.cancel()

@@ -43,7 +43,7 @@ ollama = ["ollama~=0.6.5"]
 bedrock = ["boto3~=1.44"]
 aws = ["boto3~=1.44"]
 vllm = ["openai~=3.68"]
-mcp = ["mcp~=2.3", "httpx2~=2.18"]
+mcp = ["haiway[httpx]", "haiway[starlette]", "starlette~=1.10", "uvicorn~=0.56.0"]
 opentelemetry = [
   "haiway[opentelemetry]",
   "opentelemetry-api",

@@ -1,26 +1,31 @@
 import asyncio
-import os
-import shutil
-import tempfile
-from collections.abc import Callable, Coroutine
-from contextlib import AsyncExitStack
-from pathlib import Path
+import base64
+import json
+import socket
+import sys
+import time
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
 from typing import Any
 
-import anyio
 import pytest
-from haiway import State, ctx
+import uvicorn
+from haiway import InMemoryJobsStore, JobsStore, State, ctx
 
+import draive.mcp.http
 from draive import ToolError, tool
 from draive.claude import ClaudeCodeUnavailable
+from draive.claude._bridge import _ClaudeCodeBridgePrincipal
 from draive.claude.tools import (
     TOOLS_SERVER_KEY,
     TOOLS_SERVER_RULE,
     ClaudeCodeToolsBridge,
 )
-from draive.mcp import MCPClient
+from draive.mcp.client import MCPClient
+from draive.mcp.server import MCPServer
+from draive.mcp.types import MCP_META_CLIENT_CAPABILITIES, MCP_META_PROTOCOL_VERSION, MCPHTTPError
 from draive.tools import Toolbox
-from draive.utils._tasks import supervised
+from tests._mcp_http import HTTPResult, request
 
 
 class _Marker(State):
@@ -30,6 +35,13 @@ class _Marker(State):
 @tool(description="Read the marker of the agent.")
 async def read_marker() -> str:
     return ctx.state(_Marker).value
+
+
+@tool(description="Read the principal of the call.")
+async def read_principal() -> str:
+    principal = ctx.state(_ClaudeCodeBridgePrincipal)
+    assert _ClaudeCodeBridgePrincipal.from_json(principal.to_json()) == principal
+    return principal.to_json()
 
 
 @tool(description="Always fails.")
@@ -45,20 +57,6 @@ async def reporting() -> str:
 @tool(description="Returns the result to the user.", handling="output")
 async def outputting() -> str:
     return "output"
-
-
-async def _relays(
-    directory: str,
-    /,
-) -> list[str]:
-    process = await asyncio.create_subprocess_exec(
-        "pgrep",
-        "-f",
-        directory,
-        stdout=asyncio.subprocess.PIPE,
-    )
-    stdout, _ = await process.communicate()
-    return stdout.decode().split()
 
 
 def test_server_constants() -> None:
@@ -93,341 +91,747 @@ def test_verify_accepts_the_longest_name() -> None:
     ClaudeCodeToolsBridge.verify(Toolbox.of(read_marker.updating(name="a" * 115)))
 
 
+def _url(bridge: ClaudeCodeToolsBridge) -> str:
+    url = bridge.mcp_server["url"]
+    assert isinstance(url, str)
+    return url
+
+
+def _authorization(bridge: ClaudeCodeToolsBridge) -> str:
+    headers = bridge.mcp_server["headers"]
+    assert isinstance(headers, Mapping)
+    authorization = headers["Authorization"]
+    assert isinstance(authorization, str)
+    return authorization
+
+
+def _token(bridge: ClaudeCodeToolsBridge) -> str:
+    return _authorization(bridge).removeprefix("Bearer ")
+
+
+def _port(bridge: ClaudeCodeToolsBridge) -> int:
+    return int(_url(bridge).removeprefix("http://127.0.0.1:").removesuffix("/mcp"))
+
+
+def _client(bridge: ClaudeCodeToolsBridge, *, authorized: bool = True) -> MCPClient:
+    return MCPClient.streamable_http(
+        url=_url(bridge),
+        headers={"Authorization": _authorization(bridge)} if authorized else {},
+        request_timeout=30,
+    )
+
+
+async def _post(
+    url: str,
+    method: str,
+    *,
+    authorization: str | None,
+    params: Mapping[str, Any] | None = None,
+    name: str | None = None,
+) -> HTTPResult:
+    headers: list[tuple[str, str]] = [
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json, text/event-stream"),
+        ("MCP-Protocol-Version", "2026-07-28"),
+        ("Mcp-Method", method),
+    ]
+    if authorization is not None:
+        headers.append(("Authorization", authorization))
+
+    if name is not None:
+        headers.append(("Mcp-Name", name))
+
+    return await request(
+        "POST",
+        url,
+        headers=headers,
+        body={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": {
+                **(params or {}),
+                "_meta": {
+                    MCP_META_PROTOCOL_VERSION: "2026-07-28",
+                    MCP_META_CLIENT_CAPABILITIES: {},
+                },
+            },
+        },
+    )
+
+
+async def _refused(host: str, port: int) -> bool:
+    try:
+        _, writer = await asyncio.open_connection(host, port)
+
+    except ConnectionRefusedError:
+        return True
+
+    writer.close()
+    return False
+
+
 @pytest.mark.asyncio
 async def test_tools_are_served_within_the_context_of_the_scope() -> None:
     async with ctx.scope("test", _Marker(value="from the agent")):
-        async with AsyncExitStack() as stack:
-            bridge = await stack.enter_async_context(
-                ClaudeCodeToolsBridge.serve(
-                    Toolbox.of(read_marker, exploding, reporting), grace=1.0
+        async with ClaudeCodeToolsBridge.serve(
+            Toolbox.of(read_marker, read_principal, exploding, reporting), grace=1.0
+        ) as bridge:
+            client = _client(bridge)
+            async with client:
+                tools = Toolbox.of(await client.tools_fetch())
+                assert set(tools.tools) == {
+                    "read_marker",
+                    "read_principal",
+                    "exploding",
+                    "reporting",
+                }
+
+                results = await asyncio.gather(
+                    *(tools.call("read_marker", arguments={}) for _ in range(3))
                 )
-            )
-            command = bridge.mcp_server["command"]
-            args = bridge.mcp_server["args"]
-            assert isinstance(command, str)
-            assert isinstance(args, list)
-            directory = os.path.dirname(str(args[-1]))
-            assert os.path.isdir(directory)
-            assert oct(os.stat(directory).st_mode & 0o777) == "0o700"
+                assert all(result.to_str() == "from the agent" for result in results)
 
-            clients = [
-                MCPClient.stdio(
-                    command=command,
-                    args=[str(arg) for arg in args],
-                    request_timeout=10,
-                )
-                for _ in range(2)
-            ]
-            fetched: list[Any] = []
-            for client in clients:
-                await stack.enter_async_context(client)
-                fetched.append(await client.tools_fetch())
+                principal = await tools.call("read_principal", arguments={})
+                assert principal.to_str() == "{}"
 
-            for tools in fetched:
-                assert {tool.name for tool in tools} == {"read_marker", "exploding", "reporting"}
+                # a failing tool does not break the server, its message stays inside
+                with pytest.raises(Exception) as redacted:
+                    await tools.call("exploding", arguments={})
 
-            results = await asyncio.gather(
-                *(Toolbox.of(tools).call("read_marker", arguments={}) for tools in fetched)
-            )
-            assert all(result.to_str() == "from the agent" for result in results)
+                assert "RuntimeError" in str(redacted.value)
+                assert "tool exploded" not in str(redacted.value)
 
-            assert await _relays(directory)  # relays are running
+                # a failure reported by the tool reaches the model as it is
+                with pytest.raises(Exception) as reported:
+                    await tools.call("reporting", arguments={})
 
-            # a failing tool does not break the server
-            with pytest.raises(Exception) as redacted:
-                await Toolbox.of(fetched[0]).call("exploding", arguments={})
+                assert "unknown project 'Nope'" in str(reported.value)
 
-            assert "Tool exploding call failed with RuntimeError" in str(redacted.value)
-            assert "tool exploded" not in str(redacted.value)
-
-            # a failure reported by the tool reaches the model as it is
-            with pytest.raises(Exception) as reported:
-                await Toolbox.of(fetched[0]).call("reporting", arguments={})
-
-            assert "unknown project 'Nope'" in str(reported.value)
-
-            again = await Toolbox.of(fetched[0]).call("read_marker", arguments={})
-            assert again.to_str() == "from the agent"
-
-    assert not os.path.exists(directory)
+                again = await tools.call("read_marker", arguments={})
+                assert again.to_str() == "from the agent"
 
 
 @pytest.mark.asyncio
-async def test_exit_removes_the_socket_and_stops_the_relays() -> None:
-    async with ctx.scope("test", _Marker(value="x")):
-        bridge_context = ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0)
-        bridge = await bridge_context.__aenter__()
-        args = bridge.mcp_server["args"]
-        assert isinstance(args, list)
-        directory = os.path.dirname(str(args[-1]))
-        command = bridge.mcp_server["command"]
-        assert isinstance(command, str)
-        async with MCPClient.stdio(
-            command=command, args=[str(arg) for arg in args], request_timeout=10
-        ) as _:
-            assert await _relays(directory)
-            await bridge_context.__aexit__(None, None, None)
-            assert not os.path.exists(directory)
-            for _ in range(40):
-                if not await _relays(directory):
-                    break
-
-                await asyncio.sleep(0.05)
-
-            assert not await _relays(directory)
+async def test_the_entry_is_an_http_server_on_loopback_with_a_bearer_token() -> None:
+    async with ctx.scope("test"):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
+            assert set(bridge.mcp_server) == {"type", "url", "headers"}
+            assert bridge.mcp_server["type"] == "http"
+            assert _url(bridge).startswith("http://127.0.0.1:")
+            assert _url(bridge).endswith("/mcp")
+            assert _port(bridge) > 0
+            assert _authorization(bridge).startswith("Bearer ")
+            # 32 octets, base64url without padding
+            token = _token(bridge)
+            assert "=" not in token
+            assert len(base64.urlsafe_b64decode(token + "=")) == 32
+            # bound to the IPv4 loopback only
+            assert await _refused("::1", _port(bridge))
 
 
 @pytest.mark.asyncio
-async def test_serve_refuses_too_long_socket_path(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+async def test_two_runs_get_different_tokens() -> None:
+    async with ctx.scope("test"):
+        async with (
+            ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as first,
+            ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as second,
+        ):
+            assert _token(first) != _token(second)
+            assert _port(first) != _port(second)
+
+
+_calls: list[str] = []
+
+
+@tool(description="Records that it ran.")
+async def recording() -> str:
+    _calls.append("ran")
+    return "ran"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authorization", [None, "Bearer wrong", "Basic x", "Bearer"])
+async def test_requests_without_the_token_are_refused(authorization: str | None) -> None:
+    _calls.clear()
+    async with ctx.scope("test"):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(recording), grace=1.0) as bridge:
+            result = await _post(
+                _url(bridge),
+                "tools/call",
+                authorization=authorization,
+                params={"name": "recording", "arguments": {}},
+                name="recording",
+            )
+
+    assert result.status == 401
+    assert result.headers.get("www-authenticate") == "Bearer"
+    assert not _calls
+
+
+@pytest.mark.asyncio
+async def test_a_client_without_the_token_fails_with_401() -> None:
+    async with ctx.scope("test"):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
+            with pytest.raises(MCPHTTPError) as refused:
+                async with _client(bridge, authorized=False):
+                    pass
+
+            assert refused.value.status == 401
+
+
+@pytest.mark.asyncio
+async def test_only_the_path_of_the_endpoint_is_served() -> None:
+    async with ctx.scope("test"):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
+            url = _url(bridge)
+            discovered = await _post(url, "server/discover", authorization=_authorization(bridge))
+            assert discovered.status == 200
+            assert isinstance(discovered.json, Mapping)
+            assert "result" in discovered.json
+
+            for other in (url + "/", url.removesuffix("/mcp") + "/other"):
+                missing = await _post(
+                    other, "server/discover", authorization=_authorization(bridge)
+                )
+                assert missing.status == 404
+                assert missing.headers.get("location") is None
+
+
+async def _stalled(
+    port: int,
+    *,
+    authorization: str | None,
+    length: int,
+    sent: bytes,
+    path: str = "/mcp",
+) -> tuple[int, str, asyncio.StreamReader, asyncio.StreamWriter]:
+    # a request whose body stops after its first part, returned once answered
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    head: str = (
+        f"POST {path} HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        "Content-Type: application/json\r\n"
+        "MCP-Protocol-Version: 2026-07-28\r\n"
+        "Mcp-Method: tools/list\r\n"
+        f"Content-Length: {length}\r\n"
+    )
+    if authorization is not None:
+        head += f"Authorization: {authorization}\r\n"
+
+    writer.write(f"{head}\r\n".encode() + sent)
+    await writer.drain()
+    async with asyncio.timeout(5):
+        response: bytes = await reader.readuntil(b"\r\n\r\n")
+
+    status_line, _, headers = response.decode("latin-1").partition("\r\n")
+    return int(status_line.split(" ")[1]), headers.lower(), reader, writer
+
+
+async def _answered(
+    port: int,
+    *,
+    authorization: str,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    # a complete request answered in full, its connection kept alive
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    body: bytes = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    MCP_META_PROTOCOL_VERSION: "2026-07-28",
+                    MCP_META_CLIENT_CAPABILITIES: {},
+                },
+            },
+        }
+    ).encode()
+    writer.write(
+        (
+            "POST /mcp HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            "Content-Type: application/json\r\n"
+            "Accept: application/json, text/event-stream\r\n"
+            "MCP-Protocol-Version: 2026-07-28\r\n"
+            "Mcp-Method: server/discover\r\n"
+            f"Authorization: {authorization}\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n"
+        ).encode()
+        + body
+    )
+    await writer.drain()
+    async with asyncio.timeout(5):
+        response: bytes = await reader.readuntil(b"\r\n\r\n")
+        head: str = response.decode("latin-1").lower()
+        assert head.startswith("http/1.1 200 ")
+        assert "connection: close" not in head
+        length: str = head.partition("content-length: ")[2].partition("\r\n")[0]
+        await reader.readexactly(int(length))
+
+    return reader, writer
+
+
+async def _trickling(
+    writer: asyncio.StreamWriter,
+    data: bytes,
+    *,
+    interval: float,
 ) -> None:
-    long_directory = tmp_path / ("d" * 120)
-    long_directory.mkdir()
-    monkeypatch.setattr("draive.claude._storage._parent_path", lambda: long_directory / "p")
-    with pytest.raises(ClaudeCodeUnavailable):
-        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0):
+    # the data a part at a time, for as long as the connection lasts
+    try:
+        while not writer.is_closing():
+            writer.write(data)
+            await writer.drain()
+            await asyncio.sleep(interval)
+
+    except ConnectionError:
+        pass
+
+
+async def _closed(
+    reader: asyncio.StreamReader,
+    *,
+    timeout: float = 5.0,
+) -> None:
+    # the server ends the connection with its end or a reset, raises TimeoutError otherwise
+    async with asyncio.timeout(timeout):
+        try:
+            while await reader.read(65_536):
+                pass
+
+        except ConnectionResetError:
             pass
 
 
 @pytest.mark.asyncio
-async def test_the_directory_of_the_tools_is_within_the_private_parent(
+async def test_stalled_requests_without_the_token_are_refused_unread_and_released(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
 ) -> None:
-    # the sandbox of the runs hides the parent, so the sockets of the other runs are not reachable
-    base = Path(tempfile.mkdtemp(prefix="dt-", dir="/tmp"))  # short, a socket path is limited
-    parent = base / "p"
-    monkeypatch.setattr("draive.claude._storage._parent_path", lambda: parent)
-    try:
-        async with ctx.scope("test", _Marker(value="x")):
-            async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
-                args = bridge.mcp_server["args"]
-                assert isinstance(args, list)
-                directory = Path(str(args[-1])).parent
-                assert directory.parent == parent.resolve()  # canonical
-                assert oct(parent.stat().st_mode & 0o777) == "0o700"
+    reads: list[int] = []
+    reading = draive.mcp.http._body
 
-            assert not directory.exists()
+    async def recording(receive: Any, /, *, limit: int) -> Any:
+        reads.append(limit)
+        return await reading(receive, limit=limit)
 
-    finally:
-        shutil.rmtree(base)
+    monkeypatch.setattr(draive.mcp.http, "_body", recording)
+    writers: list[asyncio.StreamWriter] = []
+    async with ctx.scope("test"):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
+            try:
+                refused: list[tuple[int, str]] = []
+                for index in range(40):
+                    status, headers, reader, writer = await _stalled(
+                        _port(bridge),
+                        authorization=None if index % 2 else "Bearer wrong",
+                        length=8 * 1024 * 1024,
+                        sent=b" " * 65_536,
+                    )
+                    writers.append(writer)
+                    refused.append((status, headers))
+                    # the server ends the connection, while the client keeps its end open
+                    await _closed(reader)
+
+                unread: list[int] = list(reads)
+                discovered = await _post(
+                    _url(bridge), "server/discover", authorization=_authorization(bridge)
+                )
+
+            finally:
+                for writer in writers:
+                    writer.transport.abort()
+
+    assert all(status == 401 for status, _ in refused)
+    assert all("www-authenticate: bearer\r\n" in headers for _, headers in refused)
+    assert all("connection: close\r\n" in headers for _, headers in refused)
+    assert unread == []  # no body was read
+    assert discovered.status == 200
 
 
-_blocked: dict[str, asyncio.Event | bool] = {}
+@pytest.mark.asyncio
+async def test_a_websocket_upgrade_is_not_accepted() -> None:
+    async with ctx.scope("test"):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
+            reader, writer = await asyncio.open_connection("127.0.0.1", _port(bridge))
+            try:
+                writer.write(
+                    (
+                        "GET /mcp HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{_port(bridge)}\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                        "Sec-WebSocket-Version: 13\r\n\r\n"
+                    ).encode()
+                )
+                await writer.drain()
+                status_line: bytes = await asyncio.wait_for(reader.readline(), 5)
+
+            finally:
+                writer.close()
+
+    # handled as the plain request it is, never handed to a protocol outside the limits
+    assert status_line.startswith(b"HTTP/1.1 405 "), status_line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "authorization", "expected"),
+    [("/mcp", None, 401), ("/mcp", "Bearer wrong", 401), ("/other", None, 404)],
+)
+async def test_an_answer_leaving_the_body_unread_closes_the_connection(
+    path: str,
+    authorization: str | None,
+    expected: int,
+) -> None:
+    async with ctx.scope("test"):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
+            status, headers, reader, writer = await _stalled(
+                _port(bridge),
+                authorization=authorization,
+                length=8 * 1024 * 1024,
+                sent=b" " * 1024,
+                path=path,
+            )
+            # the client goes on sending the body nobody reads
+            sending = asyncio.create_task(_trickling(writer, b" " * 1024, interval=0.01))
+            try:
+                await _closed(reader)
+
+            finally:
+                sending.cancel()
+                writer.transport.abort()
+
+    assert status == expected
+    assert "connection: close\r\n" in headers
+
+
+@pytest.mark.asyncio
+async def test_idle_connections_never_refuse_a_tool_call_and_are_closed_in_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("draive.claude._bridge._HEADER_DEADLINE", 1.0)
+    idle: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
+    trickled: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
+    sending: list[asyncio.Task[None]] = []
+    async with ctx.scope("test"):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_principal), grace=1.0) as bridge:
+            try:
+                for _ in range(80):  # sending nothing
+                    idle.append(await asyncio.open_connection("127.0.0.1", _port(bridge)))
+
+                for _ in range(4):  # sending headers a byte at a time
+                    reader, writer = await asyncio.open_connection("127.0.0.1", _port(bridge))
+                    writer.write(b"POST /mcp HTTP/1.1\r\nx-trickle: ")
+                    trickled.append((reader, writer))
+                    sending.append(asyncio.create_task(_trickling(writer, b"a", interval=0.05)))
+
+                # nothing they hold refuses the run's own calls
+                called = await _post(
+                    _url(bridge),
+                    "tools/call",
+                    authorization=_authorization(bridge),
+                    params={"name": "read_principal", "arguments": {}},
+                    name="read_principal",
+                )
+                for reader, _ in (*idle, *trickled):
+                    await _closed(reader)
+
+                served = await _post(
+                    _url(bridge), "server/discover", authorization=_authorization(bridge)
+                )
+
+            finally:
+                for task in sending:
+                    task.cancel()
+
+                for _, writer in (*idle, *trickled):
+                    writer.transport.abort()
+
+    assert called.status == 200
+    assert isinstance(called.json, Mapping)
+    assert called.json["result"].get("isError") is not True
+    assert served.status == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trickled", [False, True])
+async def test_a_kept_alive_connection_waits_for_its_next_request_until_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    trickled: bool,
+) -> None:
+    monkeypatch.setattr("draive.claude._bridge._HEADER_DEADLINE", 0.5)
+    async with ctx.scope("test"):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
+            reader, writer = await _answered(_port(bridge), authorization=_authorization(bridge))
+            sending: asyncio.Task[None] | None = None
+            if trickled:
+                writer.write(b"POST /mcp HTTP/1.1\r\nx-trickle: ")
+                sending = asyncio.create_task(_trickling(writer, b"a", interval=0.05))
+
+            try:  # well before the keep-alive timeout of uvicorn, 5 s
+                await _closed(reader, timeout=3.0)
+
+            finally:
+                if sending is not None:
+                    sending.cancel()
+
+                writer.transport.abort()
+
+
+@pytest.mark.asyncio
+async def test_a_body_unfinished_by_its_deadline_is_answered_with_408(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("draive.claude._bridge._BODY_DEADLINE", 0.2)
+    async with ctx.scope("test"):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
+            started = time.monotonic()
+            status, headers, _, writer = await _stalled(
+                _port(bridge), authorization=_authorization(bridge), length=1000, sent=b'{"json'
+            )
+            elapsed = time.monotonic() - started
+            writer.transport.abort()
+
+    assert status == 408
+    assert "connection: close\r\n" in headers
+    assert elapsed >= 0.2
+
+
+@tool(description="Outlasts the deadlines of the headers and the body.")
+async def lasting() -> str:
+    await asyncio.sleep(0.3)
+    return "lasted"
+
+
+@pytest.mark.asyncio
+async def test_a_call_outlasting_the_deadlines_of_the_request_completes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("draive.claude._bridge._HEADER_DEADLINE", 0.1)
+    monkeypatch.setattr("draive.claude._bridge._BODY_DEADLINE", 0.1)
+    async with ctx.scope("test"):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(lasting), grace=1.0) as bridge:
+            result = await _post(
+                _url(bridge),
+                "tools/call",
+                authorization=_authorization(bridge),
+                params={"name": "lasting", "arguments": {}},
+                name="lasting",
+            )
+
+    assert result.status == 200
+    assert isinstance(result.json, Mapping)
+    assert result.json["result"]["content"] == [{"type": "text", "text": "lasted"}]
+
+
+_blocking: dict[str, Any] = {}
 
 
 @tool(description="Blocks until cancelled.")
 async def blocking() -> str:
-    started = _blocked["started"]
-    assert isinstance(started, asyncio.Event)
+    _blocking["started"].set()
     try:
-        started.set()
         await asyncio.sleep(60)
 
-    finally:
-        _blocked["cancelled"] = True
+    except asyncio.CancelledError:
+        _blocking["cancelled"].set()
+        raise
 
     return "unreachable"
 
 
-async def _hold_with_call_in_flight(
-    holding: Callable[[asyncio.Event, list[ClaudeCodeToolsBridge]], Coroutine[Any, Any, None]],
-    cancelling: Callable[[asyncio.Task[None]], object],
-) -> tuple[ClaudeCodeToolsBridge, str]:
-    _blocked.clear()
-    _blocked["started"] = asyncio.Event()
-    _blocked["cancelled"] = False
-    ready = asyncio.Event()
-    bridges: list[ClaudeCodeToolsBridge] = []
-    holder = asyncio.create_task(holding(ready, bridges))
-    async with ctx.scope("test", _Marker(value="x")):
-        await asyncio.wait_for(ready.wait(), 10)
-        bridge = bridges[0]
-        command = bridge.mcp_server["command"]
-        args = bridge.mcp_server["args"]
-        assert isinstance(command, str)
-        assert isinstance(args, list)
-        directory = os.path.dirname(str(args[-1]))
-        client = MCPClient.stdio(
-            command=command, args=[str(arg) for arg in args], request_timeout=60
+@tool(description="Takes a while.")
+async def slow() -> str:
+    _blocking["started"].set()
+    await asyncio.sleep(0.2)
+    return "slow done"
+
+
+@pytest.mark.asyncio
+async def test_the_exit_closes_the_listener_at_once_and_cancels_the_call_after_the_grace() -> None:
+    _blocking.clear()
+    _blocking["started"] = asyncio.Event()
+    _blocking["cancelled"] = asyncio.Event()
+    async with ctx.scope("test"):
+        serving = ClaudeCodeToolsBridge.serve(Toolbox.of(blocking), grace=0.1)
+        bridge = await serving.__aenter__()
+        port = _port(bridge)
+        call = asyncio.create_task(
+            _post(
+                _url(bridge),
+                "tools/call",
+                authorization=_authorization(bridge),
+                params={"name": "blocking", "arguments": {}},
+                name="blocking",
+            )
         )
-        async with client:
-            tools = await client.tools_fetch()
-            call = asyncio.create_task(Toolbox.of(tools).call("blocking", arguments={}))
-            await asyncio.wait_for(_started().wait(), 10)
-            assert len(bridge._connections) == 1  # pyright: ignore[reportPrivateUsage]
-            cancelling(holder)
-            try:
-                await asyncio.wait_for(asyncio.shield(holder), 10)
+        await asyncio.wait_for(_blocking["started"].wait(), 10)
+        exiting = asyncio.create_task(serving.__aexit__(None, None, None))
+        started = time.monotonic()
+        while not await _refused("127.0.0.1", port):
+            assert time.monotonic() - started < 0.5, "the listener is still open"
+            await asyncio.sleep(0.02)
 
-            except asyncio.CancelledError:
-                pass
-
-            # right after the bridge is gone, nothing is left behind
-            assert not bridge._connections  # pyright: ignore[reportPrivateUsage]
-            assert not os.path.exists(directory)
-            assert _blocked["cancelled"] is True
-            call.cancel()
-            await asyncio.gather(call, return_exceptions=True)
-
-    return bridge, directory
-
-
-def _started() -> asyncio.Event:
-    started = _blocked["started"]
-    assert isinstance(started, asyncio.Event)
-    return started
+        await asyncio.wait_for(exiting, 10)
+        await asyncio.wait_for(_blocking["cancelled"].wait(), 10)
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
 
 
 @pytest.mark.asyncio
-async def test_cancelling_the_bridge_completes_the_teardown_with_a_call_in_flight() -> None:
-    async def holding(ready: asyncio.Event, bridges: list[ClaudeCodeToolsBridge]) -> None:
-        async with ClaudeCodeToolsBridge.serve(Toolbox.of(blocking), grace=1.0) as bridge:
-            bridges.append(bridge)
-            ready.set()
-            await asyncio.sleep(60)
-
-    await _hold_with_call_in_flight(holding, lambda holder: holder.cancel())
-
-
-@pytest.mark.asyncio
-async def test_an_anyio_scope_cancelling_the_bridge_completes_the_teardown() -> None:
-    scope = anyio.CancelScope()
-
-    async def holding(ready: asyncio.Event, bridges: list[ClaudeCodeToolsBridge]) -> None:
-        with scope:
-            async with ClaudeCodeToolsBridge.serve(Toolbox.of(blocking), grace=1.0) as bridge:
-                bridges.append(bridge)
-                ready.set()
-                await anyio.sleep(60)
-
-    await _hold_with_call_in_flight(holding, lambda _: scope.cancel())
-
-
-class _Writer:
-    def __init__(self) -> None:
-        self.closed = False
-
-    def close(self) -> None:
-        self.closed = True
-
-
-@pytest.mark.asyncio
-async def test_a_connection_delivered_during_the_teardown_is_closed() -> None:
-    async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
-        pass
-
-    # the teardown has started, a connection accepted before it is delivered too late
-    writer = _Writer()
-    internals: Any = bridge  # the teardown is observed through its internals
-    internals._connected(None, None, writer, None)
-
-    assert writer.closed
-    assert not internals._connections
-
-
-@pytest.mark.asyncio
-async def test_an_idle_connection_does_not_hold_the_teardown() -> None:
-    import socket
-    import time
-
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
-            internals: Any = bridge  # the teardown is observed through its internals
-            await asyncio.to_thread(client.connect, internals._socket)
-            await asyncio.sleep(0.1)  # accepted, never sends nor reads anything
-            directory = os.path.dirname(internals._socket)
-            started = time.monotonic()
-
-        assert time.monotonic() - started < 3.0
-        assert not os.path.exists(directory)
-        assert not internals._connections
-        assert not internals._writers
-
-    finally:
-        client.close()
-
-
-_lingering: dict[str, asyncio.Event] = {}
-
-
-@tool(description="Takes long to clean up once cancelled.")
-async def lingering() -> str:
-    try:
-        _lingering["started"].set()
-        await asyncio.sleep(60)
-
-    finally:
-        # a cleanup which does not give way to the cancellation
-        with anyio.CancelScope(shield=True):
-            await _lingering["release"].wait()
-
-    return "unreachable"
-
-
-@pytest.mark.asyncio
-async def test_a_slow_cleanup_of_a_tool_does_not_hold_the_teardown_beyond_the_grace() -> None:
-    import time
-
-    _lingering.clear()
-    _lingering["started"] = asyncio.Event()
-    _lingering["release"] = asyncio.Event()
-    async with ctx.scope("test", _Marker(value="x")):
-        stack = AsyncExitStack()
-        bridge = await stack.enter_async_context(
-            ClaudeCodeToolsBridge.serve(Toolbox.of(lingering), grace=0.5)
+async def test_a_call_within_the_grace_completes_before_the_listener_ends() -> None:
+    _blocking.clear()
+    _blocking["started"] = asyncio.Event()
+    async with ctx.scope("test"):
+        serving = ClaudeCodeToolsBridge.serve(Toolbox.of(slow), grace=1.0)
+        bridge = await serving.__aenter__()
+        call = asyncio.create_task(
+            _post(
+                _url(bridge),
+                "tools/call",
+                authorization=_authorization(bridge),
+                params={"name": "slow", "arguments": {}},
+                name="slow",
+            )
         )
-        command = bridge.mcp_server["command"]
-        args = bridge.mcp_server["args"]
-        assert isinstance(command, str)
-        assert isinstance(args, list)
-        client = MCPClient.stdio(
-            command=command, args=[str(arg) for arg in args], request_timeout=60
-        )
-        async with client:
-            tools = await client.tools_fetch()
-            call = asyncio.create_task(Toolbox.of(tools).call("lingering", arguments={}))
-            await asyncio.wait_for(_lingering["started"].wait(), 10)
-            connections = list(bridge._connections)  # pyright: ignore[reportPrivateUsage]
-            started = time.monotonic()
-            try:
-                await asyncio.wait_for(stack.aclose(), 10)
+        await asyncio.wait_for(_blocking["started"].wait(), 10)
+        exiting = asyncio.create_task(serving.__aexit__(None, None, None))
+        await asyncio.wait((exiting,), timeout=10)
+        assert exiting.done()
+        assert call.done()  # answered before the listener ended
+        result = call.result()
 
-            finally:
-                _lingering["release"].set()  # lets the task left to the background finish
-
-            assert time.monotonic() - started < 3.0
-            await asyncio.wait_for(asyncio.gather(*connections, return_exceptions=True), 10)
-            call.cancel()
-            await asyncio.gather(call, return_exceptions=True)
+    assert result.status == 200
+    assert isinstance(result.json, Mapping)
+    assert result.json["result"]["content"] == [{"type": "text", "text": "slow done"}]
 
 
 @pytest.mark.asyncio
-async def test_a_supervised_connection_reports_the_type_of_a_failure_only(
-    caplog: pytest.LogCaptureFixture,
+async def test_a_socket_failing_to_bind_fails_with_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def failing() -> None:
-        raise RuntimeError("sk-secret-token")
+    def refusing(self: socket.socket, address: Any) -> None:
+        raise OSError(48, "Address already in use")
 
-    task = asyncio.create_task(failing())
+    monkeypatch.setattr(socket.socket, "bind", refusing)
+    async with ctx.scope("test"):
+        with pytest.raises(ClaudeCodeUnavailable) as failed:
+            async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0):
+                pytest.fail("served without a socket")
 
-    with caplog.at_level("ERROR"):
-        supervised(task, failure="Claude Code tools connection failed during cleanup")
-        await asyncio.wait((task,))
-        await asyncio.sleep(0)  # the done callback reports it
+    assert isinstance(failed.value.__cause__, OSError)
 
-    assert "RuntimeError" in caplog.text
-    assert "sk-secret-token" not in caplog.text
+
+@pytest.fixture
+def _bound_ports(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    ports: list[int] = []
+    binding = socket.socket.bind
+
+    def recording(self: socket.socket, address: Any) -> None:
+        binding(self, address)
+        ports.append(self.getsockname()[1])
+
+    monkeypatch.setattr(socket.socket, "bind", recording)
+    return ports
 
 
 @pytest.mark.asyncio
-async def test_the_directory_of_the_bridge_is_removed_with_unreadable_content() -> None:
-    async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
-        directory = Path(bridge._socket).parent  # pyright: ignore[reportPrivateUsage]
-        (directory / "left").mkdir()
-        (directory / "left" / "file").write_text("x")
-        (directory / "left").chmod(0o000)
+async def test_uvicorn_exiting_at_its_start_fails_with_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    _bound_ports: list[int],
+) -> None:
+    async def exiting(self: uvicorn.Server, sockets: Any = None) -> None:
+        sys.exit(3)
 
-    assert not directory.exists()
+    monkeypatch.setattr(uvicorn.Server, "startup", exiting)
+    async with ctx.scope("test"):
+        with pytest.raises(ClaudeCodeUnavailable) as failed:
+            async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0):
+                pytest.fail("served without starting")
+
+    assert isinstance(failed.value.__cause__, RuntimeError)
+    assert isinstance(failed.value.__cause__.__cause__, SystemExit)
+    (port,) = _bound_ports
+    assert await _refused("127.0.0.1", port)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_start_completes_and_closes_the_port(
+    monkeypatch: pytest.MonkeyPatch,
+    _bound_ports: list[int],
+) -> None:
+    starting = asyncio.Event()
+    release = asyncio.Event()
+    startup = uvicorn.Server.startup
+
+    async def held(self: uvicorn.Server, sockets: Any = None) -> None:
+        await startup(self, sockets=sockets)
+        starting.set()
+        await release.wait()
+
+    monkeypatch.setattr(uvicorn.Server, "startup", held)
+    entered: list[ClaudeCodeToolsBridge] = []
+
+    async def entering() -> None:
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
+            entered.append(bridge)
+
+    async with ctx.scope("test"):
+        task = asyncio.create_task(entering())
+        await asyncio.wait_for(starting.wait(), 10)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done()  # the start is not interrupted midway
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+
+    assert not entered
+    (port,) = _bound_ports
+    assert await _refused("127.0.0.1", port)
+
+
+@pytest.mark.asyncio
+async def test_the_jobs_runtime_exits_after_the_listener_and_before_the_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exits: list[str] = []
+    ports: list[int] = []
+
+    def store() -> JobsStore:
+        memory = InMemoryJobsStore()
+
+        @asynccontextmanager
+        async def opening() -> AsyncGenerator[Any]:
+            async with memory.open() as session:
+                yield session
+
+            exits.append("jobs")
+            assert await _refused("127.0.0.1", ports[0])  # the listener is closed already
+
+        return JobsStore(opening=opening)
+
+    exiting = MCPServer.__aexit__
+
+    async def server_exiting(self: MCPServer, *args: Any) -> None:
+        exits.append("server")
+        await exiting(self, *args)
+
+    monkeypatch.setattr("draive.claude._bridge.InMemoryJobsStore", store)
+    monkeypatch.setattr(MCPServer, "__aexit__", server_exiting)
+    async with ctx.scope("test"):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0) as bridge:
+            ports.append(_port(bridge))
+
+    assert exits == ["jobs", "server"]
+
+
+@pytest.mark.asyncio
+async def test_a_missing_extra_fails_with_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "draive.claude._bridge", None)
+    with pytest.raises(ClaudeCodeUnavailable, match=r"draive\[mcp\]"):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(read_marker), grace=1.0):
+            pytest.fail("served without the extra")

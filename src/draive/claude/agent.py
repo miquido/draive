@@ -982,7 +982,8 @@ def _report_started(
     ):
         raise ClaudeCodeUnavailable(
             "the draive tools server of the run did not connect, the agent would run without"
-            " its tools"
+            " its tools - they need Claude Code 2.1.292 or newer, which the run launches with"
+            " MCP_SDK_GENERATION=v2 and MCP_PROTOCOL_NEGOTIATION=auto"
         )
 
     if started.failed_mcp_servers:

@@ -1,9 +1,22 @@
-from mcp.types import ServerCapabilities
+from collections.abc import AsyncGenerator, Iterable, Mapping
+from contextlib import asynccontextmanager
+from typing import Any
 
+import pytest
+from haiway import BasicValue
+
+from draive.mcp.extensions import MCPServerExtension
 from draive.mcp.server import MCPServer
+from draive.mcp.types import (
+    MCP_META_CLIENT_CAPABILITIES,
+    MCP_META_PROTOCOL_VERSION,
+    MCP_META_SERVER_INFO,
+    MCP_PROTOCOL_VERSION,
+)
+from draive.resources import Resource, ResourceContent
 from draive.resources.template import resource
-from draive.resources.types import ResourceContent
 from draive.tools import tool
+from tests._mcp_http import request, serve
 
 
 @resource(uri_template="https://api.example.com/users/{user_id}")
@@ -18,64 +31,142 @@ async def add(a: int, b: int) -> str:
     return str(a + b)
 
 
-def _capabilities(server: MCPServer) -> ServerCapabilities:
-    return server._server.get_capabilities()  # pyright: ignore[reportPrivateUsage]
+@asynccontextmanager
+async def _served(server: MCPServer) -> AsyncGenerator[str]:
+    async with serve(server.asgi(), lifespan="on") as url:
+        yield f"{url}/mcp"
 
 
-def _handlers(server: MCPServer) -> set[str]:
-    return {
-        str(request)
-        for request in server._server._request_handlers  # pyright: ignore[reportPrivateUsage]
+async def _discover(server: MCPServer) -> Mapping[str, Any]:
+    async with _served(server) as url:
+        response = await request(
+            "POST",
+            url,
+            headers=[
+                ("Content-Type", "application/json"),
+                ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
+                ("Mcp-Method", "server/discover"),
+            ],
+            body={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "server/discover",
+                "params": {
+                    "_meta": {
+                        MCP_META_PROTOCOL_VERSION: MCP_PROTOCOL_VERSION,
+                        MCP_META_CLIENT_CAPABILITIES: {},
+                    }
+                },
+            },
+        )
+
+    assert response.status == 200
+    assert isinstance(response.json, Mapping)
+    message: Mapping[str, Any] = response.json
+    result: Mapping[str, Any] = message["result"]
+    return result
+
+
+def _extension(identifier: str, settings: Mapping[str, BasicValue]) -> MCPServerExtension:
+    return MCPServerExtension(
+        identifier=identifier,
+        settings=settings,
+        unsupported="core",
+        methods={},
+        wrapping={},
+        subscription_members=(),
+    )
+
+
+# --- FR-12, FR-16: server/discover ---
+
+
+@pytest.mark.asyncio
+async def test_discover_answers_versions_capabilities_instructions_and_cache_fields() -> None:
+    result = await _discover(
+        MCPServer(name="s", version="1", title="S", tools=[add], instructions="use t")
+    )
+
+    assert result == {
+        "supportedVersions": [MCP_PROTOCOL_VERSION],
+        "capabilities": {"tools": {}},
+        "instructions": "use t",
+        "ttlMs": 0,
+        "cacheScope": "private",
+        "resultType": "complete",
+        "_meta": {MCP_META_SERVER_INFO: {"name": "s", "version": "1", "title": "S"}},
     }
 
 
-def test_templates_only_server_advertises_resources_capability() -> None:
-    server = MCPServer(
-        name="templates",
-        resources=(user_resource,),
-    )
+@pytest.mark.asyncio
+async def test_discover_without_instructions_or_version() -> None:
+    result = await _discover(MCPServer(name="s"))
 
-    # the capability is derived from the `resources/list` handler registration
-    assert _capabilities(server).resources is not None
-    handlers: set[str] = _handlers(server)
-    assert "resources/list" in handlers
-    assert "resources/templates/list" in handlers
-    assert "resources/read" in handlers
+    assert "instructions" not in result
+    assert result["_meta"] == {MCP_META_SERVER_INFO: {"name": "s", "version": ""}}
 
 
-def test_server_without_resources_does_not_advertise_resources_capability() -> None:
-    server = MCPServer(name="empty")
-
-    assert _capabilities(server).resources is None
-    assert "resources/list" not in _handlers(server)
+# --- FR-57, FR-148, FR-26: declared capabilities ---
 
 
-def test_server_with_exhausted_resources_iterable_does_not_advertise_capability() -> None:
-    server = MCPServer(
-        name="empty",
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tools", "resources", "expected"),
+    [
+        ((), (), {}),
+        ((add,), (), {"tools": {}}),
+        ((), (user_resource,), {"resources": {}}),
+        (
+            (),
+            (Resource.of(b"x", uri="https://api.example.com/x", mime_type="text/plain"),),
+            {"resources": {}},
+        ),
+        ((add,), (user_resource,), {"tools": {}, "resources": {}}),
         # a generator is truthy even when it yields nothing
-        resources=(element for element in ()),
+        ((), (element for element in ()), {}),
+    ],
+    ids=["nothing", "tools", "templates", "resource", "both", "exhausted_resources"],
+)
+async def test_capabilities_follow_the_configured_features(
+    tools: Iterable[Any],
+    resources: Iterable[Any],
+    expected: Mapping[str, Any],
+) -> None:
+    result = await _discover(MCPServer(name="s", tools=tools, resources=resources))
+
+    # neither listChanged nor subscribe, and no logging, prompts, completions or experimental
+    assert result["capabilities"] == expected
+
+
+# --- FR-66: advertised extensions ---
+
+
+@pytest.mark.asyncio
+async def test_registered_extensions_are_advertised() -> None:
+    server = MCPServer(name="s", tools=[add])._extended(  # pyright: ignore[reportPrivateUsage]
+        _extension("x.example/e", {"a": True}),
+        _extension("x.example/f", {}),
     )
 
-    assert _capabilities(server).resources is None
-    assert "resources/list" not in _handlers(server)
+    result = await _discover(server)
+
+    assert result["capabilities"] == {
+        "tools": {},
+        "extensions": {"x.example/e": {"a": True}, "x.example/f": {}},
+    }
 
 
-def test_server_without_tools_does_not_advertise_tools_capability() -> None:
-    # `Toolbox.empty` is truthy, an empty toolbox must not advertise tools
-    server = MCPServer(name="empty")
-
-    assert _capabilities(server).tools is None
-    assert "tools/list" not in _handlers(server)
+# --- construction ---
 
 
-def test_server_with_tools_advertises_tools_capability() -> None:
-    server = MCPServer(
-        name="tools",
-        tools=(add,),
-    )
+def test_resource_without_resource_content_is_rejected() -> None:
+    with pytest.raises(ValueError):
+        MCPServer(
+            name="s",
+            resources=[Resource.of((), uri="https://api.example.com/x")],
+        )
 
-    assert _capabilities(server).tools is not None
-    handlers: set[str] = _handlers(server)
-    assert "tools/list" in handlers
-    assert "tools/call" in handlers
+
+def test_message_limit_below_minimum_is_rejected() -> None:
+    with pytest.raises(ValueError):
+        MCPServer(name="s", message_limit=1023)

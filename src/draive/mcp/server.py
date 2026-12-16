@@ -1,5 +1,7 @@
+import copy
 import json
-from base64 import b64decode, b64encode
+from asyncio import CancelledError
+from base64 import b64decode
 from collections.abc import (
     AsyncGenerator,
     Awaitable,
@@ -9,503 +11,806 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager
-from typing import Any, final
+from functools import partial
+from logging import Logger
+from time import monotonic
+from types import TracebackType
+from typing import Final, Literal, final
+from uuid import UUID, uuid4
 
-from haiway import Disposable, Disposables, State, as_dict, ctx
-from mcp.server import NotificationOptions, Server, ServerRequestContext
-
-# private module - the only route to the stream protocols in mcp 2.1, fragile across patches
-from mcp.shared._stream_protocols import (
-    ReadStream,
-    WriteStream,
+from haiway import (
+    BasicValue,
+    Disposable,
+    JobsStore,
+    Missing,
+    Observability,
+    State,
+    ValidationError,
+    ctx,
 )
-from mcp.shared.message import SessionMessage
-from mcp.types import AudioContent as MCPAudioContent
-from mcp.types import (
-    BlobResourceContents,
-    CallToolRequestParams,
-    CallToolResult,
-    EmbeddedResource,
-    ListResourcesResult,
-    ListResourceTemplatesResult,
-    ListToolsResult,
-    PaginatedRequestParams,
-    ReadResourceRequestParams,
-    ReadResourceResult,
-    TextResourceContents,
-)
-from mcp.types import ImageContent as MCPImageContent
-from mcp.types import Resource as MCPResource
-from mcp.types import ResourceLink as MCPResourceLink
-from mcp.types import ResourceTemplate as MCPResourceTemplate
-from mcp.types import TextContent as MCPTextContent
-from mcp.types import Tool as MCPTool
+from haiway.starlette import ObservabilityPreparing, ServerContext, application
+from starlette.routing import Route
 from starlette.types import ASGIApp
 
+from draive.mcp.extensions import (
+    MCPRequest,
+    MCPServerExtension,
+    MCPServing,
+    RequestOutcome,
+    record_request,
+)
+from draive.mcp.http import MCPEndpoint, MCPEndpointEvent, MCPEndpointReply, media_type
+from draive.mcp.types import (
+    INVALID_PARAMS,
+    MCP_DEFAULT_MESSAGE_LIMIT,
+    MCP_META_SUBSCRIPTION_ID,
+    MCP_PROTOCOL_VERSION,
+    METHOD_NOT_FOUND,
+    MISSING_CAPABILITY,
+    MCPAudioContent,
+    MCPBlobResourceContents,
+    MCPCallToolResult,
+    MCPContentBlock,
+    MCPEmbeddedResource,
+    MCPImageContent,
+    MCPImplementation,
+    MCPListResourcesResult,
+    MCPListResourceTemplatesResult,
+    MCPListToolsResult,
+    MCPNotificationMessage,
+    MCPProtocolError,
+    MCPReadResourceResult,
+    MCPResource,
+    MCPResourceContents,
+    MCPResourceLink,
+    MCPResourceTemplate,
+    MCPServerAuthorization,
+    MCPServerCapabilities,
+    MCPServerDescription,
+    MCPSubscriptionFilter,
+    MCPTextContent,
+    MCPTextResourceContents,
+    MCPTool,
+)
+from draive.models import ModelToolParametersSpecification
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.resources import Resource, ResourceContent, ResourceReference, ResourceTemplate
 from draive.tools import Tool, Toolbox, ToolException
 
 __all__ = ("MCPServer",)
 
-type _LifespanState = Iterable[State]
-type _RequestContext = ServerRequestContext[_LifespanState]
-type _ListResourcesHandler = Callable[
-    [_RequestContext, PaginatedRequestParams | None],
-    Awaitable[ListResourcesResult],
-]
-type _ListResourceTemplatesHandler = Callable[
-    [_RequestContext, PaginatedRequestParams | None],
-    Awaitable[ListResourceTemplatesResult],
-]
-type _ReadResourceHandler = Callable[
-    [_RequestContext, ReadResourceRequestParams],
-    Awaitable[ReadResourceResult],
-]
-type _ListToolsHandler = Callable[
-    [_RequestContext, PaginatedRequestParams | None],
-    Awaitable[ListToolsResult],
-]
-type _CallToolHandler = Callable[
-    [_RequestContext, CallToolRequestParams],
-    Awaitable[CallToolResult],
-]
+# the input schema of a tool without parameters (FR-48)
+_NO_PARAMETERS: Final[Mapping[str, BasicValue]] = {
+    "type": "object",
+    "additionalProperties": False,
+}
+# cache fields of every cacheable result, constants (FR-16, D-15)
+_TTL_MS: Final[int] = 0
+_CACHE_SCOPE: Final[Literal["private"]] = "private"
+
+type _Handler = Callable[[MCPRequest], Awaitable[Mapping[str, BasicValue]]]
+type _CoreHandler = Callable[[MCPServer, MCPRequest], Awaitable[Mapping[str, BasicValue]]]
 
 
 @final
 class MCPServer:
-    __slots__ = ("_server",)
+    """An MCP server exposing draive tools and resources over the Streamable HTTP transport.
+
+    The server is a haiway ``Disposable`` of its host: the host's ``ServerContext`` enters
+    it and binds the serving state its ``endpoint`` serves with (FR-131, FR-114). One
+    ``MCPServer`` serves per host context (D-76).
+
+    Parameters
+    ----------
+    name
+        Name of the server, sent in ``serverInfo`` and naming it in logs and metrics.
+    version
+        Version of the server, sent as ``""`` when ``None``.
+    title
+        Display title of the server, sent in ``serverInfo`` when given.
+    instructions
+        Instructions sent in the ``server/discover`` result when given.
+    resources
+        Resources and resource templates the server serves.
+    tools
+        Tools the server serves.
+    authorization
+        Authorization of the requests (FR-111), ``None`` to serve without authorization.
+    allowed_origins
+        The ``Origin`` values accepted; a request without ``Origin`` is accepted.
+    message_limit
+        Largest accepted request body, in bytes, at least 1024.
+    observability
+        Observability the mounted endpoint records each request through (FR-174) and the
+        ``ServerContext`` of ``asgi()`` uses (FR-133), ``None`` to record through the host.
+
+    Raises
+    ------
+    ValueError
+        When ``message_limit`` is below 1024, a ``challenge`` parameter of ``authorization``
+        is invalid (FR-111), or a ``Resource`` holds content other than ``ResourceContent``.
+
+    Examples
+    --------
+    >>> server = MCPServer(name="example", tools=[search])
+    >>> app = application(
+    ...     ServerContext(disposables=(server,)),
+    ...     routes=[Route("/mcp", endpoint=server.endpoint)],
+    ... )
+    """
+
+    __slots__ = (
+        "_allowed_origins",
+        "_authorization",
+        "_core",
+        "_endpoint",
+        "_extensions",
+        "_identity",
+        "_info",
+        "_instructions",
+        "_message_limit",
+        "_observability",
+        "_resources",
+        "_resources_listing",
+        "_templates",
+        "_templates_listing",
+        "_toolbox",
+        "_tools_listing",
+    )
 
     def __init__(
         self,
         *,
         name: str,
         version: str | None = None,
+        title: str | None = None,
         instructions: str | None = None,
         resources: Iterable[ResourceTemplate[...] | Resource] = (),
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
-        disposables: Collection[Disposable] = (),
+        authorization: MCPServerAuthorization | None = None,
+        allowed_origins: Collection[str] = (),
+        message_limit: int = MCP_DEFAULT_MESSAGE_LIMIT,
+        observability: Observability | Logger | ObservabilityPreparing | None = None,
     ) -> None:
-        @asynccontextmanager
-        async def lifspan(server: Server) -> AsyncGenerator[Iterable[State]]:
-            async with Disposables(disposables) as state:
-                yield state
-
-        # handlers are constructor arguments since mcp 2.0, they can't be registered after
-        on_list_resources: _ListResourcesHandler | None = None
-        on_list_resource_templates: _ListResourceTemplatesHandler | None = None
-        on_read_resource: _ReadResourceHandler | None = None
-        available_resources: Sequence[ResourceTemplate[...] | Resource] = tuple(resources)
-        if available_resources:
-            (
-                on_list_resources,
-                on_list_resource_templates,
-                on_read_resource,
-            ) = self._resource_handlers(available_resources)
-
-        on_list_tools: _ListToolsHandler | None = None
-        on_call_tool: _CallToolHandler | None = None
-        # an empty Toolbox is truthy, actual contents have to be verified
-        toolbox: Toolbox = tools if isinstance(tools, Toolbox) else Toolbox.of(*tools)
-        if toolbox.tools:
-            on_list_tools, on_call_tool = self._tool_handlers(toolbox)
-
-        self._server = Server[Iterable[State]](
+        self._info: MCPImplementation = MCPImplementation(
             name=name,
             version=version if version is not None else "",
-            instructions=instructions,
-            lifespan=lifspan,
-            on_list_resources=on_list_resources,
-            on_list_resource_templates=on_list_resource_templates,
-            on_read_resource=on_read_resource,
-            on_list_tools=on_list_tools,
-            on_call_tool=on_call_tool,
+            title=title if title is not None else Missing,
+        )
+        self._instructions: str | Missing = instructions if instructions is not None else Missing
+        self._toolbox: Toolbox = Toolbox.of(tools)
+        self._tools_listing: Sequence[MCPTool] = tuple(
+            MCPTool(
+                name=tool.name,
+                description=tool.description if tool.description is not None else Missing,
+                input_schema=_input_schema(tool.parameters),
+            )
+            for tool in sorted(self._toolbox.tools.values(), key=lambda tool: tool.name)
+        )
+        # exact URIs: resources and templates without arguments, read before templates (FR-53)
+        self._resources: Mapping[str, Resource | ResourceTemplate[...]]
+        self._resources_listing: Sequence[MCPResource]
+        self._templates: Sequence[ResourceTemplate[...]]
+        self._templates_listing: Sequence[MCPResourceTemplate]
+        (
+            self._resources,
+            self._resources_listing,
+            self._templates,
+            self._templates_listing,
+        ) = _prepared_resources(resources)
+        # core methods by name, only those of the configured features (FR-57); any other
+        # method is an extension's or unknown
+        self._core: Mapping[str, _CoreHandler] = {
+            "server/discover": MCPServer._discover,
+            **(
+                {"tools/list": MCPServer._tools_list, "tools/call": MCPServer._tools_call}
+                if self._toolbox.tools
+                else {}
+            ),
+            **(
+                {
+                    "resources/list": MCPServer._resources_list,
+                    "resources/templates/list": MCPServer._templates_list,
+                    "resources/read": MCPServer._resources_read,
+                }
+                if self._resources or self._templates
+                else {}
+            ),
+        }
+        # the derived skills and tasks extensions are collected here once they land (D-72)
+        self._extensions: Sequence[MCPServerExtension] = ()
+        self._authorization: MCPServerAuthorization | None = authorization
+        self._allowed_origins: Collection[str] = tuple(allowed_origins)
+        self._message_limit: int = message_limit
+        self._observability: Observability | Logger | ObservabilityPreparing | None = observability
+        self._identity: UUID = uuid4()
+        # built here so that its configuration errors surface at construction
+        self._endpoint: MCPEndpoint = self._prepared_endpoint(observability=observability)
+
+    def _extended(
+        self,
+        *extensions: MCPServerExtension,
+    ) -> MCPServer:
+        # private seam: a server like this one which also registers `extensions`, as the
+        # derived skills and tasks extensions will (D-72); the copy is a distinct server
+        # with an identity and an endpoint of its own (FR-114), bound to the copy
+        extended: MCPServer = copy.copy(self)
+        extended._extensions = (*self._extensions, *extensions)
+        extended._identity = uuid4()
+        extended._endpoint = extended._prepared_endpoint(observability=self._observability)
+        return extended
+
+    async def __aenter__(self) -> State:
+        """Enter the server as a haiway ``Disposable`` of its host (FR-131).
+
+        Returns
+        -------
+        State
+            A new serving state of this server, which the host binds in its context.
+        """
+        return MCPServing(
+            server=self._info.name,
+            identity=self._identity,
+            principal=self._authorization.principal if self._authorization is not None else None,
+            tool=self._toolbox.tools.get,
+            tools_call=self._tools_call,
         )
 
-    async def run_stdio(
+    async def __aexit__(
         self,
-        notification_options: NotificationOptions | None = None,
-        experimental_capabilities: Mapping[str, dict[str, Any]] | None = None,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
     ) -> None:
-        from mcp.server.stdio import stdio_server
+        """Exit the server; nothing is released, the serving state goes with the host."""
 
-        async with stdio_server() as streams:
-            await self.run(
-                read_stream=streams[0],
-                write_stream=streams[1],
-                notification_options=notification_options,
-                experimental_capabilities=as_dict(experimental_capabilities),
-            )
+    @property
+    def endpoint(self) -> ASGIApp:
+        """The ASGI endpoint of the server, answering every path and method (FR-134).
 
-    def prepare_streamable_http_asgi(
+        It serves inside a host context holding the serving state of this server (FR-114),
+        such as a request of ``haiway.starlette.application`` whose ``ServerContext`` lists
+        the server among its disposables, mounted with an exact
+        ``Route("/mcp", endpoint=server.endpoint)``.
+        """
+        return self._endpoint
+
+    def asgi(
         self,
         *,
-        path: str = "/mcp",
-        json_response: bool = False,
-        stateless: bool = False,
+        disposables: Collection[Disposable] = (),
+        jobs_store: JobsStore | None = None,
     ) -> ASGIApp:
-        """Prepare an ASGI app serving the Streamable HTTP transport.
+        """Prepare an application serving the server at every path (FR-133).
 
-        This is the current remote transport, `prepare_asgi` (SSE) is deprecated
-        by the protocol. Initialization options are derived from the server itself,
-        the transport does not allow customizing them.
+        Its ``ServerContext`` enters ``disposables`` and the server, keeps its jobs on
+        ``jobs_store`` and records through the server's ``observability``, haiway's default
+        when it is ``None``. Mount ``endpoint`` instead to serve within another application.
+
+        Parameters
+        ----------
+        disposables
+            Disposables entered by the application together with the server.
+        jobs_store
+            Store of the application's jobs, haiway's ``InMemoryJobsStore`` when ``None``.
+
+        Returns
+        -------
+        ASGIApp
+            The application, running its own lifespan.
         """
-
-        from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-        from starlette.applications import Starlette
-        from starlette.routing import Mount
-
-        session_manager = StreamableHTTPSessionManager(
-            app=self._server,
-            json_response=json_response,
-            stateless=stateless,
+        context: ServerContext = (
+            ServerContext(disposables=(*disposables, self), jobs_store=jobs_store)
+            if self._observability is None
+            else ServerContext(
+                disposables=(*disposables, self),
+                observability=self._observability,
+                jobs_store=jobs_store,
+            )
         )
-
-        @asynccontextmanager
-        async def lifespan(app: Starlette) -> AsyncGenerator[None]:
-            # the manager requires its own task group to be running
-            async with session_manager.run():
-                yield
-
-        return Starlette(
+        # the request scope of the application records through the server's observability
+        # already, so its endpoint enters no scope of its own (FR-133)
+        return application(
+            context,
+            routes=[Route("/{path:path}", endpoint=self._prepared_endpoint(observability=None))],
             debug=False,
-            routes=[Mount(path, app=session_manager.handle_request)],
-            lifespan=lifespan,
         )
 
-    def prepare_asgi(
+    def _prepared_endpoint(
         self,
-        notification_options: NotificationOptions | None = None,
-        experimental_capabilities: Mapping[str, dict[str, Any]] | None = None,
-    ) -> ASGIApp:
-        """Prepare an ASGI app serving the deprecated SSE transport.
-
-        Prefer `prepare_streamable_http_asgi` for new deployments.
-        """
-
-        from mcp.server.sse import SseServerTransport
-        from starlette.applications import Starlette
-        from starlette.responses import Response
-        from starlette.routing import Mount, Route
-
-        sse = SseServerTransport("/messages/")
-
-        async def handle_sse(request: Any) -> Response:
-            async with sse.connect_sse(request.scope, request.receive, request._send) as streams:
-                await self.run(
-                    read_stream=streams[0],
-                    write_stream=streams[1],
-                    notification_options=notification_options,
-                    experimental_capabilities=as_dict(experimental_capabilities),
-                )
-
-            # the connection is already closed, an empty response satisfies the route contract
-            return Response()
-
-        return Starlette(
-            debug=False,
-            routes=[
-                Route("/sse", endpoint=handle_sse),
-                Mount("/messages/", app=sse.handle_post_message),
-            ],
+        *,
+        observability: Observability | Logger | ObservabilityPreparing | None,
+    ) -> MCPEndpoint:
+        return MCPEndpoint(
+            server_info=self._info,
+            identity=self._identity,
+            dispatch=self._dispatch,
+            authorization=self._authorization,
+            allowed_origins=self._allowed_origins,
+            message_limit=self._message_limit,
+            observability=observability,
         )
 
-    async def run(
+    async def _dispatch(
         self,
-        read_stream: ReadStream[SessionMessage | Exception],
-        write_stream: WriteStream[SessionMessage],
-        notification_options: NotificationOptions | None = None,
-        experimental_capabilities: dict[str, dict[str, Any]] | None = None,
-    ) -> None:
-        await self._server.run(
-            read_stream=read_stream,
-            write_stream=write_stream,
-            initialization_options=self._server.create_initialization_options(
-                notification_options=notification_options,
-                experimental_capabilities=experimental_capabilities,
+        request: MCPRequest,
+        request_id: str | int,
+        serving: MCPServing,
+    ) -> MCPEndpointReply:
+        started: float = monotonic()
+        outcome: RequestOutcome = "failure"
+        try:
+            reply: MCPEndpointReply = await self._routed(request, request_id)
+            outcome = "complete"
+            return reply
+
+        except MCPProtocolError as exc:
+            outcome = "error"
+            if not exc.server:  # raised in the short form by extension code
+                exc.server = serving.server
+
+            raise
+
+        except CancelledError:
+            outcome = "cancelled"
+            raise
+
+        finally:
+            record_request(self._recorded(request.method), outcome, started, server=serving.server)
+
+    def _recorded(
+        self,
+        method: str,
+        /,
+    ) -> str:
+        # clients name any method they like, metrics label only those served (FR-73)
+        if (
+            method == "subscriptions/listen"
+            or method in self._core
+            or any(method in extension.methods for extension in self._extensions)
+        ):
+            return method
+
+        ctx.log_info("MCP server %s received the unknown method %r", self._info.name, method[:64])
+        return "unknown"
+
+    async def _routed(
+        self,
+        request: MCPRequest,
+        request_id: str | int,
+    ) -> MCPEndpointReply:
+        if request.method == "subscriptions/listen":
+            return self._subscription(request, request_id)
+
+        core: _CoreHandler | None = self._core.get(request.method)
+        if core is None:
+            return await self._extension_method(request)
+
+        # wrappers of the extensions the request declares, the first registered outermost;
+        # a request not declaring an extension runs without its wrapper (FR-70, FR-87)
+        handling: Callable[[], Awaitable[Mapping[str, BasicValue]]] = partial(core, self, request)
+        for extension in reversed(self._extensions):
+            wrapping = extension.wrapping.get(request.method)
+            if wrapping is not None and _declares(request, extension):
+                handling = partial(wrapping, request, handling)
+
+        return await handling()
+
+    async def _extension_method(
+        self,
+        request: MCPRequest,
+    ) -> Mapping[str, BasicValue]:
+        for extension in self._extensions:
+            method: _Handler | None = extension.methods.get(request.method)
+            if method is None:
+                continue
+
+            if _declares(request, extension):
+                return await method(request)
+
+            match extension.unsupported:
+                case "reject":  # FR-14, FR-87
+                    raise self._missing_capability(extension)
+
+                case "core":  # answered as if no extension served it (FR-87)
+                    break
+
+        raise MCPProtocolError(METHOD_NOT_FOUND, "Method not found", server=self._info.name)
+
+    def _missing_capability(
+        self,
+        extension: MCPServerExtension,
+        /,
+    ) -> MCPProtocolError:
+        return MCPProtocolError(
+            MISSING_CAPABILITY,
+            "Missing required client capability",
+            {"requiredCapabilities": {"extensions": {extension.identifier: {}}}},
+            server=self._info.name,
+        )
+
+    async def _discover(
+        self,
+        request: MCPRequest,
+    ) -> Mapping[str, BasicValue]:
+        return MCPServerDescription(
+            supported_versions=(MCP_PROTOCOL_VERSION,),
+            capabilities=MCPServerCapabilities(
+                tools={} if "tools/call" in self._core else Missing,
+                resources={} if "resources/read" in self._core else Missing,
+                extensions={
+                    extension.identifier: extension.settings for extension in self._extensions
+                }
+                if self._extensions
+                else Missing,
             ),
-            raise_exceptions=False,
-        )
+            instructions=self._instructions,
+            ttl_ms=_TTL_MS,
+            cache_scope=_CACHE_SCOPE,
+        ).to_basic_object()
 
-    def _resource_handlers(  # noqa: C901
+    def _subscription(
         self,
-        resources: Iterable[ResourceTemplate[...] | Resource],
-        /,
-    ) -> tuple[
-        _ListResourcesHandler,
-        _ListResourceTemplatesHandler | None,
-        _ReadResourceHandler,
-    ]:
-        resource_declarations: list[MCPResource] = []
-        resource_template_declarations: list[MCPResourceTemplate] = []
-        available_resources: dict[str, ResourceTemplate[...] | Resource] = {}
-        available_resource_templates: list[ResourceTemplate[...]] = []
-        for resource in resources:
-            match resource:
-                case Resource():
-                    available_resources[resource.uri] = resource
-                    match resource.resource:
-                        case ResourceContent() as content:
-                            resource_declarations.append(
-                                MCPResource(
-                                    uri=resource.uri,
-                                    mime_type=content.mime_type,
-                                    name=resource.resource.meta.name or resource.uri,
-                                    description=resource.resource.meta.description,
-                                )
-                            )
+        request: MCPRequest,
+        request_id: str | int,
+    ) -> AsyncGenerator[MCPEndpointEvent]:
+        notifications: BasicValue = request.params.get("notifications")
+        if not isinstance(notifications, Mapping):
+            raise MCPProtocolError(INVALID_PARAMS, "Invalid params", server=self._info.name)
 
-                        case _:
-                            raise NotImplementedError(
-                                "Multi-content resources are not supported yet"
-                            )
+        try:
+            MCPSubscriptionFilter.from_mapping(notifications, ignore_extra=True)
 
-                case ResourceTemplate():
-                    if resource.has_args:
-                        resource_template_declarations.append(
-                            MCPResourceTemplate(
-                                uri_template=str(resource.declaration.template_uri),
-                                mime_type=resource.declaration.mime_type,
-                                name=resource.declaration.meta.name
-                                or str(resource.declaration.template_uri),
-                                description=resource.declaration.meta.description,
-                            )
-                        )
-                        # TODO: we might need to sort based on template uri matching priorities
-                        available_resource_templates.append(resource)
+        except (TypeError, ValueError, ValidationError) as exc:
+            raise MCPProtocolError(
+                INVALID_PARAMS,
+                "Invalid params",
+                server=self._info.name,
+            ) from exc
 
-                    else:
-                        resource_declarations.append(
-                            MCPResource(
-                                uri=str(resource.declaration.template_uri),
-                                mime_type=resource.declaration.mime_type,
-                                name=resource.declaration.meta.name
-                                or str(resource.declaration.template_uri),
-                                description=resource.declaration.meta.description,
-                            )
-                        )
-                        # we treat it as a regular resource if template has no arguments
-                        available_resources[str(resource.declaration.template_uri)] = resource
-
-        # the resources capability is derived from the `resources/list` handler registration,
-        # it has to be always available to let clients discover resource templates as well
-        async def list_resources(
-            context: _RequestContext,
-            params: PaginatedRequestParams | None,
-        ) -> ListResourcesResult:
-            async with ctx.scope(
-                "list_resources",
-                *context.lifespan_context,
+        # members an undeclared extension owns are refused when it rejects (FR-167)
+        for extension in self._extensions:
+            if (
+                extension.unsupported == "reject"
+                and not _declares(request, extension)
+                and any(member in notifications for member in extension.subscription_members)
             ):
-                return ListResourcesResult(resources=resource_declarations)
+                raise self._missing_capability(extension)
 
-        list_template_resources: _ListResourceTemplatesHandler | None = None
-        if resource_template_declarations:
+        return _acknowledged_and_ended(request_id)
 
-            async def handle_list_resource_templates(
-                context: _RequestContext,
-                params: PaginatedRequestParams | None,
-            ) -> ListResourceTemplatesResult:
-                async with ctx.scope(
-                    "list_template_resources",
-                    *context.lifespan_context,
-                ):
-                    return ListResourceTemplatesResult(
-                        resource_templates=resource_template_declarations
+    async def _tools_list(
+        self,
+        request: MCPRequest,
+    ) -> Mapping[str, BasicValue]:
+        self._check_no_cursor(request)
+        return MCPListToolsResult(
+            tools=self._tools_listing,
+            ttl_ms=_TTL_MS,
+            cache_scope=_CACHE_SCOPE,
+        ).to_basic_object()
+
+    async def _tools_call(
+        self,
+        request: MCPRequest,
+    ) -> Mapping[str, BasicValue]:
+        name: BasicValue = request.params.get("name")
+        arguments: BasicValue = request.params.get("arguments")
+        if not isinstance(name, str) or not (arguments is None or isinstance(arguments, Mapping)):
+            raise MCPProtocolError(INVALID_PARAMS, "Invalid params", server=self._info.name)
+
+        # an unknown tool is a protocol error, not a failure of a tool (FR-50)
+        if name not in self._toolbox.tools:
+            raise MCPProtocolError(
+                INVALID_PARAMS,
+                f"Unknown tool: {name}",
+                server=self._info.name,
+            )
+
+        result: MCPCallToolResult
+        try:
+            result = _tool_result(await self._toolbox.call(name, arguments))
+
+        # the toolbox reduces every failure of the tool to a ToolException whose text is
+        # meant for the model, with arbitrary failures named by their type only (FR-49, FR-51)
+        except ToolException as exc:
+            ctx.log_error(
+                "MCP server %s tool %s call failed: %s",
+                self._info.name,
+                name,
+                type(exc).__name__,
+            )
+            result = MCPCallToolResult(
+                content=(MCPTextContent(type="text", text=str(exc)),),
+                is_error=True,
+            )
+
+        return result.to_basic_object()
+
+    async def _resources_list(
+        self,
+        request: MCPRequest,
+    ) -> Mapping[str, BasicValue]:
+        self._check_no_cursor(request)
+        return MCPListResourcesResult(
+            resources=self._resources_listing,
+            ttl_ms=_TTL_MS,
+            cache_scope=_CACHE_SCOPE,
+        ).to_basic_object()
+
+    async def _templates_list(
+        self,
+        request: MCPRequest,
+    ) -> Mapping[str, BasicValue]:
+        self._check_no_cursor(request)
+        return MCPListResourceTemplatesResult(
+            resource_templates=self._templates_listing,
+            ttl_ms=_TTL_MS,
+            cache_scope=_CACHE_SCOPE,
+        ).to_basic_object()
+
+    async def _resources_read(
+        self,
+        request: MCPRequest,
+    ) -> Mapping[str, BasicValue]:
+        uri: BasicValue = request.params.get("uri")
+        if not isinstance(uri, str):
+            raise MCPProtocolError(INVALID_PARAMS, "Invalid params", server=self._info.name)
+
+        resource: Resource
+        match self._resources.get(uri):
+            case Resource() as exact:
+                resource = exact
+
+            case ResourceTemplate() as template:
+                resource = await template.resolve_from_uri(uri)
+
+            case None:
+                for template in self._templates:
+                    if template.matches_uri(uri):
+                        resource = await template.resolve_from_uri(uri)
+                        break
+
+                else:  # not -32002, retired (FR-15)
+                    raise MCPProtocolError(
+                        INVALID_PARAMS,
+                        "Resource not found",
+                        {"uri": uri},
+                        server=self._info.name,
                     )
 
-            list_template_resources = handle_list_resource_templates
+        return MCPReadResourceResult(
+            contents=(_resource_contents(resource, uri=uri),),
+            ttl_ms=_TTL_MS,
+            cache_scope=_CACHE_SCOPE,
+        ).to_basic_object()
 
-        async def read_resource(
-            context: _RequestContext,
-            params: ReadResourceRequestParams,
-        ) -> ReadResourceResult:
-            async with ctx.scope(
-                "read_resource",
-                *context.lifespan_context,
-            ):
-                resource: Resource
-                uri_string: str = params.uri
-                # First check for exact match in available_resources
-                match available_resources.get(uri_string):
-                    case Resource() as available_resource:
-                        resource = available_resource
+    def _check_no_cursor(
+        self,
+        request: MCPRequest,
+        /,
+    ) -> None:
+        # every list is one page, so no cursor was ever issued (FR-18)
+        if request.params.get("cursor") is not None:
+            raise MCPProtocolError(INVALID_PARAMS, "Invalid cursor", server=self._info.name)
 
-                    case ResourceTemplate() as resource_template:
-                        resource = await resource_template.resolve_from_uri(uri_string)
 
-                    case None:
-                        # if there is no exact match check in templates
-                        for template in available_resource_templates:
-                            if template.matches_uri(uri_string):
-                                resource = await template.resolve_from_uri(uri_string)
-                                break
+def _declares(
+    request: MCPRequest,
+    extension: MCPServerExtension,
+    /,
+) -> bool:
+    declared: Mapping[str, Mapping[str, BasicValue]] | Missing = (
+        request.client_capabilities.extensions
+    )
+    return declared is not Missing and extension.identifier in declared
 
-                        else:
-                            raise ValueError(f"Resource '{uri_string}' is not defined")
 
-                return ReadResourceResult(
-                    contents=list(_resource_content(resource, uri=uri_string))
+async def _acknowledged_and_ended(
+    request_id: str | int,
+    /,
+) -> AsyncGenerator[MCPEndpointEvent]:
+    # a draive server emits no notification on a subscription, so it acknowledges none and
+    # ends it at once, each message tagged with the subscription (FR-25, FR-26, D-71)
+    tag: Mapping[str, BasicValue] = {MCP_META_SUBSCRIPTION_ID: request_id}
+    yield MCPNotificationMessage(
+        method="notifications/subscriptions/acknowledged",
+        params={"notifications": {}, "_meta": tag},
+    )
+    yield {"_meta": tag}
+    yield MCPNotificationMessage(
+        method="notifications/cancelled",
+        params={"requestId": request_id, "_meta": tag},
+    )
+
+
+def _prepared_resources(
+    resources: Iterable[ResourceTemplate[...] | Resource],
+    /,
+) -> tuple[
+    Mapping[str, Resource | ResourceTemplate[...]],
+    Sequence[MCPResource],
+    Sequence[ResourceTemplate[...]],
+    Sequence[MCPResourceTemplate],
+]:
+    exact: dict[str, Resource | ResourceTemplate[...]] = {}
+    listing: list[MCPResource] = []
+    templates: list[ResourceTemplate[...]] = []
+    templates_listing: list[MCPResourceTemplate] = []
+    for element in resources:
+        match element:
+            case Resource(resource=ResourceContent() as content):
+                exact[element.uri] = element
+                listing.append(
+                    MCPResource(
+                        uri=element.uri,
+                        name=content.meta.name or element.uri,
+                        description=_or_missing(content.meta.description),
+                        mime_type=content.mime_type,
+                    )
                 )
 
-        return (list_resources, list_template_resources, read_resource)
+            case Resource():  # kept from the SDK-based server.py:259-262
+                raise ValueError(f"Resource {element.uri} has to hold a ResourceContent")
 
-    def _tool_handlers(
-        self,
-        toolbox: Toolbox,
-        /,
-    ) -> tuple[_ListToolsHandler, _CallToolHandler]:
-        async def list_tools(
-            context: _RequestContext,
-            params: PaginatedRequestParams | None,
-        ) -> ListToolsResult:
-            async with ctx.scope(
-                "list_tools",
-                *context.lifespan_context,
-            ):
-                return ListToolsResult(
-                    tools=[
-                        MCPTool(
-                            name=tool.name,
-                            description=tool.description,
-                            input_schema=_json_schema(tool.parameters),
+            case ResourceTemplate():
+                declaration = element.declaration
+                uri: str = str(declaration.template_uri)
+                name: str = declaration.meta.name or uri
+                description: str | Missing = _or_missing(declaration.meta.description)
+                if element.has_args:
+                    templates.append(element)
+                    templates_listing.append(
+                        MCPResourceTemplate(
+                            uri_template=uri,
+                            name=name,
+                            description=description,
+                            mime_type=declaration.mime_type,
                         )
-                        for tool in (tool.specification for tool in toolbox.tools.values())
-                    ]
-                )
-
-        async def call_tool(
-            context: _RequestContext,
-            params: CallToolRequestParams,
-        ) -> CallToolResult:
-            async with ctx.scope(
-                "call_tool",
-                *context.lifespan_context,
-            ):
-                arguments: Mapping[str, Any] = params.arguments or {}
-                if (missing := _missing_argument(toolbox, params.name, arguments)) is not None:
-                    return CallToolResult(
-                        content=[
-                            MCPTextContent(
-                                type="text",
-                                text=f"Validation of .{missing} failed: required argument"
-                                " is missing",
-                            )
-                        ],
-                        is_error=True,
                     )
 
-                # the lowlevel server no longer converts exceptions to an error result
-                try:
-                    return CallToolResult(
-                        content=list(
-                            _convert_multimodal_content(
-                                await toolbox.call(
-                                    params.name,
-                                    arguments=arguments,
-                                )
-                            )
-                        ),
-                        is_error=False,
+                else:  # a template without arguments is a resource at its URI
+                    exact[uri] = element
+                    listing.append(
+                        MCPResource(
+                            uri=uri,
+                            name=name,
+                            description=description,
+                            mime_type=declaration.mime_type,
+                        )
                     )
 
-                except Exception as exc:
-                    # the message of an exception can carry secrets, only its type is logged
-                    ctx.log_error(f"MCP tool '{params.name}' call failed with {type(exc).__name__}")
-                    return CallToolResult(
-                        content=[
-                            MCPTextContent(
-                                type="text",
-                                text=_model_message(exc),
-                            )
-                        ],
-                        is_error=True,
-                    )
-
-        return (list_tools, call_tool)
+    return (exact, tuple(listing), tuple(templates), tuple(templates_listing))
 
 
-def _model_message(
-    exc: BaseException,
+def _or_missing(
+    value: str | None,
     /,
-) -> str:
-    # the toolbox raises only exceptions which are safe for the model, anything else is not
-    # described - it could carry secrets
-    if isinstance(exc, ToolException):
-        return str(exc)
-
-    return "Tool execution failed"
+) -> str | Missing:
+    return value if value is not None else Missing
 
 
-def _missing_argument(
-    toolbox: Toolbox,
-    name: str,
-    arguments: Mapping[str, Any],
+def _input_schema(
+    parameters: ModelToolParametersSpecification | None,
     /,
-) -> str | None:
-    selected: Tool | None = toolbox.tools.get(name)
-    if selected is None:
-        return None  # unknown tools are reported by the toolbox
+) -> Mapping[str, BasicValue]:
+    # a tool without parameters is listed in the recommended form (FR-48), also when its
+    # specification spells the empty object out
+    if not parameters or (
+        not parameters.get("properties") and parameters.get("additionalProperties") is False
+    ):
+        return _NO_PARAMETERS
 
-    parameters: Mapping[str, Any] | None = selected.specification.parameters
-    if not parameters:
-        return None
-
-    for required in parameters.get("required", ()):
-        if required not in arguments:
-            return str(required)
-
-    return None
+    # specifications hold haiway collections (tuples, Map), sent as plain JSON objects
+    # and arrays; JSON encodes both as such
+    return json.loads(json.dumps(parameters))
 
 
-def _resource_content(
+def _tool_result(
+    content: MultimodalContent,
+    /,
+) -> MCPCallToolResult:
+    artifacts: Sequence[ArtifactContent] = tuple(
+        part for part in content.parts if isinstance(part, ArtifactContent)
+    )
+    return MCPCallToolResult(
+        content=tuple(_content_block(part) for part in content.parts),
+        # only a single artifact is structured content (FR-52, D-31)
+        structured_content=artifacts[0].artifact if len(artifacts) == 1 else Missing,
+        is_error=False,
+    )
+
+
+def _content_block(
+    part: TextContent | ResourceContent | ResourceReference | ArtifactContent,
+    /,
+) -> MCPContentBlock:
+    match part:
+        case TextContent():
+            return MCPTextContent(type="text", text=part.text)
+
+        case ArtifactContent():  # its compact JSON, never a blob (FR-52)
+            return MCPTextContent(
+                type="text",
+                text=json.dumps(part.artifact, separators=(",", ":"), ensure_ascii=False),
+            )
+
+        case ResourceReference():  # the client decides whether to read it
+            return MCPResourceLink(
+                type="resource_link",
+                uri=part.uri,
+                name=part.meta.name or part.uri,
+                description=_or_missing(part.meta.description),
+                mime_type=part.mime_type,
+            )
+
+        case ResourceContent():
+            return _resource_block(part)
+
+
+def _resource_block(
+    content: ResourceContent,
+    /,
+) -> MCPContentBlock:
+    if content.mime_type.startswith("image"):
+        return MCPImageContent(type="image", data=content.data, mime_type=content.mime_type)
+
+    if content.mime_type.startswith("audio"):
+        return MCPAudioContent(type="audio", data=content.data, mime_type=content.mime_type)
+
+    if media_type(content.mime_type).startswith("text/"):
+        text: str | None = _decoded_text(content.data, mime_type=content.mime_type)
+        if text is not None:
+            return MCPTextContent(type="text", text=text)
+
+    # a data URI stands in for the required uri
+    return MCPEmbeddedResource(
+        type="resource",
+        resource=MCPBlobResourceContents(
+            uri=f"data:{content.mime_type};base64,{content.data}",
+            mime_type=content.mime_type,
+            blob=content.data,
+        ),
+    )
+
+
+def _resource_contents(
     resource: Resource,
     /,
     *,
     uri: str,
-) -> Iterable[TextResourceContents | BlobResourceContents]:
-    if isinstance(resource.resource, ResourceContent):
-        mime_type: str = resource.resource.mime_type
-        text: str | None = (
-            _decode_text(resource.resource.data, mime_type=mime_type)
-            if _is_text_mime_type(mime_type)
-            else None
-        )
-        if text is not None:
-            yield TextResourceContents(
-                uri=uri,
-                mime_type=mime_type,
-                text=text,
+) -> MCPResourceContents:
+    match resource.resource:
+        case ResourceContent() as content:
+            text: str | None = (
+                _decoded_text(content.data, mime_type=content.mime_type)
+                if _is_text_mime_type(content.mime_type)
+                else None
             )
+            if text is not None:
+                return MCPTextResourceContents(uri=uri, mime_type=content.mime_type, text=text)
 
-        else:
-            yield BlobResourceContents(
-                uri=uri,
-                mime_type=resource.resource.mime_type,
-                # blob carries the base64 payload, which is what we already hold
-                blob=resource.resource.data,
-            )
+            # blob carries the base64 payload, which is what the content holds (FR-54)
+            return MCPBlobResourceContents(uri=uri, mime_type=content.mime_type, blob=content.data)
 
-    else:
-        # Multi-content resources (lists of references) are not supported for server reads
-        raise NotImplementedError("Multi-content resources are not supported yet")
+        case _:  # a template resolving to references, kept from the SDK-based server.py
+            raise NotImplementedError("Multi-content resources are not supported yet")
 
 
-def _media_type(mime_type: str, /) -> str:
-    return mime_type.partition(";")[0].strip().lower()
+def _is_text_mime_type(
+    mime_type: str,
+    /,
+) -> bool:
+    media: str = media_type(mime_type)
+    return media.startswith("text/") or media == "application/json" or media.endswith("+json")
 
 
-def _is_text_mime_type(mime_type: str, /) -> bool:
-    media_type: str = _media_type(mime_type)
-    return (
-        media_type.startswith("text/")
-        or media_type == "application/json"
-        or media_type.endswith("+json")
-    )
-
-
-def _decode_text(data: str, /, *, mime_type: str) -> str | None:
+def _decoded_text(
+    data: str,
+    /,
+    *,
+    mime_type: str,
+) -> str | None:
     charset: str = "utf-8"
     for parameter in mime_type.split(";")[1:]:
         key, _, value = parameter.partition("=")
@@ -517,154 +822,13 @@ def _decode_text(data: str, /, *, mime_type: str) -> str | None:
         return payload.decode(charset)
 
     except LookupError:
-        pass  # unknown charset, fallback to the default one
+        pass  # an unknown charset, decoded with the default one below
 
     except UnicodeDecodeError:
-        return None  # not a text in the declared charset, to be served as a blob
+        return None  # not a text in its charset, served as a blob
 
     try:
         return payload.decode()
 
     except UnicodeDecodeError:
         return None
-
-
-def _convert_multimodal_content(
-    content: MultimodalContent,
-) -> Sequence[
-    MCPTextContent | MCPImageContent | MCPAudioContent | MCPResourceLink | EmbeddedResource
-]:
-    converted: list[
-        MCPTextContent | MCPImageContent | MCPAudioContent | MCPResourceLink | EmbeddedResource
-    ] = []
-    for part in content.parts:
-        if isinstance(part, TextContent):
-            converted.append(
-                MCPTextContent(
-                    type="text",
-                    text=part.text,
-                )
-            )
-
-        elif isinstance(part, ResourceContent):
-            mime: str = part.mime_type
-            if mime.startswith("image"):
-                converted.append(
-                    MCPImageContent(
-                        type="image",
-                        data=part.data,
-                        mime_type=mime,
-                    )
-                )
-
-            elif mime.startswith("audio"):
-                converted.append(
-                    MCPAudioContent(
-                        type="audio",
-                        data=part.data,
-                        mime_type=mime,
-                    )
-                )
-
-            elif (
-                _media_type(mime).startswith("text/")
-                and (decoded_text := _decode_text(part.data, mime_type=mime)) is not None
-            ):
-                converted.append(
-                    MCPTextContent(
-                        type="text",
-                        text=decoded_text,
-                    )
-                )
-
-            elif mime == "application/json":
-                encoded: str = part.data
-                # a data URI stands in for the required uri field
-                uri: str = f"data:{mime};base64,{encoded}"
-                converted.append(
-                    EmbeddedResource(
-                        type="resource",
-                        resource=BlobResourceContents(
-                            uri=uri,
-                            mime_type=mime,
-                            blob=encoded,
-                        ),
-                    )
-                )
-
-            else:
-                # Unknown blob types: embed as a resource blob
-                encoded: str = part.data
-                uri: str = f"data:{mime};base64,{encoded}"
-                converted.append(
-                    EmbeddedResource(
-                        type="resource",
-                        resource=BlobResourceContents(
-                            uri=uri,
-                            mime_type=mime,
-                            blob=encoded,
-                        ),
-                    )
-                )
-
-        elif isinstance(part, ResourceReference):
-            # references are passed to the client as links, it decides whether to read them
-            converted.append(
-                MCPResourceLink(
-                    type="resource_link",
-                    uri=part.uri,
-                    name=part.meta.name or part.uri,
-                    description=part.meta.description,
-                    mime_type=part.mime_type,
-                )
-            )
-
-        else:
-            assert isinstance(part, ArtifactContent)  # nosec: B101
-            encoded: str = b64encode(json.dumps(part.artifact).encode()).decode()
-            uri: str = f"data:application/json;base64,{encoded}"
-            converted.append(
-                EmbeddedResource(
-                    type="resource",
-                    resource=BlobResourceContents(
-                        uri=uri,
-                        mime_type="application/json",
-                        blob=encoded,
-                    ),
-                )
-            )
-
-    return converted
-
-
-def _json_schema(
-    schema: Mapping[str, Any] | None,
-    /,
-) -> dict[str, Any]:
-    """Convert a schema to plain JSON types.
-
-    The lowlevel server does not validate call arguments, however it serializes the schema
-    with `model_dump(mode="json")` which does not handle nested haiway collections
-    (`Map`, tuples) reliably.
-    """
-
-    if not schema:
-        return {}
-
-    return {key: _json_value(value) for key, value in schema.items()}
-
-
-def _json_value(
-    value: Any,
-    /,
-) -> Any:
-    if isinstance(value, Mapping):
-        return {key: _json_value(element) for key, element in value.items()}  # pyright: ignore[reportUnknownVariableType]
-
-    if isinstance(value, str | bytes):
-        return value
-
-    if isinstance(value, Sequence):
-        return [_json_value(element) for element in value]  # pyright: ignore[reportUnknownVariableType]
-
-    return value

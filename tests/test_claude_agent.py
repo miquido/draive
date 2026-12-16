@@ -273,9 +273,14 @@ async def test_tools_are_exposed_to_the_run_as_the_draive_server(tmp_path: Path)
 
     recorded = setup.recorded()
     arguments = recorded["arguments"]
-    server = recorded["mcp_servers"]["draive"]
-    assert "-I" not in arguments and "mcp.sock" not in json.dumps(arguments)
-    assert server["args"][0] == "-I"
+    server = recorded["initialize"]["request"]["mcpServers"]["draive"]
+    assert set(server) == {"type", "url", "headers"}
+    assert server["type"] == "http"
+    assert server["url"].startswith("http://127.0.0.1:")
+    assert server["url"].endswith("/mcp")
+    assert server["headers"]["Authorization"].startswith("Bearer ")
+    token = server["headers"]["Authorization"].removeprefix("Bearer ")
+    assert token not in json.dumps(arguments)
     assert "--allowedTools" not in arguments
     assert recorded["settings"]["permissions"]["allow"][-1] == "mcp__draive"
 

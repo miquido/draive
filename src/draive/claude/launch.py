@@ -98,6 +98,9 @@ _INHERITED_ENV: Final[Sequence[str]] = (
     "NODE_EXTRA_CA_CERTS",
 )
 
+# the addresses of the draive tools, never reached through a proxy
+_LOOPBACK: Final[Sequence[str]] = ("127.0.0.1", "localhost")
+
 # variables of the environment which carry credentials, redacted from whatever is reported
 _SENSITIVE_ENV: Final[Sequence[str]] = ("OTEL_EXPORTER_OTLP_HEADERS",)
 
@@ -251,6 +254,16 @@ class ClaudeCodeLaunch(State):
             for name in _SENSITIVE_ENV
             if self.environment.get(name)  # empty is not worth redacting
         )
+        # the token of the draive tools, Claude Code echoes the headers of the servers it reports
+        match self.mcp_servers.get(TOOLS_SERVER_KEY):
+            case {"headers": {"Authorization": str() as authorization}} if (
+                token := authorization.partition(" ")[2]
+            ):
+                values.append(token)
+
+            case _:
+                pass
+
         return tuple(values)
 
     @classmethod
@@ -297,7 +310,12 @@ class ClaudeCodeLaunch(State):
             Resource attributes of the exported telemetry.
         tools_server
             MCP server entry of the draive tools, added under the reserved ``draive`` name and
-            allowed.
+            allowed. The environment of a run with it gets ``MCP_SDK_GENERATION=v2`` and
+            ``MCP_PROTOCOL_NEGOTIATION=auto``, and ``127.0.0.1`` and ``localhost`` within
+            ``NO_PROXY`` and ``no_proxy``, over whatever the inherited and configured ones say;
+            either of the two which is unset or empty starts from the value of the other. The
+            ``env`` of the settings, which Claude Code applies over its environment, gets the
+            same whenever it sets any of these variables.
         budget
             Limit of the process duration in seconds, ``timeout`` of the configuration when
             not given.
@@ -328,6 +346,15 @@ class ClaudeCodeLaunch(State):
             trace_context=trace_context,
             resource_attributes=resource_attributes,
         )
+        settings: Mapping[str, BasicValue] = cls.prepare_settings(
+            config,
+            workspace=workspace,
+            tools_server=tools_server,
+        )
+        if tools_server is not None:
+            settings = _bridge_settings(settings, environment)
+            environment = {**environment, **_bridge_environment(environment)}
+
         cls.verify_sandbox(config, environment)
         launch: Self = cls(
             binary=binary,
@@ -339,7 +366,7 @@ class ClaudeCodeLaunch(State):
                 {"type": "user", "message": {"role": "user", "content": list(prompt)}},
                 separators=(",", ":"),
             ),
-            settings=cls.prepare_settings(config, workspace=workspace, tools_server=tools_server),
+            settings=settings,
             mcp_servers=_servers(config, tools_server),
             subagents=config.subagents,
             instructions=instructions,
@@ -863,6 +890,55 @@ def _shell_environment(
     names: str = " ".join(shlex.quote(name) for name in credential_variables(config))
     home: str = shlex.quote(workspace.shell_home)
     return f'unset -- {names}\nif [ "${{SANDBOX_RUNTIME-}}" = 1 ]; then export HOME={home}; fi\n'
+
+
+def _bridge_environment(
+    environment: Mapping[str, str],
+    /,
+) -> Mapping[str, str]:
+    # a proxy would see the loopback requests of the draive tools and their token, each variable
+    # keeps the entries of whoever set it - a variable unset or empty starts from the other,
+    # whose entries a client reading only this one would miss otherwise
+    bypassed: dict[str, str] = {}
+    for name, other in (("NO_PROXY", "no_proxy"), ("no_proxy", "NO_PROXY")):
+        previous: str = environment.get(name) or environment.get(other, "")
+        present: set[str] = {entry.strip().lower() for entry in previous.split(",")}
+        missing: Sequence[str] = tuple(host for host in _LOOPBACK if host not in present)
+        bypassed[name] = ",".join((previous, *missing)) if previous else ",".join(_LOOPBACK)
+
+    return {
+        # the draive tools serve the current protocol only, which Claude Code negotiates with them
+        # on its v2 runtime, the earlier handshake is refused
+        "MCP_SDK_GENERATION": "v2",
+        "MCP_PROTOCOL_NEGOTIATION": "auto",
+        **bypassed,
+    }
+
+
+def _bridge_settings(
+    settings: Mapping[str, BasicValue],
+    environment: Mapping[str, str],
+    /,
+) -> Mapping[str, BasicValue]:
+    # Claude Code applies the environment of the settings over the one of its process, where it
+    # would undo the pins and the loopback bypass - they are applied to it as to the process,
+    # over the environment it replaces
+    match settings.get("env"):
+        case Mapping() as configured:
+            pass
+
+        case _:
+            return settings
+
+    # strings only, as the configuration verified
+    variables: Mapping[str, str] = {
+        name: value for name, value in configured.items() if isinstance(value, str)
+    }
+    pinned: Mapping[str, str] = _bridge_environment({**environment, **variables})
+    if not pinned.keys() & configured.keys():
+        return settings
+
+    return {**settings, "env": {**configured, **pinned}}
 
 
 def _servers(

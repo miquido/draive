@@ -1,14 +1,16 @@
 # TDS-003 — MCP tasks
 
 - Status: proposed
-- Version: 0.7 (round 7: plan step 0.4 of 2026-12-14: the citations re-grounded at 73e9ea9 and every
-    decision ID of TDS-001 named with its document as D-71, and the live probe of Claude Code
-    2.1.346 recorded as D-72; round 6: haiway 0.73.0 provides RQ-H-4, applied as D-69, and every
-    haiway citation is re-grounded at 0.73.0 as D-70; round 5: the decisions of 2026-12-14 applied
-    as D-46 to D-68 to match TDS-001 version 0.12; round 4: review triage of version 0.3 applied as
-    D-36 to D-45; round 3: the answers of 2026-12-11 to OQ-10 to OQ-21 as D-20 to D-30, the main
-    agent's defaults as D-31 to D-34 and its record of implied choices as D-35; no question open)
-- Date: 2026-12-14
+- Version: 0.8 (round 8: TDS-001 D-105 of 2026-12-15 applied: task results are no longer checked
+    against an `outputSchema` (FR-32, C-7); round 7: plan step 0.4 of 2026-12-14: the citations
+    re-grounded at 73e9ea9 and every decision ID of TDS-001 named with its document as D-71, and the
+    live probe of Claude Code 2.1.346 recorded as D-72; round 6: haiway 0.73.0 provides RQ-H-4,
+    applied as D-69, and every haiway citation is re-grounded at 0.73.0 as D-70; round 5: the
+    decisions of 2026-12-14 applied as D-46 to D-68 to match TDS-001 version 0.12; round 4: review
+    triage of version 0.3 applied as D-36 to D-45; round 3: the answers of 2026-12-11 to OQ-10 to
+    OQ-21 as D-20 to D-30, the main agent's defaults as D-31 to D-34 and its record of implied
+    choices as D-35; no question open)
+- Date: 2026-12-15
 - Author: not given by the brief
 - Grounded at: 73e9ea9 (main at 6dcecab with the specification commits; haiway 0.73.0, uvicorn
     0.56.0 as installed in .venv); branch `feature/mcp-rewrite`, with uncommitted changes under
@@ -565,7 +567,7 @@ D-46 keeps the observability of task runs the host's. draive pins haiway 0.73.0
 | C-4 | Claude Code's documentation says it declares the extension and polls `tasks/get` ([R-17](#references)), and also that "a one-shot `claude -p "<prompt>"` run doesn't get MCP tasks" and that a stream-json session's input has to stay open ([R-17](#references)), which the third-party article agrees with ([R-18](#references)); the client matrix leaves Claude Code's Tasks cell blank ([R-11](#references)). | A-4; launching Claude Code for tasks is a non-goal; the live check of FR-61 before tasks on the bridge ship (D-28). |
 | C-5 | TDS-001 FR-67 binds `MCPRequest` for "the tool calls of every request", while a job sees only its argument.                                                                                                                                                                                                                                                                                                        | D-15: the job rebuilds it (FR-11); TDS-001 FR-159.                                                                  |
 | C-6 | A job's per-try scope logs a regular exception's message at error level (`executor.py:695-703`; `context/observability.py:896-907`), while TDS-001 FR-72 never logs tool results.                                                                                                                                                                                                                                  | The job body never raises for a handler failure (FR-10).                                                            |
-| C-7 | D-12 says "resume by task ID", while TDS-001 D-32 names the artifact of a `structuredContent` result after the tool, and TDS-001 FR-59 validates it against the tool's `outputSchema`; a task's `result` does not name its tool ([R-6](#references)).                                                                                                                                                              | Resolved by D-20: handles carry the tool's name (FR-32, FR-44).                                                     |
+| C-7 | D-12 says "resume by task ID", while TDS-001 D-32 names the artifact of a `structuredContent` result after the tool, and TDS-001 FR-59 validated it against the tool's `outputSchema` until TDS-001 D-105 removed that check; a task's `result` does not name its tool ([R-6](#references)).                                                                                                                       | Resolved by D-20: handles carry the tool's name (FR-32, FR-44).                                                     |
 | C-8 | Withdrawn by D-46 and D-54: the server claims no bound on the exit of the host's jobs runtime.                                                                                                                                                                                                                                                                                                                     | —                                                                                                                   |
 | C-9 | Withdrawn by D-46: the jobs concurrency is the host's setting, which haiway checks (`access.py:124-125`).                                                                                                                                                                                                                                                                                                          | —                                                                                                                   |
 
@@ -1650,8 +1652,8 @@ task with the result conversion of TDS-001 FR-166 for the tool they are given.
 
 **Rationale:** The task's `result` is the result of the underlying `tools/call`
 ([R-6](#references)); D-20 gives the tool's name with every read, so the result behaves as a direct
-call's (D-3): `outputSchema` validation when the client's last listing has the tool, `isError` to
-`ToolError`, artifacts of the tool's category (TDS-001 FR-59, FR-60, FR-61, FR-145, TDS-001 D-67).
+call's (D-3): no `outputSchema` check (TDS-001 D-105), `isError` to `ToolError`, artifacts of the
+tool's category (TDS-001 FR-59, FR-60, FR-61, FR-145, TDS-001 D-67).
 
 **Acceptance:**
 
@@ -1660,7 +1662,7 @@ call's (D-3): `outputSchema` validation when the client's last listing has the t
 1. Given `isError: true` with text `bad`, then it raises `ToolError` with text
     `Remote tool t failed: bad`.
 1. Given `t` listed with an `outputSchema` requiring `a` and a result whose `structuredContent` is
-    `{}`, then `MCPInvalidMessage` is raised.
+    `{}`, then the output is an artifact of category `t` and no error is raised (TDS-001 D-105).
 1. Given `structuredContent` `{"a": 1}`, then the output is an artifact of category `t`.
 
 **Source:** [R-6](#references); D-3; D-20; TDS-001 FR-59, FR-60, FR-166, TDS-001 D-67.

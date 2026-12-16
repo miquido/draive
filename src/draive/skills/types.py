@@ -1,6 +1,6 @@
 import mimetypes
 import re
-from collections.abc import Iterator, Mapping, MutableSequence, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal, Protocol, Self, cast, final
 
@@ -341,7 +341,8 @@ class Skill(State):
         )
         contents: dict[str, ResourceContent] = {
             "SKILL.md": ResourceContent.of(
-                f"---\n{frontmatter}---\n{instructions}".encode(),
+                # the line break ends the last line, reading the file removes it again
+                f"---\n{frontmatter}---\n{instructions}\n".encode(),
                 mime_type="text/markdown",
             )
         }
@@ -810,24 +811,19 @@ class ParsedSkillFile(State):
         if not content:
             raise ValueError("SKILL.md is empty")
 
-        frontmatter_lines: MutableSequence[str] = []
-        lines: Sequence[str] = content.splitlines()
-        iterator: Iterator[str] = iter(lines)
-        line: str | None = next(iterator, None)
-        if line != "---":
+        lines: Sequence[str] = content.splitlines(keepends=True)
+        if not lines or _unterminated(lines[0]) != "---":
             raise ValueError("SKILL.md frontmatter is missing")
 
-        line = next(iterator, None)
-        while line is not None:
-            if line == "---":
-                break
-
-            else:
-                frontmatter_lines.append(line)
-                line = next(iterator, None)
-
-        else:
+        closing: int | None = next(
+            (index for index, line in enumerate(lines) if index and _unterminated(line) == "---"),
+            None,
+        )
+        if closing is None:
             raise ValueError("SKILL.md frontmatter is not closed")
+
+        frontmatter_lines: Sequence[str] = [_unterminated(line) for line in lines[1:closing]]
+        body: Sequence[str] = lines[closing + 1 :]
 
         try:
             frontmatter = yaml.safe_load("\n".join(frontmatter_lines))
@@ -851,7 +847,9 @@ class ParsedSkillFile(State):
 
         return ParsedSkillFile(
             frontmatter=parsed_frontmatter,
-            instructions="\n".join(iterator),
+            # line breaks of any form become `\n`, the break ending the last line is no part of
+            # the instructions (TDS-002 FR-49)
+            instructions="\n".join(_unterminated(line) for line in body),
         )
 
     frontmatter: ParsedFrontmatter
@@ -864,7 +862,8 @@ def _normalize_path(path: str) -> str:
     if not normalized_path.parts:
         raise ValueError(f"Invalid resource path: {path}")
 
-    if normalized_path.parts[0] == "/" or normalized_path.parts[0].startswith("~"):
+    # `//` starts an absolute path as `/` does
+    if normalized_path.is_absolute() or normalized_path.parts[0].startswith("~"):
         raise ValueError(f"Invalid resource path: {path}")
 
     for segment in normalized_path.parts:
@@ -872,6 +871,10 @@ def _normalize_path(path: str) -> str:
             raise ValueError(f"Invalid resource path: {path}")
 
     return str(normalized_path)
+
+
+def _unterminated(line: str) -> str:
+    return line.splitlines()[0]
 
 
 def _is_textual_mime_type(mime_type: str) -> bool:

@@ -361,6 +361,39 @@ def aborted():
     )
 
 
+def bridge(method, params=None, *, authorized=True, name=None):
+    # a request to the draive tools server over HTTP, as Claude Code sends it - ``initialize``
+    # is the earlier handshake, without the metadata and the headers of the current protocol
+    import urllib.error, urllib.request
+    server = mcp_servers["draive"]
+    headers = {{
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }}
+    body = {{"jsonrpc": "2.0", "id": 1, "method": method, "params": dict(params or {{}})}}
+    if method != "initialize":
+        version = "2026-07-28"
+        headers.update({{"MCP-Protocol-Version": version, "Mcp-Method": method}})
+        body["params"]["_meta"] = {{
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientCapabilities": {{}},
+        }}
+    if authorized:
+        headers.update(server["headers"])
+    if name is not None:
+        headers["Mcp-Name"] = name
+    request = urllib.request.Request(
+        server["url"], data=json.dumps(body).encode(), headers=headers, method="POST"
+    )
+    # never through a proxy of the environment
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({{}}))
+    try:
+        with opener.open(request, timeout=30) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, None
+
+
 def ask(request_id, request):
     # a request of the process to the host, answered by a control response
     global pending
@@ -419,6 +452,42 @@ if scenario in ("hang", "orphans", "interruptible", "manylines_alive"):
     with open(os.environ["FAKE_CLAUDE_CHILD"], "w") as file:
         file.write(" ".join(str(child.pid) for child in children))
 
+# servers reported as failed, and load errors reported besides FAKE_CLAUDE_MCP_ERRORS
+failed_servers = []
+load_errors = []
+if scenario == "bridge_initialize":
+    # a Claude Code connecting with the earlier handshake, which the draive tools refuse
+    status, answer = bridge(
+        "initialize",
+        {{
+            "protocolVersion": "2025-11-25",
+            "capabilities": {{}},
+            "clientInfo": {{"name": "claude-code", "version": "2.1.0"}},
+        }},
+    )
+    if answer is None or "error" in answer:
+        failed_servers.append("draive")
+
+if scenario == "leak":
+    # the token of the draive tools echoed back, as the status of the servers holds their
+    # configuration and display text can hold anything
+    token = mcp_servers["draive"]["headers"]["Authorization"].partition(" ")[2]
+    emit(
+        {{
+            "type": "control_response",
+            "response": {{
+                "subtype": "success",
+                "request_id": "status-1",
+                "response": {{
+                    "mcpServers": [
+                        {{"name": "draive", "status": "connected", "config": mcp_servers["draive"]}}
+                    ]
+                }},
+            }},
+        }}
+    )
+    load_errors.append({{"name": "other", "type": "invalid", "message": "rejected " + token}})
+
 emit(
     {{
         "type": "system",
@@ -434,17 +503,39 @@ emit(
         "mcp_servers": json.loads(os.environ["FAKE_CLAUDE_MCP"])
         if "FAKE_CLAUDE_MCP" in os.environ
         else [
-            {{"name": name, "status": "connected"}}
+            {{"name": name, "status": "failed" if name in failed_servers else "connected"}}
             for name in (mcp_servers or {{}})
         ],
         "plugins": {plugins},
-        "mcp_server_errors": json.loads(os.environ.get("FAKE_CLAUDE_MCP_ERRORS", "[]")),
+        "mcp_server_errors": json.loads(os.environ.get("FAKE_CLAUDE_MCP_ERRORS", "[]"))
+        + load_errors,
     }}
 )
 
 if scenario == "echo":
     assistant({{"type": "text", "text": "echo: " + text}})
     result(result="echo: " + text)
+
+elif scenario == "bridge":
+    # calls the draive tool FAKE_CLAUDE_BRIDGE_TOOL, answers with its text
+    status, discovered = bridge("server/discover")
+    assert status == 200 and "result" in discovered, (status, discovered)
+    called = os.environ.get("FAKE_CLAUDE_BRIDGE_TOOL", "read_note")
+    status, answer = bridge("tools/call", {{"name": called, "arguments": {{}}}}, name=called)
+    assert status == 200 and "result" in answer, (status, answer)
+    text = "".join(block.get("text", "") for block in answer["result"]["content"])
+    assistant({{"type": "text", "text": text}})
+    result(result=text)
+
+elif scenario == "bridge_initialize":
+    assistant({{"type": "text", "text": "without tools"}})
+    result(result="without tools")
+
+elif scenario == "leak":
+    assistant({{"type": "text", "text": "the token is " + token}})
+    sys.stderr.write("connecting with " + token + chr(10))
+    sys.stderr.flush()
+    sys.exit(1)
 
 elif scenario == "tools":
     assistant(

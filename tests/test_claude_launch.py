@@ -1453,7 +1453,11 @@ def test_credentials_never_show_their_value(credential: Any) -> None:
     assert "very-secret" not in str(credential(value="very-secret"))
 
 
-_TOOLS_SERVER = {"command": "/usr/bin/python", "args": ["-I", "/relay.py", "/tmp/mcp.sock"]}
+_TOOLS_SERVER = {
+    "type": "http",
+    "url": "http://127.0.0.1:41234/mcp",
+    "headers": {"Authorization": "Bearer bridge-token"},
+}
 
 
 def test_tools_server_is_added_to_the_mcp_config_and_allowed() -> None:
@@ -1531,6 +1535,210 @@ def test_configured_draive_server_is_kept_without_tools_server() -> None:
     assert mcp_servers_of(config) == {"draive": {"type": "http", "url": "https://other"}}
     assert "--allowedTools" not in arguments
     assert rules_of(config, "allow") == []
+
+
+def test_the_token_of_the_tools_server_is_redacted() -> None:
+    launch = _launch_of(
+        ClaudeCodeConfig(),
+        tools_server=_TOOLS_SERVER,
+        credential=ClaudeCodeApiKey(value="sk-ant-api03-secret"),
+    )
+
+    assert launch.redactions == ("sk-ant-api03-secret", "bridge-token")
+    assert "bridge-token" not in " ".join(launch.arguments)
+    assert "bridge-token" not in " ".join(launch.environment.values())
+    assert "bridge-token" not in repr(launch)
+
+
+_BRIDGE_VARIABLES = ("MCP_SDK_GENERATION", "MCP_PROTOCOL_NEGOTIATION", "NO_PROXY", "no_proxy")
+
+
+@pytest.fixture
+def _no_proxy_inherited(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _BRIDGE_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+def test_a_run_with_tools_negotiates_the_protocol_and_bypasses_proxies_for_loopback() -> None:
+    environment = _launch_of(ClaudeCodeConfig(), tools_server=_TOOLS_SERVER).environment
+
+    assert environment["MCP_SDK_GENERATION"] == "v2"
+    assert environment["MCP_PROTOCOL_NEGOTIATION"] == "auto"
+    assert environment["NO_PROXY"] == "127.0.0.1,localhost"
+    assert environment["no_proxy"] == "127.0.0.1,localhost"
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+def test_the_pins_of_a_run_with_tools_win_over_the_configured_environment() -> None:
+    config = ClaudeCodeConfig(
+        env={"MCP_PROTOCOL_NEGOTIATION": "legacy", "MCP_SDK_GENERATION": "v1"},
+        inherit_env=("MCP_SDK_GENERATION",),
+    )
+
+    environment = _launch_of(config, tools_server=_TOOLS_SERVER).environment
+
+    assert environment["MCP_PROTOCOL_NEGOTIATION"] == "auto"
+    assert environment["MCP_SDK_GENERATION"] == "v2"
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+@pytest.mark.parametrize(
+    ("inherited", "configured", "expected"),
+    [
+        (
+            {"NO_PROXY": "corp.example"},
+            {},
+            {
+                "NO_PROXY": "corp.example,127.0.0.1,localhost",
+                "no_proxy": "corp.example,127.0.0.1,localhost",
+            },
+        ),
+        (
+            {},
+            {"no_proxy": "localhost"},
+            {"NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1"},
+        ),
+        (
+            {"no_proxy": "corp.example"},
+            {"no_proxy": "127.0.0.1, LOCALHOST"},
+            {"NO_PROXY": "127.0.0.1, LOCALHOST", "no_proxy": "127.0.0.1, LOCALHOST"},
+        ),
+        (
+            {"NO_PROXY": "", "no_proxy": "corp.example"},
+            {},
+            {
+                "NO_PROXY": "corp.example,127.0.0.1,localhost",
+                "no_proxy": "corp.example,127.0.0.1,localhost",
+            },
+        ),
+        (
+            {"NO_PROXY": "a.example"},
+            {"no_proxy": "b.example"},
+            {
+                "NO_PROXY": "a.example,127.0.0.1,localhost",
+                "no_proxy": "b.example,127.0.0.1,localhost",
+            },
+        ),
+        (
+            {"NO_PROXY": ""},
+            {},
+            {"NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"},
+        ),
+    ],
+    ids=["inherited", "configured", "present", "empty-seeded", "both", "empty"],
+)
+def test_the_loopback_proxy_bypass_seeds_a_missing_variable_from_the_other(
+    monkeypatch: pytest.MonkeyPatch,
+    inherited: dict[str, str],
+    configured: dict[str, str],
+    expected: dict[str, str],
+) -> None:
+    for name, value in inherited.items():
+        monkeypatch.setenv(name, value)
+
+    environment = _launch_of(
+        ClaudeCodeConfig(env=configured), tools_server=_TOOLS_SERVER
+    ).environment
+
+    assert {name: environment[name] for name in expected} == expected
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+@pytest.mark.parametrize(
+    ("inherited", "configured", "expected"),
+    [
+        (
+            {},
+            {"NO_PROXY": "corp.example"},
+            {
+                "NO_PROXY": "corp.example,127.0.0.1,localhost",
+                "no_proxy": "corp.example,127.0.0.1,localhost",
+            },
+        ),
+        (
+            {"no_proxy": "a.example"},
+            {"NO_PROXY": "b.example"},
+            {
+                "NO_PROXY": "b.example,127.0.0.1,localhost",
+                "no_proxy": "a.example,127.0.0.1,localhost",
+            },
+        ),
+        (
+            {"NO_PROXY": "a.example"},
+            {"no_proxy": ""},
+            {
+                "NO_PROXY": "a.example,127.0.0.1,localhost",
+                "no_proxy": "a.example,127.0.0.1,localhost",
+            },
+        ),
+        (
+            {},
+            {"MCP_PROTOCOL_NEGOTIATION": "legacy"},
+            {"NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"},
+        ),
+    ],
+    ids=["no-proxy", "over-inherited", "empty", "negotiation"],
+)
+def test_the_settings_environment_can_not_undo_the_pins_nor_the_proxy_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+    inherited: dict[str, str],
+    configured: dict[str, str],
+    expected: dict[str, str],
+) -> None:
+    for name, value in inherited.items():
+        monkeypatch.setenv(name, value)
+
+    launch = _launch_of(
+        ClaudeCodeConfig(settings={"env": {"MY_SETTING": "value", **configured}}),
+        tools_server=_TOOLS_SERVER,
+    )
+
+    assert launch.settings["env"] == {
+        "MY_SETTING": "value",
+        "MCP_SDK_GENERATION": "v2",
+        "MCP_PROTOCOL_NEGOTIATION": "auto",
+        **expected,
+    }
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+@pytest.mark.parametrize(
+    ("environment", "tools_server"),
+    [
+        ({"MY_SETTING": "value"}, _TOOLS_SERVER),
+        ({"NO_PROXY": "corp.example", "MCP_PROTOCOL_NEGOTIATION": "legacy"}, None),
+    ],
+    ids=["unrelated", "without-tools"],
+)
+def test_the_settings_environment_is_kept_when_it_can_undo_nothing(
+    environment: dict[str, str],
+    tools_server: Any,
+) -> None:
+    launch = _launch_of(
+        ClaudeCodeConfig(settings={"env": environment}),
+        tools_server=tools_server,
+    )
+
+    assert launch.settings["env"] == environment
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+def test_a_run_without_tools_gets_neither_the_pins_nor_the_proxy_bypass() -> None:
+    launch = _launch_of(ClaudeCodeConfig())
+
+    assert not set(_BRIDGE_VARIABLES) & set(launch.environment)
+    assert "mcpServers" not in launch.initialize_request()
+
+
+@pytest.mark.parametrize("tools", [("Bash",), ("Bash", "Read")])
+def test_the_tools_server_adds_nothing_to_the_sandbox(tools: tuple[str, ...]) -> None:
+    config = ClaudeCodeConfig(tools=tools)
+
+    with_tools = settings_of(config, tools_server=_TOOLS_SERVER)
+    without = settings_of(config)
+
+    assert with_tools["sandbox"] == without["sandbox"]
 
 
 SHORT = f"/tmp/drv-{os.getuid()}/abcd1234"

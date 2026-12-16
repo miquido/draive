@@ -402,6 +402,87 @@ async def test_skill_of_returns_given_files() -> None:
     assert skill.has_resource("SKILL.md")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "instructions",
+    [
+        "",
+        "abc",
+        "abc\n",
+        "x\n\n",
+        "\nleading",
+    ],
+)
+async def test_skill_of_returns_its_instructions_verbatim(instructions: str) -> None:
+    skill = Skill.of("a", description="A", instructions=instructions)
+
+    assert await skill.instructions() == instructions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("instructions", "normalized"),
+    [
+        ("a\r\nb", "a\nb"),
+        ("a\rb\r\n", "a\nb\n"),
+        (f"line{chr(0x2028)}separator\n", "line\nseparator\n"),
+    ],
+)
+async def test_skill_of_returns_its_instructions_with_newline_breaks(
+    instructions: str,
+    normalized: str,
+) -> None:
+    skill = Skill.of("a", description="A", instructions=instructions)
+
+    assert await skill.instructions() == normalized
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "instructions"),
+    [
+        ("Body.\n", "Body."),
+        ("Body.", "Body."),
+        ("Body.\n\n", "Body.\n"),
+        ("Body.\r\n", "Body."),
+        ("a\r\nb\r\n", "a\nb"),
+        ("a\r\n\r\nb\rc\r\n\r\n", "a\n\nb\nc\n"),
+        ("", ""),
+    ],
+)
+async def test_skill_from_directory_normalizes_breaks_and_drops_the_last_one(
+    tmp_path: Path,
+    body: str,
+    instructions: str,
+) -> None:
+    root = tmp_path / "demo"
+    root.mkdir()
+    (root / "SKILL.md").write_bytes(
+        f"---\nname: demo\ndescription: Demo skill.\n---\n{body}".encode()
+    )
+
+    async with ctx.scope("test"):
+        skill = await Skill.from_directory(root)
+        assert await skill.instructions() == instructions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/etc/passwd", "//etc/passwd", "///etc/passwd"])
+async def test_absolute_paths_are_refused(path: str) -> None:
+    loader = _Loader({"SKILL.md": _SKILL_MD})
+    skill = _skill(loader, resources="dynamic")
+
+    with pytest.raises(ValueError, match="Invalid resource path"):
+        await skill.resource(path)
+
+    with pytest.raises(ValueError, match="Invalid resource path"):
+        Skill.of(
+            "a", description="A", instructions="Do it.", files={path: ResourceContent.of(b"x")}
+        )
+
+    assert loader.calls == []
+
+
 # FR-51 and FR-36
 
 

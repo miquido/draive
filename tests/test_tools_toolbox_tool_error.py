@@ -5,13 +5,11 @@ from typing import Any
 
 import pytest
 from haiway import ctx
-from mcp.types import CallToolRequestParams, CallToolResult, TextContent
 
 from draive import ModelToolRequest, ModelToolResponse, Toolbox, ToolError, ToolException, tool
 from draive.codex._deadline import Deadline  # pyright: ignore[reportPrivateUsage]
 from draive.codex.process import Turn
 from draive.codex.runtime import _tool_result  # pyright: ignore[reportPrivateUsage]
-from draive.mcp.server import MCPServer
 from draive.tools import Tool
 
 _MESSAGE = "unknown project 'Nope'"
@@ -144,22 +142,6 @@ def test_tool_error_keeps_message_and_meta() -> None:
     assert error.message == "failed"
     assert str(error) == "failed"
     assert error.meta.get_str("key") == "value"
-
-
-@pytest.mark.asyncio
-async def test_mcp_server_handler_surfaces_the_tool_error_text() -> None:
-    server = MCPServer(name="tools", tools=[_reporting])
-    handler: Any = server._tool_handlers(Toolbox.of(_reporting))[1]  # pyright: ignore[reportPrivateUsage]
-
-    async with ctx.scope("test"):
-        result: CallToolResult = await handler(
-            SimpleNamespace(lifespan_context=()),
-            CallToolRequestParams(name="_reporting", arguments={"value": "x"}),
-        )
-
-    assert result.is_error
-    assert isinstance(result.content[0], TextContent)
-    assert result.content[0].text == _MESSAGE
 
 
 @pytest.mark.asyncio
