@@ -1,4 +1,5 @@
 import json
+import time
 from collections.abc import Mapping
 
 import pytest
@@ -115,6 +116,26 @@ def test_message_decoding_ignores_unknown_members() -> None:
     )
 
     assert decoded == MCPRequestMessage(id=1, method="m", params={"a": 1})
+
+
+def test_deeply_nested_request_decodes_in_linear_time() -> None:
+    depth: int = 8_000
+    wire: str = (
+        '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"t","arguments":{"a":'
+        + "[" * depth
+        + "]" * depth
+        + "}}}"
+    )
+    value: BasicValue = json.loads(wire)
+
+    started: float = time.perf_counter()
+    decoded = MCPMessages.decoded(value)
+    elapsed: float = time.perf_counter() - started
+
+    assert isinstance(decoded, MCPRequestMessage)
+    assert decoded.method == "tools/call"
+    # haiway 0.73.0 validated nested values in quadratic time: about 7 s at this depth
+    assert elapsed < 1.0
 
 
 def test_request_without_params_decodes_with_empty_params() -> None:

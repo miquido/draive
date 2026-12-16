@@ -1,21 +1,26 @@
 # TDS-003 — MCP tasks
 
 - Status: proposed
-- Version: 0.8 (round 8: TDS-001 D-105 of 2026-12-15 applied: task results are no longer checked
-    against an `outputSchema` (FR-32, C-7); round 7: plan step 0.4 of 2026-12-14: the citations
-    re-grounded at 73e9ea9 and every decision ID of TDS-001 named with its document as D-71, and the
-    live probe of Claude Code 2.1.346 recorded as D-72; round 6: haiway 0.73.0 provides RQ-H-4,
-    applied as D-69, and every haiway citation is re-grounded at 0.73.0 as D-70; round 5: the
-    decisions of 2026-12-14 applied as D-46 to D-68 to match TDS-001 version 0.12; round 4: review
-    triage of version 0.3 applied as D-36 to D-45; round 3: the answers of 2026-12-11 to OQ-10 to
-    OQ-21 as D-20 to D-30, the main agent's defaults as D-31 to D-34 and its record of implied
-    choices as D-35; no question open)
-- Date: 2026-12-15
+- Version: 0.9 (round 9: haiway 0.73.1 pinned and the grounding stated against the landed MCP swap
+    f555c09 as D-73; round 8: TDS-001 D-105 of 2026-12-15 applied: task results are no longer
+    checked against an `outputSchema` (FR-32, C-7); round 7: plan step 0.4 of 2026-12-14: the
+    citations re-grounded at 73e9ea9 and every decision ID of TDS-001 named with its document as
+    D-71, and the live probe of Claude Code 2.1.346 recorded as D-72; round 6: haiway 0.73.0
+    provides RQ-H-4, applied as D-69, and every haiway citation is re-grounded at 0.73.0 as D-70;
+    round 5: the decisions of 2026-12-14 applied as D-46 to D-68 to match TDS-001 version 0.12;
+    round 4: review triage of version 0.3 applied as D-36 to D-45; round 3: the answers of
+    2026-12-11 to OQ-10 to OQ-21 as D-20 to D-30, the main agent's defaults as D-31 to D-34 and its
+    record of implied choices as D-35; no question open)
+- Date: 2026-12-16
 - Author: not given by the brief
-- Grounded at: 73e9ea9 (main at 6dcecab with the specification commits; haiway 0.73.0, uvicorn
-    0.56.0 as installed in .venv); branch `feature/mcp-rewrite`, with uncommitted changes under
-    `specs/` only; the MCP subscriptions page is cited at
-    `modelcontextprotocol/modelcontextprotocol` commit e913a6032fb7dcb9862ddf25953f07cbc6f2c563
+- Grounded at: f555c09 (branch `feature/mcp-rewrite`, the landed MCP swap; haiway 0.73.1 and uvicorn
+    0.56.0 as installed in `.venv`) for the citations that name f555c09, with the uncommitted
+    changes of `pyproject.toml`, `uv.lock` and `tests/test_mcp_types.py` that pin haiway 0.73.1,
+    cited as `uncommitted on f555c09`; citations that name no commit are read at 73e9ea9 (main at
+    6dcecab with the specification commits), an ancestor of f555c09 on the same branch, and describe
+    the system before the MCP rewrite (D-73); uncommitted changes under `specs/` only besides those;
+    the MCP subscriptions page is cited at `modelcontextprotocol/modelcontextprotocol` commit
+    e913a6032fb7dcb9862ddf25953f07cbc6f2c563
 - Related: [TDS-001](TDS-001-mcp-core.md) (the MCP core this specification builds on, version 0.12,
     which applies the changes listed in [Required from TDS-001](#required-from-tds-001));
     [TDS-002](TDS-002-mcp-skills.md) (the extension layering this document follows)
@@ -33,8 +38,8 @@ maintainers who implement it.
 The document is `proposed`: every question is resolved (see [Open questions](#open-questions)).
 Nothing waits on haiway: the one change it required,
 [RQ-H-4](#rq-h-4--job-tries-within-the-applications-observability) (D-66), is provided by haiway
-0.73.0, which draive pins (D-69). The tasks of the tools bridge wait on a live check of Claude Code
-(FR-61).
+0.73.0 (D-69), and draive pins haiway 0.73.1 (D-73). The tasks of the tools bridge wait on a live
+check of Claude Code (FR-61).
 
 ## Normative language
 
@@ -149,6 +154,7 @@ their meaning here.
 | D-70 | haiway 0.73.0 citations (brief of 2026-12-14)                                          | Every haiway citation is re-grounded at haiway 0.73.0, diffed against 0.72.0: lines moved in `context/jobs/access.py`, `executor.py`, `runtime.py`, `types.py` and `__init__.py`, `starlette/context.py` and `attributes/state.py`, and the other cited files are unchanged. The probes of a `type[State]` attribute and of the job result round trip were run again on 0.73.0 with the same outcome. The one new failure 0.73.0 adds to task runs, an exception raised by the host's job observability preparer, fails the try like one the job raises (`context/jobs/access.py:105-106`; `executor.py:684-693`); FR-22 and the coverage of task run observability name it.                                                                                                                                                                                                                                          | main agent (brief), 2026-12-14                                               | 2026-12-14 |
 | D-71 | citations and cross-document decisions (brief of 2026-12-14, plan step 0.4)            | Every citation of the current system is re-grounded at 73e9ea9 by finding each cited block of 7bc4353 at its new lines (`src/draive/claude/launch.py`, `process.py`, `src/draive/__init__.py`); no statement about the current system changed. Every decision ID of TDS-001 is written `TDS-001 D-n`, also inside [Required from TDS-001](#required-from-tds-001), where this document's own decision in RQ-1 is written `TDS-003 D-35`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | main agent (brief), 2026-12-14                                               | 2026-12-14 |
 | D-72 | live probe of 2026-12-14 (brief of 2026-12-14)                                         | The live probe of Claude Code 2.1.346 ([R-22](#references)) is recorded in A-9, FR-61 and [Unverified](#unverified): it declares the extension only when it can reach Anthropic, and it subscribes only to a server declaring `tools.listChanged`, which the bridge never declares (TDS-001 FR-26). D-28 is unchanged; FR-61 was not run.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | main agent (brief), 2026-12-14                                               | 2026-12-14 |
+| D-73 | haiway 0.73.1 and the landed MCP swap (brief of 2026-12-16)                            | draive pins `haiway~=0.73.1` (`pyproject.toml:27`, uncommitted on f555c09), which provides TDS-001 RQ-H-5 (TDS-001 D-122); every `.py` file of haiway 0.73.1 is byte-identical to 0.73.0, only the native extension `_native/_nstruct` differing (per the brief), so every haiway citation of this document holds at 0.73.1 and no requirement changes. The MCP swap landed as f555c09 on `feature/mcp-rewrite`; this document cites no commit of the former branch `mcp-swap`, and its citations that name no commit stay read at 73e9ea9, the system before the rewrite, as most of them no longer hold at f555c09.                                                                                                                                                                                                                                                                                                 | main agent (brief), 2026-12-16                                               | 2026-12-16 |
 
 ## Context and scope
 
@@ -270,10 +276,10 @@ Facts in this section are per WebExplorer unless marked as read here (see
 - Jobs in draive. draive re-exports haiway's jobs types (`src/draive/__init__.py:52`, `66-68`),
     `PostgresJobStore` and `migrate_postgres_jobs` (`src/draive/postgres/__init__.py:8`, `12`) and
     uses none of them (`rg -n "Jobs\.(scope|spawn|register)" src/draive` finds nothing).
-    `pyproject.toml:27` pins `haiway~=0.73.0`. `draive.mcp` imports only with the `mcp` extra
-    (`src/draive/mcp/__init__.py:1-6`; TDS-001 FR-81).
-- The MCP code at this commit is still the SDK-based `src/draive/mcp/client.py` and `server.py`;
-    TDS-001 is specified, not implemented, so every core interface this document uses is TDS-001's.
+    `pyproject.toml:27` pins `haiway~=0.73.1` (uncommitted on f555c09, D-73). `draive.mcp` imports
+    only with the `mcp` extra (`src/draive/mcp/__init__.py:1-6`; TDS-001 FR-81).
+- The MCP code at 73e9ea9 is still the SDK-based `src/draive/mcp/client.py` and `server.py`; TDS-001
+    is specified, not implemented, so every core interface this document uses is TDS-001's.
 - TDS-001 version 0.12. The extension seam is private to `draive.mcp` (TDS-001 D-72):
     `MCPServerExtension` (identifier, settings, `unsupported`, `methods`, `wrapping`,
     `subscription_members`) and `MCPClientExtension` (identifier, settings, `unsupported`,
@@ -289,9 +295,9 @@ Facts in this section are per WebExplorer unless marked as read here (see
 
 ### haiway jobs as found
 
-All paths are under `.venv/lib/python3.15/site-packages/haiway/` (haiway 0.73.0,
-`haiway-0.73.0.dist-info/METADATA:3`) and were opened here; the behavior marked "probed" was run
-here against the installed version.
+All paths are under `.venv/lib/python3.15/site-packages/haiway/` (haiway 0.73.1,
+`haiway-0.73.1.dist-info/METADATA:3`, whose Python sources are those of 0.73.0, D-73) and were
+opened here at 0.73.0; the behavior marked "probed" was run here against 0.73.0.
 
 - Runtime. `Jobs.scope(*, store, concurrency_limit=2, observability=None)` opens the store, binds
     the runtime for its duration and claims jobs; `0` makes it spawn only; a negative or `bool`
@@ -540,8 +546,9 @@ logger `draive.mcp.tasks`, so a deployment observing through OpenTelemetry or an
 the logs, metrics and traces of every task run unless it started its ASGI server inside a
 `ctx.scope`. draive could not change this on its side: a job runs in the context copied when its
 runtime was entered, which the `ServerContext` lifespan enters (`starlette/context.py:194-231`), and
-D-46 keeps the observability of task runs the host's. draive pins haiway 0.73.0
-(`pyproject.toml:27`), and FR-56's acceptance 2 replaces the interim criteria (D-69).
+D-46 keeps the observability of task runs the host's. draive pinned haiway 0.73.0 (D-69) and pins
+0.73.1 since D-73 (`pyproject.toml:27`, uncommitted on f555c09), and FR-56's acceptance 2 replaces
+the interim criteria (D-69).
 
 ### Assumptions and risks
 
@@ -2738,7 +2745,8 @@ the requirements as they stood when asked.
 - Every draive citation was opened at 7bc4353 in round 5 (D-60) and found unchanged at its new lines
     at 73e9ea9 in round 7 (D-71). Every haiway citation was re-grounded at haiway 0.73.0 in round 6
     (D-70) by a diff against 0.72.0: the lines of files the diff shows unchanged were carried over,
-    and the moved and changed lines were opened.
+    and the moved and changed lines were opened. That they hold at haiway 0.73.1 (D-73) rests on the
+    brief's `diff -rq` of the two installs, not repeated here, as 0.73.0 is no longer installed.
 - That a runtime claims the task jobs of its store whatever its context holds (FR-71) is read from
     `executor.py:280`, not run; the main agent's probe for D-47 ran one module-level job for two
     concurrent servers on haiway 0.72.0, and its record was not read here.
@@ -2757,7 +2765,8 @@ its triage of the review of version 0.3, D-46 to D-65 to the decisions of 2026-1
 the SubtaskManager's and the main agent's review triage), D-66 to the user's answer of 2026-12-14,
 D-67 to the main agent's triage of the user's answer to TDS-001 OQ-35, D-68 to the main agent's
 review triage of 2026-12-14, D-69 and D-70 to the main agent's brief of 2026-12-14 (haiway 0.73.0),
-and D-71 and D-72 to the main agent's brief of 2026-12-14 (plan step 0.4).
+and D-71 and D-72 to the main agent's brief of 2026-12-14 (plan step 0.4), and D-73 to the main
+agent's brief of 2026-12-16 (haiway 0.73.1 and the landed MCP swap).
 
 | ID                                                                | Title                                               | Source                                                                                                                                                                                | Acceptance | Depends on                          |
 | ----------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | ----------------------------------- |

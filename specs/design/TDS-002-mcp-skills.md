@@ -1,20 +1,23 @@
 # TDS-002 — MCP skills
 
 - Status: proposed
-- Version: 0.8 (round 8: the user's decision of 2026-12-15 on Q-10 applied as D-56: the body of
-    `SKILL.md` is returned with every line break turned into `\n`, for `Skill.of` too, in FR-49 and
-    FR-50; round 7: plan step 0.4 of 2026-12-14: the citations re-grounded at 73e9ea9 as D-52, the
-    stale rows RQ-7 and RQ-9 and the `--disable-slash-commands` rule corrected as D-53, FR-31
-    clarified with the dynamic case moved to FR-69 as D-54, and the live probe of Claude Code
-    2.1.346 recorded as D-55; round 6: every haiway citation re-grounded at haiway 0.73.0 as D-51;
-    round 5: the decisions of 2026-12-14 applied as D-37 to D-50 and matched to TDS-001 v0.12; round
-    4: review triage D-28 to D-36)
-- Date: 2026-12-15
+- Version: 0.9 (round 9: the citations of D-56 re-pinned at the landed MCP swap f555c09 and the
+    haiway grounding stated at 0.73.1 as D-57; round 8: the user's decision of 2026-12-15 on Q-10
+    applied as D-56: the body of `SKILL.md` is returned with every line break turned into `\n`, for
+    `Skill.of` too, in FR-49 and FR-50; round 7: plan step 0.4 of 2026-12-14: the citations
+    re-grounded at 73e9ea9 as D-52, the stale rows RQ-7 and RQ-9 and the `--disable-slash-commands`
+    rule corrected as D-53, FR-31 clarified with the dynamic case moved to FR-69 as D-54, and the
+    live probe of Claude Code 2.1.346 recorded as D-55; round 6: every haiway citation re-grounded
+    at haiway 0.73.0 as D-51; round 5: the decisions of 2026-12-14 applied as D-37 to D-50 and
+    matched to TDS-001 v0.12; round 4: review triage D-28 to D-36)
+- Date: 2026-12-16
 - Author: not given by the brief
-- Grounded at: 73e9ea9 (main at 6dcecab with the specification commits; haiway 0.73.0, uvicorn
-    0.56.0 as installed in .venv); branch `feature/mcp-rewrite`, with uncommitted changes under
-    `specs/` only; the citations added in round 8 (D-56) are read at 7f0b966 on branch `mcp-swap`, a
-    descendant of 73e9ea9, with no uncommitted changes, and name that commit where they appear
+- Grounded at: f555c09 (branch `feature/mcp-rewrite`, the landed MCP swap; haiway 0.73.1 and uvicorn
+    0.56.0 as installed in `.venv`) for the citations that name f555c09; citations that name no
+    commit are read at 73e9ea9 (main at 6dcecab with the specification commits), an ancestor of
+    f555c09 on the same branch, and describe the system before the MCP rewrite (D-57); uncommitted
+    changes under `specs/` only, besides those of `pyproject.toml`, `uv.lock` and
+    `tests/test_mcp_types.py` that pin haiway 0.73.1, which this document does not cite
 - Related: [TDS-001](TDS-001-mcp-core.md) (the MCP core this specification builds on, version 0.12;
     the changes it needed are listed in [Required from TDS-001](#required-from-tds-001) and applied
     there as its D-64); [TDS-003](TDS-003-mcp-tasks.md) (MCP Tasks extension, the specification D-6
@@ -128,6 +131,7 @@ context.
 | D-54 | FR-31 clause on dynamic skills (brief of 2026-12-14)                              | The clause "for a dynamic skill, when `resources/read` of it is answered with `-32602`" is read as written and moved to FR-69: `read_skill_resource` of a URI of an activated dynamic skill sends `resources/read` first, and only its `-32602` on a server declaring `directoryRead: true` routes the URI to `resources/directory/read`, whose children are returned unfiltered; a second `-32602` reports the file missing (FR-34, FR-36), and a listing adds nothing to the read count of FR-67, which counts files. Derived from FR-31 v0.6, FR-34, FR-36 and FR-67; no decision changes. | main agent (brief), 2026-12-14                                               | 2026-12-14 |
 | D-55 | live probe of 2026-12-14 (brief of 2026-12-14)                                    | Claude Code 2.1.346 never declared the skills extension and never sent `skills/list`, also to a server declaring skills and `resources` ([R-13](#references)): recorded as an early negative signal for FR-61 in A-4 and [Unverified](#unverified). D-26 is unchanged; FR-61 itself was not run.                                                                                                                                                                                                                                                                                              | main agent (brief), 2026-12-14                                               | 2026-12-14 |
 | D-56 | Q-10 of 2026-12-15: line breaks of the `SKILL.md` body                            | "normalize to LF": the parser of `SKILL.md` turns every line break `str.splitlines` recognizes (CRLF, CR, U+2028 and the others) into `\n` and drops the break ending the last line, as the parser at 73e9ea9 did (`src/draive/skills/types.py:467`, `507` at 73e9ea9); this applies to `Skill.from_directory` and to `Skill.of`, whose instructions go through the same parser, so `Skill.of` instructions holding CR or U+2028 come back with `\n` (FR-49, FR-50).                                                                                                                          | user, 2026-12-15                                                             | 2026-12-15 |
+| D-57 | citations after the MCP swap landed (brief of 2026-12-16)                         | The commit of branch `mcp-swap` that D-56's citations named is squashed into f555c09 on `feature/mcp-rewrite` and is on no branch any more: those citations (`src/draive/skills/types.py:806-853`, `tests/test_skills_lazy.py:422-466`) are re-pinned at f555c09, where each cited block is at the same lines. Citations that name no commit stay read at 73e9ea9, the system before the rewrite. haiway citations hold at 0.73.1, whose Python sources are those of 0.73.0 (per the brief). No statement about the system changed.                                                           | main agent (brief), 2026-12-16                                               | 2026-12-16 |
 
 ## Context and scope
 
@@ -1578,7 +1582,7 @@ difference means the file changed since (one owner, checked).
     `instructions()` is awaited, then it returns `a\nb`.
 
 **Source:** D-9; `src/draive/skills/types.py:455-508`; D-56; `src/draive/skills/types.py:806-853`
-and `tests/test_skills_lazy.py:440-466` at 7f0b966.
+and `tests/test_skills_lazy.py:440-466` at f555c09.
 
 ### FR-50 — In-memory skills
 
@@ -1604,7 +1608,7 @@ return a skill whose loader returns the rendered `SKILL.md` (`text/markdown`) or
     `await instructions()` is `a\nb\n` or `line\nseparator\n` respectively (D-56).
 
 **Source:** D-15; `src/draive/skills/types.py:180-217`, `400-420`; D-56;
-`tests/test_skills_lazy.py:422-437` at 7f0b966.
+`tests/test_skills_lazy.py:422-437` at f555c09.
 
 ### FR-51 — Resources tool
 
@@ -2643,8 +2647,10 @@ lines name the requirements as they stood when the question was asked.
 - The conformance check of [R-11](#references) expects skill files in `resources/list`; FR-9 leaves
     them out (D-18), so that check reports a failure against a draive server (C-8).
 - The line-break behavior of D-56 (FR-49 acceptance 3, FR-50 acceptance 4) is read from the code and
-    tests at 7f0b966 (`src/draive/skills/types.py:806-853`, `tests/test_skills_lazy.py:422-466`);
+    tests at f555c09 (`src/draive/skills/types.py:806-853`, `tests/test_skills_lazy.py:422-466`);
     the tests were not run here.
+- That the haiway citations hold at haiway 0.73.1 (D-57) rests on the brief's `diff -rq` of the
+    0.73.0 and 0.73.1 installs, not repeated here, as 0.73.0 is no longer installed.
 
 ## Traceability
 
@@ -2653,8 +2659,8 @@ to D-7 trace to the brief, D-8 to D-26 to the user's answers of 2026-12-07, D-27
 agent, D-37 to D-40 to the user's decisions of 2026-12-14, D-41 to D-43 to the SubtaskManager's
 decisions delegated by the user or taken within D-37, D-44 to D-48 to the main agent's review triage
 of 2026-12-14, D-49 to the user's answer of 2026-12-14, D-50 to the main agent's review triage of
-2026-12-14, D-51 to D-55 to the main agent's briefs of 2026-12-14, and D-56 to the user's answer of
-2026-12-15 to Q-10.
+2026-12-14, D-51 to D-55 to the main agent's briefs of 2026-12-14, D-56 to the user's answer of
+2026-12-15 to Q-10, and D-57 to the main agent's brief of 2026-12-16.
 
 | ID                                                           | Title                                       | Source                                                                                                                                                                                                                                                                                                                                                                                          | Acceptance criteria | Depends on                                    |
 | ------------------------------------------------------------ | ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- | --------------------------------------------- |
@@ -2704,8 +2710,8 @@ of 2026-12-14, D-49 to the user's answer of 2026-12-14, D-50 to the main agent's
 | [FR-46](#fr-46--entry-held-by-a-remote-skill)                | Entry held by a remote skill                | [R-3](#references), Integrity and verification.                                                                                                                                                                                                                                                                                                                                                 | 1                   | —                                             |
 | [FR-47](#fr-47--read-tool)                                   | Read tool                                   | [R-3](#references), Reading; `src/draive/skills/types.py:384-395`.                                                                                                                                                                                                                                                                                                                              | 2                   | FR-44, FR-62                                  |
 | [FR-48](#fr-48--local-skill-loading)                         | Local skill loading                         | D-9; `src/draive/skills/types.py:245-302`.                                                                                                                                                                                                                                                                                                                                                      | 3                   | —                                             |
-| [FR-49](#fr-49--verified-instructions-of-a-skill)            | Verified instructions of a skill            | D-9; `src/draive/skills/types.py:455-508`; D-56; `types.py:806-853` and `tests/test_skills_lazy.py:440-466` at 7f0b966.                                                                                                                                                                                                                                                                         | 3                   | —                                             |
-| [FR-50](#fr-50--in-memory-skills)                            | In-memory skills                            | D-15; `src/draive/skills/types.py:180-217`, `400-420`; D-56; `tests/test_skills_lazy.py:422-437` at 7f0b966.                                                                                                                                                                                                                                                                                    | 4                   | —                                             |
+| [FR-49](#fr-49--verified-instructions-of-a-skill)            | Verified instructions of a skill            | D-9; `src/draive/skills/types.py:455-508`; D-56; `types.py:806-853` and `tests/test_skills_lazy.py:440-466` at f555c09.                                                                                                                                                                                                                                                                         | 3                   | —                                             |
+| [FR-50](#fr-50--in-memory-skills)                            | In-memory skills                            | D-15; `src/draive/skills/types.py:180-217`, `400-420`; D-56; `tests/test_skills_lazy.py:422-437` at f555c09.                                                                                                                                                                                                                                                                                    | 4                   | —                                             |
 | [FR-51](#fr-51--resources-tool)                              | Resources tool                              | D-3; D-9; `src/draive/skills/types.py:361-397`.                                                                                                                                                                                                                                                                                                                                                 | 2                   | FR-36                                         |
 | [FR-52](#fr-52--invalid-remote-entries)                      | Invalid remote entries                      | [R-3](#references), Skill entries, Skill URIs; [R-4](#references).                                                                                                                                                                                                                                                                                                                              | 2                   | —                                             |
 | [FR-53](#fr-53--wrapper-lifetime-withdrawn)                  | Wrapper lifetime (withdrawn)                | Withdrawn by [D-39](#decisions).                                                                                                                                                                                                                                                                                                                                                                | —                   | —                                             |
