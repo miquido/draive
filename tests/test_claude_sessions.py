@@ -486,7 +486,7 @@ async def test_a_failure_of_the_cleanup_does_not_hide_the_failure_of_the_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     @asynccontextmanager
-    async def serving(toolbox: Any, grace: float) -> AsyncGenerator[None]:
+    async def serving(toolbox: Any, skills: Any, grace: float) -> AsyncGenerator[None]:
         yield None
         raise RuntimeError("cleanup broke")
 

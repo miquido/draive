@@ -2,7 +2,7 @@ import asyncio
 import contextvars
 import hmac
 import socket
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Generator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, Final, cast, final
 
@@ -17,6 +17,7 @@ from draive.claude.exceptions import ClaudeCodeUnavailable
 from draive.claude.tools import TOOLS_SERVER_KEY
 from draive.mcp.server import MCPServer
 from draive.mcp.types import MCPServerAuthorization
+from draive.skills import Skill
 from draive.tools import Toolbox
 from draive.utils._tasks import completed
 
@@ -43,12 +44,13 @@ class _ClaudeCodeBridgePrincipal(State):
 @asynccontextmanager
 async def bridged(
     toolbox: Toolbox,
+    skills: Sequence[Skill],
     token: str,
     /,
     *,
     grace: float,
 ) -> AsyncGenerator[str]:
-    """Serve the tools over HTTP on loopback until the context exits, yielding the URL."""
+    """Serve tools and skills over HTTP on loopback until the context exits, yielding the URL."""
     expected: bytes = token.encode()
 
     async def authorizing(candidate: str) -> State | None:
@@ -61,6 +63,7 @@ async def bridged(
     server: MCPServer = MCPServer(
         name=TOOLS_SERVER_KEY,
         tools=toolbox,
+        skills=skills,
         authorization=MCPServerAuthorization(
             authorizing=authorizing,
             principal=_ClaudeCodeBridgePrincipal,

@@ -6,6 +6,7 @@ import sys
 import time
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -24,6 +25,7 @@ from draive.claude.tools import (
 from draive.mcp.client import MCPClient
 from draive.mcp.server import MCPServer
 from draive.mcp.types import MCP_META_CLIENT_CAPABILITIES, MCP_META_PROTOCOL_VERSION, MCPHTTPError
+from draive.skills import Skill
 from draive.tools import Toolbox
 from tests._mcp_http import HTTPResult, request
 
@@ -267,6 +269,42 @@ async def test_requests_without_the_token_are_refused(authorization: str | None)
     assert result.status == 401
     assert result.headers.get("www-authenticate") == "Bearer"
     assert not _calls
+
+
+@pytest.mark.asyncio
+async def test_skills_are_served_without_tools() -> None:
+    async with ctx.scope("test"):
+        async with ClaudeCodeToolsBridge.serve(
+            Toolbox.of(),
+            skills=[Skill.of("notes", description="Notes.", instructions="Use the notes.")],
+            grace=1.0,
+        ) as bridge:
+            discovered = await _post(
+                _url(bridge), "server/discover", authorization=_authorization(bridge)
+            )
+
+    assert discovered.status == 200
+    assert isinstance(discovered.json, Mapping)
+    capabilities = discovered.json["result"]["capabilities"]
+    assert "io.modelcontextprotocol/skills" in capabilities["extensions"]
+
+
+@pytest.mark.asyncio
+async def test_a_skill_failing_to_prepare_fails_the_start_with_unavailable(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "broken"
+    root.mkdir()
+    (root / "SKILL.md").write_bytes(
+        b"---\nname: broken\ndescription: Broken.\nx: !!binary aGk=\n---\nBody.\n"
+    )
+    async with ctx.scope("test"):
+        skill = await Skill.from_directory(root)
+        with pytest.raises(ClaudeCodeUnavailable) as failed:
+            async with ClaudeCodeToolsBridge.serve(Toolbox.of(), skills=[skill], grace=1.0):
+                pytest.fail("served without prepared skills")
+
+    assert isinstance(failed.value.__cause__, ValueError)
 
 
 @pytest.mark.asyncio

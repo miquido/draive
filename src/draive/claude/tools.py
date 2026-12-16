@@ -1,6 +1,6 @@
 import re
 from base64 import urlsafe_b64encode
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from secrets import token_bytes
 from typing import Final, Self, final
@@ -8,6 +8,7 @@ from typing import Final, Self, final
 from haiway import BasicValue
 
 from draive.claude.exceptions import ClaudeCodeUnavailable
+from draive.skills import Skill
 from draive.tools import Toolbox
 
 __all__ = (
@@ -89,9 +90,10 @@ class ClaudeCodeToolsBridge:
         toolbox: Toolbox,
         /,
         *,
+        skills: Sequence[Skill] = (),
         grace: float,
     ) -> AsyncGenerator[Self]:
-        """Serve tools until the context exits, within the current context.
+        """Serve tools and skills until the context exits, within the current context.
 
         The tools are served over HTTP on a loopback port the operating system assigns, to the
         holder of a token made for the run only. When the context exits the port is closed, calls
@@ -101,13 +103,16 @@ class ClaudeCodeToolsBridge:
         ----------
         toolbox
             Tools to be served.
+        skills
+            Skills to be served next to the tools.
         grace
             Time the exit waits for the calls in flight, in seconds.
 
         Raises
         ------
         ClaudeCodeUnavailable
-            When the ``mcp`` extra is not installed or the server fails to start.
+            When the ``mcp`` extra is not installed or the server fails to start, which includes
+            the failure of preparing the entries of the skills.
         """
         try:
             from draive.claude._bridge import bridged
@@ -119,7 +124,7 @@ class ClaudeCodeToolsBridge:
 
         # 256 bits, never an argument nor a part of a file - only within the initialize request
         token: str = urlsafe_b64encode(token_bytes(32)).rstrip(b"=").decode()
-        async with bridged(toolbox, token, grace=grace) as url:
+        async with bridged(toolbox, skills, token, grace=grace) as url:
             yield cls(url, token)
 
     @property

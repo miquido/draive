@@ -309,8 +309,8 @@ class ClaudeCodeLaunch(State):
         resource_attributes
             Resource attributes of the exported telemetry.
         tools_server
-            MCP server entry of the draive tools, added under the reserved ``draive`` name and
-            allowed. The environment of a run with it gets ``MCP_SDK_GENERATION=v2`` and
+            MCP server entry of the draive tools and skills, added under the reserved ``draive``
+            name and allowed. The environment of a run with it gets ``MCP_SDK_GENERATION=v2`` and
             ``MCP_PROTOCOL_NEGOTIATION=auto``, and ``127.0.0.1`` and ``localhost`` within
             ``NO_PROXY`` and ``no_proxy``, over whatever the inherited and configured ones say;
             either of the two which is unset or empty starts from the value of the other. The
@@ -872,6 +872,8 @@ def _plugin_arguments(
     config: ClaudeCodeConfig,
     /,
 ) -> Sequence[str]:
+    # TDS-002 FR-60: runs with skills get it as every run does until the live check of FR-61
+    # shows that it hides served skills, then `or config.skills` joins the condition
     if not config.plugin_directories:
         return ("--disable-slash-commands",)  # plugins bring their own
 

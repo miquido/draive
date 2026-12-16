@@ -21,6 +21,7 @@ from draive.claude._validation import (
     positive_number,
     unless_missing,
 )
+from draive.skills import Skill
 
 __all__ = (
     "ClaudeCodeAccountConnectors",
@@ -705,6 +706,11 @@ class ClaudeCodeConfig(Configuration):
         Subagents by name, with ``description`` and ``prompt`` at least.
     plugin_directories
         Absolute directories of plugins to load, skills and commands are disabled without them.
+    skills
+        Skills served to Claude Code through the draive MCP server of the run, which starts
+        whenever a skill is configured, with or without draive tools. A configuration holding
+        skills can not be converted to JSON, so it can not be stored in a configuration
+        repository.
     settings
         Additional settings of Claude Code, merged over the isolating ones. The lists
         ``claudeMdExcludes``, ``allowedMcpServers`` and ``deniedMcpServers``, ``allow`` and
@@ -793,6 +799,7 @@ class ClaudeCodeConfig(Configuration):
         factory=dict[str, Mapping[str, BasicValue]]
     )
     plugin_directories: Annotated[Sequence[str], Verifier(_absolute_directories)] = ()
+    skills: Sequence[Skill] = ()
     settings: Annotated[Mapping[str, BasicValue], Verifier(_settings)] = Default(
         factory=dict[str, BasicValue]
     )

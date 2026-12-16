@@ -70,6 +70,7 @@ from draive.multimodal import (
     TemplatesRepository,
     TextContent,
 )
+from draive.skills import Skill
 from draive.tools import Tool, Toolbox
 from draive.utils import ProcessingEvent
 
@@ -448,7 +449,7 @@ async def _prepare(
                 credential = value
 
     tools_server: Mapping[str, BasicValue] | None = await budget.within(
-        stack.enter_async_context(_serving(toolbox, config.stop_grace))
+        stack.enter_async_context(_serving(toolbox, config.skills, config.stop_grace))
     )
     if "project" in config.setting_sources and await budget.within(workspace.reaches_user_agents()):
         ctx.log_warning(
@@ -547,14 +548,15 @@ class _Budget:
 @asynccontextmanager
 async def _serving(
     toolbox: Toolbox,
+    skills: Sequence[Skill],
     grace: float,
     /,
 ) -> AsyncGenerator[Mapping[str, BasicValue] | None]:
-    if not toolbox.tools:
+    if not toolbox.tools and not skills:
         yield None
         return
 
-    async with ClaudeCodeToolsBridge.serve(toolbox, grace=grace) as bridge:
+    async with ClaudeCodeToolsBridge.serve(toolbox, skills=skills, grace=grace) as bridge:
         yield bridge.mcp_server
 
 

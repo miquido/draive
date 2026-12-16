@@ -30,6 +30,7 @@ from draive.claude._settings import runtime_reads
 from draive.claude._storage import parent_path
 from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.workspace import ClaudeCodeWorkspace
+from draive.skills import Skill
 from tests._claude_cli import (
     WORKSPACE,
     denials_of,
@@ -43,6 +44,9 @@ from tests._claude_cli import (
 )
 
 SESSION = "0a3b6f2e-1c9d-5e4a-8b7f-2d6c4e8a9b01"
+
+
+_SKILL = Skill.of("notes", description="Notes.", instructions="Use the notes.")
 
 
 def _launch_of(config: ClaudeCodeConfig, **arguments: Any) -> ClaudeCodeLaunch:
@@ -2297,3 +2301,41 @@ def test_no_variables_are_hidden_without_the_sandbox() -> None:
         ClaudeCodeConfig(tools=("Read",), inherit_env=("A_TOKEN",)),
     ):
         assert "sandbox" not in settings_of(config)
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+def test_a_run_with_skills_and_no_tools_gets_the_server_the_pins_and_the_bundled_skills_off() -> (
+    None
+):
+    config = ClaudeCodeConfig(skills=[_SKILL])
+    launch = _launch_of(config, tools_server=_TOOLS_SERVER)
+
+    assert launch.initialize_request()["mcpServers"] == {"draive": _TOOLS_SERVER}
+    assert launch.environment["MCP_SDK_GENERATION"] == "v2"
+    assert launch.environment["MCP_PROTOCOL_NEGOTIATION"] == "auto"
+    assert launch.environment["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"] == "1"
+
+
+# TDS-002 FR-60 until the live check of FR-61 is recorded: the flag is passed exactly when no
+# plugin directory is configured, with skills or without
+@pytest.mark.parametrize(
+    ("config", "passed"),
+    [
+        (ClaudeCodeConfig(), True),
+        (ClaudeCodeConfig(skills=[_SKILL]), True),
+        (ClaudeCodeConfig(plugin_directories=["/plugins/p"]), False),
+        (ClaudeCodeConfig(skills=[_SKILL], plugin_directories=["/plugins/p"]), False),
+    ],
+    ids=["plain", "skills", "plugins", "skills-and-plugins"],
+)
+def test_slash_commands_are_disabled_exactly_when_no_plugin_directory_is_configured(
+    config: ClaudeCodeConfig,
+    passed: bool,
+) -> None:
+    assert ("--disable-slash-commands" in prepare_arguments(config)) is passed
+
+
+def test_the_configuration_without_skills_round_trips_and_one_with_skills_has_no_json() -> None:
+    assert ClaudeCodeConfig.from_json(ClaudeCodeConfig().to_json()) == ClaudeCodeConfig()
+    with pytest.raises(ValueError):
+        ClaudeCodeConfig(skills=[_SKILL]).to_json()

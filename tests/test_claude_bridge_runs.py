@@ -4,7 +4,7 @@ import os
 import signal
 import socket
 import sys
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Iterator, Sequence
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -13,7 +13,7 @@ import pytest
 import uvicorn
 from haiway import Observability, ObservabilityLevel, State, ctx
 
-from draive import tool
+from draive import Tool, tool
 from draive.claude import (
     ClaudeCodeApiKey,
     ClaudeCodeConfig,
@@ -24,6 +24,7 @@ from draive.claude import (
 from draive.claude.events import ClaudeCodeEvent
 from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.process import run_process
+from draive.skills import Skill
 from tests._claude_cli import write_fake_claude, write_fake_sandbox_tools
 
 SECRET = "sk-ant-api03-secret-credential"
@@ -85,9 +86,10 @@ class _Run:
     async def chunks(
         self,
         *,
+        tools: Sequence[Tool] = (read_note,),
         observability: Observability | None = None,
     ) -> list[Any]:
-        agent = claude_code_agent("coder", tools=[read_note])
+        agent = claude_code_agent("coder", tools=tools)
         chunks: list[Any] = []
         async with ctx.scope(
             "test",
@@ -157,6 +159,66 @@ async def test_claude_code_calls_the_tools_through_the_bridge_within_the_agent_c
     assert environment["MCP_PROTOCOL_NEGOTIATION"] == "auto"
     assert environment["NO_PROXY"] == "127.0.0.1,localhost"
     assert environment["no_proxy"] == "127.0.0.1,localhost"
+
+
+@pytest.mark.asyncio
+async def test_a_run_with_skills_and_no_tools_gets_the_draive_server_and_the_pins(
+    tmp_path: Path,
+) -> None:
+    run = _Run(tmp_path, "echo")
+    run.config = run.config.updating(
+        skills=[Skill.of("notes", description="Notes.", instructions="Use.")]
+    )
+
+    chunks = await run.chunks(tools=())
+
+    assert _texts(chunks) == "echo: hello"
+    recorded = run.recorded()
+    assert recorded["initialize"]["request"]["mcpServers"]["draive"]["type"] == "http"
+    assert recorded["environment"]["MCP_SDK_GENERATION"] == "v2"
+    assert recorded["environment"]["MCP_PROTOCOL_NEGOTIATION"] == "auto"
+    assert recorded["environment"]["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_a_run_with_neither_tools_nor_skills_starts_no_bridge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refusing(self: socket.socket, address: Any) -> None:
+        pytest.fail("a bridge started")
+
+    monkeypatch.setattr(socket.socket, "bind", refusing)
+    run = _Run(tmp_path, "echo")
+
+    await run.chunks(tools=())
+
+    recorded = run.recorded()
+    assert "draive" not in recorded["initialize"]["request"].get("mcpServers", {})
+    assert "MCP_SDK_GENERATION" not in recorded["environment"]
+
+
+@pytest.mark.asyncio
+async def test_a_skill_failing_to_prepare_fails_the_run_before_claude_code_is_launched(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "broken"
+    root.mkdir()
+    # a frontmatter value without a JSON value fails the preparation of the entries
+    (root / "SKILL.md").write_bytes(
+        b"---\nname: broken\ndescription: Broken.\nx: !!binary aGk=\n---\nBody.\n"
+    )
+    run = _Run(tmp_path, "echo")
+    async with ctx.scope("loading"):
+        skill = await Skill.from_directory(root)
+
+    run.config = run.config.updating(skills=[skill])
+
+    with pytest.raises(ClaudeCodeUnavailable) as failed:
+        await run.chunks(tools=())
+
+    assert isinstance(failed.value.__cause__, ValueError)
+    assert not run.record.exists()
 
 
 class _Recorded:
