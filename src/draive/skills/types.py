@@ -883,10 +883,15 @@ class ParsedSkillFile(State):
         frontmatter, with every key, to JSON values (TDS-002 D-30, FR-10, FR-27).
 
         Raises ``ValueError`` as ``from_file`` does, for content that is no UTF-8, for a
-        frontmatter which is no mapping or holds a value without a JSON value, and for a
-        frontmatter holding a YAML anchor or alias.
+        frontmatter larger than 64 KiB, which is no mapping or holds a value without a JSON
+        value, and for a frontmatter holding a YAML anchor or alias.
         """
         source, body = _split_skill_file(content.decode("utf-8"))
+        # refused before parsing: YAML parses at about 2 s per MB on the event loop (TDS-002
+        # FR-10, FR-27)
+        if len(source.encode("utf-8")) > _FRONTMATTER_LIMIT:
+            raise ValueError(f"SKILL.md frontmatter is larger than {_FRONTMATTER_LIMIT} bytes")
+
         loaded: Any = _unaliased_frontmatter(source)
         if not isinstance(loaded, dict):
             raise ValueError("SKILL.md frontmatter is not a mapping")
@@ -918,6 +923,11 @@ def _split_skill_file(
         raise ValueError("SKILL.md frontmatter is not closed")
 
     return "\n".join(_unterminated(line) for line in lines[1:closing]), lines[closing + 1 :]
+
+
+# bytes of the UTF-8 frontmatter text between the `---` lines, line breaks as `\n` and
+# without the one ending its last line, that ``ParsedSkillFile.with_values`` parses at most
+_FRONTMATTER_LIMIT: Final[int] = 65_536  # 64 KiB
 
 
 class _UnaliasedLoader(yaml.SafeLoader):

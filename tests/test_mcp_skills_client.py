@@ -35,6 +35,10 @@ from draive.skills import (
     SkillUnavailable,
     SkillVerificationFailed,
 )
+from draive.skills.types import (
+    _FRONTMATTER_LIMIT,  # pyright: ignore[reportPrivateUsage]
+    _UnaliasedLoader,  # pyright: ignore[reportPrivateUsage]
+)
 from tests._mcp_http import Message, Receive, Scope, Send, serve
 
 _SKILLS = "io.modelcontextprotocol/skills"
@@ -673,6 +677,15 @@ def _rooted(root: str, *files: str) -> dict[str, Any]:
         _rooted("skill://b", "x\x7f.md"),
         _rooted("skill://b", "x\x85.md"),
         {**_dynamic("b"), "uri": "skill://b\r/SKILL.md"},
+        {**_entry("b"), "frontmatter": {"name": "b", "description": "B\x1b[2J"}},
+        {**_entry("b"), "frontmatter": {"name": "b", "description": "B\x9b\n"}},
+        _rooted("skill://b\u2028- forged"),
+        _rooted("skill://b", "x\u2029.md"),
+        _rooted("skill://b", "x\u202e.md"),
+        {**_dynamic("b"), "uri": "skill://b\u2066/SKILL.md"},
+        _rooted("skill://b x"),
+        _rooted("skill://b", "x\u00a0.md"),
+        _rooted("skill://b", "x\u3000.md"),
     ],
 )
 @pytest.mark.asyncio
@@ -703,6 +716,22 @@ async def test_entries_breaking_the_name_description_or_uri_rules_are_skipped(
     ]
     assert len(warnings) == 2  # the listing and the get
     assert all("\n" not in warning and "\x7f" not in warning for warning in warnings)
+
+
+@pytest.mark.asyncio
+async def test_descriptions_with_whitespace_controls_are_accepted() -> None:
+    # a folded YAML description ends in a line break, the catalog collapses whitespace
+    listing = [
+        {**_entry("a"), "frontmatter": {"name": "a", "description": "The a skill.\n"}},
+        {**_entry("b"), "frontmatter": {"name": "b", "description": "The\tb\r\nskill.\x85"}},
+    ]
+    async with _client(_Server(_Skills(listing=listing))) as skills:
+        listed = await skills.skills()
+
+    assert [(skill.name, skill.description) for skill in listed] == [
+        ("a", "The a skill.\n"),
+        ("b", "The\tb\r\nskill.\x85"),
+    ]
 
 
 # --- FR-29: size limits ---
@@ -1077,6 +1106,62 @@ async def test_frontmatter_with_an_anchor_fails_verification_even_matching_the_e
             await skill.resource("SKILL.md")
 
     assert raised.value.reason == "frontmatter"
+
+
+def _padded(size: int, pad: str = "p") -> tuple[bytes, dict[str, Any]]:
+    # SKILL.md of skill a and its frontmatter, the text between its `---` lines holding
+    # `pad` repeated up to at least `size` UTF-8 bytes, exactly `size` for one byte pads
+    head: str = "name: a\ndescription: The a skill.\nx-pad: "
+    padding: str = pad * -(-(size - len(head)) // len(pad.encode()))
+    return (
+        f"---\n{head}{padding}\n---\nBody of a.\n".encode(),
+        {"name": "a", "description": "The a skill.", "x-pad": padding},
+    )
+
+
+@pytest.mark.parametrize("pad", ["p", "\u00e9"])
+@pytest.mark.asyncio
+async def test_frontmatter_over_the_limit_fails_verification_unparsed_and_refreshes(
+    pad: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def parsed(self: _UnaliasedLoader) -> Any:
+        raise AssertionError("the frontmatter was parsed")
+
+    monkeypatch.setattr(_UnaliasedLoader, "get_single_data", parsed)
+    # one byte over the limit, or under it in characters but over it in bytes
+    skill_file, frontmatter = _padded(_FRONTMATTER_LIMIT + 1, pad)
+    server = _Server(
+        _Skills(
+            listing=[_entry("a", skill_file=skill_file, frontmatter=frontmatter)],
+            files={"skill://a/SKILL.md": skill_file},
+            ttl_ms=60_000,
+        )
+    )
+    async with _client(server) as skills:
+        (skill,) = await skills.skills()
+        with pytest.raises(SkillVerificationFailed) as raised:
+            await skill.instructions()
+
+        await skills.skills()
+
+    assert raised.value.reason == "frontmatter"
+    assert len(server.sent("skills/list")) == 2
+
+
+@pytest.mark.asyncio
+async def test_frontmatter_at_the_limit_is_verified() -> None:
+    skill_file, frontmatter = _padded(_FRONTMATTER_LIMIT)
+    server = _Server(
+        _Skills(
+            listing=[_entry("a", skill_file=skill_file, frontmatter=frontmatter)],
+            files={"skill://a/SKILL.md": skill_file},
+        )
+    )
+    async with _client(server) as skills:
+        (skill,) = await skills.skills()
+        instructions = await skill.instructions()
+
+    assert instructions == "Body of a."
 
 
 # --- FR-39: observability ---
@@ -1490,6 +1575,52 @@ async def test_directory_read_of_fresh_cursors_times_out_at_one_deadline() -> No
     assert cause.timeout == 0.3
     assert elapsed < 1.0
     assert len(server.sent("resources/directory/read")) > 1
+
+
+@pytest.mark.asyncio
+async def test_directory_children_with_invalid_uris_or_mime_types_are_skipped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def child(uri: str, mime_type: str = "text/markdown") -> dict[str, Any]:
+        return {"uri": uri, "name": "x", "mimeType": mime_type}
+
+    caplog.set_level(logging.WARNING)
+    server = _Server(
+        _Skills(
+            listing=[_dynamic("a"), _entry("b", {"t/x.md": b"x", "t/y.md": b"y"})],
+            directories={
+                "skill://a/t": [
+                    [
+                        child("skill://a/t/x.md"),
+                        child("skill://a/t/y\n- forged.md"),
+                        child("skill://a/t/z\u202e.md"),
+                        child("skill://a/t/u", "inode/directory\x1b[2J"),
+                    ],
+                    [child("skill://a/t/w.md", "text/plain")],
+                ],
+                "skill://b/t": [
+                    [child("skill://b/t/x.md", "text/\x9bmarkdown"), child("skill://b/t/y.md")]
+                ],
+            },
+        ),
+        settings={"directoryRead": True},
+    )
+    async with _client(server) as skills:
+        dynamic = await _at(skills, await _remote(skills, "skill://a/SKILL.md"), "skill://a/t")
+        listed = await _at(skills, await _remote(skills, "skill://b/SKILL.md"), "skill://b/t")
+
+    assert _children(dynamic) == [
+        ("skill://a/t/x.md", "text/markdown"),
+        ("skill://a/t/w.md", "text/plain"),
+    ]
+    assert _children(listed) == [("skill://b/t/y.md", "text/markdown")]
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "skipped the invalid child" in record.getMessage()
+    ]
+    assert len(warnings) == 4
+    assert all("\n" not in warning and "\x1b" not in warning for warning in warnings)
 
 
 @pytest.mark.asyncio

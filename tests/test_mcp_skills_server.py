@@ -1,4 +1,6 @@
 import logging
+import sys
+import unicodedata
 from base64 import b64decode
 from collections.abc import AsyncIterator, Mapping, MutableSequence
 from contextlib import asynccontextmanager
@@ -13,6 +15,7 @@ from draive.mcp.extensions import MCPServing
 from draive.mcp.server import MCPServer
 from draive.mcp.skills import types as skills_types
 from draive.mcp.skills.types import (
+    _NOT_IN_SKILL_URI,  # pyright: ignore[reportPrivateUsage]
     MCPDynamicSkillManifest,
     MCPSkillManifest,
     skill_entry,
@@ -24,7 +27,11 @@ from draive.mcp.types import (
 )
 from draive.resources import Resource, ResourceContent
 from draive.skills import Skill, SkillResource, SkillResourceMissing
-from draive.skills.types import ParsedSkillFile
+from draive.skills.types import (
+    _FRONTMATTER_LIMIT,  # pyright: ignore[reportPrivateUsage]
+    ParsedSkillFile,
+    _UnaliasedLoader,  # pyright: ignore[reportPrivateUsage]
+)
 from tests._mcp_http import HTTPResult, request, serve
 
 _SKILLS = "io.modelcontextprotocol/skills"
@@ -461,6 +468,43 @@ async def test_frontmatter_with_an_anchor_fails_entering(
             await server.__aenter__()
 
 
+def _padded(size: int) -> bytes:
+    # SKILL.md of skill n, the text between its `---` lines of exactly `size` bytes
+    head: str = "name: n\ndescription: The n skill.\nx-pad: "
+    return f"---\n{head}{'p' * (size - len(head))}\n---\nBody.\n".encode()
+
+
+@pytest.mark.asyncio
+async def test_frontmatter_over_the_limit_fails_entering_unparsed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def parsed(self: _UnaliasedLoader) -> Any:
+        raise AssertionError("the frontmatter was parsed")
+
+    monkeypatch.setattr(_UnaliasedLoader, "get_single_data", parsed)
+    loader = _Loader({"SKILL.md": _padded(_FRONTMATTER_LIMIT + 1)})
+    server = MCPServer(name="s", skills=[_loaded("n", loader, paths=())])
+
+    async with ctx.scope("test"):
+        with pytest.raises(ValueError, match="Skill n"):
+            await server.__aenter__()
+
+
+@pytest.mark.asyncio
+async def test_frontmatter_at_the_limit_is_served() -> None:
+    loader = _Loader({"SKILL.md": _padded(_FRONTMATTER_LIMIT)})
+    server = MCPServer(name="s", skills=[_loaded("n", loader, paths=())])
+
+    async with ctx.scope("test"):
+        serving = await server.__aenter__()
+
+    assert isinstance(serving, MCPServing)
+    (entry,) = serving.skills.entries
+    assert len(str(entry.frontmatter["x-pad"])) == _FRONTMATTER_LIMIT - len(
+        "name: n\ndescription: The n skill.\nx-pad: "
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "skill_file",
@@ -665,6 +709,23 @@ def test_skill_file_at_the_uri_of_a_resource_is_refused() -> None:
         MCPServer(name="s", resources=[resource], skills=[_skill("a")])
 
 
+@pytest.mark.parametrize("path", ["my file.md", "a\u00a0b.md", "x\u202e.md", "a\nb.md"])
+def test_skill_file_with_a_character_no_skill_uri_holds_is_refused(path: str) -> None:
+    # its clients would refuse the whole entry (FR-52)
+    with pytest.raises(ValueError, match="Skill a has a file path"):
+        MCPServer(name="s", skills=[_skill("a", files={path: b"x"})])
+
+
+@pytest.mark.asyncio
+async def test_frontmatter_nested_too_deeply_fails_entering() -> None:
+    nested: str = "x-deep: " + "[" * 2_000 + "]" * 2_000
+    loader = _Loader({"SKILL.md": _skill_file("n", nested)})
+    server = MCPServer(name="s", skills=[_loaded("n", loader, paths=())])
+    async with ctx.scope("test"):
+        with pytest.raises(ValueError, match="Skill n"):
+            await server.__aenter__()
+
+
 # --- FR-16: failures while serving ---
 
 
@@ -836,6 +897,28 @@ async def test_served_entries_pass_entry_validation() -> None:
     entry = await _entry(_skill("n", files={"a/b.md": b"b"}))
 
     assert isinstance(skill_entry(entry).entry, MCPSkillManifest)
+
+
+def test_skill_uris_refuse_controls_spaces_separators_and_bidirectional_controls() -> None:
+    bidirectional: set[int] = {
+        0x061C,
+        0x200E,
+        0x200F,
+        *range(0x202A, 0x202F),
+        *range(0x2066, 0x206A),
+    }
+    refused: list[int] = [
+        code for code in range(sys.maxunicode + 1) if _NOT_IN_SKILL_URI.match(chr(code)) is not None
+    ]
+
+    assert refused == [
+        code
+        for code in range(sys.maxunicode + 1)
+        if code <= 0x1F
+        or 0x7F <= code <= 0x9F
+        or code in bidirectional
+        or unicodedata.category(chr(code)) in ("Zs", "Zl", "Zp")
+    ]
 
 
 # --- FR-42 (2): wire types stay private ---

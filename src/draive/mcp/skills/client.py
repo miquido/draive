@@ -18,6 +18,7 @@ from draive.mcp.skills.types import (
     MCPSkillEntry,
     MCPSkillFile,
     MCPSkillManifest,
+    check_directory_child,
     skill_entry,
 )
 from draive.mcp.types import (
@@ -551,7 +552,23 @@ class MCPSkillsClient:
                         ),
                         method="resources/directory/read",
                     )
-                    children.extend(page.resources)
+                    for child in page.resources:
+                        try:
+                            check_directory_child(child)
+
+                        # one invalid child does not hide the others (FR-52)
+                        except ValueError as exc:
+                            ctx.log_warning(
+                                "MCP skills client %s skipped the invalid child %s of %s: %s",
+                                self._client.identifier,
+                                loggable(child.uri),
+                                loggable(uri),
+                                exc,  # the rule violated, never a value
+                            )
+                            continue
+
+                        children.append(child)
+
                     # a cursor requested before means the server cycles (FR-64)
                     if page.next_cursor is Missing or page.next_cursor in requested:
                         break

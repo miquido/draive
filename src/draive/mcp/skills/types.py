@@ -18,6 +18,8 @@ __all__ = (
     "MCPSkillEntry",
     "MCPSkillFile",
     "MCPSkillManifest",
+    "check_directory_child",
+    "is_skill_uri",
     "skill_entry",
 )
 
@@ -25,9 +27,16 @@ __all__ = (
 MCP_SKILLS_EXTENSION: Final[str] = "io.modelcontextprotocol/skills"
 
 _DIGEST: Final[re.Pattern[str]] = re.compile(r"sha256:[0-9a-f]{64}")
-# C0 controls, DEL and C1 controls: line breaks and terminal controls in a URI could forge
-# lines of the catalog the skills tools show (TDS-002 FR-52)
+# C0 controls, DEL and C1 controls: line breaks and terminal controls could forge lines of
+# the catalog the skills tools show (TDS-002 FR-52)
 _CONTROL: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# what no skill URI holds: the control characters, every Unicode space and separator (Zs,
+# Zl, Zp) and the bidirectional controls, which could forge lines of the catalog or disguise
+# a URI as another (TDS-002 FR-52)
+_NOT_IN_SKILL_URI: Final[re.Pattern[str]] = re.compile(
+    r"[\x00-\x20\x7f-\xa0\u061c\u1680\u2000-\u200a\u200e\u200f"
+    r"\u2028-\u202f\u205f\u2066-\u2069\u3000]"
+)
 
 
 def _verified_digest(value: str) -> str:
@@ -163,31 +172,44 @@ def skill_entry(
         # by type only, the message may quote the entry
         raise ValueError(f"Skill entry is malformed: {type(exc).__name__}") from exc
 
+    name, description = _checked_frontmatter(entry.frontmatter)
+    if not entry.uri.endswith("/SKILL.md"):
+        raise ValueError("Skill entry URI does not end in /SKILL.md")
+
+    if not is_skill_uri(entry.uri):
+        raise ValueError("Skill entry URI holds a control, space or bidirectional character")
+
+    if isinstance(entry, MCPSkillManifest):
+        _check_files(entry)
+
+    return MCPReceivedSkill(entry=entry, name=name, description=description)
+
+
+def _checked_frontmatter(
+    frontmatter: Mapping[str, BasicValue],
+    /,
+) -> tuple[str, str]:
+    # the name and the description, raising ValueError naming the rule, never the value
     name: str
     description: str
-    match entry.frontmatter:
+    match frontmatter:
         case {"name": str() as name, "description": str() as description}:
             pass
 
         case _:
             raise ValueError("Skill entry frontmatter has no string name or description")
 
-    try:  # the Agent Skills rules local skills follow, naming the rule, never the value
+    try:  # the Agent Skills rules local skills follow
         ParsedFrontmatter(name=name, description=description)
 
     except ValidationError as exc:
         raise ValueError(f"Skill entry frontmatter is invalid: {exc}") from exc
 
-    if not entry.uri.endswith("/SKILL.md"):
-        raise ValueError("Skill entry URI does not end in /SKILL.md")
+    # whitespace aside, which the catalog collapses: a folded description ends in a line break
+    if _CONTROL.search("".join(description.split())) is not None:
+        raise ValueError("Skill entry frontmatter description holds a control character")
 
-    if _CONTROL.search(entry.uri) is not None:
-        raise ValueError("Skill entry URI holds a control character")
-
-    if isinstance(entry, MCPSkillManifest):
-        _check_files(entry)
-
-    return MCPReceivedSkill(entry=entry, name=name, description=description)
+    return name, description
 
 
 def _check_files(
@@ -205,5 +227,32 @@ def _check_files(
     if len(set(uris)) != len(uris):
         raise ValueError("Skill entry lists a file twice")
 
-    if any(_CONTROL.search(uri) is not None for uri in uris):
-        raise ValueError("Skill entry lists a file URI holding a control character")
+    if not all(is_skill_uri(uri) for uri in uris):
+        raise ValueError(
+            "Skill entry lists a file URI holding a control, space or bidirectional character"
+        )
+
+
+def is_skill_uri(
+    uri: str,
+    /,
+) -> bool:
+    """Whether ``uri`` holds no control, space, separator or bidirectional character, as
+    every skill URI a server sends and a client accepts (TDS-002 FR-15, FR-52)."""
+    return _NOT_IN_SKILL_URI.search(uri) is None
+
+
+def check_directory_child(
+    child: MCPResource,
+    /,
+) -> None:
+    """Check a child of a received directory listing against the skill URI rule of
+    ``skill_entry`` and its ``mimeType`` for control characters (TDS-002 FR-52).
+
+    Raises ``ValueError`` naming the violated rule, never a value.
+    """
+    if not is_skill_uri(child.uri):
+        raise ValueError("Directory child URI holds a control, space or bidirectional character")
+
+    if child.mime_type is not Missing and _CONTROL.search(child.mime_type) is not None:
+        raise ValueError("Directory child mimeType holds a control character")

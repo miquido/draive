@@ -21,6 +21,7 @@ from draive.mcp.skills.types import (
     MCPServedSkills,
     MCPSkillFile,
     MCPSkillManifest,
+    is_skill_uri,
 )
 from draive.mcp.types import (
     INTERNAL_ERROR,
@@ -59,7 +60,8 @@ def skill_files(
     against the URIs of its exact resources.
 
     Raises ``ValueError`` for two skills with one name, a skill file at the URI of an exact
-    resource (TDS-002 FR-15) and a dynamic skill (TDS-002 FR-14).
+    resource or with a character no skill URI holds (TDS-002 FR-15) and a dynamic skill
+    (TDS-002 FR-14).
     """
     names: set[str] = set()
     files: dict[str, tuple[Skill, str]] = {}
@@ -79,6 +81,12 @@ def skill_files(
                     uri: str = _file_uri(skill, path)
                     if uri in resource_uris:
                         raise ValueError(f"Skill file {uri} is the URI of a resource")
+
+                    if not is_skill_uri(uri):  # one its clients would refuse (FR-52)
+                        raise ValueError(
+                            f"Skill {skill.name} has a file path with a control, space or"
+                            " bidirectional character"
+                        )
 
                     files[uri] = (skill, path)
 
@@ -316,5 +324,7 @@ def _frontmatter(
 
         return frontmatter
 
-    except ValueError as exc:  # decoding failures included; no value in the message
+    # decoding failures and frontmatter nested too deeply for the parser included; no value
+    # in the message
+    except (ValueError, RecursionError) as exc:
         raise ValueError(f"Skill {skill.name} has an invalid SKILL.md frontmatter") from exc
