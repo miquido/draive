@@ -1,12 +1,15 @@
+import math
 import mimetypes
 import re
 from collections.abc import Mapping, Sequence
+from datetime import date
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Final, Literal, Protocol, Self, cast, final
 
 import yaml
 from haiway import (
     Alias,
+    BasicValue,
     Directory,
     FileException,
     Files,
@@ -455,8 +458,7 @@ class Skill(State):
             resources=resources,
             meta=Meta.of(
                 {
-                    **parsed_skill.frontmatter.metadata,
-                    **parsed_skill.frontmatter.optional_metadata,
+                    **ParsedFrontmatter.meta_values(parsed_skill.frontmatter.to_mapping()),
                     "skill_source": source,
                 }
             ),
@@ -604,10 +606,7 @@ class Skill(State):
             parsed_skill: ParsedSkillFile = ParsedSkillFile.from_file(
                 content.to_bytes().decode("utf-8")
             )
-            if (
-                parsed_skill.frontmatter.name != self.name
-                or parsed_skill.frontmatter.description != self.description
-            ):
+            if not parsed_skill.frontmatter.describes(self):
                 raise ValueError("SKILL.md frontmatter differs from the skill")
 
         except ValueError as exc:
@@ -648,8 +647,8 @@ class Skill(State):
         tool : Tool
             Tool reading skill files.
         """
-        # owned by this tool alone, counts its reads of a dynamic skill
-        read_bytes: int = 0
+        # owned by this tool alone, counts its reads of a dynamic skill (TDS-002 FR-68)
+        reads: SkillReads = SkillReads()
 
         @tool(
             name=name,
@@ -670,7 +669,6 @@ class Skill(State):
         async def load_resource(
             path: str,
         ) -> str | ResourceContent:
-            nonlocal read_bytes
             try:
                 normalized_path: str = _normalize_path(path)
 
@@ -683,30 +681,75 @@ class Skill(State):
             except SkillException as exc:
                 raise ToolError(_read_failure(exc, path=normalized_path)) from exc
 
-            data: bytes = content.to_bytes()
-            if self.resources == "dynamic":
-                # no await between the check and the update, concurrent calls count together
-                read_bytes += len(data)
-                if read_bytes > DYNAMIC_READ_LIMIT:
-                    raise ToolError(
-                        f"Reading resource `{normalized_path}` of skill `{self.name}` failed: "
-                        f"size verification failed, reads of this tool exceeded "
-                        f"{DYNAMIC_READ_LIMIT} bytes"
-                    )
-
-            if is_textual_mime_type(content.mime_type):
-                try:
-                    return data.decode("utf-8")
-
-                except UnicodeDecodeError:
-                    pass
-
-            return content
+            return reads.result(
+                self,
+                content,
+                failure=f"Reading resource `{normalized_path}` of skill `{self.name}` failed",
+            )
 
         return load_resource
 
 
-DYNAMIC_READ_LIMIT: Final[int] = 16_777_216  # 16 MiB
+_DYNAMIC_READ_LIMIT: Final[int] = 16_777_216  # 16 MiB
+
+
+@final
+class SkillReads:
+    """The bytes one reader read of a dynamic skill and the rule turning a read file into a
+    tool result; private to draive.
+
+    A reader is a tool of ``Skill.resources_tool`` (TDS-002 FR-68) or an activation of the MCP
+    skills tools (TDS-002 FR-67); each owns its own count.
+    """
+
+    __slots__ = ("_read",)
+
+    def __init__(self) -> None:
+        self._read: int = 0
+
+    def counted(
+        self,
+        skill: Skill,
+        content: ResourceContent,
+        /,
+    ) -> bytes:
+        """Count the bytes of ``content`` when ``skill`` is dynamic and return them."""
+        data: bytes = content.to_bytes()
+        # a skill with a file list is verified against it instead (TDS-002 FR-26)
+        if skill.resources == "dynamic":
+            self._read += len(data)
+
+        return data
+
+    def result(
+        self,
+        skill: Skill,
+        content: ResourceContent,
+        /,
+        *,
+        failure: str,
+    ) -> str | ResourceContent:
+        """Count ``content`` read of ``skill`` and return it as text when it is textual and
+        decodes as UTF-8, as content otherwise.
+
+        Raises ``ToolError`` starting with ``failure`` when the count exceeds 16 MiB.
+        """
+        # no await between the update and the check, concurrent reads count together
+        data: bytes = self.counted(skill, content)
+        if self._read > _DYNAMIC_READ_LIMIT:
+            raise ToolError(
+                f"{failure}: size verification failed, the reads exceeded"
+                f" {_DYNAMIC_READ_LIMIT} bytes"
+            )
+
+        if _is_textual_mime_type(content.mime_type):
+            try:
+                return data.decode("utf-8")
+
+            except UnicodeDecodeError:
+                pass
+
+        return content
 
 
 def _resource_missing(
@@ -789,15 +832,35 @@ class ParsedFrontmatter(State):
     metadata: Mapping[str, str] = Map()
     allowed_tools: Annotated[str | None, Alias("allowed-tools")] = None
 
-    @property
-    def optional_metadata(self) -> Meta:
-        return Meta.of(
-            {
-                **({"license": self.license} if self.license is not None else {}),
-                **({"compatibility": self.compatibility} if self.compatibility is not None else {}),
-                **({"allowed-tools": self.allowed_tools} if self.allowed_tools is not None else {}),
-            }
-        )
+    @staticmethod
+    def meta_values(
+        frontmatter: Mapping[str, BasicValue],
+        /,
+    ) -> Mapping[str, str]:
+        """The values of a frontmatter a skill keeps in its meta: the string entries of
+        ``metadata``, then the string values of the optional keys; any other value is left out,
+        which keeps a remote entry valid whatever these hold (TDS-002 FR-52)."""
+        metadata: BasicValue = frontmatter.get("metadata")
+        return {
+            **(
+                {key: value for key, value in metadata.items() if isinstance(value, str)}
+                if isinstance(metadata, Mapping)
+                else {}
+            ),
+            **{
+                key: value
+                for key in ("license", "compatibility", "allowed-tools")
+                if isinstance(value := frontmatter.get(key), str)
+            },
+        }
+
+    def describes(
+        self,
+        skill: Skill,
+        /,
+    ) -> bool:
+        """Whether the name and the description are the skill's."""
+        return self.name == skill.name and self.description == skill.description
 
 
 @final
@@ -807,56 +870,156 @@ class ParsedSkillFile(State):
         cls,
         content: str,
     ) -> ParsedSkillFile:
-        content = content.removeprefix("﻿")
-        if not content:
-            raise ValueError("SKILL.md is empty")
+        source, body = _split_skill_file(content)
+        return _parsed_skill_file(_loaded_frontmatter(source), body)
 
-        lines: Sequence[str] = content.splitlines(keepends=True)
-        if not lines or _unterminated(lines[0]) != "---":
-            raise ValueError("SKILL.md frontmatter is missing")
+    @classmethod
+    def with_values(
+        cls,
+        content: bytes,
+        /,
+    ) -> tuple[Mapping[str, BasicValue], ParsedSkillFile]:
+        """Parse a UTF-8 ``SKILL.md`` as ``from_file`` does, parsing its YAML once, and map its
+        frontmatter, with every key, to JSON values (TDS-002 D-30, FR-10, FR-27).
 
-        closing: int | None = next(
-            (index for index, line in enumerate(lines) if index and _unterminated(line) == "---"),
-            None,
-        )
-        if closing is None:
-            raise ValueError("SKILL.md frontmatter is not closed")
+        Raises ``ValueError`` as ``from_file`` does, for content that is no UTF-8 and for a
+        frontmatter which is no mapping or holds a value without a JSON value.
+        """
+        source, body = _split_skill_file(content.decode("utf-8"))
+        loaded: Any = _loaded_frontmatter(source)
+        if not isinstance(loaded, dict):
+            raise ValueError("SKILL.md frontmatter is not a mapping")
 
-        frontmatter_source: str = "\n".join(_unterminated(line) for line in lines[1:closing])
-        body: Sequence[str] = lines[closing + 1 :]
-
-        try:
-            frontmatter = yaml.safe_load(frontmatter_source)
-
-        except yaml.YAMLError as exc:
-            raise ValueError("SKILL.md frontmatter is malformed") from exc
-
-        try:
-            if isinstance(frontmatter, Mapping):
-                # other agent skill formats define additional keys, ignore what is unknown
-                frontmatter = {
-                    key: value
-                    for key, value in cast(Mapping[Any, Any], frontmatter).items()
-                    if key in _FRONTMATTER_KEYS
-                }
-
-            parsed_frontmatter = ParsedFrontmatter.from_mapping(frontmatter)
-
-        except (TypeError, ValueError, ValidationError) as exc:
-            raise ValueError(f"SKILL.md frontmatter is malformed: {exc}") from exc
-
-        return ParsedSkillFile(
-            frontmatter=parsed_frontmatter,
-            frontmatter_source=frontmatter_source,
-            # line breaks of any form become `\n`, the break ending the last line is no part of
-            # the instructions (TDS-002 FR-49)
-            instructions="\n".join(_unterminated(line) for line in body),
-        )
+        return _json_object(cast(Mapping[object, object], loaded)), _parsed_skill_file(loaded, body)
 
     frontmatter: ParsedFrontmatter
-    # the YAML between the `---` lines, which draive.mcp serves with every key (TDS-002 FR-10)
-    frontmatter_source: str
     instructions: ModelInstructions
+
+
+def _split_skill_file(
+    content: str,
+    /,
+) -> tuple[str, Sequence[str]]:
+    # the YAML between the `---` lines and the lines of the body
+    content = content.removeprefix("﻿")
+    if not content:
+        raise ValueError("SKILL.md is empty")
+
+    lines: Sequence[str] = content.splitlines(keepends=True)
+    if not lines or _unterminated(lines[0]) != "---":
+        raise ValueError("SKILL.md frontmatter is missing")
+
+    closing: int | None = next(
+        (index for index, line in enumerate(lines) if index and _unterminated(line) == "---"),
+        None,
+    )
+    if closing is None:
+        raise ValueError("SKILL.md frontmatter is not closed")
+
+    return "\n".join(_unterminated(line) for line in lines[1:closing]), lines[closing + 1 :]
+
+
+def _loaded_frontmatter(
+    source: str,
+    /,
+) -> Any:
+    try:
+        return yaml.safe_load(source)
+
+    except yaml.YAMLError as exc:
+        raise ValueError("SKILL.md frontmatter is malformed") from exc
+
+
+def _parsed_skill_file(
+    frontmatter: Any,
+    body: Sequence[str],
+    /,
+) -> ParsedSkillFile:
+    try:
+        if isinstance(frontmatter, Mapping):
+            # other agent skill formats define additional keys, ignore what is unknown
+            frontmatter = {
+                key: value
+                for key, value in cast(Mapping[Any, Any], frontmatter).items()
+                if key in _FRONTMATTER_KEYS
+            }
+
+        parsed_frontmatter = ParsedFrontmatter.from_mapping(frontmatter)
+
+    except (TypeError, ValueError, ValidationError) as exc:
+        raise ValueError(f"SKILL.md frontmatter is malformed: {exc}") from exc
+
+    return ParsedSkillFile(
+        frontmatter=parsed_frontmatter,
+        # line breaks of any form become `\n`, the break ending the last line is no part of
+        # the instructions (TDS-002 FR-49)
+        instructions="\n".join(_unterminated(line) for line in body),
+    )
+
+
+def _json_object(
+    mapping: Mapping[object, object],
+    /,
+) -> Mapping[str, BasicValue]:
+    values: dict[str, BasicValue] = {}
+    for key, value in mapping.items():
+        json_key: str = _json_key(key)
+        if json_key in values:
+            raise ValueError("SKILL.md frontmatter maps two keys to one string")
+
+        values[json_key] = _json_value(value)
+
+    return values
+
+
+def _json_key(
+    key: object,
+    /,
+) -> str:
+    match key:
+        case str():
+            return key
+
+        case bool():
+            return "true" if key else "false"
+
+        case int():
+            return str(key)
+
+        case None:
+            return "null"
+
+        case date():  # a datetime too
+            return key.isoformat()
+
+        case _:
+            raise ValueError(f"SKILL.md frontmatter holds a {type(key).__name__} key")
+
+
+def _json_value(
+    value: object,
+    /,
+) -> BasicValue:
+    match value:
+        case str() | bool() | int() | None:
+            return value
+
+        case float() if math.isfinite(value):
+            return value
+
+        case date():  # a datetime too
+            return value.isoformat()
+
+        case list():
+            return tuple(_json_value(item) for item in cast(Sequence[object], value))
+
+        case dict():
+            return _json_object(cast(Mapping[object, object], value))
+
+        case _:
+            raise ValueError(
+                f"SKILL.md frontmatter holds a {type(value).__name__} without a JSON value"
+            )
 
 
 def _normalize_path(path: str) -> str:
@@ -880,7 +1043,7 @@ def _unterminated(line: str) -> str:
     return line.splitlines()[0]
 
 
-def is_textual_mime_type(mime_type: str) -> bool:
+def _is_textual_mime_type(mime_type: str) -> bool:
     normalized: str = mime_type.partition(";")[0].lower()
     return (
         normalized.startswith("text/")

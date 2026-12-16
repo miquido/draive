@@ -21,7 +21,6 @@ from draive.mcp.skills.types import (
     MCPServedSkills,
     MCPSkillFile,
     MCPSkillManifest,
-    frontmatter_values,
 )
 from draive.mcp.types import (
     INTERNAL_ERROR,
@@ -33,13 +32,13 @@ from draive.mcp.types import (
     MCPTextResourceContents,
 )
 from draive.resources import ResourceContent
-from draive.skills.types import ParsedSkillFile, Skill, SkillResource
+from draive.skills.types import ParsedSkillFile, Skill
 
 __all__ = (
     "SKILLS_EXTENSION",
     "prepared_skills",
     "skill_file_contents",
-    "skills_by_name",
+    "skill_files",
 )
 
 _SKILL_FILE: Final[str] = "SKILL.md"
@@ -50,49 +49,66 @@ _FILES_LIMIT: Final[int] = 512
 _BYTES_LIMIT: Final[int] = 16_777_216
 
 
-def skills_by_name(
+def skill_files(
     skills: Iterable[Skill],
     /,
     *,
     resource_uris: Collection[str],
-) -> Mapping[str, Skill]:
-    """The skills a server serves by name, checked against the URIs of its exact resources.
+) -> Mapping[str, tuple[Skill, str]]:
+    """The files of the skills a server serves, by URI with their skill and path, checked
+    against the URIs of its exact resources.
 
     Raises ``ValueError`` for two skills with one name, a skill file at the URI of an exact
     resource (TDS-002 FR-15) and a dynamic skill (TDS-002 FR-14).
     """
-    served: dict[str, Skill] = {}
+    names: set[str] = set()
+    files: dict[str, tuple[Skill, str]] = {}
     for skill in skills:
-        if skill.name in served:
+        if skill.name in names:
             raise ValueError(f"Two skills are named {skill.name}")
 
-        for path in _files(skill):
-            if _file_uri(skill, path) in resource_uris:
-                raise ValueError(f"Skill file {_file_uri(skill, path)} is the URI of a resource")
+        names.add(skill.name)
+        match skill.resources:
+            case "dynamic":  # nothing to publish a digest of, so never served (TDS-002 FR-14)
+                raise ValueError(
+                    f"Skill {skill.name} is dynamic, a server serves listed files only"
+                )
 
-        served[skill.name] = skill
+            case resources:
+                for path in resources:
+                    uri: str = _file_uri(skill, path)
+                    if uri in resource_uris:
+                        raise ValueError(f"Skill file {uri} is the URI of a resource")
 
-    return served
+                    files[uri] = (skill, path)
+
+    return files
 
 
 async def prepared_skills(
-    skills: Iterable[Skill],
+    files: Mapping[str, tuple[Skill, str]],
     /,
     *,
     server: str,
 ) -> MCPServedSkills:
-    """Read every file of every skill once and prepare what the server serves of them.
+    """Read every file of every skill of ``skill_files`` once and prepare what the server
+    serves of them.
 
     Raises what a skill's loader raises, and ``ValueError`` for a ``SKILL.md`` whose
     frontmatter is invalid, has no JSON value or differs from the skill (TDS-002 FR-17).
     """
+    skills: dict[str, tuple[Skill, list[str]]] = {}
+    for skill, path in files.values():
+        skills.setdefault(skill.name, (skill, []))[1].append(path)
+
     entries: list[MCPSkillManifest] = []
     directories: dict[str, Sequence[MCPResource]] = {}
     # a host enters its disposables outside of any scope, while loaders may need one, as
     # those reading through haiway Files do; nested in the current scope when there is one
     async with ctx.scope("draive.mcp.skills"):
-        for skill in sorted(skills, key=lambda skill: skill.name):
-            entry, children = await _prepared_skill(skill, server=server)
+        for name in sorted(skills):
+            skill, paths = skills[name]
+            entry, children = await _prepared_skill(skill, paths, server=server)
             entries.append(entry)
             directories.update(children)
 
@@ -101,6 +117,7 @@ async def prepared_skills(
 
 async def _prepared_skill(
     skill: Skill,
+    paths: Iterable[str],
     /,
     *,
     server: str,
@@ -110,7 +127,7 @@ async def _prepared_skill(
     frontmatter: Mapping[str, BasicValue] = _frontmatter(skill, skill_file.to_bytes())
     files: list[MCPSkillFile] = []
     children: dict[str, MutableMapping[str, MCPResource]] = {root: {}}
-    for path in sorted(_files(skill)):  # code point order of the paths (TDS-002 FR-6)
+    for path in sorted(paths):  # code point order of the paths (TDS-002 FR-6)
         content: ResourceContent = skill_file if path == _SKILL_FILE else await skill.resource(path)
         data: bytes = content.to_bytes()
         uri: str = _file_uri(skill, path)
@@ -156,25 +173,22 @@ async def _prepared_skill(
 
 
 async def skill_file_contents(
-    skills: Mapping[str, Skill],
+    files: Mapping[str, tuple[Skill, str]],
     uri: str,
     /,
     *,
     server: str,
 ) -> MCPResourceContents | None:
-    """Read the skill file at ``uri`` through its skill's loader, ``None`` when no skill file
-    is at ``uri`` (TDS-002 FR-9).
+    """Read the skill file at ``uri`` of ``skill_files`` through its skill's loader, ``None``
+    when no skill file is at ``uri`` (TDS-002 FR-9).
 
     Raises ``MCPProtocolError`` ``-32603`` when the loader fails (TDS-002 FR-16).
     """
-    if not uri.startswith("skill://"):
+    file: tuple[Skill, str] | None = files.get(uri)  # exact URIs only
+    if file is None:
         return None
 
-    name, _, path = uri.removeprefix("skill://").partition("/")
-    skill: Skill | None = skills.get(name)
-    if skill is None or path not in _files(skill):  # exact URIs only
-        return None
-
+    skill, path = file
     content: ResourceContent
     try:
         content = await skill.resource(path)
@@ -266,18 +280,6 @@ SKILLS_EXTENSION: Final[MCPServerExtension] = MCPServerExtension(
 )
 
 
-def _files(
-    skill: Skill,
-    /,
-) -> Mapping[str, SkillResource]:
-    match skill.resources:
-        case "dynamic":  # nothing to publish a digest of, so never served (TDS-002 FR-14)
-            raise ValueError(f"Skill {skill.name} is dynamic, a server serves listed files only")
-
-        case files:
-            return files
-
-
 def _root_uri(
     skill: Skill,
     /,
@@ -308,14 +310,11 @@ def _frontmatter(
     /,
 ) -> Mapping[str, BasicValue]:
     try:
-        parsed: ParsedSkillFile = ParsedSkillFile.from_file(skill_file.decode("utf-8"))
-        if (
-            parsed.frontmatter.name != skill.name
-            or parsed.frontmatter.description != skill.description
-        ):
+        frontmatter, parsed = ParsedSkillFile.with_values(skill_file)
+        if not parsed.frontmatter.describes(skill):
             raise ValueError("SKILL.md frontmatter differs from the skill")
 
-        return frontmatter_values(parsed.frontmatter_source)
+        return frontmatter
 
     except ValueError as exc:  # decoding failures included; no value in the message
         raise ValueError(f"Skill {skill.name} has an invalid SKILL.md frontmatter") from exc

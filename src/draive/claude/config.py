@@ -710,7 +710,8 @@ class ClaudeCodeConfig(Configuration):
         Skills served to Claude Code through the draive MCP server of the run, which starts
         whenever a skill is configured, with or without draive tools. A configuration holding
         skills can not be converted to JSON, so it can not be stored in a configuration
-        repository.
+        repository. Two skills of one name or a dynamic skill, as of an ``MCPSkillsClient``,
+        are not checked here: a run raises ``ValueError`` at its start then.
     settings
         Additional settings of Claude Code, merged over the isolating ones. The lists
         ``claudeMdExcludes``, ``allowedMcpServers`` and ``deniedMcpServers``, ``allow`` and

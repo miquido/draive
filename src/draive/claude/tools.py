@@ -113,6 +113,9 @@ class ClaudeCodeToolsBridge:
         ClaudeCodeUnavailable
             When the ``mcp`` extra is not installed or the server fails to start, which includes
             the failure of preparing the entries of the skills.
+        ValueError
+            When two skills have one name, or a skill is dynamic, as of an ``MCPSkillsClient``;
+            the server serves only skills listing their files.
         """
         try:
             from draive.claude._bridge import bridged

@@ -872,8 +872,8 @@ def _plugin_arguments(
     config: ClaudeCodeConfig,
     /,
 ) -> Sequence[str]:
-    # TDS-002 FR-60: runs with skills get it as every run does until the live check of FR-61
-    # shows that it hides served skills, then `or config.skills` joins the condition
+    # runs with skills get it as every run does: Claude Code 2.1.348 reaches no skills of the
+    # bridge with or without it (TDS-002 FR-60, D-58)
     if not config.plugin_directories:
         return ("--disable-slash-commands",)  # plugins bring their own
 

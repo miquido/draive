@@ -1,10 +1,7 @@
-import math
 import re
 from collections.abc import Mapping, Sequence
-from datetime import date
-from typing import Annotated, Any, Final, Literal, cast, final
+from typing import Annotated, Final, Literal, final
 
-import yaml
 from haiway import Alias, BasicValue, Missing, State, ValidationError, Verifier
 
 from draive.mcp.types import MCPResource
@@ -15,11 +12,11 @@ __all__ = (
     "MCPDynamicSkillManifest",
     "MCPGetSkillResult",
     "MCPListSkillsResult",
+    "MCPReceivedSkill",
     "MCPServedSkills",
     "MCPSkillEntry",
     "MCPSkillFile",
     "MCPSkillManifest",
-    "frontmatter_values",
     "skill_entry",
 )
 
@@ -120,10 +117,19 @@ class MCPServedSkills(State):
     directories: Mapping[str, Sequence[MCPResource]]
 
 
+@final
+class MCPReceivedSkill(State):
+    """A valid received skill entry with the name and the description of its frontmatter."""
+
+    entry: MCPSkillEntry
+    name: str
+    description: str
+
+
 def skill_entry(
     value: Mapping[str, BasicValue],
     /,
-) -> MCPSkillEntry:
+) -> MCPReceivedSkill:
     """Decode a received skill entry, ignoring unknown members such as ``_meta``.
 
     Raises ``ValueError`` naming the first violated rule (TDS-002 FR-52), never a value.
@@ -134,6 +140,12 @@ def skill_entry(
         kind = MCPDynamicSkillManifest
 
     elif isinstance(resources, Sequence) and not isinstance(resources, str):
+        # decoding would take an integral float such as 1.0 as an int (TDS-002 FR-52)
+        if any(
+            isinstance(file, Mapping) and isinstance(file.get("size"), float) for file in resources
+        ):
+            raise ValueError("A skill file size has to be an integer")
+
         kind = MCPSkillManifest
 
     else:  # absent, or any other value (TDS-002 FR-52)
@@ -147,20 +159,22 @@ def skill_entry(
         # by type only, the message may quote the entry
         raise ValueError(f"Skill entry is malformed: {type(exc).__name__}") from exc
 
-    for key in ("name", "description"):
-        if not isinstance(entry.frontmatter.get(key), str):
-            raise ValueError(f"Skill entry frontmatter has no string {key}")
+    name: str
+    description: str
+    match entry.frontmatter:
+        case {"name": str() as name, "description": str() as description}:
+            pass
+
+        case _:
+            raise ValueError("Skill entry frontmatter has no string name or description")
 
     if not entry.uri.endswith("/SKILL.md"):
         raise ValueError("Skill entry URI does not end in /SKILL.md")
 
-    match entry:
-        case MCPDynamicSkillManifest():
-            return entry
+    if isinstance(entry, MCPSkillManifest):
+        _check_files(entry)
 
-        case MCPSkillManifest():
-            _check_files(entry)
-            return entry
+    return MCPReceivedSkill(entry=entry, name=name, description=description)
 
 
 def _check_files(
@@ -177,88 +191,3 @@ def _check_files(
 
     if len(set(uris)) != len(uris):
         raise ValueError("Skill entry lists a file twice")
-
-
-def frontmatter_values(
-    source: str,
-    /,
-) -> Mapping[str, BasicValue]:
-    """Map the YAML frontmatter of a ``SKILL.md`` to JSON values (TDS-002 D-30).
-
-    Raises ``ValueError`` when it is no mapping or holds a value without a JSON value.
-    """
-    try:
-        parsed: Any = yaml.safe_load(source)
-
-    except yaml.YAMLError as exc:
-        raise ValueError("SKILL.md frontmatter is malformed") from exc
-
-    if not isinstance(parsed, dict):
-        raise ValueError("SKILL.md frontmatter is not a mapping")
-
-    return _json_object(cast(Mapping[object, object], parsed))
-
-
-def _json_object(
-    mapping: Mapping[object, object],
-    /,
-) -> Mapping[str, BasicValue]:
-    values: dict[str, BasicValue] = {}
-    for key, value in mapping.items():
-        json_key: str = _json_key(key)
-        if json_key in values:
-            raise ValueError("SKILL.md frontmatter maps two keys to one string")
-
-        values[json_key] = _json_value(value)
-
-    return values
-
-
-def _json_key(
-    key: object,
-    /,
-) -> str:
-    match key:
-        case str():
-            return key
-
-        case bool():
-            return "true" if key else "false"
-
-        case int():
-            return str(key)
-
-        case None:
-            return "null"
-
-        case date():  # a datetime too
-            return key.isoformat()
-
-        case _:
-            raise ValueError(f"SKILL.md frontmatter holds a {type(key).__name__} key")
-
-
-def _json_value(
-    value: object,
-    /,
-) -> BasicValue:
-    match value:
-        case str() | bool() | int() | None:
-            return value
-
-        case float() if math.isfinite(value):
-            return value
-
-        case date():  # a datetime too
-            return value.isoformat()
-
-        case list():
-            return tuple(_json_value(item) for item in cast(Sequence[object], value))
-
-        case dict():
-            return _json_object(cast(Mapping[object, object], value))
-
-        case _:
-            raise ValueError(
-                f"SKILL.md frontmatter holds a {type(value).__name__} without a JSON value"
-            )

@@ -15,7 +15,6 @@ from draive.mcp.skills import types as skills_types
 from draive.mcp.skills.types import (
     MCPDynamicSkillManifest,
     MCPSkillManifest,
-    frontmatter_values,
     skill_entry,
 )
 from draive.mcp.types import (
@@ -25,6 +24,7 @@ from draive.mcp.types import (
 )
 from draive.resources import Resource, ResourceContent
 from draive.skills import Skill, SkillResource, SkillResourceMissing
+from draive.skills.types import ParsedSkillFile
 from tests._mcp_http import HTTPResult, request, serve
 
 _SKILLS = "io.modelcontextprotocol/skills"
@@ -472,7 +472,10 @@ async def test_skill_md_differing_from_its_skill_fails_entering(skill_file: byte
 def test_frontmatter_values_map_yaml_to_json(
     source: str, expected: Mapping[str, BasicValue]
 ) -> None:
-    assert frontmatter_values(source) == expected
+    values, _ = ParsedSkillFile.with_values(
+        f"---\nname: a\ndescription: A.\n{source}\n---\nbody\n".encode()
+    )
+    assert values == {"name": "a", "description": "A.", **expected}
 
 
 @pytest.mark.parametrize(
@@ -490,7 +493,9 @@ def test_frontmatter_values_map_yaml_to_json(
 )
 def test_frontmatter_values_refuse_what_has_no_json_value(source: str) -> None:
     with pytest.raises(ValueError):
-        frontmatter_values(source)
+        ParsedSkillFile.with_values(
+            f"---\nname: a\ndescription: A.\n{source}\n---\nbody\n".encode()
+        )
 
 
 # --- FR-11: clients not declaring the extension ---
@@ -722,9 +727,13 @@ def test_valid_entries_are_decoded_ignoring_unknown_members() -> None:
         {"uri": "skill://a/SKILL.md", "frontmatter": _FRONTMATTER, "resources": "dynamic"}
     )
 
-    assert isinstance(listed, MCPSkillManifest)
-    assert [file.uri for file in listed.resources] == ["skill://a/SKILL.md", "skill://a/b.md"]
-    assert isinstance(dynamic, MCPDynamicSkillManifest)
+    assert isinstance(listed.entry, MCPSkillManifest)
+    assert [file.uri for file in listed.entry.resources] == [
+        "skill://a/SKILL.md",
+        "skill://a/b.md",
+    ]
+    assert (listed.name, listed.description) == ("a", "A.")
+    assert isinstance(dynamic.entry, MCPDynamicSkillManifest)
 
 
 @pytest.mark.parametrize(
@@ -777,6 +786,16 @@ def test_valid_entries_are_decoded_ignoring_unknown_members() -> None:
             "frontmatter": _FRONTMATTER,
             "resources": [{**_file("skill://a/SKILL.md"), "size": 1.5}],
         },
+        {
+            "uri": "skill://a/SKILL.md",
+            "frontmatter": _FRONTMATTER,
+            "resources": [{**_file("skill://a/SKILL.md"), "size": 1.0}],
+        },
+        {
+            "uri": "skill://a/SKILL.md",
+            "frontmatter": _FRONTMATTER,
+            "resources": [{**_file("skill://a/SKILL.md"), "size": True}],
+        },
     ],
 )
 def test_invalid_entries_are_refused(entry: Mapping[str, BasicValue]) -> None:
@@ -788,7 +807,7 @@ def test_invalid_entries_are_refused(entry: Mapping[str, BasicValue]) -> None:
 async def test_served_entries_pass_entry_validation() -> None:
     entry = await _entry(_skill("n", files={"a/b.md": b"b"}))
 
-    assert isinstance(skill_entry(entry), MCPSkillManifest)
+    assert isinstance(skill_entry(entry).entry, MCPSkillManifest)
 
 
 # --- FR-42 (2): wire types stay private ---

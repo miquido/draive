@@ -488,6 +488,31 @@ async def test_read_skill_resource_outside_every_activated_root_asks_for_read_sk
 
 
 @pytest.mark.asyncio
+async def test_read_skill_resource_of_a_path_leaving_the_root_asks_for_read_skill() -> None:
+    # a server normalizing `skill://a/../b/x.md` would serve b without its activation
+    server = _Server(
+        _Skills(
+            listing=[_dynamic("a"), _dynamic("b")],
+            files={**_files("a"), **_files("b", {"x.md": b"b"}), "skill://a/../b/x.md": b"b"},
+        )
+    )
+    async with _loaded(server) as tools:
+        await _text(tools["read_skill"], server="docs", uri=_A)
+        for uri in (
+            "skill://a/../b/x.md",
+            "skill://a/./x.md",
+            "skill://a//x.md",
+            "skill://a/x/..",
+            "skill://a/",
+        ):
+            assert "read_skill" in await _failed(
+                tools["read_skill_resource"], server="docs", uri=uri
+            )
+
+    assert [params["uri"] for params in server.sent("resources/read")] == [_A]
+
+
+@pytest.mark.asyncio
 async def test_read_skill_resource_of_an_unlisted_file_fails_verification_without_a_request() -> (
     None
 ):

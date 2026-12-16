@@ -1,4 +1,5 @@
 from base64 import b64decode
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from time import monotonic_ns
@@ -12,10 +13,10 @@ from draive.mcp.skills.types import (
     MCP_SKILLS_EXTENSION,
     MCPDirectoryReadResult,
     MCPDynamicSkillManifest,
+    MCPReceivedSkill,
     MCPSkillEntry,
     MCPSkillFile,
     MCPSkillManifest,
-    frontmatter_values,
     skill_entry,
 )
 from draive.mcp.types import (
@@ -30,25 +31,23 @@ from draive.mcp.types import (
 )
 from draive.resources import ResourceContent
 from draive.skills.types import (
-    DYNAMIC_READ_LIMIT,
+    ParsedFrontmatter,
     ParsedSkillFile,
     Skill,
     SkillException,
     SkillLoading,
     SkillLoadingFailed,
+    SkillReads,
     SkillResource,
     SkillResourceMissing,
     SkillUnavailable,
     SkillVerificationFailed,
-    is_textual_mime_type,
 )
 from draive.tools import Tool, ToolError, ToolsProvider, tool
 
 __all__ = ("MCPSkillsClient",)
 
 _SKILL_FILE: Final[str] = "SKILL.md"
-# frontmatter keys a skill keeps in its meta besides the metadata map, as from_directory does
-_OPTIONAL_FRONTMATTER: Final[tuple[str, ...]] = ("license", "compatibility", "allowed-tools")
 # skills a search returns at most (FR-56)
 _SEARCH_LIMIT: Final[int] = 20
 
@@ -87,8 +86,16 @@ class _RemoteSkill(State):
         uri: str,
         /,
     ) -> bool:
-        """Whether ``uri`` is the root directory of the skill or below it."""
-        return uri == self.directory or uri.startswith(f"{self.directory}/")
+        """Whether ``uri`` is the root directory of the skill or a normalized path below it.
+
+        A path with an empty, ``.`` or ``..`` segment is not covered: it must not escape the
+        root on a server normalizing it (FR-47), as no listed file has one (FR-52).
+        """
+        if uri == self.directory:
+            return True
+
+        path: str = uri.removeprefix(f"{self.directory}/")
+        return path != uri and all(segment not in ("", ".", "..") for segment in path.split("/"))
 
 
 @final
@@ -424,19 +431,16 @@ class MCPSkillsClient:
         uri: str,
         /,
     ) -> _SkillRead:
-        """Read the file or the directory at ``uri`` of ``remote`` (FR-31, FR-44, FR-69).
+        """Read the file or the directory at ``uri``, which ``remote`` covers (FR-31, FR-44,
+        FR-69).
 
         A file of a skill with a file list is read through the skill, a directory above its
         files is listed filtered to them; any other URI fails verification as unlisted. A
         URI of a dynamic skill is read as a file first and, when the server answers
         ``-32602`` and reads directories, listed unfiltered.
 
-        Raises ``ValueError`` when ``remote`` does not cover ``uri``, and what reading the
-        skill raises.
+        Raises what reading the skill raises.
         """
-        if not remote.covers(uri):
-            raise ValueError("The URI is outside of the skill")
-
         match remote.entry:
             case MCPSkillManifest() as entry:
                 return await self._listed_resource_at(remote, entry, uri)
@@ -451,27 +455,24 @@ class MCPSkillsClient:
         uri: str,
         /,
     ) -> _SkillRead:
-        root: str = f"{remote.directory}/"
-        directories: set[str] = {remote.directory}
         for file in entry.resources:
-            path: str = file.uri.removeprefix(root)
             if file.uri == uri:
-                return await remote.skill.resource(path)
+                return await remote.skill.resource(file.uri.removeprefix(f"{remote.directory}/"))
 
-            *segments, _ = path.split("/")
-            directories.update(
-                root + "/".join(segments[:index]) for index in range(1, len(segments) + 1)
-            )
-
-        if uri not in directories:  # a read of an unlisted file (FR-44)
-            raise self._verification_failed(entry, "unlisted")
+        files: Sequence[str] = sorted(file.uri for file in entry.resources)
+        if not _above(files, uri):  # a read of an unlisted file (FR-44)
+            raise self._verification_failed(entry, remote.skill.name, "unlisted")
 
         match await self._directory(remote, uri):
             case _Directory(children=children):
-                listed: set[str] = directories | {file.uri for file in entry.resources}
                 # a live listing does not extend the held entry (FR-31)
                 return _Directory(
-                    children=tuple(child for child in children if child.uri in listed)
+                    children=tuple(
+                        child
+                        for child in children
+                        if _holds(files, child.uri)
+                        or (remote.covers(child.uri) and _above(files, child.uri))
+                    )
                 )
 
             case _DirectoryUnavailable() as unavailable:
@@ -488,7 +489,7 @@ class MCPSkillsClient:
             return await remote.skill.resource(_SKILL_FILE)
 
         try:
-            return await self._read(entry, uri)
+            return await self._read(entry, remote.skill.name, uri)
 
         except SkillResourceMissing:
             # no file there, perhaps a directory (FR-69); missing on a server reading no
@@ -511,7 +512,7 @@ class MCPSkillsClient:
             settings = self._settings()
 
         except MCPException as exc:  # not entered, as a request would fail
-            raise self._read_failed(remote.entry, uri, exc) from exc
+            raise self._read_failed(remote.entry, remote.skill.name, uri, exc) from exc
 
         if settings is None or settings.get("directoryRead") is not True:
             return _DirectoryUnavailable()  # no directory read is sent (FR-31)
@@ -532,7 +533,7 @@ class MCPSkillsClient:
                 )
 
             except MCPException as exc:
-                raise self._read_failed(remote.entry, uri, exc) from exc
+                raise self._read_failed(remote.entry, remote.skill.name, uri, exc) from exc
 
             children.extend(page.resources)
             # a cursor requested before means the server cycles (FR-64)
@@ -555,10 +556,11 @@ class MCPSkillsClient:
         if not isinstance(value, Mapping):
             raise ValueError("Skill entry is no object")
 
-        entry: MCPSkillEntry = skill_entry(value)
-        root: str = entry.uri.removesuffix(_SKILL_FILE)  # keeps the slash ending the root
-        match entry:
-            case MCPSkillManifest():
+        received: MCPReceivedSkill = skill_entry(value)
+        name: str = received.name
+        root: str = received.entry.uri.removesuffix(_SKILL_FILE)  # keeps the slash ending it
+        match received.entry:
+            case MCPSkillManifest() as entry:
                 files: Mapping[str, MCPSkillFile] = {
                     file.uri.removeprefix(root): file for file in entry.resources
                 }
@@ -568,39 +570,32 @@ class MCPSkillsClient:
                     /,
                 ) -> ResourceContent:
                     # the skill requests only the paths it lists (FR-44)
-                    return await self._verified(entry, files[path])
+                    return await self._verified(entry, name, files[path])
 
-                return self._built(entry, _skill_resources(files), load_listed)
+                return self._built(received, _skill_resources(files), load_listed)
 
-            case MCPDynamicSkillManifest():
+            case MCPDynamicSkillManifest() as entry:
 
                 async def load_dynamic(
                     path: str,
                     /,
                 ) -> ResourceContent:
-                    content: ResourceContent = await self._read(entry, f"{root}{path}")
+                    content: ResourceContent = await self._read(entry, name, f"{root}{path}")
                     if path == _SKILL_FILE:
-                        self._check_frontmatter(entry, content)
+                        self._check_frontmatter(entry, name, content)
 
                     return content  # unverified otherwise (FR-28)
 
-                return self._built(entry, "dynamic", load_dynamic)
+                return self._built(received, "dynamic", load_dynamic)
 
     def _built(
         self,
-        entry: MCPSkillEntry,
+        received: MCPReceivedSkill,
         resources: Mapping[str, SkillResource] | Literal["dynamic"],
         loading: SkillLoading,
         /,
     ) -> _RemoteSkill:
-        name: str
-        description: str
-        match entry.frontmatter:
-            case {"name": str() as name, "description": str() as description}:
-                pass
-
-            case _:  # checked by skill_entry
-                raise ValueError("Skill entry frontmatter has no string name or description")
+        entry: MCPSkillEntry = received.entry
 
         def unlisted(
             skill: str,
@@ -611,27 +606,16 @@ class MCPSkillsClient:
         ) -> SkillVerificationFailed:
             # a read of a file the held entry does not list (FR-44); a dynamic skill lists
             # no files, so it never asks
-            return self._verification_failed(entry, "unlisted")
+            return self._verification_failed(entry, skill, "unlisted")
 
-        metadata: BasicValue = entry.frontmatter.get("metadata")
         return _RemoteSkill(
             skill=Skill(
-                name=name,
-                description=description,
+                name=received.name,
+                description=received.description,
                 resources=resources,
                 meta=Meta.of(
                     {
-                        # the values the local format allows, which are strings
-                        **(
-                            {key: item for key, item in metadata.items() if isinstance(item, str)}
-                            if isinstance(metadata, Mapping)
-                            else {}
-                        ),
-                        **{
-                            key: entry.frontmatter[key]
-                            for key in _OPTIONAL_FRONTMATTER
-                            if isinstance(entry.frontmatter.get(key), str)
-                        },
+                        **ParsedFrontmatter.meta_values(entry.frontmatter),
                         "mcp_server": self._client.identifier,
                         "skill_uri": entry.uri,
                     }
@@ -648,6 +632,7 @@ class MCPSkillsClient:
     async def _verified(
         self,
         entry: MCPSkillManifest,
+        name: str,
         file: MCPSkillFile,
         /,
     ) -> ResourceContent:
@@ -655,19 +640,19 @@ class MCPSkillsClient:
         invalidations: int = self._invalidations
         content: ResourceContent | None = self._files.get(key)
         if content is None:
-            content = await self._read(entry, file.uri)
+            content = await self._read(entry, name, file.uri)
             data: bytes = content.to_bytes()
             # the size first, the digest is not computed for a file of another size (FR-26)
             if len(data) != file.size:
-                raise self._verification_failed(entry, "size")
+                raise self._verification_failed(entry, name, "size")
 
             # inline on the event loop, a deliberate exception (NFR-2, D-22)
             if f"sha256:{sha256(data).hexdigest()}" != file.digest:
-                raise self._verification_failed(entry, "digest")
+                raise self._verification_failed(entry, name, "digest")
 
         # also from the cache: another entry may hold the same file with another frontmatter
         if file.uri == entry.uri:
-            self._check_frontmatter(entry, content)
+            self._check_frontmatter(entry, name, content)
 
         # verified bytes only (FR-55), none kept when a verification failure came while the
         # file was read (FR-45)
@@ -679,6 +664,7 @@ class MCPSkillsClient:
     async def _read(
         self,
         entry: MCPSkillEntry,
+        name: str,
         uri: str,
         /,
     ) -> ResourceContent:
@@ -692,9 +678,19 @@ class MCPSkillsClient:
             )
             match contents.contents:
                 case [MCPTextResourceContents(text=text, mime_type=mime_type)]:
-                    # the bytes of a text are its UTF-8 encoding (FR-26, D-13)
+                    encoded: bytes
+                    try:  # the bytes of a text are its UTF-8 encoding (FR-26, D-13)
+                        encoded = text.encode()
+
+                    # a lone surrogate; not chained: the exception quotes the received text
+                    except UnicodeEncodeError:
+                        raise MCPInvalidMessage(
+                            "MCP server answered resources/read with a text without UTF-8 encoding",
+                            server=self._client.identifier,
+                        ) from None
+
                     return ResourceContent.of(
-                        text.encode(),
+                        encoded,
                         mime_type="text/plain" if mime_type is Missing else mime_type,
                     )
 
@@ -723,16 +719,16 @@ class MCPSkillsClient:
                     )
 
         except MCPException as exc:
-            raise self._read_failed(entry, uri, exc) from exc
+            raise self._read_failed(entry, name, uri, exc) from exc
 
     def _read_failed(
         self,
         entry: MCPSkillEntry,
+        name: str,
         uri: str,
         exc: MCPException,
         /,
     ) -> SkillResourceMissing | SkillLoadingFailed:
-        name: str = _name(entry)
         if isinstance(exc, MCPProtocolError) and exc.code == INVALID_PARAMS:
             # an unknown file or directory (FR-34, FR-69)
             return SkillResourceMissing(
@@ -745,24 +741,25 @@ class MCPSkillsClient:
     def _check_frontmatter(
         self,
         entry: MCPSkillEntry,
+        name: str,
         content: ResourceContent,
         /,
     ) -> None:
         values: Mapping[str, BasicValue]
         try:  # parsed as the server parses it (FR-10, FR-27)
-            values = frontmatter_values(
-                ParsedSkillFile.from_file(content.to_bytes().decode("utf-8")).frontmatter_source
-            )
+            values, _ = ParsedSkillFile.with_values(content.to_bytes())
 
-        except ValueError as exc:  # no JSON value, or no frontmatter at all
-            raise self._verification_failed(entry, "frontmatter") from exc
+        # no JSON value, no frontmatter at all, or one nested deeper than the parser recurses
+        except (ValueError, RecursionError) as exc:
+            raise self._verification_failed(entry, name, "frontmatter") from exc
 
         if not _same(values, entry.frontmatter):
-            raise self._verification_failed(entry, "frontmatter")
+            raise self._verification_failed(entry, name, "frontmatter")
 
     def _verification_failed(
         self,
         entry: MCPSkillEntry,
+        name: str,
         reason: Literal["digest", "size", "frontmatter", "unlisted"],
         /,
     ) -> SkillVerificationFailed:
@@ -782,7 +779,7 @@ class MCPSkillsClient:
             key: content for key, content in self._files.items() if not key[0].startswith(root)
         }
         return SkillVerificationFailed(
-            _name(entry),
+            name,
             source=f"{self._client.identifier} {entry.uri}",
             reason=reason,
         )
@@ -856,16 +853,16 @@ class _Activation:
     """A skill activated by ``read_skill`` and the bytes read through it, counted for a dynamic
     skill (FR-62, FR-67); owned by one provider."""
 
-    __slots__ = ("read", "remote")
+    __slots__ = ("reads", "remote")
 
     def __init__(
         self,
         remote: _RemoteSkill,
-        read: int,
+        reads: SkillReads,
         /,
     ) -> None:
         self.remote: _RemoteSkill = remote
-        self.read: int = read
+        self.reads: SkillReads = reads
 
 
 @final
@@ -1033,25 +1030,23 @@ class _SkillsTools:
         client: MCPSkillsClient = self._client(server)
         remote: _RemoteSkill
         content: ResourceContent
-        instructions: str
         try:
             remote = await client.__mcp_skill__(uri)
-            # the verified SKILL.md, its size counted for a dynamic skill below
+            # the verified SKILL.md, counted for a dynamic skill below
             content = await remote.skill.resource(_SKILL_FILE)
-            instructions = ParsedSkillFile.from_file(
-                content.to_bytes().decode("utf-8")
-            ).instructions
 
         except (SkillException, MCPException) as exc:
             raise ToolError(
                 f"Reading skill `{uri}` of server `{server}` failed: {_failure(exc)}"
             ) from exc
 
+        reads: SkillReads = SkillReads()
+        # verified, so it parses
+        instructions: str = ParsedSkillFile.from_file(
+            reads.counted(remote.skill, content).decode("utf-8")
+        ).instructions
         # one step, no await since the skill was read
-        self._activations[server, uri] = _Activation(
-            remote,
-            len(content.to_bytes()) if remote.skill.resources == "dynamic" else 0,
-        )
+        self._activations[server, uri] = _Activation(remote, reads)
         return (
             f"Skill {remote.skill.name} from server {server}, base URI {remote.directory};"
             f" resolve relative references against the base URI.\n\n{instructions}"
@@ -1093,24 +1088,11 @@ class _SkillsTools:
                 return f"Listing the directory {uri} is not available on server `{server}`"
 
             case ResourceContent() as content:
-                data: bytes = content.to_bytes()
-                if activation.remote.skill.resources == "dynamic":
-                    # no await between the check and the update, concurrent reads count together
-                    activation.read += len(data)
-                    if activation.read > DYNAMIC_READ_LIMIT:
-                        raise ToolError(
-                            f"Reading `{uri}` of server `{server}` failed: size verification"
-                            f" failed, the reads of the skill exceeded {DYNAMIC_READ_LIMIT} bytes"
-                        )
-
-                if is_textual_mime_type(content.mime_type):
-                    try:
-                        return data.decode("utf-8")
-
-                    except UnicodeDecodeError:
-                        pass
-
-                return content
+                return activation.reads.result(
+                    activation.remote.skill,
+                    content,
+                    failure=f"Reading `{uri}` of server `{server}` failed",
+                )
 
     def _activation(
         self,
@@ -1179,15 +1161,6 @@ def _failure(
             return type(exc).__name__
 
 
-def _name(
-    entry: MCPSkillEntry,
-    /,
-) -> str:
-    # the URI stands in for a name only for entries skill_entry would refuse
-    name: BasicValue = entry.frontmatter.get("name")
-    return name if isinstance(name, str) else entry.uri
-
-
 def _same(
     left: BasicValue,
     right: BasicValue,
@@ -1222,6 +1195,28 @@ def _same(
                 and len(left) == len(right)
                 and all(_same(item, other) for item, other in zip(left, right, strict=True))
             )
+
+
+def _holds(
+    files: Sequence[str],
+    uri: str,
+    /,
+) -> bool:
+    # whether the sorted file URIs hold `uri`
+    index: int = bisect_left(files, uri)
+    return index < len(files) and files[index] == uri
+
+
+def _above(
+    files: Sequence[str],
+    directory: str,
+    /,
+) -> bool:
+    # whether a URI of the sorted file URIs is below `directory`, of a skill covering it: the
+    # URIs starting with its path are next to each other in code point order, so the first of
+    # them tells without building the URI of every directory above every file
+    index: int = bisect_left(files, f"{directory}/")
+    return index < len(files) and files[index].startswith(f"{directory}/")
 
 
 def _skill_resources(

@@ -204,7 +204,9 @@ def claude_code_agent(
         preparation, did not finish within the timeout.
     ValueError
         When the message or the working directory is not supported, or a tool can not be exposed
-        to Claude Code - its handling is not ``response`` or its name is not accepted.
+        to Claude Code - its handling is not ``response`` or its name is not accepted. A run
+        also raises it at its start when ``ClaudeCodeConfig.skills`` holds two skills of one
+        name or a dynamic skill.
     """
     toolbox: Toolbox = Toolbox.of(tools)
     if toolbox.tools:

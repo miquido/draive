@@ -47,7 +47,7 @@ from draive.mcp.skills.server import (
     SKILLS_EXTENSION,
     prepared_skills,
     skill_file_contents,
-    skills_by_name,
+    skill_files,
 )
 from draive.mcp.types import (
     INVALID_PARAMS,
@@ -167,7 +167,7 @@ class MCPServer:
         "_observability",
         "_resources",
         "_resources_listing",
-        "_skills",
+        "_skill_files",
         "_templates",
         "_templates_listing",
         "_toolbox",
@@ -216,7 +216,7 @@ class MCPServer:
             self._templates_listing,
         ) = _prepared_resources(resources)
         # skill files are exact URIs too, read before templates and never listed (FR-53)
-        self._skills: Mapping[str, Skill] = skills_by_name(
+        self._skill_files: Mapping[str, tuple[Skill, str]] = skill_files(
             skills,
             resource_uris=self._resources.keys(),
         )
@@ -235,12 +235,14 @@ class MCPServer:
                     "resources/templates/list": MCPServer._templates_list,
                     "resources/read": MCPServer._resources_read,
                 }
-                if self._resources or self._templates or self._skills
+                if self._resources or self._templates or self._skill_files
                 else {}
             ),
         }
         # the derived extensions (FR-153, D-72)
-        self._extensions: Sequence[MCPServerExtension] = (SKILLS_EXTENSION,) if self._skills else ()
+        self._extensions: Sequence[MCPServerExtension] = (
+            (SKILLS_EXTENSION,) if self._skill_files else ()
+        )
         self._authorization: MCPServerAuthorization | None = authorization
         self._allowed_origins: Collection[str] = tuple(allowed_origins)
         self._message_limit: int = message_limit
@@ -285,7 +287,7 @@ class MCPServer:
             server=self._info.name,
             identity=self._identity,
             principal=self._authorization.principal if self._authorization is not None else None,
-            skills=await prepared_skills(self._skills.values(), server=self._info.name),
+            skills=await prepared_skills(self._skill_files, server=self._info.name),
             tool=self._toolbox.tools.get,
             tools_call=self._tools_call,
         )
@@ -592,7 +594,7 @@ class MCPServer:
             raise MCPProtocolError(INVALID_PARAMS, "Invalid params", server=self._info.name)
 
         skill_file: MCPResourceContents | None = await skill_file_contents(
-            self._skills,
+            self._skill_files,
             uri,
             server=self._info.name,
         )

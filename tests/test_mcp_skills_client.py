@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 from base64 import b64encode
 from collections.abc import AsyncIterator, Mapping, MutableSequence, Sequence
 from contextlib import asynccontextmanager
@@ -746,6 +747,8 @@ async def test_binary_file_round_trips_as_blob() -> None:
             ]
         },
         {"contents": [{"uri": "skill://a/a.md", "blob": "not base64!"}]},
+        # a lone surrogate has no UTF-8 encoding
+        {"contents": [{"uri": "skill://a/a.md", "text": "\ud800"}]},
         {"nothing": True},
     ],
 )
@@ -920,6 +923,27 @@ async def test_cached_skill_file_is_checked_against_each_entry_frontmatter() -> 
             await second.resource("SKILL.md")
 
     assert raised.value.reason == "frontmatter"
+
+
+@pytest.mark.asyncio
+async def test_too_deeply_nested_frontmatter_fails_verification_and_refreshes() -> None:
+    skill_file: bytes = _skill_file("a", "x: " + "[" * 5000 + "]" * 5000)
+    server = _Server(
+        _Skills(
+            listing=[_entry("a", skill_file=skill_file)],
+            files={"skill://a/SKILL.md": skill_file},
+            ttl_ms=60_000,
+        )
+    )
+    async with _client(server) as skills:
+        (skill,) = await skills.skills()
+        with pytest.raises(SkillVerificationFailed) as raised:
+            await skill.instructions()
+
+        await skills.skills()
+
+    assert raised.value.reason == "frontmatter"
+    assert len(server.sent("skills/list")) == 2
 
 
 # --- FR-39: observability ---
@@ -1316,10 +1340,26 @@ async def test_unlisted_uri_fails_verification_without_a_request() -> None:
 
             assert raised.value.reason == "unlisted"
 
-        with pytest.raises(ValueError):
-            await _at(skills, remote, "skill://b/b.md")
-
     assert [method for method, _ in server.requests] == ["server/discover", "skills/get"]
+
+
+@pytest.mark.asyncio
+async def test_directory_above_a_deep_file_is_decided_without_its_prefixes() -> None:
+    # a 32 KB entry of one file 16,000 directories deep: building the URI of every directory
+    # above it took about a second and hundreds of MB for each decision
+    deep: str = "d/" * 16_000 + "x.md"
+    server = _Server(_Skills(listing=[_entry("a", {deep: b"x"})]))
+    async with _client(server) as skills:
+        remote = await _remote(skills, "skill://a/SKILL.md")
+        started: float = time.perf_counter()
+        read = await _at(skills, remote, f"skill://a/{deep.removesuffix('/x.md')}")
+        with pytest.raises(SkillVerificationFailed):
+            await _at(skills, remote, f"skill://a/{deep.removesuffix('x.md')}y.md")
+
+        elapsed: float = time.perf_counter() - started
+
+    assert isinstance(read, _DirectoryUnavailable)
+    assert elapsed < 0.2
 
 
 @pytest.mark.asyncio
