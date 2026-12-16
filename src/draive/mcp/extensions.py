@@ -1,5 +1,7 @@
 import re
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from asyncio import Timeout, timeout
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping
+from contextlib import asynccontextmanager
 from time import monotonic, monotonic_ns
 from typing import ClassVar, Final, Literal, Protocol, final
 from uuid import UUID
@@ -12,6 +14,7 @@ from draive.mcp.types import (
     MCPClientCapabilities,
     MCPImplementation,
     MCPProtocolError,
+    MCPTimeout,
 )
 from draive.tools import Tool
 
@@ -203,6 +206,11 @@ class MCPClientSession(Protocol):
         """Equal to ``MCPClient.identifier`` (FR-165)."""
         ...
 
+    @property
+    def request_timeout(self) -> float:
+        """The client's ``request_timeout``, also the deadline of a whole listing (FR-19)."""
+        ...
+
     async def request(
         self,
         method: str,
@@ -346,6 +354,30 @@ def expiry(
 ) -> int:
     # in integer nanoseconds, exact for any ttlMs; an absent one is 0, a result never reused
     return monotonic_ns() + (0 if ttl_ms is Missing else ttl_ms) * 1_000_000
+
+
+@asynccontextmanager
+async def listing_deadline(
+    method: str,
+    /,
+    *,
+    limit: float,
+    server: str,
+) -> AsyncGenerator[None]:
+    """Bound every page of one listing by one deadline of ``limit`` seconds, raising
+    ``MCPTimeout`` with ``method`` when it passes (FR-19, D-103)."""
+    # one deadline over every page of a listing, as a server can issue a fresh cursor forever;
+    # each page keeps its own request timeout, which never ends later than this one
+    deadline: Timeout = timeout(limit)
+    try:
+        async with deadline:
+            yield
+
+    except TimeoutError as exc:
+        if not deadline.expired():
+            raise  # not the deadline's: from the authentication hook
+
+        raise MCPTimeout(method=method, timeout=limit, server=server) from exc
 
 
 def loggable(

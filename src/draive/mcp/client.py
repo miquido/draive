@@ -1,5 +1,5 @@
 import json
-from asyncio import CancelledError, Task, TaskGroup, Timeout, current_task, gather, timeout
+from asyncio import CancelledError, Task, TaskGroup, current_task, gather
 from base64 import b64decode, urlsafe_b64decode, urlsafe_b64encode
 from collections import Counter
 from collections.abc import (
@@ -45,6 +45,7 @@ from draive.mcp.extensions import (
     MCPResultCompletion,
     MCPSentRequest,
     expiry,
+    listing_deadline,
     loggable,
 )
 from draive.mcp.http import MCPHTTPTransport, transport_owned
@@ -88,7 +89,6 @@ from draive.mcp.types import (
     MCPSubscriptionFilter,
     MCPTextContent,
     MCPTextResourceContents,
-    MCPTimeout,
     MCPTool,
 )
 from draive.multimodal import ArtifactContent, MultimodalContent, MultimodalContentPart, TextContent
@@ -634,6 +634,7 @@ class MCPClient:
             result = await completion(
                 _Session(
                     self._identifier,
+                    self._request_timeout,
                     lambda method, params, timeout: self._requested(
                         opened, method, params, timeout
                     ),
@@ -755,7 +756,7 @@ class MCPClient:
         expiries: list[int] = []
         cursor: str | None = None
         requested: set[str | None] = {cursor}
-        async with _listing_deadline(
+        async with listing_deadline(
             "tools/list", limit=self._request_timeout, server=self._identifier
         ):
             while True:
@@ -962,7 +963,7 @@ class MCPClient:
         references: list[ResourceReference] = []
         next_token: str | None = None
         visited: set[str | None] = {cursor}
-        async with _listing_deadline(
+        async with listing_deadline(
             "resources/list",
             limit=self._request_timeout,
             server=self._identifier,
@@ -1214,6 +1215,7 @@ class MCPClient:
         # resolves the entering on every request: a wrapper is built before its client enters
         return _Session(
             self._identifier,
+            self._request_timeout,
             lambda method, params, timeout: self._requested(
                 self._opened(), method, params, timeout
             ),
@@ -1414,22 +1416,28 @@ type _Requesting = Callable[
 class _Session:
     """The ``MCPClientSession`` given to completions and wrapper classes."""
 
-    __slots__ = ("_identifier", "_raw_requesting", "_requesting")
+    __slots__ = ("_identifier", "_raw_requesting", "_request_timeout", "_requesting")
 
     def __init__(
         self,
         identifier: str,
+        request_timeout: float,
         requesting: _Requesting,
         raw_requesting: _Requesting,
         /,
     ) -> None:
         self._identifier: str = identifier
+        self._request_timeout: float = request_timeout
         self._requesting: _Requesting = requesting
         self._raw_requesting: _Requesting = raw_requesting
 
     @property
     def identifier(self) -> str:
         return self._identifier
+
+    @property
+    def request_timeout(self) -> float:
+        return self._request_timeout
 
     async def request(
         self,
@@ -1714,28 +1722,6 @@ def _decoded[Result: State](
             f"MCP server answered {method} with an invalid result",
             server=server,
         ) from None
-
-
-@asynccontextmanager
-async def _listing_deadline(
-    method: str,
-    /,
-    *,
-    limit: float,
-    server: str,
-) -> AsyncGenerator[None]:
-    # one deadline over every page of a listing, as a server can issue a fresh cursor forever;
-    # each page keeps its own request timeout, which never ends later than this one
-    deadline: Timeout = timeout(limit)
-    try:
-        async with deadline:
-            yield
-
-    except TimeoutError as exc:
-        if not deadline.expired():
-            raise  # not the deadline's: from the authentication hook
-
-        raise MCPTimeout(method=method, timeout=limit, server=server) from exc
 
 
 def _content_part(

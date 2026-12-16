@@ -882,11 +882,12 @@ class ParsedSkillFile(State):
         """Parse a UTF-8 ``SKILL.md`` as ``from_file`` does, parsing its YAML once, and map its
         frontmatter, with every key, to JSON values (TDS-002 D-30, FR-10, FR-27).
 
-        Raises ``ValueError`` as ``from_file`` does, for content that is no UTF-8 and for a
-        frontmatter which is no mapping or holds a value without a JSON value.
+        Raises ``ValueError`` as ``from_file`` does, for content that is no UTF-8, for a
+        frontmatter which is no mapping or holds a value without a JSON value, and for a
+        frontmatter holding a YAML anchor or alias.
         """
         source, body = _split_skill_file(content.decode("utf-8"))
-        loaded: Any = _loaded_frontmatter(source)
+        loaded: Any = _unaliased_frontmatter(source)
         if not isinstance(loaded, dict):
             raise ValueError("SKILL.md frontmatter is not a mapping")
 
@@ -919,12 +920,43 @@ def _split_skill_file(
     return "\n".join(_unterminated(line) for line in lines[1:closing]), lines[closing + 1 :]
 
 
+class _UnaliasedLoader(yaml.SafeLoader):
+    """A ``SafeLoader`` refusing every anchor and alias while composing, before any value is
+    constructed: nested aliases expand exponentially once mapped to JSON values (TDS-002
+    FR-10, FR-27)."""
+
+    def compose_node(
+        self,
+        parent: yaml.Node | None,
+        index: int,
+    ) -> yaml.Node | None:
+        node: yaml.Node | None = super().compose_node(parent, index)
+        # an anchor is kept from its node on, before any node completes, so the node of the
+        # first anchor or of its first child fails; an alias without one is malformed
+        if self.anchors:
+            raise ValueError("SKILL.md frontmatter holds a YAML anchor or alias")
+
+        return node
+
+
 def _loaded_frontmatter(
     source: str,
     /,
 ) -> Any:
     try:
         return yaml.safe_load(source)
+
+    except yaml.YAMLError as exc:
+        raise ValueError("SKILL.md frontmatter is malformed") from exc
+
+
+def _unaliased_frontmatter(
+    source: str,
+    /,
+) -> Any:
+    try:
+        # as yaml.safe_load, without its dispose, which only breaks the loader's cycles early
+        return _UnaliasedLoader(source).get_single_data()
 
     except yaml.YAMLError as exc:
         raise ValueError("SKILL.md frontmatter is malformed") from exc

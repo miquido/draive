@@ -9,7 +9,7 @@ from urllib.parse import unquote
 from haiway import Alias, BasicValue, Meta, Missing, State, ValidationError, ctx
 
 from draive.mcp.client import MCPClient
-from draive.mcp.extensions import MCPClientExtension, expiry, loggable
+from draive.mcp.extensions import MCPClientExtension, expiry, listing_deadline, loggable
 from draive.mcp.skills.types import (
     MCP_SKILLS_EXTENSION,
     MCPDirectoryReadResult,
@@ -198,9 +198,9 @@ class MCPSkillsClient:
     async def skills(self) -> Sequence[Skill]:
         """List the skills of the server as lazy skills, reading no file.
 
-        The listing follows ``nextCursor`` until it is absent or repeats and is reused while
-        the smallest ``ttlMs`` of its pages has not passed. Invalid entries are skipped
-        with a warning.
+        The listing follows ``nextCursor`` until it is absent or repeats, its pages within
+        one ``request_timeout`` of the client, and is reused while the smallest ``ttlMs`` of
+        its pages has not passed. Invalid entries are skipped with a warning.
 
         Returns
         -------
@@ -212,6 +212,8 @@ class MCPSkillsClient:
         ------
         MCPException
             When the client is not entered, or any failure of ``MCPClient.request``.
+        MCPTimeout
+            When the pages of the listing take longer than ``request_timeout`` together.
         MCPInvalidMessage
             When a ``skills/list`` result is invalid.
         """
@@ -261,9 +263,11 @@ class MCPSkillsClient:
         ``skills_limit`` skills of the clients, ``read_skill_resource`` and, when more skills
         exist, ``search_skills``. Each call of ``tools`` returns a provider with its own
         activation registry, which lives as long as the provider: ``read_skill_resource``
-        reads only files of skills ``read_skill`` activated through it. A client whose
-        skills can not be listed is left out with a warning. Failures reach the model as
-        ``ToolError`` naming the server and the URI.
+        reads only files of skills ``read_skill`` activated through it. A provider keeps the
+        activations and read counts of one agent or conversation, so create one per agent or
+        conversation: sharing a provider shares them. A client whose skills can not be
+        listed is left out with a warning. Failures reach the model as ``ToolError`` naming
+        the server and the URI.
 
         Parameters
         ----------
@@ -332,30 +336,36 @@ class MCPSkillsClient:
         expiries: list[int] = []
         cursor: str | None = None
         requested: set[str | None] = {cursor}
-        while True:
-            page: _SkillsPage = self._decoded(
-                _SkillsPage,
-                await self._client.request(
-                    "skills/list",
-                    {} if cursor is None else {"cursor": cursor},
-                ),
-                method="skills/list",
-            )
-            expiries.append(expiry(page.ttl_ms))
-            for value in page.skills:
-                try:
-                    skills.append(self._remote(value))
+        # one deadline over every page, as for the core listings (TDS-001 FR-19)
+        async with listing_deadline(
+            "skills/list",
+            limit=self._client.__mcp_session__().request_timeout,
+            server=self._client.identifier,
+        ):
+            while True:
+                page: _SkillsPage = self._decoded(
+                    _SkillsPage,
+                    await self._client.request(
+                        "skills/list",
+                        {} if cursor is None else {"cursor": cursor},
+                    ),
+                    method="skills/list",
+                )
+                expiries.append(expiry(page.ttl_ms))
+                for value in page.skills:
+                    try:
+                        skills.append(self._remote(value))
 
-                # one invalid entry does not hide the others (FR-52)
-                except ValueError as exc:
-                    self._log_invalid(value, exc)
+                    # one invalid entry does not hide the others (FR-52)
+                    except ValueError as exc:
+                        self._log_invalid(value, exc)
 
-            # a cursor requested before means the server cycles (FR-23)
-            if page.next_cursor is Missing or page.next_cursor in requested:
-                break
+                # a cursor requested before means the server cycles (FR-23)
+                if page.next_cursor is Missing or page.next_cursor in requested:
+                    break
 
-            cursor = page.next_cursor
-            requested.add(cursor)
+                cursor = page.next_cursor
+                requested.add(cursor)
 
         # a listing is as fresh as its stalest page (FR-24)
         return _Listing(skills=tuple(skills), expires=min(expiries))
@@ -525,28 +535,33 @@ class MCPSkillsClient:
         children: list[MCPResource] = []
         cursor: str | None = None
         requested: set[str | None] = {cursor}
-        while True:
-            page: MCPDirectoryReadResult
-            try:
-                page = self._decoded(
-                    MCPDirectoryReadResult,
-                    await self._client.request(
-                        "resources/directory/read",
-                        {"uri": uri} if cursor is None else {"uri": uri, "cursor": cursor},
-                    ),
-                    method="resources/directory/read",
-                )
+        try:
+            # one deadline over every page, as for the core listings (TDS-001 FR-19)
+            async with listing_deadline(
+                "resources/directory/read",
+                limit=self._client.__mcp_session__().request_timeout,
+                server=self._client.identifier,
+            ):
+                while True:
+                    page: MCPDirectoryReadResult = self._decoded(
+                        MCPDirectoryReadResult,
+                        await self._client.request(
+                            "resources/directory/read",
+                            {"uri": uri} if cursor is None else {"uri": uri, "cursor": cursor},
+                        ),
+                        method="resources/directory/read",
+                    )
+                    children.extend(page.resources)
+                    # a cursor requested before means the server cycles (FR-64)
+                    if page.next_cursor is Missing or page.next_cursor in requested:
+                        break
 
-            except MCPException as exc:
-                raise self._read_failed(remote.entry, remote.skill.name, uri, exc) from exc
+                    cursor = page.next_cursor
+                    requested.add(cursor)
 
-            children.extend(page.resources)
-            # a cursor requested before means the server cycles (FR-64)
-            if page.next_cursor is Missing or page.next_cursor in requested:
-                break
-
-            cursor = page.next_cursor
-            requested.add(cursor)
+        # a passed deadline fails as a page timing out does (FR-34)
+        except MCPException as exc:
+            raise self._read_failed(remote.entry, remote.skill.name, uri, exc) from exc
 
         return _Directory(children=tuple(children))
 

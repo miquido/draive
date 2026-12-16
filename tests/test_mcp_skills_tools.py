@@ -16,6 +16,7 @@ from draive.resources import ResourceContent
 from draive.tools import Tool, ToolError, ToolsProvider
 from tests._mcp_http import serve
 from tests.test_mcp_skills_client import (
+    _alias_bomb,  # pyright: ignore[reportPrivateUsage]
     _Answer,  # pyright: ignore[reportPrivateUsage]
     _dynamic,  # pyright: ignore[reportPrivateUsage]
     _entry,  # pyright: ignore[reportPrivateUsage]
@@ -393,6 +394,21 @@ async def test_failed_skill_file_read_is_a_loading_failure() -> None:
 
     assert "skill://a/g.md" in message
     assert "loading failed" in message
+
+
+@pytest.mark.asyncio
+async def test_read_skill_of_an_alias_bomb_is_a_verification_failure() -> None:
+    skill_file: bytes = _skill_file("a", *_alias_bomb())
+    server = _Server(
+        _Skills(
+            listing=[_entry("a", skill_file=skill_file)],
+            files={"skill://a/SKILL.md": skill_file},
+        )
+    )
+    async with _loaded(server) as tools:
+        message: str = await _failed(tools["read_skill"], server="docs", uri=_A)
+
+    assert "frontmatter verification failed" in message
 
 
 @pytest.mark.asyncio
@@ -781,6 +797,34 @@ async def test_client_failing_to_list_is_skipped_with_a_warning(
     assert "MCPProtocolError" in skipped[0]
     assert "`a`" in message
     assert "skill://x/SKILL.md" in message
+
+
+@pytest.mark.asyncio
+async def test_client_listing_fresh_cursors_is_skipped_at_its_deadline(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class Endless(_Skills):
+        async def __call__(self, method: str, params: Mapping[str, Any]) -> _Answer:
+            if method == "skills/list":
+                return {"skills": [], "nextCursor": str(int(params.get("cursor", 0)) + 1)}
+
+            return await super().__call__(method, params)
+
+    caplog.set_level(logging.WARNING)
+    async with _wrapped(
+        {"a": _Server(Endless()), "b": _serving(_described("only", "Only."))},
+        request_timeout=0.3,
+    ) as (a, b):
+        # bounded, a listing without the deadline would page forever
+        tools = _named(await asyncio.wait_for(MCPSkillsClient.tools(a, b).load(), 5.0))
+
+    description: str | None = tools["read_skill"].description
+    assert description is not None
+    assert "- only:" in description
+    skipped: list[str] = _warnings(caplog, "skipped client")
+    assert len(skipped) == 1
+    assert "client a" in skipped[0]
+    assert "MCPTimeout" in skipped[0]
 
 
 @pytest.mark.asyncio

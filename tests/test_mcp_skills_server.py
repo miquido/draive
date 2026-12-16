@@ -436,6 +436,31 @@ async def test_frontmatter_without_json_value_fails_entering(tmp_path: Path) -> 
             await server.__aenter__()
 
 
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ("x: &a 1",),
+        (
+            "l0: &l0 [a, a]",
+            *(f"l{level}: &l{level} [*l{level - 1}, *l{level - 1}]" for level in range(1, 28)),
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_frontmatter_with_an_anchor_fails_entering(
+    tmp_path: Path, lines: tuple[str, ...]
+) -> None:
+    root = tmp_path / "n"
+    root.mkdir()
+    (root / "SKILL.md").write_bytes(_skill_file("n", *lines))
+    async with ctx.scope("test"):
+        # a local skill still parses its frontmatter as before
+        skill: Skill = await Skill.from_directory(root)
+        server = MCPServer(name="s", skills=[skill])
+        with pytest.raises(ValueError, match="Skill n"):
+            await server.__aenter__()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "skill_file",
@@ -489,6 +514,9 @@ def test_frontmatter_values_map_yaml_to_json(
         "1.5: a",
         "- a",
         "x: [",
+        "x: &a 1",
+        "x: &a [1]\ny: *a",
+        "&k x: 1",
     ],
 )
 def test_frontmatter_values_refuse_what_has_no_json_value(source: str) -> None:

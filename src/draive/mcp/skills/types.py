@@ -5,6 +5,7 @@ from typing import Annotated, Final, Literal, final
 from haiway import Alias, BasicValue, Missing, State, ValidationError, Verifier
 
 from draive.mcp.types import MCPResource
+from draive.skills.types import ParsedFrontmatter
 
 __all__ = (
     "MCP_SKILLS_EXTENSION",
@@ -24,6 +25,9 @@ __all__ = (
 MCP_SKILLS_EXTENSION: Final[str] = "io.modelcontextprotocol/skills"
 
 _DIGEST: Final[re.Pattern[str]] = re.compile(r"sha256:[0-9a-f]{64}")
+# C0 controls, DEL and C1 controls: line breaks and terminal controls in a URI could forge
+# lines of the catalog the skills tools show (TDS-002 FR-52)
+_CONTROL: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def _verified_digest(value: str) -> str:
@@ -168,8 +172,17 @@ def skill_entry(
         case _:
             raise ValueError("Skill entry frontmatter has no string name or description")
 
+    try:  # the Agent Skills rules local skills follow, naming the rule, never the value
+        ParsedFrontmatter(name=name, description=description)
+
+    except ValidationError as exc:
+        raise ValueError(f"Skill entry frontmatter is invalid: {exc}") from exc
+
     if not entry.uri.endswith("/SKILL.md"):
         raise ValueError("Skill entry URI does not end in /SKILL.md")
+
+    if _CONTROL.search(entry.uri) is not None:
+        raise ValueError("Skill entry URI holds a control character")
 
     if isinstance(entry, MCPSkillManifest):
         _check_files(entry)
@@ -191,3 +204,6 @@ def _check_files(
 
     if len(set(uris)) != len(uris):
         raise ValueError("Skill entry lists a file twice")
+
+    if any(_CONTROL.search(uri) is not None for uri in uris):
+        raise ValueError("Skill entry lists a file URI holding a control character")

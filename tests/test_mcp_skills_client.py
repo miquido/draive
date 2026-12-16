@@ -100,6 +100,14 @@ def _files(name: str, files: Mapping[str, bytes] = {}) -> dict[str, bytes]:
     }
 
 
+def _alias_bomb() -> tuple[str, ...]:
+    # each level holds two aliases of the one before: 2**28 strings once expanded (OQ-22)
+    return (
+        "l0: &l0 [a, a]",
+        *(f"l{level}: &l{level} [*l{level - 1}, *l{level - 1}]" for level in range(1, 28)),
+    )
+
+
 @dataclass(eq=False)
 class _Skills:
     """Answers of the skills methods from data the test may change between calls."""
@@ -424,6 +432,27 @@ async def test_listing_stops_at_a_repeated_cursor() -> None:
 
 
 @pytest.mark.asyncio
+async def test_listing_of_fresh_cursors_times_out_at_one_deadline() -> None:
+    class Endless(_Skills):
+        async def __call__(self, method: str, params: Mapping[str, Any]) -> _Answer:
+            return {"skills": [_entry("a")], "nextCursor": str(int(params.get("cursor", 0)) + 1)}
+
+    server = _Server(Endless())
+    async with _client(server, request_timeout=0.3) as skills:
+        started: float = time.monotonic()
+        with pytest.raises(MCPTimeout) as raised:
+            # bounded, a listing without the deadline would page forever
+            await asyncio.wait_for(skills.skills(), 5.0)
+
+        elapsed: float = time.monotonic() - started
+
+    assert raised.value.method == "skills/list"
+    assert raised.value.timeout == 0.3
+    assert elapsed < 1.0
+    assert len(server.sent("skills/list")) > 1
+
+
+@pytest.mark.asyncio
 async def test_listed_skill_carries_its_identity_and_frontmatter_metadata() -> None:
     entry = _entry(
         "a",
@@ -618,6 +647,62 @@ async def test_invalid_entries_are_skipped_and_unavailable_by_uri(invalid: Any) 
             await skills.skill("skill://b/SKILL.md")
 
     assert raised.value.reason == "invalid"
+
+
+def _rooted(root: str, *files: str) -> dict[str, Any]:
+    # an entry of skill b at `root`, listing its SKILL.md and `files` below the root
+    return {
+        "uri": f"{root}/SKILL.md",
+        "frontmatter": {"name": "b", "description": "The b skill."},
+        "resources": [
+            {"uri": f"{root}/{path}", "digest": _digest(b""), "size": 0}
+            for path in ("SKILL.md", *files)
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {**_entry("b"), "frontmatter": {"name": "b\n- forged: x", "description": "B"}},
+        {**_entry("b"), "frontmatter": {"name": "Skill_B", "description": "B"}},
+        {**_entry("b"), "frontmatter": {"name": "b", "description": "x" * 1025}},
+        {**_entry("b"), "frontmatter": {"name": "b", "description": ""}},
+        _rooted("skill://b\n- forged"),
+        _rooted("skill://b\x9b"),
+        _rooted("skill://b", "x\x7f.md"),
+        _rooted("skill://b", "x\x85.md"),
+        {**_dynamic("b"), "uri": "skill://b\r/SKILL.md"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_entries_breaking_the_name_description_or_uri_rules_are_skipped(
+    invalid: Mapping[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class Invalid(_Skills):
+        async def __call__(self, method: str, params: Mapping[str, Any]) -> _Answer:
+            match method:
+                case "skills/list":
+                    return {"skills": [_entry("a"), invalid, _entry("c")]}
+
+                case _:
+                    return {"skill": invalid}
+
+    caplog.set_level(logging.WARNING)
+    async with _client(_Server(Invalid())) as skills:
+        assert [skill.name for skill in await skills.skills()] == ["a", "c"]
+        with pytest.raises(SkillUnavailable) as raised:
+            await skills.skill(invalid["uri"])
+
+    assert raised.value.reason == "invalid"
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "skipped the invalid skill entry" in record.getMessage()
+    ]
+    assert len(warnings) == 2  # the listing and the get
+    assert all("\n" not in warning and "\x7f" not in warning for warning in warnings)
 
 
 # --- FR-29: size limits ---
@@ -944,6 +1029,54 @@ async def test_too_deeply_nested_frontmatter_fails_verification_and_refreshes() 
 
     assert raised.value.reason == "frontmatter"
     assert len(server.sent("skills/list")) == 2
+
+
+@pytest.mark.asyncio
+async def test_alias_bomb_frontmatter_fails_verification_at_once_and_refreshes() -> None:
+    skill_file: bytes = _skill_file("a", *_alias_bomb())
+    server = _Server(
+        _Skills(
+            listing=[_entry("a", skill_file=skill_file)],
+            files={"skill://a/SKILL.md": skill_file},
+            ttl_ms=60_000,
+        )
+    )
+    async with _client(server) as skills:
+        (skill,) = await skills.skills()
+        started: float = time.monotonic()
+        with pytest.raises(SkillVerificationFailed) as raised:
+            await skill.instructions()
+
+        elapsed: float = time.monotonic() - started
+        await skills.skills()
+
+    assert raised.value.reason == "frontmatter"
+    assert elapsed < 1.0
+    assert len(server.sent("skills/list")) == 2
+
+
+@pytest.mark.parametrize(
+    ("lines", "frontmatter"),
+    [
+        (("x: &a 1",), {"x": 1}),
+        (("x: &a [1]", "y: *a"), {"x": [1], "y": [1]}),
+        (("x: &a {k: v}", "y: *a"), {"x": {"k": "v"}, "y": {"k": "v"}}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_frontmatter_with_an_anchor_fails_verification_even_matching_the_entry(
+    lines: tuple[str, ...], frontmatter: Mapping[str, Any]
+) -> None:
+    skill_file: bytes = _skill_file("a", *lines)
+    entry = _entry("a", skill_file=skill_file)
+    entry["frontmatter"] = {"name": "a", "description": "The a skill.", **frontmatter}
+    server = _Server(_Skills(listing=[entry], files={"skill://a/SKILL.md": skill_file}))
+    async with _client(server) as skills:
+        (skill,) = await skills.skills()
+        with pytest.raises(SkillVerificationFailed) as raised:
+            await skill.resource("SKILL.md")
+
+    assert raised.value.reason == "frontmatter"
 
 
 # --- FR-39: observability ---
@@ -1325,6 +1458,38 @@ async def test_directory_read_follows_cursors_and_stops_at_a_repeat() -> None:
         {"uri": "skill://a/t"},
         {"uri": "skill://a/t", "cursor": "c"},
     ]
+
+
+@pytest.mark.asyncio
+async def test_directory_read_of_fresh_cursors_times_out_at_one_deadline() -> None:
+    child = {"uri": "skill://a/t/x.md", "name": "x.md", "mimeType": "text/markdown"}
+
+    class Endless(_Skills):
+        async def __call__(self, method: str, params: Mapping[str, Any]) -> _Answer:
+            if method != "resources/directory/read":
+                return await super().__call__(method, params)
+
+            return {"resources": [child], "nextCursor": str(int(params.get("cursor", 0)) + 1)}
+
+    server = _Server(
+        Endless(listing=[_entry("a", {"t/x.md": b"x"})]),
+        settings={"directoryRead": True},
+    )
+    async with _client(server, request_timeout=0.3) as skills:
+        remote = await _remote(skills, "skill://a/SKILL.md")
+        started: float = time.monotonic()
+        with pytest.raises(SkillLoadingFailed) as raised:
+            # bounded, a read without the deadline would page forever
+            await asyncio.wait_for(_at(skills, remote, "skill://a/t"), 5.0)
+
+        elapsed: float = time.monotonic() - started
+
+    cause = raised.value.__cause__
+    assert isinstance(cause, MCPTimeout)
+    assert cause.method == "resources/directory/read"
+    assert cause.timeout == 0.3
+    assert elapsed < 1.0
+    assert len(server.sent("resources/directory/read")) > 1
 
 
 @pytest.mark.asyncio
