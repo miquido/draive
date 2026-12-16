@@ -561,6 +561,11 @@ def test_frontmatter_values_map_yaml_to_json(
         "x: &a 1",
         "x: &a [1]\ny: *a",
         "&k x: 1",
+        # constructors of PyYAML failing with other errors on malformed tagged values
+        "x: 1" + ":1" * 200 + ".0",
+        "x: !!int",
+        "x: !!bool abc",
+        "x: !!timestamp abc",
     ],
 )
 def test_frontmatter_values_refuse_what_has_no_json_value(source: str) -> None:
@@ -568,6 +573,15 @@ def test_frontmatter_values_refuse_what_has_no_json_value(source: str) -> None:
         ParsedSkillFile.with_values(
             f"---\nname: a\ndescription: A.\n{source}\n---\nbody\n".encode()
         )
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["x: 1" + ":1" * 200 + ".0", "x: !!int", "x: !!bool abc", "x: !!timestamp abc"],
+)
+def test_skill_file_with_a_malformed_tagged_value_is_refused(source: str) -> None:
+    with pytest.raises(ValueError, match="malformed"):
+        ParsedSkillFile.from_file(f"---\nname: a\ndescription: A.\n{source}\n---\nbody\n")
 
 
 # --- FR-11: clients not declaring the extension ---

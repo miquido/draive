@@ -949,6 +949,17 @@ class _UnaliasedLoader(yaml.SafeLoader):
         return node
 
 
+# what PyYAML raises for a malformed frontmatter: its own errors, and those its constructors
+# let out for malformed tagged values (`!!int`, `!!bool abc`, an overflowing sexagesimal)
+_MALFORMED: Final[tuple[type[Exception], ...]] = (
+    yaml.YAMLError,
+    ArithmeticError,
+    AttributeError,
+    LookupError,
+    TypeError,
+)
+
+
 def _loaded_frontmatter(
     source: str,
     /,
@@ -956,7 +967,7 @@ def _loaded_frontmatter(
     try:
         return yaml.safe_load(source)
 
-    except yaml.YAMLError as exc:
+    except _MALFORMED as exc:
         raise ValueError("SKILL.md frontmatter is malformed") from exc
 
 
@@ -968,7 +979,7 @@ def _unaliased_frontmatter(
         # as yaml.safe_load, without its dispose, which only breaks the loader's cycles early
         return _UnaliasedLoader(source).get_single_data()
 
-    except yaml.YAMLError as exc:
+    except _MALFORMED as exc:
         raise ValueError("SKILL.md frontmatter is malformed") from exc
 
 
