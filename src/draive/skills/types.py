@@ -871,7 +871,7 @@ class ParsedSkillFile(State):
         content: str,
     ) -> ParsedSkillFile:
         source, body = _split_skill_file(content, window=len(content))
-        return _parsed_skill_file(_loaded_frontmatter(source), body)
+        return _parsed_skill_file(_loaded_frontmatter(source), _unterminated(body))
 
     @classmethod
     def with_values(
@@ -886,7 +886,7 @@ class ParsedSkillFile(State):
         frontmatter larger than 64 KiB, which is no mapping, nests nodes deeper than 8 or
         holds a value without a JSON value, and for a frontmatter holding a YAML anchor or
         alias. The closing line is searched only within the characters a frontmatter of 64 KiB
-        can take, the rest of the file is not read before the frontmatter is refused.
+        can take, and the body is normalized only once the frontmatter was parsed.
         """
         # refused before parsing: YAML parses at about 2 s per MB on the event loop (TDS-002
         # FR-10, FR-27); the closing line is searched as far as a frontmatter of the limit
@@ -902,7 +902,10 @@ class ParsedSkillFile(State):
         if not isinstance(loaded, dict):
             raise ValueError("SKILL.md frontmatter is not a mapping")
 
-        return _json_object(cast(Mapping[object, object], loaded)), _parsed_skill_file(loaded, body)
+        return (
+            _json_object(cast(Mapping[object, object], loaded)),
+            _parsed_skill_file(loaded, _unterminated(body)),
+        )
 
     frontmatter: ParsedFrontmatter
     instructions: ModelInstructions
@@ -922,8 +925,9 @@ def _split_skill_file(
     *,
     window: int,
 ) -> tuple[str, str]:
-    # the YAML between the `---` lines and the body, the closing line searched within `window`
-    # characters after the opening one, so a longer file is not read further
+    # the YAML between the `---` lines, normalized, and the body as it is, the closing line
+    # searched within `window` characters after the opening one, so a longer file is not read
+    # further
     content = content.removeprefix("﻿")
     if not content:
         raise ValueError("SKILL.md is empty")
@@ -942,10 +946,7 @@ def _split_skill_file(
     if closing is None:
         raise ValueError("SKILL.md frontmatter is not closed")
 
-    return (
-        _unterminated(content[opening.end() : closing.start()]),
-        _unterminated(content[closing.end() :]),
-    )
+    return _unterminated(content[opening.end() : closing.start()]), content[closing.end() :]
 
 
 # bytes of the UTF-8 frontmatter text between the `---` lines, line breaks as `\n` and

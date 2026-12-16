@@ -491,6 +491,26 @@ async def test_frontmatter_over_the_limit_fails_entering_unparsed(
             await server.__aenter__()
 
 
+def test_frontmatter_over_the_limit_is_refused_before_its_body_is_normalized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import draive.skills.types as skill_types
+
+    normalized: list[int] = []
+    unterminated = skill_types._unterminated  # pyright: ignore[reportPrivateUsage]
+
+    def counted(text: str) -> str:
+        normalized.append(len(text))
+        return unterminated(text)
+
+    monkeypatch.setattr(skill_types, "_unterminated", counted)
+    body: bytes = b"a\n" * 1_000_000
+    with pytest.raises(ValueError, match="larger than"):
+        ParsedSkillFile.with_values(_padded(_FRONTMATTER_LIMIT + 1) + body)
+
+    assert all(length < len(body) for length in normalized)  # the frontmatter only
+
+
 @pytest.mark.asyncio
 async def test_frontmatter_at_the_limit_is_served() -> None:
     loader = _Loader({"SKILL.md": _padded(_FRONTMATTER_LIMIT)})
