@@ -6,6 +6,20 @@
 
 - Logins kept in the macOS keychain are supported by `ClaudeCodeLocalLogin`.
 - `draive` re-exports `JobObservabilityPreparing` of haiway 0.73.0.
+- `claude_code_agent` of `draive.claude` yields a `claude_code.usage` event for each API request
+    of the main agent, with its model, message, tokens and `ttft_ms`, as a live view that does not
+    feed the metrics; `events_of` reports them as `ClaudeCodeRequestStarted` and
+    `ClaudeCodeRequestFinished`.
+- `claude_code.result` and `claude_code.failed` (for `ClaudeCodeErrored` and
+    `ClaudeCodeStructuredOutputMissing`) carry the same statistics of the run: `models` (tokens,
+    cost, context window and maximum output of each model), `thinking_tokens`,
+    `web_search_requests`, `ttft_ms`, `terminal_reason`, `denied_tools` (names only, never the
+    input), `session_cost_usd`, `session_duration_api_ms`, and `model` and `version` of the start
+    of the run. `ClaudeCodeUsage` gained `thinking_tokens`, `web_search_requests`,
+    `context_window` and `max_output_tokens`, `ClaudeCodeResult` gained `ttft_ms`,
+    `terminal_reason`, `thinking_tokens` and `web_search_requests`, `ClaudeCodeSuccess` gained
+    `terminal_reason`. The thinking tokens are recorded as reasoning output tokens, and the cost
+    of each model as the `agent.claude_code.cost` counter.
 
 ### Changed
 
@@ -42,6 +56,18 @@
     syntax but `*` and `?` is taken to match) - it holds the launch directories with the credentials
     files. Ancestors such as `/tmp` stay allowed, the private directory and the home stay hidden
     within them. A configured path with a NUL byte fails with `ClaudeCodeUnavailable` instead of `ValueError`.
+- The tokens and the cost a Claude Code call reports (`ClaudeCodeResult`, `claude_code.result`
+    and the usage metrics) are of that call only. They were the totals of the whole session, so
+    every call which resumed a session counted its earlier calls again. The totals of the session
+    are `session_cost_usd` and `session_duration_api_ms`.
+- **Breaking:** `ClaudeCodeResult.duration_api_ms` and the `duration_api_ms` meta of
+    `claude_code.result` are renamed to `session_duration_api_ms`, `ClaudeCodeResult.cost_usd` is
+    the sum of the models of the call, and `ClaudeCodeResult.permission_denials` is a sequence of
+    `ClaudeCodePermissionDenial` (tool and identifier) instead of a count - the
+    `permission_denials` meta stays the count.
+- **Breaking:** Claude Code runs always pass `--include-partial-messages`, also without
+    `stream_deltas`, which now decides only whether the text and reasoning fragments reach the
+    caller; the fragments count toward `max_output_bytes`.
 - Development uses uv 0.13.15.
 - Dependencies updated: draive requires haiway 0.73.0, the `openai`, `openai_realtime` and `vllm`
     extras require OpenAI 3.68, `anthropic` and `anthropic_bedrock` Anthropic 2.20, `gemini`

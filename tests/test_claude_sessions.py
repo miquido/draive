@@ -301,7 +301,9 @@ async def test_a_failure_of_the_cleanup_while_closing_is_not_hidden() -> None:
     agent = claude_code_agent("coder")
 
     async with ctx.scope(
-        "test", ClaudeCodeConfig(), ClaudeCodeRunner(binary="/f", running=running)
+        "test",
+        ClaudeCodeConfig(stream_deltas=True),  # the delta reaches the caller
+        ClaudeCodeRunner(binary="/f", running=running),
     ):
         stream = agent.call(input="hello")
         await anext(stream)  # a run which was started

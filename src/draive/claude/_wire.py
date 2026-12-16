@@ -25,8 +25,11 @@ __all__ = (
     "WireMcpServer",
     "WireMcpServerError",
     "WireMessage",
+    "WireMessageDelta",
+    "WireMessageStart",
     "WireNamed",
     "WireOther",
+    "WirePermissionDenial",
     "WirePluginError",
     "WireRateLimit",
     "WireRetry",
@@ -217,10 +220,44 @@ class WireContentBlockDelta(State):
 
 
 @final
+class WireRequestUsage(State):
+    input_tokens: int
+    # the API reports the cache counts as null when the request does not use the cache
+    cache_read_input_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
+
+
+@final
+class WireStartedMessage(State):
+    id: str
+    model: str
+    usage: WireRequestUsage  # its output tokens are not final, the delta reports them
+
+
+@final
+class WireMessageStart(State):
+    type: Literal["message_start"]
+    message: WireStartedMessage
+
+
+@final
+class WireDeltaUsage(State):
+    output_tokens: int
+
+
+@final
+class WireMessageDelta(State):
+    type: Literal["message_delta"]
+    usage: WireDeltaUsage
+
+
+@final
 class WireStreamEvent(State):
     type: Literal["stream_event"]
-    event: WireContentBlockDelta | WireUnrecognized
+    event: WireContentBlockDelta | WireMessageStart | WireMessageDelta | WireUnrecognized
     parent_tool_use_id: str | None = None
+    api_message_id: str | None = None  # the request of the event, the delta has no other
+    ttft_ms: int | None = None  # time to the first token, with the start of the message
 
 
 @final
@@ -229,7 +266,17 @@ class WireUsage(State):
     output_tokens: Annotated[int, Alias("outputTokens")] = 0
     cache_read_input_tokens: Annotated[int, Alias("cacheReadInputTokens")] = 0
     cache_creation_input_tokens: Annotated[int, Alias("cacheCreationInputTokens")] = 0
+    thinking_tokens: Annotated[int, Alias("thinkingTokens")] = 0
+    web_search_requests: Annotated[int, Alias("webSearchRequests")] = 0
     cost_usd: Annotated[float | None, Alias("costUSD")] = None
+    context_window: Annotated[int | None, Alias("contextWindow")] = None
+    max_output_tokens: Annotated[int | None, Alias("maxOutputTokens")] = None
+
+
+@final
+class WirePermissionDenial(State):
+    tool_name: str
+    tool_use_id: str  # the input of the tool is never read, it can carry anything
 
 
 @final
@@ -245,13 +292,13 @@ class WireSuccessResult(State):
     session_id: str | None = None
     num_turns: int = 0
     duration_ms: int = 0
-    duration_api_ms: int | None = None
-    total_cost_usd: float | None = None
-    permission_denials: Sequence[WireUnrecognized] = ()
+    duration_api_ms: int | None = None  # of the whole session, also of the earlier processes
+    total_cost_usd: float | None = None  # of the whole session, also of the earlier processes
+    ttft_ms: int | None = None
+    permission_denials: Sequence[WirePermissionDenial | WireEntry] = ()
     stop_reason: str | None = None
-    model_usage: Annotated[Mapping[str, WireUsage], Alias("modelUsage")] = Default(
-        factory=dict[str, WireUsage]
-    )
+    # of this process only, with its subagents - `modelUsage` is of the whole session
+    model_usage_since_last_result: Mapping[str, WireUsage] = Default(factory=dict[str, WireUsage])
 
 
 @final
@@ -268,13 +315,13 @@ class WireErrorResult(State):
     session_id: str | None = None
     num_turns: int = 0
     duration_ms: int = 0
-    duration_api_ms: int | None = None
-    total_cost_usd: float | None = None
-    permission_denials: Sequence[WireUnrecognized] = ()
+    duration_api_ms: int | None = None  # of the whole session, also of the earlier processes
+    total_cost_usd: float | None = None  # of the whole session, also of the earlier processes
+    ttft_ms: int | None = None
+    permission_denials: Sequence[WirePermissionDenial | WireEntry] = ()
     stop_reason: str | None = None
-    model_usage: Annotated[Mapping[str, WireUsage], Alias("modelUsage")] = Default(
-        factory=dict[str, WireUsage]
-    )
+    # of this process only, with its subagents - `modelUsage` is of the whole session
+    model_usage_since_last_result: Mapping[str, WireUsage] = Default(factory=dict[str, WireUsage])
 
 
 @final

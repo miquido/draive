@@ -675,7 +675,8 @@ class ClaudeCodeConfig(Configuration):
         ``ClaudeCodeOutputTooLarge`` is raised when it is exceeded. The error output is not
         counted, only its tail is kept to report a failure.
     stream_deltas
-        Stream the text while it is generated instead of complete text blocks.
+        Yield the text and the reasoning while they are generated instead of complete blocks.
+        The run streams them either way, for the usage of its API requests.
     system_prompt
         Whether the instructions ``append`` to the system prompt of Claude Code, which keeps
         its tool guidance, or ``replace`` it.
