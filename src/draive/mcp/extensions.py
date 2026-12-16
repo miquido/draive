@@ -6,7 +6,13 @@ from uuid import UUID
 
 from haiway import BasicValue, Missing, State, ctx
 
-from draive.mcp.types import MCPClientCapabilities, MCPImplementation
+from draive.mcp.skills.types import MCPServedSkills
+from draive.mcp.types import (
+    INVALID_PARAMS,
+    MCPClientCapabilities,
+    MCPImplementation,
+    MCPProtocolError,
+)
 from draive.tools import Tool
 
 __all__ = (
@@ -144,6 +150,9 @@ class MCPServing(State):
     principal
         The class of every principal of the server (``MCPServerAuthorization.principal``),
         ``None`` for a server without authorization.
+    skills
+        The skill entries prepared when the server was entered (FR-131, TDS-002 FR-17),
+        empty for a server without skills.
     tool
         The tool of the server with a given name, ``None`` when it has none (FR-163).
     tools_call
@@ -155,6 +164,7 @@ class MCPServing(State):
     server: str
     identity: UUID
     principal: type[State] | None
+    skills: MCPServedSkills
     tool: Callable[[str], Tool | None]
     tools_call: Callable[[MCPRequest], Awaitable[Mapping[str, BasicValue]]]
 
@@ -277,7 +287,23 @@ class MCPExtensionClient(Protocol):
     __MCP_CLIENT_EXTENSION__: ClassVar[MCPClientExtension]
 
 
-# --- request metrics of the client peer and the server dispatch, private to draive.mcp ---
+# --- private to draive.mcp ---
+
+# cache fields of every cacheable result a server sends, constants (FR-16, D-15)
+RESULT_TTL_MS: Final[int] = 0
+RESULT_CACHE_SCOPE: Final[Literal["private"]] = "private"
+
+
+def check_no_cursor(
+    request: MCPRequest,
+    /,
+) -> None:
+    """Refuse a cursor: every list a server sends is one page, so it issued none (FR-18)."""
+    if request.params.get("cursor") is not None:
+        raise MCPProtocolError(INVALID_PARAMS, "Invalid cursor")
+
+
+# request metrics of the client peer and the server dispatch
 
 type RequestOutcome = Literal["complete", "error", "timeout", "cancelled", "failure"]
 

@@ -15,7 +15,7 @@ from functools import partial
 from logging import Logger
 from time import monotonic
 from types import TracebackType
-from typing import Final, Literal, final
+from typing import Final, final
 from uuid import UUID, uuid4
 
 from haiway import (
@@ -33,13 +33,22 @@ from starlette.routing import Route
 from starlette.types import ASGIApp
 
 from draive.mcp.extensions import (
+    RESULT_CACHE_SCOPE,
+    RESULT_TTL_MS,
     MCPRequest,
     MCPServerExtension,
     MCPServing,
     RequestOutcome,
+    check_no_cursor,
     record_request,
 )
 from draive.mcp.http import MCPEndpoint, MCPEndpointEvent, MCPEndpointReply, media_type
+from draive.mcp.skills.server import (
+    SKILLS_EXTENSION,
+    prepared_skills,
+    skill_file_contents,
+    skills_by_name,
+)
 from draive.mcp.types import (
     INVALID_PARAMS,
     MCP_DEFAULT_MESSAGE_LIMIT,
@@ -75,6 +84,7 @@ from draive.mcp.types import (
 from draive.models import ModelToolParametersSpecification
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.resources import Resource, ResourceContent, ResourceReference, ResourceTemplate
+from draive.skills import Skill
 from draive.tools import Tool, Toolbox, ToolException
 
 __all__ = ("MCPServer",)
@@ -84,9 +94,6 @@ _NO_PARAMETERS: Final[Mapping[str, BasicValue]] = {
     "type": "object",
     "additionalProperties": False,
 }
-# cache fields of every cacheable result, constants (FR-16, D-15)
-_TTL_MS: Final[int] = 0
-_CACHE_SCOPE: Final[Literal["private"]] = "private"
 
 type _Handler = Callable[[MCPRequest], Awaitable[Mapping[str, BasicValue]]]
 type _CoreHandler = Callable[[MCPServer, MCPRequest], Awaitable[Mapping[str, BasicValue]]]
@@ -114,6 +121,12 @@ class MCPServer:
         Resources and resource templates the server serves.
     tools
         Tools the server serves.
+    skills
+        Skills the server serves through the MCP Skills extension, which it declares exactly
+        when given at least one skill. Entering the server reads every file of every skill
+        once to prepare their entries; it raises what a skill's loader raises, and
+        ``ValueError`` for a ``SKILL.md`` whose frontmatter is invalid or differs from its
+        skill.
     authorization
         Authorization of the requests (FR-111), ``None`` to serve without authorization.
     allowed_origins
@@ -128,7 +141,9 @@ class MCPServer:
     ------
     ValueError
         When ``message_limit`` is below 1024, a ``challenge`` parameter of ``authorization``
-        is invalid (FR-111), or a ``Resource`` holds content other than ``ResourceContent``.
+        is invalid (FR-111), a ``Resource`` holds content other than ``ResourceContent``,
+        two skills share a name, a skill file URI (``skill://<name>/<path>``) is the URI of a
+        resource, or a skill is dynamic.
 
     Examples
     --------
@@ -152,6 +167,7 @@ class MCPServer:
         "_observability",
         "_resources",
         "_resources_listing",
+        "_skills",
         "_templates",
         "_templates_listing",
         "_toolbox",
@@ -167,6 +183,7 @@ class MCPServer:
         instructions: str | None = None,
         resources: Iterable[ResourceTemplate[...] | Resource] = (),
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
+        skills: Iterable[Skill] = (),
         authorization: MCPServerAuthorization | None = None,
         allowed_origins: Collection[str] = (),
         message_limit: int = MCP_DEFAULT_MESSAGE_LIMIT,
@@ -198,6 +215,11 @@ class MCPServer:
             self._templates,
             self._templates_listing,
         ) = _prepared_resources(resources)
+        # skill files are exact URIs too, read before templates and never listed (FR-53)
+        self._skills: Mapping[str, Skill] = skills_by_name(
+            skills,
+            resource_uris=self._resources.keys(),
+        )
         # core methods by name, only those of the configured features (FR-57); any other
         # method is an extension's or unknown
         self._core: Mapping[str, _CoreHandler] = {
@@ -213,12 +235,12 @@ class MCPServer:
                     "resources/templates/list": MCPServer._templates_list,
                     "resources/read": MCPServer._resources_read,
                 }
-                if self._resources or self._templates
+                if self._resources or self._templates or self._skills
                 else {}
             ),
         }
-        # the derived skills and tasks extensions are collected here once they land (D-72)
-        self._extensions: Sequence[MCPServerExtension] = ()
+        # the derived extensions (FR-153, D-72)
+        self._extensions: Sequence[MCPServerExtension] = (SKILLS_EXTENSION,) if self._skills else ()
         self._authorization: MCPServerAuthorization | None = authorization
         self._allowed_origins: Collection[str] = tuple(allowed_origins)
         self._message_limit: int = message_limit
@@ -243,15 +265,27 @@ class MCPServer:
     async def __aenter__(self) -> State:
         """Enter the server as a haiway ``Disposable`` of its host (FR-131).
 
+        Reads every file of every skill once to prepare the skill entries the serving
+        state holds (TDS-002 FR-17).
+
         Returns
         -------
         State
             A new serving state of this server, which the host binds in its context.
+
+        Raises
+        ------
+        ValueError
+            When the ``SKILL.md`` of a skill has an invalid frontmatter or one differing
+            from the skill.
+        Exception
+            What the loader of a skill raises.
         """
         return MCPServing(
             server=self._info.name,
             identity=self._identity,
             principal=self._authorization.principal if self._authorization is not None else None,
+            skills=await prepared_skills(self._skills.values(), server=self._info.name),
             tool=self._toolbox.tools.get,
             tools_call=self._tools_call,
         )
@@ -445,8 +479,8 @@ class MCPServer:
                 else Missing,
             ),
             instructions=self._instructions,
-            ttl_ms=_TTL_MS,
-            cache_scope=_CACHE_SCOPE,
+            ttl_ms=RESULT_TTL_MS,
+            cache_scope=RESULT_CACHE_SCOPE,
         ).to_basic_object()
 
     def _subscription(
@@ -483,11 +517,11 @@ class MCPServer:
         self,
         request: MCPRequest,
     ) -> Mapping[str, BasicValue]:
-        self._check_no_cursor(request)
+        check_no_cursor(request)
         return MCPListToolsResult(
             tools=self._tools_listing,
-            ttl_ms=_TTL_MS,
-            cache_scope=_CACHE_SCOPE,
+            ttl_ms=RESULT_TTL_MS,
+            cache_scope=RESULT_CACHE_SCOPE,
         ).to_basic_object()
 
     async def _tools_call(
@@ -531,22 +565,22 @@ class MCPServer:
         self,
         request: MCPRequest,
     ) -> Mapping[str, BasicValue]:
-        self._check_no_cursor(request)
+        check_no_cursor(request)
         return MCPListResourcesResult(
             resources=self._resources_listing,
-            ttl_ms=_TTL_MS,
-            cache_scope=_CACHE_SCOPE,
+            ttl_ms=RESULT_TTL_MS,
+            cache_scope=RESULT_CACHE_SCOPE,
         ).to_basic_object()
 
     async def _templates_list(
         self,
         request: MCPRequest,
     ) -> Mapping[str, BasicValue]:
-        self._check_no_cursor(request)
+        check_no_cursor(request)
         return MCPListResourceTemplatesResult(
             resource_templates=self._templates_listing,
-            ttl_ms=_TTL_MS,
-            cache_scope=_CACHE_SCOPE,
+            ttl_ms=RESULT_TTL_MS,
+            cache_scope=RESULT_CACHE_SCOPE,
         ).to_basic_object()
 
     async def _resources_read(
@@ -556,6 +590,18 @@ class MCPServer:
         uri: BasicValue = request.params.get("uri")
         if not isinstance(uri, str):
             raise MCPProtocolError(INVALID_PARAMS, "Invalid params", server=self._info.name)
+
+        skill_file: MCPResourceContents | None = await skill_file_contents(
+            self._skills,
+            uri,
+            server=self._info.name,
+        )
+        if skill_file is not None:
+            return MCPReadResourceResult(
+                contents=(skill_file,),
+                ttl_ms=RESULT_TTL_MS,
+                cache_scope=RESULT_CACHE_SCOPE,
+            ).to_basic_object()
 
         resource: Resource
         match self._resources.get(uri):
@@ -581,18 +627,9 @@ class MCPServer:
 
         return MCPReadResourceResult(
             contents=(_resource_contents(resource, uri=uri),),
-            ttl_ms=_TTL_MS,
-            cache_scope=_CACHE_SCOPE,
+            ttl_ms=RESULT_TTL_MS,
+            cache_scope=RESULT_CACHE_SCOPE,
         ).to_basic_object()
-
-    def _check_no_cursor(
-        self,
-        request: MCPRequest,
-        /,
-    ) -> None:
-        # every list is one page, so no cursor was ever issued (FR-18)
-        if request.params.get("cursor") is not None:
-            raise MCPProtocolError(INVALID_PARAMS, "Invalid cursor", server=self._info.name)
 
 
 def _declares(

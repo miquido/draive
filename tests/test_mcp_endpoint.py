@@ -35,6 +35,7 @@ from draive.mcp.http import (
     _message,
 )
 from draive.mcp.http import _error as _error_body
+from draive.mcp.skills.types import MCPServedSkills
 from draive.mcp.types import (
     MCP_META_CLIENT_CAPABILITIES,
     MCP_META_CLIENT_INFO,
@@ -252,6 +253,7 @@ def _serving(identity: UUID) -> MCPServing:
         server=SERVER,
         identity=identity,
         principal=None,
+        skills=MCPServedSkills(entries=(), directories={}),
         tool=lambda name: None,
         tools_call=_no_tools_call,
     )
@@ -1761,6 +1763,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from starlette.routing import Route
 from draive.mcp.extensions import MCPServing
 from draive.mcp.http import MCPEndpoint
+from draive.mcp.skills.types import MCPServedSkills
 from draive.mcp.types import MCPImplementation
 
 exporter = InMemorySpanExporter()
@@ -1793,6 +1796,7 @@ def _serving(identity):
         server="s",
         identity=identity,
         principal=None,
+        skills=MCPServedSkills(entries=(), directories={}),
         tool=lambda name: None,
         tools_call=tools_call,
     )

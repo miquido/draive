@@ -822,11 +822,11 @@ class ParsedSkillFile(State):
         if closing is None:
             raise ValueError("SKILL.md frontmatter is not closed")
 
-        frontmatter_lines: Sequence[str] = [_unterminated(line) for line in lines[1:closing]]
+        frontmatter_source: str = "\n".join(_unterminated(line) for line in lines[1:closing])
         body: Sequence[str] = lines[closing + 1 :]
 
         try:
-            frontmatter = yaml.safe_load("\n".join(frontmatter_lines))
+            frontmatter = yaml.safe_load(frontmatter_source)
 
         except yaml.YAMLError as exc:
             raise ValueError("SKILL.md frontmatter is malformed") from exc
@@ -847,12 +847,15 @@ class ParsedSkillFile(State):
 
         return ParsedSkillFile(
             frontmatter=parsed_frontmatter,
+            frontmatter_source=frontmatter_source,
             # line breaks of any form become `\n`, the break ending the last line is no part of
             # the instructions (TDS-002 FR-49)
             instructions="\n".join(_unterminated(line) for line in body),
         )
 
     frontmatter: ParsedFrontmatter
+    # the YAML between the `---` lines, which draive.mcp serves with every key (TDS-002 FR-10)
+    frontmatter_source: str
     instructions: ModelInstructions
 
 
