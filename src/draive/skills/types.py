@@ -1054,7 +1054,12 @@ def _json_value(
     /,
 ) -> BasicValue:
     match value:
-        case str() | bool() | int() | None:
+        case str() | bool() | None:
+            return value
+
+        case int():
+            # one with too many digits for a decimal string, so for JSON, raises ValueError
+            str(value)
             return value
 
         case float() if math.isfinite(value):

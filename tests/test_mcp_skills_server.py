@@ -566,6 +566,8 @@ def test_frontmatter_values_map_yaml_to_json(
         "x: !!int",
         "x: !!bool abc",
         "x: !!timestamp abc",
+        # an integer too long for a decimal string, JSON has no other form for it
+        "x: 0x" + "f" * 60_000,
     ],
 )
 def test_frontmatter_values_refuse_what_has_no_json_value(source: str) -> None:
