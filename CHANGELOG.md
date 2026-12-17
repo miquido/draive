@@ -1,5 +1,80 @@
 # Changelog
 
+## 0.128.0
+
+### Added
+
+- `draive.mcp` is rewritten on the protocol itself: MCP version `2026-07-28` over Streamable HTTP,
+    with no `mcp` SDK. `MCPClient.streamable_http(...)` takes `authentication`
+    (`MCPClientAuthentication`, headers for every request and a decision on a 401 or 403),
+    `request_timeout`, `message_limit`, `keep_alive_interval`, `extensions` and `http_client`, and
+    sends the headers a tool schema marks with `x-mcp-header`. A client is entered once. Typed MCP
+    messages, errors (`MCPException` and its subclasses) and the limits are exported from
+    `draive.mcp`.
+- `MCPServer` is a haiway `Disposable` serving over HTTP: `MCPServer.endpoint` is mounted with an
+    exact Starlette `Route` in a haiway application whose `ServerContext` lists the server among its
+    disposables, and `MCPServer.asgi(disposables=..., jobs_store=...)` prepares an application of
+    its own. It takes `authorization` (`MCPServerAuthorization`, a bearer token mapped to a
+    principal `State` the tools read with `ctx.state(...)`), `allowed_origins`, `message_limit` and
+    `observability`. Requests run in the scopes `draive.mcp.endpoint` and `draive.mcp.request`, to
+    which presets of the host apply. One `MCPServer` serves per host context.
+- Skills over MCP (Beta extension `io.modelcontextprotocol/skills`): `MCPServer(skills=...)` serves
+    skills, `MCPSkillsClient` reads them as lazy `Skill` values and `MCPSkillsClient.tools(...)`
+    gives models the skills of servers as tools. The frontmatter of a served or received `SKILL.md`
+    is refused when it holds a YAML anchor or alias, is larger than 64 KiB or nests nodes deeper
+    than 8; a skill description holding a control character other than whitespace, and a skill URI
+    (`skill://<name>/<path>`) holding a control, space, separator or bidirectional character, are
+    refused.
+- Tasks over MCP (extension `io.modelcontextprotocol/tasks`): `MCPServer(tasks=MCPServerTasks(...))`
+    runs the tools marked `execution="task"` as jobs on the host's jobs runtime, with task IDs
+    sealed by a key, and `MCPServerTasks.cancel_requested()` tells a running tool its task was
+    cancelled. `MCPTasksClient` starts (`start`), reads (`get`), waits for (`wait`) and cancels
+    (`cancel`) tasks, and `MCPTasksClient.tools(...)` gives models the tools `mcp_task_status` and
+    `mcp_task_cancel`. See the new guide [MCP Tasks](docs/guides/MCPTasks.md).
+- Tools carry `execution`, `"inline"` or `"task"`: `tool(execution=...)`,
+    `Tool.updating(execution=...)` and `ToolExecution` exported from `draive`.
+- `SkillVerificationFailed`, `SkillUnavailable` and `SkillLoading` are exported from `draive`.
+- Claude Code runs serve their skills: `ClaudeCodeConfig.skills` are served by the draive MCP server
+    of the run. They have no effect yet with Claude Code 2.1.348, which reaches no skills of the
+    server.
+
+### Changed
+
+- **Breaking:** the draive tools of `claude_code_agent(tools=...)` are served over HTTP on a
+    loopback port with a bearer token made for each run, by an `MCPServer`, in place of a Unix
+    socket and a relay process. Claude Code 2.1.292 or newer is required for them: a run launches it
+    with `MCP_SDK_GENERATION=v2` and `MCP_PROTOCOL_NEGOTIATION=auto` and fails with
+    `ClaudeCodeUnavailable` when the `draive` server does not connect. The bridge also serves tasks;
+    Claude Code 2.1.349 runs task tools synchronously, as it does not declare the extension on tool
+    calls.
+- **Breaking:** `ClaudeCodeConfig.mcp_servers` accepts HTTP entries only; an entry with `command`,
+    without `type` or of the type `stdio` fails validation naming the server.
+- **Breaking:** `CodexConfig.mcp_servers` takes `CodexHTTPMCPServer` values only.
+- **Breaking:** `Skill` is lazy. It holds the paths and metadata of its files and reads a file
+    through its loader when `await skill.resource(path)` is called, `SKILL.md` included, so it is
+    not serializable and two skills built separately are not equal. `SkillResource` holds a path and
+    metadata, no content. `Skill.of(name, *, description, instructions, files=..., meta=...)`
+    renders `SKILL.md` and takes the other files as `files`, `Skill.instructions()` is async and
+    verifies the frontmatter, and a remote skill without a file list has `resources == "dynamic"`.
+    `Agent.from_skill(...)` reads the instructions of the skill at every turn, not at creation.
+- The `mcp` extra installs `haiway[httpx]`, `haiway[starlette]`, `starlette` and `uvicorn` in place
+    of the `mcp` and `httpx2` packages.
+- Dependencies updated: draive requires haiway 0.73.1.
+- Development uses uv 0.13.16.
+
+### Removed
+
+- **Breaking:** `MCPClient.stdio` and `MCPClient.sse`: `draive.mcp` supports HTTP only, stdio
+    servers are unsupported. Use `MCPClient.streamable_http`.
+- **Breaking:** `MCPServer.run_stdio`, `MCPServer.prepare_asgi`,
+    `MCPServer.prepare_streamable_http_asgi` and `MCPServer.run`, with the `disposables` of the
+    `MCPServer` constructor. Mount `MCPServer.endpoint` or use `MCPServer.asgi(...)`. See the
+    migration section of the
+    [Basic MCP](docs/cookbooks/BasicMCP.md#migrating-from-the-sdk-based-api) cookbook.
+- **Breaking:** the relay process of the Claude Code tools (`draive.claude._mcp_relay`) and its Unix
+    socket.
+- **Breaking:** `CodexStdioMCPServer` and `CodexMCPServer` of `draive.codex`.
+
 ## 0.127.0
 
 ### Added

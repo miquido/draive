@@ -539,11 +539,11 @@ support = codex_agent("support", tools=(order_status,))
 ```
 
 The factory exposes response-handled Draive tools in the `draive` namespace using Codex dynamic
-tools. There is no MCP relay or `mcp` extra. Tools run in the calling Haiway context. Names must
-contain 1-64 letters, digits, underscores or hyphens. Invalid tool arguments return the argument
-validation message, so the model can correct its call, and a `ToolError` returns its message. Other
-tool exceptions return `Tool <name> call failed with <ExceptionType>` without their exception text,
-and logs record only their type. Native MCP servers are configured through
+tools. There is no MCP server or `mcp` extra for them. Tools run in the calling Haiway context.
+Names must contain 1-64 letters, digits, underscores or hyphens. Invalid tool arguments return the
+argument validation message, so the model can correct its call, and a `ToolError` returns its
+message. Other tool exceptions return `Tool <name> call failed with <ExceptionType>` without their
+exception text, and logs record only their type. Native MCP servers are configured through
 [`mcp_servers`](#mcp-servers) of `CodexConfig`.
 
 ## MCP servers
@@ -590,6 +590,10 @@ sensitive for rendering only, so do not persist a serialized configuration which
 `.codex/config.toml` of the project itself, which can add MCP servers outside of the handling
 described here. Codex defers MCP tools behind its tool search, and a server which fails to start is
 reported as a `codex.mcp_server` event.
+
+These servers are the ones Codex connects to. codex-cli 0.177.0 can not connect to a draive
+`MCPServer` unless its under-development feature `features.mcp_2026_07_28` is enabled, which draive
+does not enable.
 
 ## Threads, output and stopping
 

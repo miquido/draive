@@ -101,7 +101,7 @@ assistant = Agent.generative(                        # model + tools loop
     tools=[some_tool], memory=AgentMemory.volatile(threads_limit=32),
     output="auto", max_iterations=32,
 )
-skilled = Agent.from_skill(skill, tools=..., memory=...)      # a loaded Skill (`generation.md`)
+skilled = Agent.from_skill(skill, tools=..., memory=...)      # a lazy Skill (`generation.md`)
 
 async with ctx.scope("app", *model_state):
     async for chunk in assistant.call(input="Hi", thread=thread_uuid):   # thread/meta optional
@@ -113,7 +113,8 @@ async with ctx.scope("app", *model_state):
   sequence and drops reasoning and tool request/response chunks - callers only see content and
   `ProcessingEvent`s. It applies **no** memory implicitly.
 - `Agent.generative` / `from_skill` call `memory.prepare`, `recall`, `remember` themselves; a
-  tool-requesting model past `max_iterations` raises `AgentException`.
+  tool-requesting model past `max_iterations` raises `AgentException`. `from_skill` loads the
+  skill's instructions at the start of every turn.
 - `call` reuses the active `AgentThread` (nested calls share the thread, `meta` is merged);
   `AgentThread.of(identifier, *, agent_uri=, meta=)` - both identifier and `agent_uri` are
   required. `Agent.noop(identity)` is a placeholder implementation.

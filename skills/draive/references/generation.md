@@ -241,25 +241,33 @@ File-based instruction packs (agentskills.io layout: `SKILL.md` with frontmatter
 
 ```python
 from pathlib import Path
-from draive import Agent, ResourceContent, Skill, SkillResource, ctx
+from draive import Agent, ResourceContent, Skill, ctx
 
 async with ctx.scope("skills"):                       # loading reads files through the scope
     skill = await Skill.from_directory(Path("skills/retrieval-assistant"))   # dir name == frontmatter name
-agent = Agent.from_skill(skill)                       # instructions + `read_resource(path)` tool
-inline = Skill.of(                                    # or build in code
+agent = Agent.from_skill(skill)                       # reads nothing now; per-turn instructions + `read_resource(path)` tool
+inline = Skill.of(                                    # or build in code, files by relative path
     "demo", description="d", instructions="Do X",
-    resources=(SkillResource.of("references/a.md",
-               content=ResourceContent.of(b"hi", mime_type="text/markdown")),),
+    files={"references/a.md": ResourceContent.of(b"hi", mime_type="text/markdown")},
 )
-skill.has_resource("references/a.md"); skill.resource("references/a.md").content.to_bytes()
+async with ctx.scope("skills.read"):                  # reads go through the scope as well
+    text = await skill.instructions()                 # SKILL.md body, verified against name/description
+    data = (await skill.resource("references/a.md")).to_bytes()
+skill.has_resource("references/a.md")                 # listed? reads nothing
 tools = [skill.resources_tool()]                      # expose files to an existing toolbox
 ```
 
+- A `Skill` is lazy: it lists its files and reads one (`SKILL.md` included) only on request.
+  `Agent.from_skill` loads `await skill.instructions()` at the start of every turn; the turn fails
+  when they can't be loaded or verified (`SkillLoadingFailed`, `SkillVerificationFailed`).
+- Skills of an MCP server are served with `MCPServer(skills=...)` and read with `MCPSkillsClient`
+  (Beta, opt-in), see the Skills guide of the docs.
+
 - Frontmatter: `name` (`a-z0-9-`, 1..64, equals directory name) and `description` (1..1024)
-  required; `metadata`, `license`, `compatibility`, `allowed-tools` optional; unknown fields are
+  required; `metadata`, `license`, `compatibility`, `allowed-tools` optional; unknown keys are
   ignored. Loading outside a scope raises `ContextMissing`.
-- Errors: `SkillLoadingFailed`, `SkillResourceMissing` (both `SkillException`, with `.skill`);
-  absolute or `..` resource paths raise `ValueError`.
+- Errors: `SkillLoadingFailed`, `SkillResourceMissing`, `SkillVerificationFailed` (all
+  `SkillException`, with `.skill`); absolute or `..` resource paths raise `ValueError`.
 
 ## Faking the model in tests
 

@@ -61,7 +61,16 @@ Current Draive parsing behavior:
 - `license`, `compatibility`, and `allowed-tools` are accepted and exposed through `skill.meta`
     under their original field names. `compatibility`, when provided, must contain `1..500`
     characters.
-- Unknown top-level frontmatter fields are ignored.
+- Unknown top-level frontmatter keys are ignored.
+
+The frontmatter of a skill that is served or received over MCP (see
+[Skills Over MCP](#skills-over-mcp)) is held to stricter limits, since it is converted to JSON
+values: YAML anchors and aliases are refused, the frontmatter text between the `---` lines may not
+exceed 64 KiB (65,536 bytes) and may not nest more than 8 levels (the root mapping counts as the
+first). A frontmatter breaking them is invalid with `ValueError`: for a skill given to `MCPServer`
+it fails entering the server, and on the client it fails the verification of `SKILL.md` with
+`SkillVerificationFailed` and `reason="frontmatter"`. `Skill.from_directory(...)` does not apply
+these limits.
 
 ## Spec Compatibility Notes
 
@@ -204,3 +213,115 @@ later call of the same tool fails with a size verification failure. An agent cre
 `Agent.from_skill(...)` keeps one such tool for as long as it exists, so the resource reads of a
 long-lived agent fail permanently once 16 MiB is reached; the instructions it loads each turn are
 not counted. Calling `skill.resource(path)` directly is not capped.
+
+## Skills Over MCP
+
+`MCPServer(skills=...)` serves skills to other MCP clients, and `MCPSkillsClient` reads the skills
+of a remote MCP server. Both use the MCP Skills extension (`io.modelcontextprotocol/skills`), which
+is **Beta** and opt-in on both sides: a server declares it exactly when given at least one skill,
+and a client declares it only when built with `extensions=(MCPSkillsClient,)`. A server that does
+not declare the extension has no skills for the client.
+
+### Serving Skills
+
+```python
+from draive import Skill
+from draive.mcp import MCPServer
+from haiway.starlette import ServerContext, application
+from starlette.routing import Route
+
+skill: Skill = Skill.of(
+    "csv-analysis",
+    description="Use when the user asks to analyze spreadsheets.",
+    instructions="Analyze CSV files using references/guide.md.",
+)
+server = MCPServer(name="skills-server", skills=[skill])
+app = application(
+    ServerContext(disposables=(server,)),
+    routes=[Route("/mcp", endpoint=server.endpoint)],
+)
+```
+
+Entering the server reads every file of every skill once to prepare what it serves: the entry of
+each skill (name, description, frontmatter) and its files with their sizes and SHA-256 digests. Each
+file is served at `skill://<name>/<path>`. `MCPServer` raises `ValueError` for:
+
+- two skills with one name,
+- a skill description holding a control character other than whitespace,
+- a skill file whose URI is the URI of a resource, or holds a control character, a space or
+    separator, or a bidirectional control character,
+- a dynamic skill (a server serves skills with listed files only),
+- a `SKILL.md` whose frontmatter is invalid or differs from the skill.
+
+### Consuming Skills
+
+`MCPSkillsClient` wraps an `MCPClient` built with the extension. The wrapper sends nothing when
+created, and the client stays owned by the caller, who enters it:
+
+```python
+from draive import Skill, ctx
+from draive.mcp import MCPClient, MCPSkillsClient
+
+client = MCPClient.streamable_http(
+    "docs",
+    url="https://example.com/mcp",
+    extensions=(MCPSkillsClient,),
+)
+skills = MCPSkillsClient(client)
+
+async with ctx.scope("skills.remote", disposables=(client,)):
+    for skill in await skills.skills():  # lazy skills, no file is read
+        print(skill.name, skill.description)
+
+    remote: Skill = await skills.skill("skill://csv-analysis/SKILL.md")  # by the URI of SKILL.md
+```
+
+`skills()` lists the skills of the server and `skill(uri)` gets one by the URI of its `SKILL.md`.
+Both return the lazy `Skill` described above, usable with `Agent.from_skill(...)`. Every file read
+is verified against the entry it was listed in - its size, its SHA-256 digest and, for `SKILL.md`,
+its frontmatter - and a failure raises `SkillVerificationFailed` and drops what the client kept of
+that skill, so the next use refreshes it. The client keeps the listing for the `ttlMs` the server
+sets. A server that does not declare the extension gives an empty list from `skills()` and
+`SkillUnavailable` with `reason="unsupported"` from `skill(uri)`.
+
+The client skips an entry that does not pass the same name and description rules as a local skill
+(see [SKILL.md Frontmatter](#skillmd-frontmatter)), whose description holds a control character
+other than whitespace, or whose URI, or the URI of one of its files, holds a control character, a
+space or separator, or a bidirectional control character. It logs a warning, and `skill(uri)` for
+such an entry raises `SkillUnavailable` with `reason="invalid"`.
+
+### Skills Tools
+
+`MCPSkillsClient.tools(...)` turns the skills of one or more clients into tools a model can use:
+
+```python
+from draive import Agent, ctx
+
+async with ctx.scope("skills.tools", disposables=(client,)):
+    tools = await MCPSkillsClient.tools(skills).load()
+    assistant: Agent = Agent.generative(
+        "assistant",
+        instructions="Use the available skills when they fit the task.",
+        tools=tools,
+    )
+```
+
+The provider loads these tools:
+
+- `read_skill(server, uri)` returns the instructions of a skill; its description lists the first
+    `skills_limit` skills (100 by default) by server and URI,
+- `read_skill_resource(server, uri)` reads a file or lists a directory of a skill, only for skills
+    read with `read_skill` through the same provider,
+- `search_skills(query)` finds skills by words of their name or description, returned only when more
+    skills exist than the description lists.
+
+A client whose skills can't be listed is left out with a warning, and failures reach the model as
+tool errors naming the server and the URI. Pass several clients with distinct identifiers to offer
+the skills of several servers; a skill name two servers share is prefixed with the server name.
+
+A provider from `MCPSkillsClient.tools(...)` is meant for one agent or conversation: it keeps the
+skills a model activated and, for dynamic skills, the number of bytes read, so callers sharing one
+provider share its activations and its read counts. Create one provider per agent or conversation.
+
+The `skills` field of `ClaudeCodeConfig` offers skills to Claude Code runs, see the
+[Claude Code guide](./ClaudeCode.md).

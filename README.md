@@ -207,7 +207,8 @@ pip install 'draive[aws]'
 
 - MCP:
 
-Use Model Context Protocol integrations.
+Use Model Context Protocol integrations: connect to MCP servers and serve draive tools and skills
+over HTTP, with no MCP SDK. Stdio servers are not supported.
 
 ```bash
 pip install 'draive[mcp]'

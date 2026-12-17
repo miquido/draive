@@ -505,8 +505,9 @@ you would allow to run unsandboxed.
 
 The sandbox is strict: a blocked command is never rerun outside of it (`allowUnsandboxedCommands` is
 `False`) and a run fails when the sandbox can not start (`failIfUnavailable`) instead of running the
-commands unsandboxed. The draive tools keep working - the relay of [draive tools](#draive-tools) is
-a process of Claude Code outside of the sandbox, which confines the commands of `Bash` only.
+commands unsandboxed. The draive tools keep working - Claude Code connects to the bridge of
+[draive tools](#draive-tools) itself, not through a command, and the sandbox confines the commands
+of `Bash` only.
 
 Linux needs `bubblewrap` and `socat` (Claude Code uses it for the network proxy of the sandbox)
 installed, and unprivileged user namespaces. `bwrap` and `socat` must be found within the `PATH` of
@@ -538,9 +539,10 @@ ClaudeCodeConfig(
 )
 ```
 
-Without the sandbox, `Bash` commands can reach the Unix socket of the draive tools and call them
-directly, so `disallowed_tools` rules for draive tools are not enforced against `Bash` - pass only
-the tools the run may use. A sandboxed `Bash` is refused the connection (`Operation not permitted`).
+Without the sandbox, `Bash` commands run as the same user and can reach the loopback port of the
+draive tools. Only the token of the run guards it, and draive hands the token to Claude Code in its
+initialize request alone - never as an argument or in a file - but pass only the tools the run may
+use, `disallowed_tools` rules for draive tools are not a boundary for an unsandboxed `Bash`.
 
 The sandbox does not replace a container for agents which must not reach anything else of the
 machine. Run agents which have `Bash` within a container or a disposable environment, as
@@ -561,14 +563,13 @@ only within its home and configuration directories, not within the temporary one
 
 The same parent holds the other directories of a run which have to be short or private: the root of
 a run without a session (`run-*`, with its home, configuration, temporary and - unless `directory`
-is configured - working directories), the sockets of the [draive tools](#draive-tools) (`mcp-*`) and
-the files handed to the process (`launch-*`, always, with a run with a session as well) and the
-temporary directory of the process (`tmp-*` for a run with a session, `tmp` within the root
-otherwise). The launch directory belongs to a single run and is removed with it. A prepared
-`ClaudeCodeWorkspace` is meant for one run: the launch files, which are written only when `Bash` is
-among the tools, are written exclusively, so a second `run_process` on it which writes them raises
-`ClaudeCodeUnavailable`. The sandbox never allows reading it. The root of a run with a session stays
-in the state directory.
+is configured - working directories) and the files handed to the process (`launch-*`, always, with a
+run with a session as well) and the temporary directory of the process (`tmp-*` for a run with a
+session, `tmp` within the root otherwise). The launch directory belongs to a single run and is
+removed with it. A prepared `ClaudeCodeWorkspace` is meant for one run: the launch files, which are
+written only when `Bash` is among the tools, are written exclusively, so a second `run_process` on
+it which writes them raises `ClaudeCodeUnavailable`. The sandbox never allows reading it. The root
+of a run with a session stays in the state directory.
 
 The runs are of one user, so only the sandbox keeps their temporary files apart: it denies reading
 `/tmp/drv-<uid>` except for the private directories of the run, reading `/tmp/claude-<uid>`, and -
@@ -796,29 +797,77 @@ async def order_status(order: str) -> str:
 support = claude_code_agent("support", tools=[order_status])
 ```
 
-Claude Code starts its MCP servers as processes of its own, while the tools live in your process.
-Each call serves the tools as the MCP server `draive` for that run only: it listens on a private
-Unix socket (in a directory of the private `/tmp/drv-<uid>` which only you can access, removed with
-the run) and Claude Code starts a small relay process which connects to it. The tools run within the
+Claude Code starts its MCP servers on its own, while the tools live in your process. Each call
+serves the tools as the MCP server `draive` for that run only: an HTTP server of the process, which
+listens on the loopback address `127.0.0.1` at a port the operating system assigns, under the path
+`/mcp`, and is closed with the run. Any other path is answered with 404. The tools run within the
 agent's process and context, so the state of the scope is visible to them. They are named
 `mcp__draive__<tool>` within the tool events and allowed automatically, `disallowed_tools` still
-applies. The name `draive` is reserved among `mcp_servers`. A run which reports the `draive` server
-as not connected fails with `ClaudeCodeUnavailable` instead of continuing without the tools.
+applies. The name `draive` is reserved among `mcp_servers`.
 
-Without the [sandbox](#sandboxing) `Bash` commands can reach that socket and call the tools
-directly, so `disallowed_tools` rules for draive tools are not enforced against `Bash` - pass only
-the tools the run may use.
+Every local process can reach a loopback port, so a token guards it. Each run makes a new one of 256
+random bits. It reaches Claude Code in the server entry of its initialize request (an
+`Authorization: Bearer` header), never as an argument of the process nor in a file, and requests
+without it are answered with 401. The server serves the tools, the [skills](#configured-skills) of
+`ClaudeCodeConfig.skills` and MCP tasks, and is started when a run has tools or skills, with or
+without the other. `NO_PROXY` and `no_proxy` of the run name `127.0.0.1` and `localhost` besides the
+entries they hold already, so a proxy configured for the process never sees the loopback requests
+and the token. The run also sets `MCP_SDK_GENERATION=v2` and `MCP_PROTOCOL_NEGOTIATION=auto` - the
+bridge speaks only the current MCP revision, which Claude Code negotiates with it on its v2 runtime.
+An agent with neither tools nor skills starts no server and sets none of these.
 
-A tool which fails is reported to the model by the toolbox without the message of its exception,
-which can carry secrets: `ToolArgumentsException` and `ToolError` are described as they are - the
-first never contains the arguments, the second is written for the model by the author of the tool -
-any other failure as `Tool <name> call failed with <ExceptionType>` and an unknown tool as
-`Requested unknown tool <name>`. Anything else which reaches the server is answered with
-`Tool execution failed`. Only the type of the exception is logged. This is the behavior of
+The bridge limits slow clients so that they can not hold its connections open:
+
+- the whole body of a request must arrive within 10 seconds from its headers, otherwise the request
+    is answered with 408 and its connection is closed - the duration of a tool call is not limited
+    by it,
+- a connection must send the headers of its next request within 10 seconds from when it began
+    waiting for them, otherwise it is closed,
+- when the run ends the port is closed, the calls in flight are waited for at most `stop_grace` (10
+    seconds by default) and the ones still running are cancelled.
+
+Draive tools need Claude Code 2.1.292 or newer. Draive does not check the installed version: an
+older Claude Code can not connect to the server, the run then fails with `ClaudeCodeUnavailable`
+instead of continuing without the tools, and its message names 2.1.292 and the two variables above.
+The run fails the same way whenever Claude Code does not report the `draive` server as connected.
+
+The settings Claude Code loads itself can override what draive sets for a run with draive tools or
+skills. Through `setting_sources` Claude Code reads the settings files of the user, the project or
+the directory, and their `env` can set `MCP_PROTOCOL_NEGOTIATION` (and `MCP_SDK_GENERATION`) or
+`NO_PROXY` to other values. Draive adjusts only the settings it generates itself - when the `env` of
+the `settings` of the configuration names any of these variables it receives the same values as the
+environment of the process - and it does not control the files of `setting_sources`. Keep them from
+setting these variables for runs with draive tools or skills.
+
+A tool which fails is reported to the model as an error result of the call, without the message of
+its exception, which can carry secrets. `ToolArgumentsException` (invalid arguments) and `ToolError`
+are reported with their own messages - the first never contains the arguments, the second is written
+for the model by the author of the tool. Any other failure is reported as
+`Tool <name> call failed with <ExceptionType>`. A call of an unknown tool is a protocol error,
+`Unknown tool: <name>`. Only the type of the exception is logged. This is the behavior of
 `MCPServer` in general. The calls in flight are cancelled when the run ends, and waited for at most
 `stop_grace`: a tool which still cleans up then is left to a background task, which reports its
 failure by type, instead of holding the call back. Such a cleanup can outlive the call, and with it
 the lock of the session - it may overlap a resumed session.
+
+The bridge serves MCP tasks with a key made for the run, so task identifiers of one run mean nothing
+to another, and keeps them in the in-memory jobs store of the run, which suits its single client.
+With Claude Code 2.1.349 task tools (`execution="task"`) still run synchronously within the call,
+because it does not declare the tasks extension on tool calls; see [MCP tasks](MCPTasks.md).
+
+### Configured skills
+
+`ClaudeCodeConfig.skills` takes [skills](Skills.md) which the bridge serves to Claude Code as MCP
+skills, with or without draive tools. It has no effect for now: Claude Code 2.1.348, the version of
+the last live check, never asks the bridge for skills. The check is repeated when draive moves to a
+newer Claude Code. A configuration holding skills can not be converted to JSON.
+
+A skill the server can not serve is a configuration error: two skills with one name, a dynamic skill
+(one of an `MCPSkillsClient`), a description holding a control character other than whitespace, or a
+file path holding a control, space or bidirectional character. A run raises it as a plain
+`ValueError` from the call, before Claude Code is launched, i.e. `Two skills are named notes` or
+`Skill notes is dynamic, a server serves listed files only`. A skill whose entries can not be
+prepared at the start of the run fails it with `ClaudeCodeUnavailable` instead.
 
 Only tools with `response` handling are supported, as only the results returned to the model map to
 MCP - other tools are refused when the agent is created. So are names with characters other than

@@ -98,6 +98,7 @@ answer: str = await TextGeneration.generate(
 - `Agent.respond(...)` is the lower-level form when you already have an `AgentMessage`.
 - `AgentThread` carries the active thread identifier as `identifier`, the executing agent URI as `agent_uri`, and merged `meta` through nested agent calls.
 - `Agent.generative(...)` and `Agent.from_skill(...)` accept `memory=` (an `AgentMemory`) to keep model context across turns; the default `AgentMemory.disabled` scopes context to a single turn.
+- `Agent.from_skill(...)` takes a lazy `Skill` (`Skill.from_directory(...)`, `Skill.of(...)`): it reads nothing when created, loads `await skill.instructions()` at the start of every turn (the turn fails when they can't be loaded or verified) and adds a `read_resource(path)` tool; each such tool caps its reads of a dynamic (remote) skill at 16 MiB for its lifetime.
 - Import agent primitives from `draive` when possible: `Agent`, `AgentIdentity`, `AgentMemory`, `AgentMessage`, `AgentsGroup`.
 
 ### Build An Agent From A `Step`
