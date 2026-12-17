@@ -379,7 +379,7 @@ async def test_task_run_without_a_serving_state_fails() -> None:
     async with ctx.scope("runtime"), Jobs.scope(store=store):
         handle = await Jobs.handle(job)
         assert handle is not Missing
-        outcome = await asyncio.wait_for(handle.typed(_task_run).wait(interval=0.01), 10)
+        outcome = await asyncio.wait_for(handle.typed(_task_run).wait(), 10)
 
     assert outcome == _MCPTaskOutcome(outcome=_MCPTaskError(code=-32603, message="Internal error"))
 

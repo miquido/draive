@@ -24,25 +24,25 @@ classifiers = [
 ]
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["numpy~=2.5", "haiway~=0.73.1", "pyyaml~=6.0"]
+dependencies = ["numpy~=2.5", "haiway~=0.74.0", "pyyaml~=6.0"]
 
 [project.urls]
 Homepage = "https://miquido.com"
 Repository = "https://github.com/miquido/draive.git"
 
 [project.optional-dependencies]
-cohere = ["cohere~=7.3"]
-cohere_bedrock = ["cohere~=7.3", "boto3~=1.44"]
-openai = ["openai~=3.68"]
-openai_realtime = ["openai[realtime]~=3.68"]
-anthropic = ["anthropic~=2.20"]
-anthropic_bedrock = ["anthropic[bedrock]~=2.20"]
-mistral = ["mistralai~=3.11"]
+cohere = ["cohere~=7.4"]
+cohere_bedrock = ["cohere~=7.4", "boto3~=1.45"]
+openai = ["openai~=3.72"]
+openai_realtime = ["openai[realtime]~=3.72"]
+anthropic = ["anthropic~=2.22"]
+anthropic_bedrock = ["anthropic[bedrock]~=2.22"]
+mistral = ["mistralai~=3.12"]
 gemini = ["google-genai~=3.9.0"]
 ollama = ["ollama~=0.6.5"]
-bedrock = ["boto3~=1.44"]
-aws = ["boto3~=1.44"]
-vllm = ["openai~=3.68"]
+bedrock = ["boto3~=1.45"]
+aws = ["boto3~=1.45"]
+vllm = ["openai~=3.72"]
 mcp = ["haiway[httpx]", "haiway[starlette]", "starlette~=1.10", "uvicorn~=0.56.0"]
 opentelemetry = [
   "haiway[opentelemetry]",

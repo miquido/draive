@@ -331,21 +331,26 @@ Storage semantics:
 Jobs are work which outlives the scope that starts it. A job is a coroutine function taking one
 `State` argument and returning a `State`, registered with `@Jobs.register`. `Jobs`, `Missing` and
 `InMemoryJobsStore` are exported from `draive`; `draive.postgres` re-exports haiway's
-`PostgresJobStore(pool)` and `migrate_postgres_jobs(pool, timeout=300.0)`.
+`PostgresJobStore(pool, waking="notifications")` and `migrate_postgres_jobs(pool, timeout=300.0)`.
 
-`PostgresJobStore` keeps jobs in the `haiway_jobs` and `haiway_job_attempts` tables, so they survive
-a restart. The tables are shared by every runtime on the database, which makes them one shared work
-queue - registered job names must be unique per database. The store never deletes rows; cleaning up
-settled jobs is up to the deployment.
+`PostgresJobStore` keeps jobs in the `haiway_jobs`, `haiway_job_attempts` and `haiway_job_schedules`
+tables, so they survive a restart. The tables are shared by every runtime on the database, which
+makes them one shared work queue - registered job names must be unique per database. The store never
+deletes rows; cleaning up settled jobs is up to the deployment.
 
 Install the schema first with `await migrate_postgres_jobs(pool)`. It enters and exits the pool
 itself, so the pool must not be entered already, and it needs no `Postgres` in the context. It does
-not use the `migrations` table of `Postgres.execute_migrations`. The schema of haiway 0.71 changed
-in place without a new schema version, so job tables created with an earlier draive (before haiway
-0.71) have to be dropped and created again - the migration does not detect the old schema.
+not use the `migrations` table of `Postgres.execute_migrations`. Since haiway 0.74 the schema has no
+versions and no migrations, so job tables created with an earlier draive (before haiway 0.74) have
+to be dropped and created again - the setup raises `PostgresException` naming the missing parts of
+the schema when only some of them exist.
 
 The store owns its pool. Give it a dedicated pool which nobody else enters and which job bodies do
-not share, and create one store per runtime. Create the pool with `connection_reset="minimal"`.
+not share, and create one store per runtime. Create the pool with `connection_reset="minimal"`. By
+default (`waking="notifications"`) the store holds one connection of its pool to `LISTEN` for new
+and settled jobs, so the pool needs a `connection_limit` of at least 2, or the store raises
+`ValueError`. Use `waking="polling"` with a single connection or a pooler without `LISTEN` support,
+such as PgBouncer in transaction mode.
 
 ```python
 import asyncio
@@ -374,7 +379,9 @@ await migrate_postgres_jobs(PostgresConnectionPool.of(dsn=DSN))
 
 async with ctx.scope("jobs-demo"):
     async with Jobs.scope(
-        store=PostgresJobStore(PostgresConnectionPool.of(dsn=DSN, connection_reset="minimal")),
+        store=PostgresJobStore(
+            PostgresConnectionPool.of(dsn=DSN, connection_limit=2, connection_reset="minimal")
+        ),
         concurrency_limit=2,
     ):
         job = await Jobs.spawn(summarize, Report(topic="quarterly sales"))
