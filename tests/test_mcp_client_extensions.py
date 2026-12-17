@@ -388,6 +388,59 @@ async def test_raw_request_retries_input_required_results() -> None:
     assert last["params"]["requestState"] == "s1"
 
 
+@pytest.mark.asyncio
+async def test_raw_request_sends_its_headers_on_every_post_of_an_input_required_exchange() -> None:
+    scripts = {
+        "tools/call": (
+            _answer(2, {"resultType": "input_required", "requestState": "s1"}),
+            _answer(3, {"resultType": "complete", "content": []}),
+        ),
+    }
+    async with _faked({_IDENTIFIER: {}}, scripts) as (url, server):
+        client = MCPClient.streamable_http(url=url, extensions=(_wrapper(),))
+        async with client:
+            await client.__mcp_session__().raw_request(
+                "tools/call",
+                {"name": "t"},
+                headers={"Mcp-Param-Region": "us-west1"},
+            )
+
+    calls = [
+        request
+        for request in server.requests
+        if isinstance(request.json, Mapping) and request.json.get("method") == "tools/call"
+    ]
+    assert [request.headers.get("mcp-param-region") for request in calls] == [
+        "us-west1",
+        "us-west1",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_raw_request_without_headers_sends_no_param_header() -> None:
+    scripts = {
+        "tools/call": (
+            _answer(2, {"resultType": "input_required", "requestState": "s1"}),
+            _answer(3, {"resultType": "complete", "content": []}),
+        ),
+    }
+    async with _faked({_IDENTIFIER: {}}, scripts) as (url, server):
+        client = MCPClient.streamable_http(url=url, extensions=(_wrapper(),))
+        async with client:
+            await client.__mcp_session__().raw_request("tools/call", {"name": "t"})
+
+    calls = [
+        request
+        for request in server.requests
+        if isinstance(request.json, Mapping) and request.json.get("method") == "tools/call"
+    ]
+    assert len(calls) == 2
+    for request in calls:
+        assert not [
+            name for name, _ in request.headers.items if name.lower().startswith("mcp-param-")
+        ]
+
+
 # --- FR-146: extension methods against the real server ---
 
 

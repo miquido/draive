@@ -569,6 +569,29 @@ async def test_start_calls_a_tool_not_listed_without_headers() -> None:
 
 
 @pytest.mark.asyncio
+async def test_start_calls_a_tool_skipped_by_the_client_without_headers() -> None:
+    untranslatable: Mapping[str, Any] = {
+        "type": "object",
+        "properties": {
+            "region": {"type": "string", "x-mcp-header": "Region"},
+            "other": {"$ref": "https://example.com/s"},
+        },
+    }
+    scripts: Mapping[str, Sequence[Answer]] = {
+        "tools/list": [listed("v", input_schema=untranslatable)],
+        "tools/call": [{**task("working"), "resultType": "task"}],
+    }
+    async with faked(scripts) as (url, recorded):
+        async with entered(url) as client:
+            created = await MCPTasksClient(client).start("v", {"region": "eu"})
+
+    assert isinstance(created, MCPTaskCreated)
+    assert recorded.methods() == ["server/discover", "tools/list", "tools/call"]
+    assert recorded.sent("tools/call") == [{"name": "v", "arguments": {"region": "eu"}}]
+    assert recorded.headers("tools/call", "mcp-param-region") == [None]
+
+
+@pytest.mark.asyncio
 async def test_start_raises_a_listing_failure_calling_nothing() -> None:
     async with faked({"tools/list": [Fail(-32601)]}) as (url, recorded):
         async with entered(url) as client:
