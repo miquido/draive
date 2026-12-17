@@ -54,6 +54,7 @@ class Sent:
     method: str
     params: Mapping[str, Any]  # without _meta
     meta: Mapping[str, Any]
+    headers: Mapping[str, str]  # names lowercased
 
 
 class Recorded:
@@ -68,6 +69,9 @@ class Recorded:
 
     def methods(self) -> list[str]:
         return [request.method for request in self.requests]
+
+    def headers(self, method: str, name: str) -> list[str | None]:
+        return [request.headers.get(name) for request in self.requests if request.method == method]
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope["method"] != "POST":
@@ -89,6 +93,7 @@ class Recorded:
                 method=request["method"],
                 params={key: value for key, value in params.items() if key != "_meta"},
                 meta=params.get("_meta", {}),
+                headers={key.decode(): value.decode() for key, value in scope["headers"]},
             )
         )
         replayed: bool = False
@@ -221,16 +226,22 @@ def completed(text: str = "ok", **extra: Any) -> dict[str, Any]:
     )
 
 
-def listed(*names: str, output_schema: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+def listed(
+    *names: str,
+    output_schema: Mapping[str, Any] | None = None,
+    input_schema: Mapping[str, Any] | None = None,
+    **extra: Any,
+) -> Mapping[str, Any]:
     return {
         "tools": [
             {
                 "name": name,
-                "inputSchema": {"type": "object"},
+                "inputSchema": {"type": "object"} if input_schema is None else input_schema,
                 **({} if output_schema is None else {"outputSchema": output_schema}),
             }
             for name in names
-        ]
+        ],
+        **extra,
     }
 
 
@@ -447,7 +458,7 @@ async def test_start_returns_the_created_task_without_reading_it() -> None:
     assert created.status == "working"
     assert created.poll_interval_ms == 50
     job_of(name, created.task_id)
-    assert recorded.methods() == ["server/discover", "tools/call"]
+    assert recorded.methods() == ["server/discover", "tools/list", "tools/call"]
 
 
 @pytest.mark.asyncio
@@ -469,10 +480,102 @@ async def test_start_returns_the_content_of_an_answer_given_at_once() -> None:
 
 @pytest.mark.asyncio
 async def test_start_refuses_an_unrecognized_result_type() -> None:
-    async with faked({"tools/call": [{"resultType": "other"}]}) as (url, _):
+    scripts: Mapping[str, Sequence[Answer]] = {
+        "tools/list": [listed("t")],
+        "tools/call": [{"resultType": "other"}],
+    }
+    async with faked(scripts) as (url, _):
         async with entered(url) as client:
             with pytest.raises(MCPInvalidMessage):
                 await MCPTasksClient(client).start("t", {})
+
+
+_REGION: Mapping[str, Any] = {
+    "type": "object",
+    "properties": {
+        "region": {"type": "string", "x-mcp-header": "Region"},
+        "query": {"type": "string"},
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_start_sends_the_headers_of_the_listed_schema_listing_once() -> None:
+    scripts: Mapping[str, Sequence[Answer]] = {
+        "tools/list": [listed("t", input_schema=_REGION, ttlMs=60_000)],
+        "tools/call": [{**task("working"), "resultType": "task"}],
+    }
+    async with faked(scripts) as (url, recorded):
+        async with entered(url) as client:
+            tasks = MCPTasksClient(client)
+            await tasks.start("t", {"region": "eu", "query": "q"})
+            await tasks.start("t", {"query": "q"})
+
+    assert recorded.headers("tools/call", "mcp-param-region") == ["eu", None]
+    assert recorded.methods() == ["server/discover", "tools/list", "tools/call", "tools/call"]
+
+
+@pytest.mark.asyncio
+async def test_start_lists_again_once_the_listing_expires() -> None:
+    scripts: Mapping[str, Sequence[Answer]] = {
+        "tools/list": [listed("t", input_schema=_REGION)],  # no ttlMs, never reused
+        "tools/call": [{**task("working"), "resultType": "task"}],
+    }
+    async with faked(scripts) as (url, recorded):
+        async with entered(url) as client:
+            tasks = MCPTasksClient(client)
+            await tasks.start("t", {"region": "eu"})
+            await tasks.start("t", {"region": "us"})
+
+    assert recorded.methods() == [
+        "server/discover",
+        "tools/list",
+        "tools/call",
+        "tools/list",
+        "tools/call",
+    ]
+    assert recorded.headers("tools/call", "mcp-param-region") == ["eu", "us"]
+
+
+@pytest.mark.asyncio
+async def test_start_reuses_the_listing_of_tools_fetch() -> None:
+    scripts: Mapping[str, Sequence[Answer]] = {
+        "tools/list": [listed("t", input_schema=_REGION, ttlMs=60_000)],
+        "tools/call": [{**task("working"), "resultType": "task"}],
+    }
+    async with faked(scripts) as (url, recorded):
+        async with entered(url) as client:
+            await client.tools_fetch()
+            await MCPTasksClient(client).start("t", {"region": "eu"})
+
+    assert recorded.methods() == ["server/discover", "tools/list", "tools/call"]
+    assert recorded.headers("tools/call", "mcp-param-region") == ["eu"]
+
+
+@pytest.mark.asyncio
+async def test_start_calls_a_tool_not_listed_without_headers() -> None:
+    scripts: Mapping[str, Sequence[Answer]] = {
+        "tools/list": [listed("t", input_schema=_REGION)],
+        "tools/call": [{**task("working"), "resultType": "task"}],
+    }
+    async with faked(scripts) as (url, recorded):
+        async with entered(url) as client:
+            created = await MCPTasksClient(client).start("other", {"region": "eu"})
+
+    assert isinstance(created, MCPTaskCreated)
+    assert recorded.methods() == ["server/discover", "tools/list", "tools/call"]
+    assert recorded.sent("tools/call") == [{"name": "other", "arguments": {"region": "eu"}}]
+    assert recorded.headers("tools/call", "mcp-param-region") == [None]
+
+
+@pytest.mark.asyncio
+async def test_start_raises_a_listing_failure_calling_nothing() -> None:
+    async with faked({"tools/list": [Fail(-32601)]}) as (url, recorded):
+        async with entered(url) as client:
+            with pytest.raises(MCPProtocolError):
+                await MCPTasksClient(client).start("t", {})
+
+    assert recorded.methods() == ["server/discover", "tools/list"]
 
 
 @pytest.mark.asyncio

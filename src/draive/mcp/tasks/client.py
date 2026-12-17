@@ -135,6 +135,11 @@ class MCPTasksClient:
     ) -> MCPTaskCreated | MultimodalContent:
         """Call a tool of the server with one ``tools/call``.
 
+        The call sends the ``x-mcp-header`` headers of the tool's listed schema for
+        ``arguments`` (FR-38), as a remote tool call does; the tool listing is reused while
+        fresh, otherwise listed first as ``MCPClient.tools_fetch`` lists it. A tool not listed
+        is called without them.
+
         Parameters
         ----------
         tool
@@ -156,13 +161,16 @@ class MCPTasksClient:
             When the result, or the task it holds, is invalid, or its ``resultType`` is
             unrecognized.
         MCPException
-            When the client is not entered, or any other failure of ``MCPClient.request``.
+            When the client is not entered, any failure of listing the tools as
+            ``MCPClient.tools_fetch`` raises, or any other failure of ``MCPClient.request``.
         """
         server: str = self._client.identifier
+        session: MCPClientSession = self._client.__mcp_session__()
         # read as received, so a task is returned instead of its handle text (TDS-003 FR-73)
-        result: Mapping[str, BasicValue] = await self._client.__mcp_session__().raw_request(
+        result: Mapping[str, BasicValue] = await session.raw_request(
             "tools/call",
             {"name": tool, "arguments": arguments},
+            headers=await session.tool_headers(tool, arguments),
         )
         result_type: str
         try:

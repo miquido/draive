@@ -237,9 +237,21 @@ class MCPClientSession(Protocol):
         /,
         *,
         timeout: float | None = None,
+        headers: Mapping[str, str] = ...,
     ) -> Mapping[str, BasicValue]:
         """Send a request and return its result object as received, calling no completion
-        (FR-171)."""
+        (FR-171); ``headers`` go with the request and its retries, none by default."""
+        ...
+
+    async def tool_headers(
+        self,
+        tool: str,
+        arguments: Mapping[str, BasicValue],
+        /,
+    ) -> Mapping[str, str]:
+        """The headers a remote tool call of ``tool`` sends for ``arguments`` (FR-38), read
+        from the tool listing as ``MCPClient.tools_fetch`` lists it, none for a tool not
+        listed."""
         ...
 
 

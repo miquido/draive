@@ -122,15 +122,18 @@ _DEFAULT_MIME_TYPE: Final[str] = "application/octet-stream"
 class _ToolListing:
     """A complete tool listing, converted, reusable until ``expires`` (FR-17)."""
 
-    __slots__ = ("expires", "tools")
+    __slots__ = ("expires", "schemas", "tools")
 
     def __init__(
         self,
         *,
         tools: Sequence[CoroutineTool[..., MultimodalContent]],
+        schemas: Mapping[str, ToolSchemas],
         expires: int,
     ) -> None:
         self.tools: Sequence[CoroutineTool[..., MultimodalContent]] = tools
+        # the schemas each tool of ``tools`` calls with, by tool name
+        self.schemas: Mapping[str, ToolSchemas] = schemas
         # the monotonic_ns instant the stalest page of the listing expires at
         self.expires: int = expires
 
@@ -640,9 +643,10 @@ class MCPClient:
                     lambda method, params, timeout: self._requested(
                         opened, method, params, timeout
                     ),
-                    lambda method, params, timeout: self._raw_requested(
-                        opened, method, params, timeout
+                    lambda method, params, timeout, headers: self._raw_requested(
+                        opened, method, params, timeout, headers=headers
                     ),
+                    self._tool_headers,
                 ),
                 sent,
                 result,
@@ -736,9 +740,12 @@ class MCPClient:
 
         Private to ``draive.mcp``.
         """
+        return (await self._tool_listing()).tools
+
+    async def _tool_listing(self) -> _ToolListing:
         match self._opened().tools:
             case _ToolListing() as listing if monotonic_ns() < listing.expires:
-                return listing.tools
+                return listing
 
             case _:
                 pass  # none yet, or stale
@@ -751,7 +758,20 @@ class MCPClient:
             case _New() | _Opening() | _Closing() | _Exited():
                 pass  # exited while listing, nothing to keep
 
-        return listing.tools
+        return listing
+
+    async def _tool_headers(
+        self,
+        tool: str,
+        arguments: Mapping[str, BasicValue],
+        /,
+    ) -> Mapping[str, str]:
+        match (await self._tool_listing()).schemas.get(tool):
+            case None:
+                return NO_HEADERS  # not listed, nothing known of its headers
+
+            case schemas:
+                return schemas.headers(arguments)
 
     async def _tools_listed(self) -> _ToolListing:
         listed: list[MCPTool] = []
@@ -784,6 +804,7 @@ class MCPClient:
 
         meta: Meta = self._meta()
         tools: list[CoroutineTool[..., MultimodalContent]] = []
+        schemas_by_name: dict[str, ToolSchemas] = {}
         for tool in listed:
             schemas: ToolSchemas
             try:
@@ -800,9 +821,11 @@ class MCPClient:
                 continue
 
             tools.append(self._remote_tool(tool, schemas, meta=meta))
+            # a name listed twice is the server's error, the first one is looked up
+            schemas_by_name.setdefault(tool.name, schemas)
 
         # a listing is as fresh as its stalest page (FR-17)
-        return _ToolListing(tools=tuple(tools), expires=min(expiries))
+        return _ToolListing(tools=tuple(tools), schemas=schemas_by_name, expires=min(expiries))
 
     def _remote_tool(
         self,
@@ -1221,9 +1244,10 @@ class MCPClient:
             lambda method, params, timeout: self._requested(
                 self._opened(), method, params, timeout
             ),
-            lambda method, params, timeout: self._raw_requested(
-                self._opened(), method, params, timeout
+            lambda method, params, timeout, headers: self._raw_requested(
+                self._opened(), method, params, timeout, headers=headers
             ),
+            self._tool_headers,
         )
 
     async def _raw_requested(
@@ -1233,13 +1257,15 @@ class MCPClient:
         params: Mapping[str, BasicValue],
         timeout: float | None,
         /,
+        *,
+        headers: Mapping[str, str],
     ) -> Mapping[str, BasicValue]:
         _, result = await self._answered(
             opened,
             method,
             params,
             timeout=timeout,
-            headers=NO_HEADERS,
+            headers=headers,
         )
         return result
 
@@ -1412,26 +1438,39 @@ type _Requesting = Callable[
     [str, Mapping[str, BasicValue], float | None],
     Awaitable[Mapping[str, BasicValue]],
 ]
+type _RawRequesting = Callable[
+    [str, Mapping[str, BasicValue], float | None, Mapping[str, str]],
+    Awaitable[Mapping[str, BasicValue]],
+]
+type _ToolHeaders = Callable[[str, Mapping[str, BasicValue]], Awaitable[Mapping[str, str]]]
 
 
 @final
 class _Session:
     """The ``MCPClientSession`` given to completions and wrapper classes."""
 
-    __slots__ = ("_identifier", "_raw_requesting", "_request_timeout", "_requesting")
+    __slots__ = (
+        "_identifier",
+        "_raw_requesting",
+        "_request_timeout",
+        "_requesting",
+        "_tool_headers",
+    )
 
     def __init__(
         self,
         identifier: str,
         request_timeout: float,
         requesting: _Requesting,
-        raw_requesting: _Requesting,
+        raw_requesting: _RawRequesting,
+        tool_headers: _ToolHeaders,
         /,
     ) -> None:
         self._identifier: str = identifier
         self._request_timeout: float = request_timeout
         self._requesting: _Requesting = requesting
-        self._raw_requesting: _Requesting = raw_requesting
+        self._raw_requesting: _RawRequesting = raw_requesting
+        self._tool_headers: _ToolHeaders = tool_headers
 
     @property
     def identifier(self) -> str:
@@ -1458,8 +1497,17 @@ class _Session:
         /,
         *,
         timeout: float | None = None,
+        headers: Mapping[str, str] = NO_HEADERS,
     ) -> Mapping[str, BasicValue]:
-        return await self._raw_requesting(method, params, timeout)
+        return await self._raw_requesting(method, params, timeout, headers)
+
+    async def tool_headers(
+        self,
+        tool: str,
+        arguments: Mapping[str, BasicValue],
+        /,
+    ) -> Mapping[str, str]:
+        return await self._tool_headers(tool, arguments)
 
 
 async def _sent(
