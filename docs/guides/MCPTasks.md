@@ -46,9 +46,10 @@ app = application(
 )
 ```
 
-`MCPServerTasks.key` seals the task IDs and has to hold at least 32 bytes; `poll_interval` is the
-interval in seconds the server suggests to clients, 1 second by default. `MCPServer` raises
-`ValueError` for a shorter key or a `poll_interval` which is not finite or below 0.001.
+`MCPServerTasks.key` seals the task IDs and has to hold at least 32 bytes (the example reads it from
+the base64 text of `MCP_TASKS_KEY`); `poll_interval` is the interval in seconds the server suggests
+to clients, 1 second by default. `MCPServer` raises `ValueError` for a shorter key or a
+`poll_interval` which is not finite or below 0.001.
 
 A client which declared the extension and calls a tool with `execution="task"` gets a task with its
 ID, `working`, and polls it with `tasks/get`. Any other client, and any call of a tool with the
@@ -137,7 +138,7 @@ app = application(worker)  # no routes, runs the tasks of the store
     principal, and a client with an accepted token and their IDs still reads them.
 - `mcp_task_status` and `mcp_task_cancel` take the server name and the task ID from the model, so a
     malicious server can make the model send it the task ID of another server. Using that ID still
-    requires passing the authorization of that server.
+    requires passing the authorization of that server, if it has any.
 - Never serialize `MCPServerTasks`, nor a configuration holding it: `to_json` and `to_mapping` emit
     its key in clear, as haiway's `Sensitive` hides a value only in `repr`.
 

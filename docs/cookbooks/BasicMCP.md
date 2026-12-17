@@ -252,12 +252,12 @@ Without `observability` the endpoint records through the observability of its ho
 
 ### Tool Errors
 
-A failing tool is reported as an error result, never with the message of its exception, which can
-carry secrets. `ToolArgumentsException` (invalid arguments) and `ToolError` keep their own messages,
-and any other failure is reported as `Tool <name> call failed with <ExceptionType>`. Only the type
-of the exception is logged. A call of an unknown tool is no error result but a protocol error,
-`-32602` with `Unknown tool: <name>`, and an unexpected failure of the server is answered with
-`-32603` `Internal error`.
+A failing tool is reported as an error result. `ToolArgumentsException` (invalid arguments) and
+`ToolError` keep their own messages; any other failure is reported as
+`Tool <name> call failed with <ExceptionType>`, never with the message of its exception, which can
+carry secrets. Only the type of the exception is logged. A call of an unknown tool is no error
+result but a protocol error, `-32602` with `Unknown tool: <name>`, and an unexpected failure of the
+server is answered with `-32603` `Internal error`.
 
 ## Extensions: Skills and Tasks
 

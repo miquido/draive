@@ -224,7 +224,7 @@ await TextGeneration.generate(input="Time in Rome?", tools=box)
   return an `ArtifactContent`.
 - Errors are data for the model, not exceptions for the caller: in the generation loop a failing
   tool becomes a `ModelToolResponse` with `status="error"` and a generic
-  `<error>Tool execution failed due to an error</error>` (details only in the logs, never leaked);
+  `<error>Tool execution failed with <ExceptionType></error>` (details only in the logs, never leaked);
   invalid arguments (`ToolArgumentsException`) show the model the argument problem so it can
   retry; an unknown tool name is also an error response. Raise to signal failure, never return
   `"error: ..."` strings.
