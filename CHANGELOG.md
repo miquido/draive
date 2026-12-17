@@ -16,8 +16,9 @@
     disposables, and `MCPServer.asgi(disposables=..., jobs_store=...)` prepares an application of
     its own. It takes `authorization` (`MCPServerAuthorization`, a bearer token mapped to a
     principal `State` the tools read with `ctx.state(...)`), `allowed_origins`, `message_limit` and
-    `observability`. Requests run in the scopes `draive.mcp.endpoint` and `draive.mcp.request`, to
-    which presets of the host apply. One `MCPServer` serves per host context.
+    `observability`. Requests run in the scope `draive.mcp.request`, and in `draive.mcp.endpoint` too
+    for a mounted endpoint of a server given `observability`; presets of the host apply to them.
+    One `MCPServer` serves per host context.
 - Skills over MCP (Beta extension `io.modelcontextprotocol/skills`): `MCPServer(skills=...)` serves
     skills, `MCPSkillsClient` reads them as lazy `Skill` values and `MCPSkillsClient.tools(...)`
     gives models the skills of servers as tools. The frontmatter of a served or received `SKILL.md`
@@ -58,7 +59,8 @@
     verifies the frontmatter, and a remote skill without a file list has `resources == "dynamic"`.
     `Agent.from_skill(...)` reads the instructions of the skill at every turn, not at creation.
 - The `mcp` extra installs `haiway[httpx]`, `haiway[starlette]`, `starlette` and `uvicorn` in place
-    of the `mcp` and `httpx2` packages.
+    of the `mcp` and `httpx2` packages. `httpx2` is no longer required by the extra itself, it comes
+    through `haiway[httpx]`.
 - Dependencies updated: draive requires haiway 0.73.1.
 - Development uses uv 0.13.16.
 

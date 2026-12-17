@@ -252,8 +252,8 @@ inline = Skill.of(                                    # or build in code, files 
 )
 async with ctx.scope("skills.read"):                  # reads go through the scope as well
     text = await skill.instructions()                 # SKILL.md body, verified against name/description
-    data = (await skill.resource("references/a.md")).to_bytes()
-skill.has_resource("references/a.md")                 # listed? reads nothing
+    data = (await inline.resource("references/a.md")).to_bytes()
+inline.has_resource("references/a.md")                # listed? reads nothing
 tools = [skill.resources_tool()]                      # expose files to an existing toolbox
 ```
 

@@ -244,14 +244,16 @@ app = application(
 
 Entering the server reads every file of every skill once to prepare what it serves: the entry of
 each skill (name, description, frontmatter) and its files with their sizes and SHA-256 digests. Each
-file is served at `skill://<name>/<path>`. `MCPServer` raises `ValueError` for:
+file is served at `skill://<name>/<path>`. Building the `MCPServer` raises `ValueError` for:
 
 - two skills with one name,
 - a skill description holding a control character other than whitespace,
 - a skill file whose URI is the URI of a resource, or holds a control character, a space or
     separator, or a bidirectional control character,
-- a dynamic skill (a server serves skills with listed files only),
-- a `SKILL.md` whose frontmatter is invalid or differs from the skill.
+- a dynamic skill (a server serves skills with listed files only).
+
+Entering the server raises `ValueError` for a `SKILL.md` whose frontmatter is invalid or differs
+from the skill.
 
 ### Consuming Skills
 
@@ -277,12 +279,14 @@ async with ctx.scope("skills.remote", disposables=(client,)):
 ```
 
 `skills()` lists the skills of the server and `skill(uri)` gets one by the URI of its `SKILL.md`.
-Both return the lazy `Skill` described above, usable with `Agent.from_skill(...)`. Every file read
-is verified against the entry it was listed in - its size, its SHA-256 digest and, for `SKILL.md`,
-its frontmatter - and a failure raises `SkillVerificationFailed` and drops what the client kept of
-that skill, so the next use refreshes it. The client keeps the listing for the `ttlMs` the server
-sets. A server that does not declare the extension gives an empty list from `skills()` and
-`SkillUnavailable` with `reason="unsupported"` from `skill(uri)`.
+Both return the lazy `Skill` described above, usable with `Agent.from_skill(...)`. Every file of a
+skill with listed files is verified against the entry it was listed in - its size, its SHA-256
+digest and, for `SKILL.md`, its frontmatter - and a failure raises `SkillVerificationFailed` and
+drops what the client kept of that skill, so the next use refreshes it. A dynamic skill lists no
+files: only the frontmatter of its `SKILL.md` is checked, and its other files are read unverified.
+The client keeps the listing for the `ttlMs` the server sets. A server that does not declare the
+extension gives an empty list from `skills()` and `SkillUnavailable` with `reason="unsupported"`
+from `skill(uri)`.
 
 The client skips an entry that does not pass the same name and description rules as a local skill
 (see [SKILL.md Frontmatter](#skillmd-frontmatter)), whose description holds a control character

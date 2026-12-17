@@ -60,7 +60,7 @@ larger than `message_limit` bytes (16 MiB by default) with `MCPConnectionError`;
 Redirects are never followed, a 3xx answer fails with `MCPHTTPError`: pass the final URL of the
 endpoint.
 
-### Client authentication
+### Client Authentication
 
 A fixed `headers` mapping suits static keys. For credentials which change, give the client an
 `MCPClientAuthentication`: `authorizing` returns the headers of every request, and `rejected`
@@ -170,7 +170,7 @@ Rules of hosting a server:
 - The endpoint handles each request in a scope named `draive.mcp.request`, holding the `MCPRequest`
     and the principal of the request. A `ContextPresets` preset of the host with that name applies
     to the scope, so the host can add states to it.
-- A failing tool is reported as an error result, see [Tool errors](#tool-errors).
+- A failing tool is reported as an error result, see [Tool Errors](#tool-errors).
 
 Without an application of your own, `server.asgi(...)` prepares one serving the server at every
 path:
@@ -182,7 +182,7 @@ app = server.asgi(
 )
 ```
 
-### Server authorization
+### Server Authorization
 
 Without `authorization` the server ignores the `Authorization` header. With it, each `POST` has to
 carry a bearer token which `authorizing` accepts by returning the principal of the request, a
@@ -219,12 +219,15 @@ server = MCPServer(
 )
 ```
 
+With the default `allowed_origins=()` the endpoint answers every request carrying an `Origin` header
+with 403, so browser-based clients need their origins listed.
+
 `authorizing` runs once per request, inside the host context, before the body of the request is
 read: a client without an accepted token makes the endpoint read nothing. An exception of
 `authorizing`, or a principal of another class than `principal` (a subclass included), is answered
 with 500 and logged by its type only.
 
-### Message limit
+### Message Limit
 
 The endpoint holds the body of a request in memory up to `message_limit` bytes, 16 MiB by default,
 and handling a message of that size costs work linear in its size on the event loop. A client with
@@ -247,15 +250,16 @@ Without `observability` the endpoint records through the observability of its ho
     whose request scope records through it. When your ASGI server runs outside any haiway scope that
     scope is a root scope, and it continues the trace of the caller.
 
-### Tool errors
+### Tool Errors
 
-A failing tool is reported as an error result with the redacted message of the toolbox - the
-description of invalid arguments (`ToolArgumentsException`), the message of a failure reported with
-`ToolError`, `Tool <name> call failed with <ExceptionType>` or `Requested unknown tool <name>` -
-never with the message of any other exception of the tool, which can carry secrets. Anything else is
-answered with `Tool execution failed`, and only the type of the exception is logged.
+A failing tool is reported as an error result, never with the message of its exception, which can
+carry secrets. `ToolArgumentsException` (invalid arguments) and `ToolError` keep their own messages,
+and any other failure is reported as `Tool <name> call failed with <ExceptionType>`. Only the type
+of the exception is logged. A call of an unknown tool is no error result but a protocol error,
+`-32602` with `Unknown tool: <name>`, and an unexpected failure of the server is answered with
+`-32603` `Internal error`.
 
-## Extensions: skills and tasks
+## Extensions: Skills and Tasks
 
 `MCPServer(skills=...)` serves [Agent Skills](../guides/Skills.md#skills-over-mcp) and
 `MCPServer(tasks=...)` runs tool calls as [tasks](../guides/MCPTasks.md). The client side is a
@@ -277,7 +281,7 @@ tasks = MCPTasksClient(client)
 The client stays owned by you, who enters it once, for example with
 `ctx.scope(..., disposables=(client,))`.
 
-## Migrating from the SDK-based API
+## Migrating from the SDK-Based API
 
 Earlier versions of `draive.mcp` were built on the `mcp` SDK. The rewrite removed the SDK and these
 names:
@@ -293,11 +297,13 @@ names:
     `disposables` of the `MCPServer` constructor moved to `MCPServer.asgi(disposables=...)` or to
     the `ServerContext` of your application, and `path` and `stateless` have no replacement: the
     endpoint is stateless and answers the path it is mounted at.
-- `MCPServer.run()` is removed together with the stdio transport it served.
+- `MCPServer.run(read_stream, write_stream, ...)` is removed. It served generic SDK streams, which
+    `draive.mcp` no longer has.
 - The `_mcp_relay` of `draive.claude`, a stdio relay process through which Claude Code reached the
     tools of an agent, is removed. The tools of a run are served over HTTP on loopback by an
     `MCPServer`, see [draive tools](../guides/ClaudeCode.md#draive-tools).
 
-Other changes you may meet: `MCPClient.streamable_http` has no `timeout` and `sse_read_timeout`,
-`request_timeout` is the total timeout of a request, 60 seconds by default; a client is entered once
+Other changes you may meet: `MCPClient.streamable_http` has no `timeout`, `sse_read_timeout` and
+`terminate_on_close`, `request_timeout` is the total timeout of a request, 60 seconds by default,
+and `headers` is a `Mapping[str, str]`, not a `Mapping[str, Any] | None`; a client is entered once
 and fails when entered again; and the extensions of a client are wrapper classes, as above.

@@ -13,9 +13,7 @@ it exactly when given `tasks`, and a client declares it only when built with
 Mark the tools which run as tasks with `execution="task"` and give the server an `MCPServerTasks`:
 
 ```python
-import os
-
-from draive import ctx, tool
+from draive import ctx, getenv_base64, tool
 from draive.mcp import MCPServer, MCPServerTasks
 from haiway.starlette import ServerContext, application
 from starlette.routing import Route
@@ -36,7 +34,10 @@ async def build_index(path: str) -> str:
 server = MCPServer(
     name="indexer",
     tools=[build_index],
-    tasks=MCPServerTasks(key=os.environ["MCP_TASKS_KEY"].encode(), poll_interval=2.0),
+    tasks=MCPServerTasks(
+        key=getenv_base64("MCP_TASKS_KEY", decoder=bytes, required=True),
+        poll_interval=2.0,
+    ),
 )
 
 app = application(
@@ -79,7 +80,8 @@ Tasks run as haiway jobs, so the server has to run in a host with a jobs runtime
 - Each run enters a scope named `draive.mcp.task` holding the `MCPRequest` of the call which created
     the task and the principal it was created with. A preset of the host with that name applies to
     that scope. The scope has no observability of its own.
-- A run is not retried after it failed, and has no time limit: haiway's defaults for jobs apply.
+- A run is not retried after it failed. Each try is limited to one hour, haiway's default for jobs:
+    a try past it fails the task, and the client reads the status `failed` with `Internal error`.
 - One `MCPServer` serves per host context, and every MCP server needs a jobs store of its own: the
     job of a task holds the name of its server, and a host of another server fails the tasks it
     claims.
@@ -133,6 +135,9 @@ app = application(worker)  # no routes, runs the tasks of the store
 - A task keeps the principal captured when it was created, and acts with it. Revoking the token of
     that principal stops its new requests, not the tasks it already started: they still run with the
     principal, and a client with an accepted token and their IDs still reads them.
+- `mcp_task_status` and `mcp_task_cancel` take the server name and the task ID from the model, so a
+    malicious server can make the model send it the task ID of another server. Using that ID still
+    requires passing the authorization of that server.
 - Never serialize `MCPServerTasks`, nor a configuration holding it: `to_json` and `to_mapping` emit
     its key in clear, as haiway's `Sensitive` hides a value only in `repr`.
 
@@ -168,7 +173,8 @@ async with ctx.scope("tasks.client", disposables=(client,)):
     as they are and the server validates them. It sends the headers which the schema of the tool
     marks with `x-mcp-header`, taken from the tool listing, which it reuses while it is fresh and
     lists first otherwise. A tool which is not listed is called without headers - also one which
-    draive cannot translate into tool parameters, which the client skips with a warning.
+    draive cannot translate into tool parameters, which the client skips with a warning. It raises
+    `ToolError` when the server answers at once with an error result.
 - `get(task_id)` reads the task once. `wait(task_id, tool, timeout=3600.0)` polls until the status
     is terminal, the first read at once and the next ones after the `pollIntervalMs` of the task,
     otherwise after 1 second, and returns the output of the tool. It raises `MCPTimeout` when
