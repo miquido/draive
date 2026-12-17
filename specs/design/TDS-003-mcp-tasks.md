@@ -1,53 +1,65 @@
 # TDS-003 — MCP tasks
 
 - Status: implemented
-- Version: 0.14 (round 14: the user's decision of 2026-12-17 on what a task run on the Claude Code
-    bridge of an agent without a jobs runtime sees, as D-86: the gap is documented, not fixed
-    (FR-46, FR-51), and leaves [Unverified](#unverified); the status set to `implemented` at the
-    final code commit 61d6e42, with [RQ-H-6](#rq-h-6--identifier-of-the-running-job) the one change
-    still outstanding on haiway; the grounding stated against 61d6e42, the record of questions asked
-    outside [Open questions](#open-questions) completed with D-81 and D-82, and D-38 annotated with
-    the current name of its marker; round 13: the user's answers of 2026-12-17 to the review of the
-    implementation as D-83 to D-85: a principal that does not decode back to itself is refused at
-    task creation (FR-29, FR-51), `MCPServerTasks.cancel_requested()` is `False` in a request served
-    within a task run (FR-11, FR-60), and tools served through the Claude Code bridge see the
-    agent's jobs runtime, the bridge's own serving only its tasks (FR-46), with the case of an agent
-    without a jobs runtime recorded in [Unverified](#unverified); round 12: the user's answer of
-    2026-12-17 on tools the listing skips as D-82: a tool `tools_fetch` leaves out counts as not
-    listed, so `start` sends it no `x-mcp-header` headers (FR-73); round 11: the user's answer of
-    2026-12-17 to Q-5 as D-81: `MCPTasksClient.start` sends the called tool's `x-mcp-header` headers
-    (FR-73, FR-40); round 10: the user's answers of 2026-12-17 to the escalation of phase 5 as D-74
-    to D-77, with the job ID of task-run logs required from haiway as RQ-H-6, and the main agent's
-    points for the guide of FR-51 as D-78 to D-80; round 9: haiway 0.73.1 pinned and the grounding
-    stated against the landed MCP swap e006f4a as D-73; round 8: TDS-001 D-105 of 2026-12-15
-    applied: task results are no longer checked against an `outputSchema` (FR-32, C-7); round 7:
-    plan step 0.4 of 2026-12-14: the citations re-grounded at 4fa0d24 and every decision ID of
-    TDS-001 named with its document as D-71, and the live probe of Claude Code 2.1.346 recorded as
-    D-72; round 6: haiway 0.73.0 provides RQ-H-4, applied as D-69, and every haiway citation is
-    re-grounded at 0.73.0 as D-70; round 5: the decisions of 2026-12-14 applied as D-46 to D-68 to
-    match TDS-001 version 0.12; round 4: review triage of version 0.3 applied as D-36 to D-45; round
-    3: the answers of 2026-12-11 to OQ-10 to OQ-21 as D-20 to D-30, the main agent's defaults as
-    D-31 to D-34 and its record of implied choices as D-35; no question open)
+- Version: 0.14 (round 14: the grounding moved to 6d88d83, which requires haiway 0.74.0, with no
+    change of requirement or decision; the user's decision of 2026-12-17 on what a task run on the
+    Claude Code bridge of an agent without a jobs runtime sees, as D-86: the gap is documented, not
+    fixed (FR-46, FR-51), and leaves [Unverified](#unverified); the status set to `implemented` at
+    the final code commit 61d6e42, with [RQ-H-6](#rq-h-6--identifier-of-the-running-job) the one
+    change still outstanding on haiway; the grounding stated against 61d6e42, the record of
+    questions asked outside [Open questions](#open-questions) completed with D-81 and D-82, and D-38
+    annotated with the current name of its marker; round 13: the user's answers of 2026-12-17 to the
+    review of the implementation as D-83 to D-85: a principal that does not decode back to itself is
+    refused at task creation (FR-29, FR-51), `MCPServerTasks.cancel_requested()` is `False` in a
+    request served within a task run (FR-11, FR-60), and tools served through the Claude Code bridge
+    see the agent's jobs runtime, the bridge's own serving only its tasks (FR-46), with the case of
+    an agent without a jobs runtime recorded in [Unverified](#unverified); round 12: the user's
+    answer of 2026-12-17 on tools the listing skips as D-82: a tool `tools_fetch` leaves out counts
+    as not listed, so `start` sends it no `x-mcp-header` headers (FR-73); round 11: the user's
+    answer of 2026-12-17 to Q-5 as D-81: `MCPTasksClient.start` sends the called tool's
+    `x-mcp-header` headers (FR-73, FR-40); round 10: the user's answers of 2026-12-17 to the
+    escalation of phase 5 as D-74 to D-77, with the job ID of task-run logs required from haiway as
+    RQ-H-6, and the main agent's points for the guide of FR-51 as D-78 to D-80; round 9: haiway
+    0.73.1 pinned and the grounding stated against the landed MCP swap e006f4a as D-73; round 8:
+    TDS-001 D-105 of 2026-12-15 applied: task results are no longer checked against an
+    `outputSchema` (FR-32, C-7); round 7: plan step 0.4 of 2026-12-14: the citations re-grounded at
+    4fa0d24 and every decision ID of TDS-001 named with its document as D-71, and the live probe of
+    Claude Code 2.1.346 recorded as D-72; round 6: haiway 0.73.0 provides RQ-H-4, applied as D-69,
+    and every haiway citation is re-grounded at 0.73.0 as D-70; round 5: the decisions of 2026-12-14
+    applied as D-46 to D-68 to match TDS-001 version 0.12; round 4: review triage of version 0.3
+    applied as D-36 to D-45; round 3: the answers of 2026-12-11 to OQ-10 to OQ-21 as D-20 to D-30,
+    the main agent's defaults as D-31 to D-34 and its record of implied choices as D-35; no question
+    open)
 - Date: 2026-12-17
 - Author: not given by the brief
-- Grounded at: 61d6e42 (branch `feature/mcp-rewrite`, clean), the final code commit of this
+- Grounded at: 6d88d83 (branch `feature/mcp-rewrite`, clean), the final code commit of this
     document: the last commit changing `src/` or `tests/`, followed only by commits changing
-    `specs/`. Citations of draive name the commit they were read at, with
-    `git show <commit>:<path>`, and hold at that commit: e006f4a (the landed MCP swap; haiway 0.73.1
-    and uvicorn 0.56.0 as installed in `.venv`), 533d7e1 (its child, which changes only
-    `pyproject.toml`, `uv.lock`, `tests/test_mcp_types.py` and `specs/` to pin haiway 0.73.1),
-    a222775 (the implementation of this document, phase 5), 2601347 (whose `src/` is that of
-    d65fb40, which makes `start` send the listed headers) and 909456b (which implements D-83 to D-85),
-    each an ancestor of 61d6e42 on the same branch. Between 909456b and 61d6e42, `src/` is unchanged
-    and `tests/` differs only in `tests/test_claude_tools.py`, where 61d6e42 inserts a test at line
-    454, so every citation at 909456b also holds at 61d6e42 except that file's lines after 451,
-    which [Unverified](#unverified) gives at both commits; citations at the earlier commits were not
-    re-read at 61d6e42, and files they cite changed since (`git diff --stat <commit> 61d6e42`).
-    Citations that name no commit are read at 4fa0d24 (main at 6dcecab with the specification
-    commits), an ancestor of e006f4a on the same branch, and describe the system before the MCP
-    rewrite (D-73); `docs/guides/ClaudeCode.md` is cited at 61d6e42 (D-86); commits after 61d6e42
-    change only this catalog's documents; the MCP subscriptions page is cited at
-    `modelcontextprotocol/modelcontextprotocol` commit e913a6032fb7dcb9862ddf25953f07cbc6f2c563
+    `specs/` and `CHANGELOG.md`. 6d88d83 updates haiway from 0.73.1 to 0.74.0 and the other
+    dependencies: against 61d6e42, the implementation's final commit, it changes `pyproject.toml`,
+    `uv.lock`, `docs/guides/Postgres.md` and line 382 of `tests/test_mcp_tasks_job.py` (`Job.wait()`
+    without `interval`), and no line of `src/`, so every citation that holds at 61d6e42 also holds
+    at 6d88d83; citations of haiway name 0.73.1 or 0.74.0 as
+    [haiway jobs as found](#haiway-jobs-as-found) states. Citations of draive name the commit they
+    were read at, with `git show <commit>:<path>`, and hold at that commit: e006f4a (the landed MCP
+    swap; haiway 0.73.1 and uvicorn 0.56.0 as installed in `.venv`), 533d7e1 (its child, which
+    changes only `pyproject.toml`, `uv.lock`, `tests/test_mcp_types.py` and `specs/` to pin haiway
+    0.73.1), a222775 (the implementation of this document, phase 5), 2601347 (whose `src/` is that
+    of d65fb40, which makes `start` send the listed headers) and 909456b (which implements D-83 to
+    D-85), each an ancestor of 61d6e42 on the same branch. Between 909456b and 61d6e42, `src/` is
+    unchanged and `tests/` differs only in `tests/test_claude_tools.py`, where 61d6e42 inserts a
+    test at line 454, so every citation at 909456b also holds at 61d6e42 except that file's lines
+    after 451, which [Unverified](#unverified) gives at both commits; citations at the earlier commits
+    were not re-read at 61d6e42, and files they cite changed since
+    (`git diff --stat <commit> 61d6e42`). Citations that name no commit are read at 4fa0d24 (main at
+    6dcecab with the specification commits), an ancestor of e006f4a on the same branch, and describe
+    the system before the MCP rewrite (D-73); `docs/guides/ClaudeCode.md` is cited at 61d6e42
+    (D-86); commits after 6d88d83 change only this catalog's documents and `CHANGELOG.md`; the MCP
+    subscriptions page is cited at `modelcontextprotocol/modelcontextprotocol` commit
+    e913a6032fb7dcb9862ddf25953f07cbc6f2c563. 7bc4353, which D-60, D-71 and
+    [Unverified](#unverified) name, is "Add MCP rewrite design specs" as committed before the branch
+    was rebased, on main's 328ce70; it is on no branch now. Its rebased counterpart b2675c3 carries
+    the same patch on main's dbd60c1, but the trees of the two differ in 22 files of `src/`, so the
+    citations read at 7bc4353 are not rewritten to b2675c3
 - Related: [TDS-001](TDS-001-mcp-core.md) (the MCP core this specification builds on, version 0.12,
     which applies the changes listed in [Required from TDS-001](#required-from-tds-001));
     [TDS-002](TDS-002-mcp-skills.md) (the extension layering this document follows)
@@ -65,10 +77,11 @@ maintainers who implement it.
 The document is `implemented`: every question is resolved (see [Open questions](#open-questions)),
 and the implementation is complete at 61d6e42.
 [RQ-H-4](#rq-h-4--job-tries-within-the-applications-observability) (D-66) is provided by haiway
-0.73.0 (D-69), and draive pins haiway 0.73.1 (D-73). One change stays outstanding on haiway, the
-only one: [RQ-H-6](#rq-h-6--identifier-of-the-running-job) (D-74), for the job ID in the log records
-of task runs (FR-26, FR-71). The live check of Claude Code (FR-61) of 2026-12-16 passed with task
-tools run synchronously, and the bridge keeps its tasks (D-77).
+0.73.0 (D-69); draive pinned haiway 0.73.1 (D-73) and requires haiway 0.74.0 since 6d88d83
+(`pyproject.toml:27`). One change stays outstanding on haiway, the only one, also in 0.74.0:
+[RQ-H-6](#rq-h-6--identifier-of-the-running-job) (D-74), for the job ID in the log records of task
+runs (FR-26, FR-71). The live check of Claude Code (FR-61) of 2026-12-16 passed with task tools run
+synchronously, and the bridge keeps its tasks (D-77).
 
 ## Normative language
 
@@ -137,12 +150,12 @@ their meaning here.
 | D-24 | [OQ-13](#oq-13--waiting-for-a-task-on-the-client)                                                                                            | Wait helper: `wait(task_id, ..., *, timeout)`; the user gave no defaults (D-32 to D-34).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | user                                                                         | 2026-12-11 |
 | D-25 | [OQ-20](#oq-20--cancel-tool-for-the-model)                                                                                                   | Cancel tool: `mcp_task_cancel` in the same provider.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | user                                                                         | 2026-12-11 |
 | D-26 | [OQ-12](#oq-12--poll-interval-of-the-server)                                                                                                 | Server setting, sent on every task and shown in the status tool's text; the user gave no default (D-31).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | user                                                                         | 2026-12-11 |
-| D-27 | [OQ-14](#oq-14--pushed-task-notifications)                                                                                                   | Polling only.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | user                                                                         | 2026-12-11 |
+| D-27 | [OQ-14](#oq-14--pushed-task-notifications)                                                                                                   | Polling only. Premise changed in haiway 0.74.0: OQ-14 reasoned that haiway jobs offer no change notification, while `Job.wait` of 0.74.0 returns once the store sees the job settled, through `LISTEN`/`NOTIFY` with Postgres ([haiway jobs as found](#haiway-jobs-as-found), Waiting); the decision stands as taken.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | user                                                                         | 2026-12-11 |
 | D-28 | [OQ-15](#oq-15--tasks-over-the-claude-code-bridge)                                                                                           | Partly superseded by D-46 (the in-memory store is the bridge host's jobs runtime's, TDS-001 FR-161) and D-47 (gated only by the live check). Serve tasks: the bridge's server gets an in-memory store and a random key per run; a live check of the pinned Claude Code passes before shipping, as TDS-002 FR-61; where Claude Code does not declare tasks, task tools run synchronously.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | user                                                                         | 2026-12-11 |
 | D-29 | [OQ-17](#oq-17--stopping-early-outside-a-task)                                                                                               | draive helper: a static method of `MCPServerTasks`, `False` outside a task.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | user                                                                         | 2026-12-11 |
 | D-30 | [OQ-19](#oq-19--default-concurrency-limit)                                                                                                   | Superseded by D-46: the concurrency of task jobs is the host's. Default 2.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | user                                                                         | 2026-12-11 |
-| D-31 | default left open by D-26                                                                                                                    | `MCPServerTasks.poll_interval` defaults to 1.0 s, sent as `pollIntervalMs` `1000`: haiway's own `Job.wait` polls a store every 1.0 s by default (`runtime.py:398-415`), and Claude Code polls once per interval ([R-17](#references)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | main agent (defaults left open by the user)                                  | 2026-12-11 |
-| D-32 | default left open by D-24                                                                                                                    | `wait` polls at the task's `pollIntervalMs` when it is above 0, otherwise every 1.0 s, haiway's `Job.wait` default (`runtime.py:398-415`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | main agent (defaults left open by the user)                                  | 2026-12-11 |
+| D-31 | default left open by D-26                                                                                                                    | `MCPServerTasks.poll_interval` defaults to 1.0 s, sent as `pollIntervalMs` `1000`: haiway's own `Job.wait` polls a store every 1.0 s by default (`runtime.py:398-415`), and Claude Code polls once per interval ([R-17](#references)). Premise changed in haiway 0.74.0: its `Job.wait` no longer reads the store at an interval ([haiway jobs as found](#haiway-jobs-as-found), Waiting); the default stands as taken.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | main agent (defaults left open by the user)                                  | 2026-12-11 |
+| D-32 | default left open by D-24                                                                                                                    | `wait` polls at the task's `pollIntervalMs` when it is above 0, otherwise every 1.0 s, haiway's `Job.wait` default (`runtime.py:398-415`). Premise changed in haiway 0.74.0: its `Job.wait` has no interval and so no default one ([haiway jobs as found](#haiway-jobs-as-found), Waiting); the 1.0 s stands as taken.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | main agent (defaults left open by the user)                                  | 2026-12-11 |
 | D-33 | default left open by D-24                                                                                                                    | `wait` has `timeout: float = 3600.0` seconds, the per-try limit of a draive task job (D-21); at the timeout it raises `MCPTimeout` and leaves the task running, sending no `tasks/cancel`, as cancelling haiway's `Job.wait` "never affects the job" (`runtime.py:409`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | main agent (defaults left open by the user)                                  | 2026-12-11 |
 | D-34 | default left open by D-24                                                                                                                    | A failed `tasks/get` inside `wait` ends the wait at once with that failure, no retry, task untouched: each request already has its timeout and authentication retry (TDS-001 FR-20, FR-123), and haiway's `Job.wait` propagates read failures (`runtime.py:442-447`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | main agent (defaults left open by the user)                                  | 2026-12-11 |
 | D-35 | choices implied by the round-2 answers                                                                                                       | Partly superseded by D-46, D-47, D-49 and D-51 (the `MCPServerTasks` fields, the job name, the public client extension). Kept unless the user overrides them: the derived tasks extension with `unsupported="reject"` and the TDS-001 FR-87 clarification (RQ-1); the `MCPServerTasks` fields; the task ID format; the job name `draive.mcp.tasks/<server name>`; `ToolExecution`; `MCPTasksClient`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | main agent                                                                   | 2026-12-11 |
@@ -318,8 +331,9 @@ Facts in this section are per WebExplorer unless marked as read here (see
 - Jobs in draive. draive re-exports haiway's jobs types (`src/draive/__init__.py:52`, `66-68`),
     `PostgresJobStore` and `migrate_postgres_jobs` (`src/draive/postgres/__init__.py:8`, `12`) and
     uses none of them (`rg -n "Jobs\.(scope|spawn|register)" src/draive` finds nothing).
-    `pyproject.toml:27` pins `haiway~=0.73.1` (at 533d7e1, D-73). `draive.mcp` imports only with the
-    `mcp` extra (`src/draive/mcp/__init__.py:1-6`; TDS-001 FR-81).
+    `pyproject.toml:27` requires `haiway~=0.74.0` at 6d88d83 (`haiway~=0.73.1` at 533d7e1, D-73).
+    `draive.mcp` imports only with the `mcp` extra (`src/draive/mcp/__init__.py:1-6`; TDS-001
+    FR-81).
 - The MCP code at 4fa0d24 is still the SDK-based `src/draive/mcp/client.py` and `server.py`; TDS-001
     is specified, not implemented, so every core interface this document uses is TDS-001's.
 - TDS-001 version 0.12. The extension seam is private to `draive.mcp` (TDS-001 D-72):
@@ -337,9 +351,17 @@ Facts in this section are per WebExplorer unless marked as read here (see
 
 ### haiway jobs as found
 
-All paths are under `.venv/lib/python3.15/site-packages/haiway/` (haiway 0.73.1,
-`haiway-0.73.1.dist-info/METADATA:3`, whose Python sources are those of 0.73.0, D-73) and were
-opened here at 0.73.0; the behavior marked "probed" was run here against 0.73.0.
+Paths are relative to the `haiway/` package. Unless a citation names 0.74.0, they are of haiway
+0.73.1 (`haiway-0.73.1.dist-info/METADATA:3`, whose Python sources are those of 0.73.0, D-73) and
+were opened here at 0.73.0; the behavior marked "probed" was run here against 0.73.0. Since 6d88d83
+draive requires haiway 0.74.0 (`pyproject.toml:27`), installed in
+`.venv/lib/python3.15/site-packages/haiway/` (`haiway-0.74.0.dist-info/METADATA:3`). Against 0.73.1,
+0.74.0 changes `context/jobs/` (`__init__.py`, `access.py`, `checks.py`, `executor.py`, `memory.py`,
+`runtime.py`, `store.py`, `types.py`), `postgres/jobs.py`, `postgres/client.py`,
+`context/__init__.py`, `__init__.py` and the native extension `_native/_nstruct` (`diff -rq` of the
+two installs), so the lines cited in those files at 0.73.1 can differ at 0.74.0. The bullets marked
+0.74.0 below record what 0.74.0 changes of the behavior this document cites; the other bullets were
+not re-read at 0.74.0.
 
 - Runtime. `Jobs.scope(*, store, concurrency_limit=2, observability=None)` opens the store, binds
     the runtime for its duration and claims jobs; `0` makes it spawn only; a negative or `bool`
@@ -395,7 +417,10 @@ opened here at 0.73.0; the behavior marked "probed" was run here against 0.73.0.
 - Status and times. `JobStatus` is `pending`, `claimed`, `failed`, `finished` or `cancelled`
     (`context/jobs/types.py:44`). `JobSummary` has `name`, `identifier`, `attempts`, `created`,
     `claimable` and `cancelled`, and derives `status` and `updated` ("When the job last changed
-    state, by the clock of the store") (`types.py:568-661`).
+    state, by the clock of the store") (`types.py:568-661`). 0.74.0 adds `schedule`, the key of the
+    schedule which created the job and `Missing` for a job spawned directly
+    (`context/jobs/types.py:696-742` at 0.74.0); draive spawns every task job directly
+    (`src/draive/mcp/tasks/server.py:242` at 6d88d83).
     `Jobs.query(identifiers=..., names=...,   statuses=..., pagination=...)` filters by identifier
     (`access.py:483-546`). The `statuses` filter and the summary's `status` may read different
     clocks (`access.py:498-501`). Probed: right after `Jobs.spawn`, the summary is `pending` with
@@ -406,6 +431,16 @@ opened here at 0.73.0; the behavior marked "probed" was run here against 0.73.0.
     `JobMissingException` when the store dropped the job, or `JobDecodeFailure`
     (`runtime.py:341-396`; `types.py:60-119`, `134-163`). A settled job never changes outcome: a
     cancel leaves a settled job unchanged (`access.py:390-392`).
+- Waiting (0.74.0). In 0.73.1 `Job.wait(*, interval=1.0)` read the job "every `interval` seconds
+    until it has an outcome" (`runtime.py:398-415`). In 0.74.0 `Job.wait()` takes no `interval`: it
+    returns "once the store sees it settled", and "the runtime reads the job again at least every 60
+    seconds" (`context/jobs/runtime.py:456-484`, `executor.py:52` at 0.74.0). A runtime's claimer
+    likewise waits until the store tells it a job may be claimable, for 60 seconds at most, and
+    after a claim that finds nothing or fails claims again no sooner than 0.05 s later, the delay
+    doubling up to 2 s (`context/jobs/access.py:52-60` at 0.74.0). Cancelling the wait still "never
+    affects the job" (`runtime.py:464` at 0.74.0). draive's source calls no `Job.wait`:
+    `MCPTasksClient.wait` sends `tasks/get` (FR-39); its test of a task run calls `Job.wait()`
+    (`tests/test_mcp_tasks_job.py:382` at 6d88d83).
 - Cancellation. `Jobs.cancel(identifier) -> JobSummary | Missing` is recorded in and fenced by the
     store: the job is settled as cancelled and never claimed again; "The running attempt is not
     stopped - it runs to its end or its time limit, and a job may call `Jobs.cancel_requested` to
@@ -431,6 +466,18 @@ opened here at 0.73.0; the behavior marked "probed" was run here against 0.73.0.
     deletes rows: "how long settled jobs are kept is up to the deployment"; it owns its pool, "Use
     one store for each runtime", and its schema is installed with `migrate_postgres_jobs`
     (`postgres/jobs.py:295`, `647-690`). Neither store offers expiry or deletion.
+- Postgres store (0.74.0). The schema has no versions: `migrate_postgres_jobs` creates the tables
+    when none of them exists, changes nothing when all exist, and raises `PostgresException` naming
+    the missing ones when only some exist (`postgres/jobs.py:1126-1146` at 0.74.0), so job tables
+    created by haiway before 0.74 are dropped and created again (`docs/guides/Postgres.md:343-346`
+    at 6d88d83). `PostgresJobStore(pool, /, *, waking="notifications")` wakes waits through
+    `LISTEN`/`NOTIFY` on a connection of its pool it holds from its first wait, so that pool "needs
+    a `connection_limit` of at least 2", and a smaller one raises `ValueError`; with
+    `waking="polling"`, or while the listening connection is down, a wait reads again after 0.05 s,
+    doubling up to 2 s (`postgres/jobs.py:1811-1876`, `1918-1919` at 0.74.0;
+    `docs/guides/Postgres.md:349-353` at 6d88d83). The rest of its contract cited above (one shared
+    work queue per database, rows never deleted, one store per runtime) is unchanged
+    (`postgres/jobs.py:1820-1834` at 0.74.0).
 
 ### Gaps between the extension and haiway jobs
 
@@ -518,8 +565,9 @@ What this design required of haiway, requested from its maintainers; this docume
 haiway (D-1). RQ-H-1 to RQ-H-3 of earlier versions were dropped by D-46 and D-47 and their IDs are
 not reused. RQ-H-4 is provided by haiway 0.73.0 (D-69); the item stays as the record of what was
 asked. [TDS-001](TDS-001-mcp-core.md#required-from-haiway) holds RQ-H-5, so this document's next
-item is RQ-H-6, required by D-74 and not provided by haiway 0.73.1. Paths are under
-`.venv/lib/python3.15/site-packages/haiway/` (haiway 0.73.0 for RQ-H-4, 0.73.1 for RQ-H-6).
+item is RQ-H-6, required by D-74 and provided neither by haiway 0.73.1 nor by 0.74.0. Paths are
+relative to the `haiway/` package (haiway 0.73.0 for RQ-H-4, 0.73.1 for RQ-H-6 unless a citation
+names 0.74.0).
 
 #### RQ-H-4 — Job tries within the application's observability
 
@@ -595,15 +643,17 @@ criteria (D-69).
 
 #### RQ-H-6 — Identifier of the running job
 
-**Status:** required by D-74; not provided by haiway 0.73.1, and outstanding at 61d6e42, the only
-change this catalog still waits on from haiway. FR-26 (acceptance 2) and FR-71 wait on it for the
-job ID in their log records.
+**Status:** required by D-74; provided neither by haiway 0.73.1 nor by 0.74.0, and outstanding at
+6d88d83, the only change this catalog still waits on from haiway. FR-26 (acceptance 2) and FR-71
+wait on it for the job ID in their log records.
 
 **Behavior in haiway 0.73.1:** The identifier of the job a try runs is set, together with the
 runtime running it, in the private `JobsExecutor._current` of the try's context before the try
 starts (`context/jobs/executor.py:79-81`, `541`). Its one public reader, `Jobs.cancel_requested`,
 returns whether a cancellation was requested, not the identifier (`context/jobs/access.py:418-452`).
-A job body has no public way to read its own job ID.
+A job body has no public way to read its own job ID. haiway 0.74.0 is the same: the identifier is
+set only in `JobsExecutor._current` (`context/jobs/executor.py:136`, `623` at 0.74.0), whose one
+reader is `Jobs.cancel_requested` (`context/jobs/access.py:428-463` at 0.74.0).
 
 **Required behavior:** haiway gives a job body a public accessor that returns, inside a try of a
 running job, the identifier of that job: the `UUID` held by `identifier` of the `Job` that
@@ -1030,10 +1080,10 @@ such a principal). The converse, an argument without a principal on a serving se
 `authorization`, fails the same way (derived choice, D-65, for symmetry): the server's own requests
 always carry a principal (TDS-001 FR-111), so such a run comes from a host of another configuration
 sharing the store, and running it would run the tool without any principal on a server that requires
-one. A job body cannot read its job ID through haiway 0.73.1's public interface, so until
-[RQ-H-6](#rq-h-6--identifier-of-the-running-job) ships in a haiway release draive pins, the records
-name the server names without the job ID (`src/draive/mcp/tasks/server.py:80-117` at a222775), the
-interim state of D-74, and acceptance 5 waits on RQ-H-6.
+one. A job body cannot read its job ID through the public interface of haiway 0.73.1 or 0.74.0, so
+until [RQ-H-6](#rq-h-6--identifier-of-the-running-job) ships in a haiway release draive pins, the
+records name the server names without the job ID (`src/draive/mcp/tasks/server.py:80-117` at
+a222775), the interim state of D-74, and acceptance 5 waits on RQ-H-6.
 
 **Acceptance:**
 
@@ -1573,11 +1623,11 @@ message, naming a task by its job ID where it names one.
 
 **Rationale:** D-10 and D-19: job IDs appear in haiway's logs and are harmless without the tag; a
 task ID is a bearer token. TDS-001 FR-72 keeps payloads out of logs; FR-73 records `tasks/*` as any
-method (D-22), so no task metric is added. A job body cannot read its job ID through haiway 0.73.1's
-public interface, so until [RQ-H-6](#rq-h-6--identifier-of-the-running-job) ships in a haiway
-release draive pins, a failed task run's record names the server name and the error type without the
-job ID (`src/draive/mcp/tasks/server.py:145-151` at a222775), the interim state of D-74, and
-acceptance 2 waits on RQ-H-6.
+method (D-22), so no task metric is added. A job body cannot read its job ID through the public
+interface of haiway 0.73.1 or 0.74.0, so until [RQ-H-6](#rq-h-6--identifier-of-the-running-job)
+ships in a haiway release draive pins, a failed task run's record names the server name and the
+error type without the job ID (`src/draive/mcp/tasks/server.py:145-151` at a222775), the interim
+state of D-74, and acceptance 2 waits on RQ-H-6.
 
 **Acceptance:**
 
@@ -2084,11 +2134,11 @@ store (D-85). The bridge copies its request context before it enters its runtime
 `MCPTasksJobs` per request; it binds `MCPTaskToolsJobs` in the context its runtime is entered in,
 which every task run copies (`src/draive/claude/_bridge.py:150-187`, `291-302`, `368`;
 `src/draive/mcp/tasks/server.py:134`, `434-440`; `src/draive/mcp/tasks/types.py:170-190` at 909456b;
-haiway `context/jobs/access.py:454-481`, `runtime.py:267-317`, `executor.py:113-117`). haiway 0.73.1
-has no public way to bind the absence of a runtime, so a task run of an agent without one sees the
-bridge's runtime, and the jobs its tool starts end with the run; the user chose to document this
-(D-86). The principal class is D-59's. Where Claude Code does not declare the extension, task tools
-run synchronously (FR-4).
+haiway `context/jobs/access.py:454-481`, `runtime.py:267-317`, `executor.py:113-117`). Neither
+haiway 0.73.1 nor 0.74.0 (`context/jobs/access.py:465-492` at 0.74.0) has a public way to bind the
+absence of a runtime, so a task run of an agent without one sees the bridge's runtime, and the jobs
+its tool starts end with the run; the user chose to document this (D-86). The principal class is
+D-59's. Where Claude Code does not declare the extension, task tools run synchronously (FR-4).
 
 **Acceptance:**
 
@@ -2436,10 +2486,13 @@ The project is pre-release (D-6): no compatibility guard.
     FR-156); `MCPTasksClient` and the task types, from `draive.mcp` only (FR-52). Adding `execution`
     to the `Tool` protocol breaks a `Tool` implemented outside draive; inside draive `_ToolFunction`
     is the only one (`src/draive/tools/function.py:23-242`), so no caller migrates.
-- No draive code uses haiway jobs at the grounded commit (see
-    [The current system](#the-current-system)), so no job data migrates. A Postgres deployment
-    installs the job schema with `migrate_postgres_jobs` (`postgres/jobs.py:295`); haiway 0.70.0
-    made custom job stores implement `cancel` (D-19), which draive has none of.
+- No draive code uses haiway jobs at 4fa0d24 (see [The current system](#the-current-system)), so no
+    job data migrates. A Postgres deployment installs the job schema with `migrate_postgres_jobs`
+    (`postgres/jobs.py:295`); haiway 0.70.0 made custom job stores implement `cancel` (D-19), which
+    draive has none of. With haiway 0.74.0, which draive requires since 6d88d83, job tables created
+    by an earlier haiway are dropped and created again, and the pool of a `PostgresJobStore` with
+    the default `waking="notifications"` needs a `connection_limit` of at least 2
+    ([haiway jobs as found](#haiway-jobs-as-found), Postgres store).
 - Importing `draive.mcp` registers the job `draive.mcp.tasks` in the process (FR-7); an application
     registering that name itself fails at the import.
 - A deployment serving tasks from two MCP servers gives each its own jobs store (A-7, FR-71).
@@ -2949,18 +3002,21 @@ stood when asked.
 - Real-store run of 2026-12-16 (plan step 5.4; the user's answer to the plan's Q-4 of 2026-12-14:
     one run, no live test file): FR-23 (1), FR-23 (2), FR-71 (1) and FR-69 (1) passed on haiway's
     `PostgresJobStore` (haiway 0.73.1, asyncpg 0.32.0) at draive commit 4b7351f, three runs, each
-    check passing in all three. The server was PostgreSQL 17.12 (`postgres:17` image), not 16, the
-    version haiway names as its verified minimum, because only that image was present locally; 16
-    was not run. Hosts were `ServerContext` applications under uvicorn on loopback, each with its
-    own store and pool on one database, all in one process; separate OS processes and a process
-    crash, as opposed to a lifespan exit, were not run. Observed: (1) the worker host ran the task
-    created through the spawn-only web host and `tasks/get` on the web host reported `completed`;
-    (2) the try cut by the host's exit was given back (row `pending`, attempt `returned`) and a new
-    host ran the tool again from the start to `completed`; (3) a host of another server failed the
-    task with `-32603` `Internal error`, ran no tool and logged both server names; (4) after the
-    runtime exited during a 10 s tool the row stayed `pending` without a result and `tasks/get`
-    through a re-entered spawn-only host reported `working`. FR-69's "no outcome" was read from the
-    `haiway_jobs.result` column and the attempts table, not from recorded store writes.
+    check passing in all three. It was run on haiway 0.73.1 only and not re-run on haiway 0.74.0,
+    whose Postgres store has a schema without versions and wakes waits through `LISTEN`/`NOTIFY` by
+    default ([haiway jobs as found](#haiway-jobs-as-found), Postgres store). The server was
+    PostgreSQL 17.12 (`postgres:17` image), not 16, the version haiway names as its verified
+    minimum, because only that image was present locally; 16 was not run. Hosts were `ServerContext`
+    applications under uvicorn on loopback, each with its own store and pool on one database, all in
+    one process; separate OS processes and a process crash, as opposed to a lifespan exit, were not
+    run. Observed: (1) the worker host ran the task created through the spawn-only web host and
+    `tasks/get` on the web host reported `completed`; (2) the try cut by the host's exit was given
+    back (row `pending`, attempt `returned`) and a new host ran the tool again from the start to
+    `completed`; (3) a host of another server failed the task with `-32603` `Internal error`, ran no
+    tool and logged both server names; (4) after the runtime exited during a 10 s tool the row
+    stayed `pending` without a result and `tasks/get` through a re-entered spawn-only host reported
+    `working`. FR-69's "no outcome" was read from the `haiway_jobs.result` column and the attempts
+    table, not from recorded store writes.
 - Live check of FR-61 of 2026-12-16 (plan step 5.5), run on the working tree at 1b49bb2 with the
     bridge's per-run `MCPServerTasks` (FR-46), three runs: Claude Code 2.1.349 on macOS with the
     local login, model `sonnet`, launched by draive with `-p`, `--input-format stream-json`,
@@ -2979,6 +3035,12 @@ stood when asked.
     without the leading letter in the third; the first run did not separate the answer from the tool
     result. The task path itself (`tasks/get` polls, unsettled tasks at the run's end) was not
     reached, and runs with the A-4 variables set were not run.
+- That haiway 0.74.0 still has no public reader of the running job's identifier (RQ-H-6) and no
+    public way to bind the absence of a jobs runtime (D-86) was found by searching its installed
+    `context/jobs/` for `_current`, which only `executor.py:136`, `623` and `access.py:455` use, and
+    by reading `Jobs.binding` (`access.py:465-492`); the changes of 0.74.0 recorded in
+    [haiway jobs as found](#haiway-jobs-as-found) were read from its sources and draive's
+    `docs/guides/Postgres.md` at 6d88d83, not run.
 - Round 10 (D-74 to D-80): that haiway 0.73.1 has no public reader of the running job's identifier
     (RQ-H-6) was found by searching its installed `context/jobs/` for `_current`, which only
     `executor.py:81`, `541` and `access.py:444` use; that one client's tasks evict other clients'
@@ -3011,7 +3073,8 @@ stood when asked.
     `434-440` at 909456b), which it does only when `Jobs.binding()` finds a runtime around the agent
     (`src/draive/claude/_bridge.py:156-163` at 909456b), and every task run copies the context of
     the bridge's own `Jobs.scope`, where its executor starts (haiway
-    `context/jobs/executor.py:113-117`). haiway 0.73.1 offers `Jobs.binding()` only inside an open
+    `context/jobs/executor.py:113-117`). haiway 0.73.1, and 0.74.0 alike
+    (`context/jobs/access.py:465-492` at 0.74.0), offers `Jobs.binding()` only inside an open
     `Jobs.scope`, raising `JobsMissing` outside one (`context/jobs/access.py:454-481`), and
     `JobsBinding` binds only a runtime (`runtime.py:267-317`), so draive has no public way to bind
     the absence of a runtime. FR-46 states the case as outside it and FR-51 has the guide state it
@@ -3136,7 +3199,7 @@ WebExplorer). `ext-tasks` files were read at tag `v0.2.3`, commit
 | R-12 | MCP conformance suite, `src/scenarios/server/tasks/`, `github.com/modelcontextprotocol/conformance`, commit `96a6f94` (2026-11-10)                                                                                                                                           |
 | R-13 | [TDS-001](TDS-001-mcp-core.md), version 0.12                                                                                                                                                                                                                                 |
 | R-14 | [TDS-002](TDS-002-mcp-skills.md)                                                                                                                                                                                                                                             |
-| R-15 | haiway 0.73.0, `.venv/lib/python3.15/site-packages/haiway/context/jobs/`, `haiway/starlette/`, `haiway/postgres/jobs.py`, `haiway/types/sensitive.py`                                                                                                                        |
+| R-15 | haiway 0.73.0, and 0.74.0 where a citation names it, `haiway/context/jobs/`, `haiway/starlette/`, `haiway/postgres/jobs.py`, `haiway/types/sensitive.py`                                                                                                                     |
 | R-16 | Codex MCP documentation, `https://learn.chatgpt.com/docs/extend/mcp.md?surface=cli` (undated; no mention of tasks)                                                                                                                                                           |
 | R-17 | Claude Code MCP documentation, `https://code.claude.com/docs/en/mcp` (undated, fetched 2026-12-11)                                                                                                                                                                           |
 | R-18 | "Claude Code MCP tasks and elicitations", `https://flaviocopes.com/claude-code-mcp-tasks-elicitations.md` (updated 2026-11-04)                                                                                                                                               |

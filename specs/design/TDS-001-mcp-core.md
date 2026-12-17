@@ -1,28 +1,30 @@
 # TDS-001 — MCP core
 
 - Status: implemented
-- Version: 0.26 (round 26: the user's decision of 2026-12-17 in TDS-003 (its D-86) applied as D-130:
-    a task run on the tools bridge of an agent without a jobs runtime seeing the bridge's runtime is
-    a documented limitation (FR-161); FR-161 states that the bridge enters its server in the task
-    entering the bridge, as the code does, and the [`MCPClientSession`](#extensions) bullet names
-    the raw-result request's signature and the private `tool_headers`, cited at 61d6e42; the status
-    set to `implemented` at the final code commit 61d6e42 and the grounding stated against it; round
-    25: the user's decision of 2026-12-17 in TDS-003 (its D-85) applied as D-129: the tools bridge's
-    jobs runtime holds only its tasks, and the tools it serves see the agent's jobs runtime (FR-136,
-    FR-161, FR-137), cited at 909456b; round 24: the user's decision of 2026-12-17 in TDS-003 (its
-    D-82) applied as D-128: FR-171 records the private keyword-only `headers` argument of the
-    raw-result request, cited at 2601347; round 23: the attribute `request_timeout` of
-    `MCPClientSession` (D-126) made normative and tested as FR-194 and D-127, cited at fae116f;
-    round 22: TDS-002 D-66, the user's decision of 2026-12-16 on TDS-002 OQ-23, applied to the
-    private extension seam as D-126: `MCPClientSession` gains `request_timeout`, and the listing
-    deadline helper of FR-19 moves from `client.py` into `extensions.py` as `listing_deadline`, the
-    core's behavior unchanged; its citation in [Unverified](#unverified) re-pinned at db2445b; round
-    21: the user's decision of 2026-12-16 on OQ-37 applied as D-124: haiway 0.73.1's refusal of JSON
-    values nested about 35,000 levels or more accepted, C-17 resolved and OQ-37 closed; the
-    citations of the haiway 0.73.1 pin re-pinned at 533d7e1 as D-125; the responsibilities of the
-    Claude Code integration in [Components and responsibilities](#components-and-responsibilities)
-    no longer name the connection cap D-120 removed; round 20: haiway 0.73.1 provides RQ-H-5 and
-    draive pins it, applied as D-122: A-10 closed, the exposure of decoding cost removed from
+- Version: 0.26 (round 26: the grounding moved to 6d88d83, which requires haiway 0.74.0, with no
+    change of requirement or decision; the user's decision of 2026-12-17 in TDS-003 (its D-86)
+    applied as D-130: a task run on the tools bridge of an agent without a jobs runtime seeing the
+    bridge's runtime is a documented limitation (FR-161); FR-161 states that the bridge enters its
+    server in the task entering the bridge, as the code does, and the
+    [`MCPClientSession`](#extensions) bullet names the raw-result request's signature and the
+    private `tool_headers`, cited at 61d6e42; the status set to `implemented` at the final code
+    commit 61d6e42 and the grounding stated against it; round 25: the user's decision of 2026-12-17
+    in TDS-003 (its D-85) applied as D-129: the tools bridge's jobs runtime holds only its tasks,
+    and the tools it serves see the agent's jobs runtime (FR-136, FR-161, FR-137), cited at 909456b;
+    round 24: the user's decision of 2026-12-17 in TDS-003 (its D-82) applied as D-128: FR-171 records
+    the private keyword-only `headers` argument of the raw-result request, cited at 2601347; round
+    23: the attribute `request_timeout` of `MCPClientSession` (D-126) made normative and tested as
+    FR-194 and D-127, cited at fae116f; round 22: TDS-002 D-66, the user's decision of 2026-12-16 on
+    TDS-002 OQ-23, applied to the private extension seam as D-126: `MCPClientSession` gains
+    `request_timeout`, and the listing deadline helper of FR-19 moves from `client.py` into
+    `extensions.py` as `listing_deadline`, the core's behavior unchanged; its citation in
+    [Unverified](#unverified) re-pinned at db2445b; round 21: the user's decision of 2026-12-16 on
+    OQ-37 applied as D-124: haiway 0.73.1's refusal of JSON values nested about 35,000 levels or
+    more accepted, C-17 resolved and OQ-37 closed; the citations of the haiway 0.73.1 pin re-pinned
+    at 533d7e1 as D-125; the responsibilities of the Claude Code integration in
+    [Components and responsibilities](#components-and-responsibilities) no longer name the
+    connection cap D-120 removed; round 20: haiway 0.73.1 provides RQ-H-5 and draive pins it,
+    applied as D-122: A-10 closed, the exposure of decoding cost removed from
     [Failure modes](#failure-modes), the refusal of very deep nesting recorded as C-17 with OQ-37
     open; the citations of the `mcp-swap` commits re-pinned at the landed e006f4a as D-123; round
     19: the user's decisions of 2026-12-15 on Q-4 and Q-5 of the R2 re-check applied as D-120 and
@@ -62,23 +64,36 @@
     D-66, the answers of 2026-12-12 as D-67 and D-68)
 - Date: 2026-12-17
 - Author: not given by the brief
-- Grounded at: 61d6e42 (branch `feature/mcp-rewrite`, clean), the final code commit of this
+- Grounded at: 6d88d83 (branch `feature/mcp-rewrite`, clean), the final code commit of this
     document: the last commit changing `src/` or `tests/`, followed only by commits changing
-    `specs/`; the citations that name 61d6e42 are read there (D-130). Citations of draive name the
-    commit they were read at and hold at that commit, each an ancestor of 61d6e42 on the same
-    branch: e006f4a (the landed MCP swap; haiway 0.73.1, uvicorn 0.56.0 and h11 0.16.0 as installed
-    in `.venv`); 533d7e1, the child of e006f4a that pins haiway 0.73.1 (D-122): it changes only
-    `pyproject.toml`, `uv.lock`, `tests/test_mcp_types.py` and `specs/`, and no citation at e006f4a
-    names those three files, so every citation at e006f4a also holds at 533d7e1 (D-125); db2445b
-    (D-126); fae116f (D-127); 2601347 (D-128); and 909456b (D-129). Between 909456b and 61d6e42,
-    `src/` is unchanged and `tests/` differs only in `tests/test_claude_tools.py`, which no citation
-    at 909456b names, so every citation at 909456b also holds at 61d6e42; citations at the earlier
-    commits were not re-read at 61d6e42, and files they cite changed since
-    (`git diff --stat <commit> 61d6e42`). Citations that name no commit are read at 4fa0d24 (main at
-    6dcecab with the specification commits), an ancestor of e006f4a on the same branch, and describe
-    the system before the rewrite (D-123). Commits after 61d6e42 change only this catalog's documents.
-    MCP pages quoted for D-71 are cited at `modelcontextprotocol/modelcontextprotocol` commit
-    e913a6032fb7dcb9862ddf25953f07cbc6f2c563
+    `specs/` and `CHANGELOG.md`; the citations that name 6d88d83 are read there. 6d88d83 updates
+    haiway from 0.73.1 to 0.74.0 and the other dependencies: against 61d6e42, the implementation's
+    final commit, it changes `pyproject.toml`, `uv.lock`, `docs/guides/Postgres.md` and one line of
+    `tests/test_mcp_tasks_job.py`, which no citation names, and no line of `src/`, so every citation
+    that holds at 61d6e42 also holds at 6d88d83; the citations that name 61d6e42 are read there
+    (D-130). Citations of draive name the commit they were read at and hold at that commit, each an
+    ancestor of 61d6e42 on the same branch: e006f4a (the landed MCP swap; haiway 0.73.1, uvicorn
+    0.56.0 and h11 0.16.0 as installed in `.venv`); 533d7e1, the child of e006f4a that pins haiway
+    0.73.1 (D-122): it changes only `pyproject.toml`, `uv.lock`, `tests/test_mcp_types.py` and
+    `specs/`, and no citation at e006f4a names those three files, so every citation at e006f4a also
+    holds at 533d7e1 (D-125); db2445b (D-126); fae116f (D-127); 2601347 (D-128); and 909456b
+    (D-129). Between 909456b and 61d6e42, `src/` is unchanged and `tests/` differs only in
+    `tests/test_claude_tools.py`, which no citation at 909456b names, so every citation at 909456b
+    also holds at 61d6e42; citations at the earlier commits were not re-read at 61d6e42, and files
+    they cite changed since (`git diff --stat <commit> 61d6e42`). Citations that name no commit are
+    read at 4fa0d24 (main at 6dcecab with the specification commits), an ancestor of e006f4a on the
+    same branch, and describe the system before the rewrite (D-123). Commits after 6d88d83 change
+    only this catalog's documents and `CHANGELOG.md`. Citations of haiway under
+    `.venv/lib/python3.15/site-packages/haiway/` are of haiway 0.73.1 unless they name 0.74.0, which
+    `.venv` holds since 6d88d83; 0.74.0 changes `__init__.py`, `context/__init__.py`,
+    `context/jobs/`, `postgres/client.py`, `postgres/jobs.py` and the native extension
+    `_native/_nstruct` against 0.73.1 (`diff -rq` of the two installs), so lines cited in those
+    files can differ at 0.74.0. 7bc4353, which D-83, D-87, D-98 and OQ-24 name, is "Add MCP rewrite
+    design specs" as committed before the branch was rebased, on main's 328ce70; it is on no branch
+    now. Its rebased counterpart b2675c3 carries the same patch on main's dbd60c1, but the trees of
+    the two differ in 22 files of `src/`, so the citations read at 7bc4353 are not rewritten to
+    b2675c3. MCP pages quoted for D-71 are cited at `modelcontextprotocol/modelcontextprotocol`
+    commit e913a6032fb7dcb9862ddf25953f07cbc6f2c563
 - Related: [TDS-002](TDS-002-mcp-skills.md) (MCP skills, built on this core; its "Required from
     TDS-001" table is applied here as D-64); [TDS-003](TDS-003-mcp-tasks.md) (MCP tasks, built on
     this core; its "Required from TDS-001" table of version 0.4 is applied here as D-65 and D-66)
@@ -96,11 +111,12 @@ maintainers who implement it.
 The document is `implemented`: every question is resolved (see [Open questions](#open-questions)),
 and the implementation is complete at 61d6e42. Nothing of this document waits on haiway: haiway
 0.73.0 provides [TDS-003 RQ-H-4](TDS-003-mcp-tasks.md#required-from-haiway) (D-94, D-96), and haiway
-0.73.1, which draive pins, provides the linear validation of JSON values this document asked for
-([RQ-H-5](#rq-h-5--linear-or-skipped-validation-of-json-values), D-101, D-122). The live check of
-Claude Code that the tasks of the tools bridge waited on (FR-160) passed on 2026-12-16, with task
-tools run synchronously ([TDS-003](TDS-003-mcp-tasks.md) D-77). The one change the catalog still
-waits on from haiway is TDS-003's
+0.73.1, which draive pinned, provides the linear validation of JSON values this document asked for
+([RQ-H-5](#rq-h-5--linear-or-skipped-validation-of-json-values), D-101, D-122). draive requires
+haiway 0.74.0 since 6d88d83 (`pyproject.toml:27`), on which RQ-H-5 was not measured again
+([Unverified](#unverified)). The live check of Claude Code that the tasks of the tools bridge waited
+on (FR-160) passed on 2026-12-16, with task tools run synchronously ([TDS-003](TDS-003-mcp-tasks.md)
+D-77). The one change the catalog still waits on from haiway is TDS-003's
 [RQ-H-6](TDS-003-mcp-tasks.md#rq-h-6--identifier-of-the-running-job), for the job ID in the log
 records of task runs.
 
@@ -354,9 +370,10 @@ bind the protocol, not this document.
     app-server as configuration (`src/draive/codex/config.py:393-560`). Its live tests start
     `tests/_codex_mcp_server.py`, a standard-library server that answers `initialize`
     (`tests/_codex_mcp_server.py:16-18`, `tests/test_codex_live.py:582`, `609`).
-- haiway 0.73.1 provides `ctx.spawn` and durable work through `haiway.context.jobs.Jobs`
-    (`.venv/lib/python3.15/site-packages/haiway/context/jobs/__init__.py:1-52`), and `AGENTS.md:59`
-    names exactly these. haiway's `HTTPRequesting` streams response bodies on request
+- haiway 0.74.0, which draive requires since 6d88d83 (`pyproject.toml:27`), provides `ctx.spawn` and
+    durable work through `haiway.context.jobs.Jobs`
+    (`.venv/lib/python3.15/site-packages/haiway/context/jobs/__init__.py:1-127` at 0.74.0), and
+    `AGENTS.md:59` names exactly these. haiway's `HTTPRequesting` streams response bodies on request
     (`.venv/lib/python3.15/site-packages/haiway/helpers/http_client.py:358-411`). Its `HTTPXClient`
     applies one timeout to each of the connect, read, write and pool phases, 5 s by default and
     never disabled, and follows no redirect by default
@@ -516,7 +533,9 @@ What this design required of haiway, requested from its maintainers; this docume
 haiway. Items are numbered `RQ-H-n` across the specifications of this catalog:
 [TDS-003](TDS-003-mcp-tasks.md#required-from-haiway) holds RQ-H-1 to RQ-H-4, so this document's
 first item is RQ-H-5. RQ-H-5 is provided by haiway 0.73.1 (D-122), so nothing is required from
-haiway any more; the item stays as the record of what was asked. Paths are under
+haiway any more; the item stays as the record of what was asked. draive requires haiway 0.74.0 since
+6d88d83, whose native extension differs from 0.73.1's; the measurements below were made on 0.73.1
+and not repeated on 0.74.0 ([Unverified](#unverified)). Paths are under
 `.venv/lib/python3.15/site-packages/haiway/` (haiway 0.73.1, whose Python sources are those of
 0.73.0, D-123); draive paths are at e006f4a.
 
@@ -2604,9 +2623,9 @@ can still undo the pins: draive does not control them, and the guide says so (FR
     of the generated settings is that mapping unchanged.
 
 **Source:** D-6; D-23; [R-23](#references), MCP client runtimes; [R-27](#references);
-`src/draive/claude/launch.py:601-687`. D-64; TDS-002 FR-60. D-99; [R-42](#references). D-117;
-`src/draive/claude/launch.py:349-356`, `895-941` and `tests/test_claude_launch.py:1646-1723` at
-e006f4a.
+`src/draive/claude/launch.py:601-687` at 6d88d83. D-64; TDS-002 FR-60. D-99; [R-42](#references).
+D-117; `src/draive/claude/launch.py:349-356`, `895-941` and `tests/test_claude_launch.py:1646-1723`
+at e006f4a.
 
 ### FR-91 — Claude Code version floor
 
@@ -2977,7 +2996,7 @@ only; an allowance would let sandboxed commands reach the bridge.
 1. Given the same configuration with tools, with only skills and with neither, then the generated
     `settings.sandbox` is equal in all three.
 
-**Source:** [R-35](#references) (per WebExplorer); `src/draive/claude/config.py:758-766`;
+**Source:** [R-35](#references) (per WebExplorer); `src/draive/claude/config.py:758-766` at 6d88d83;
 `src/draive/claude/_settings.py:829-834`.
 
 ### FR-119 — Relay removal
@@ -4002,13 +4021,14 @@ copies of the context captured before the runtime is entered (FR-136). The bridg
 only its tasks (D-129): a task run enters `MCPTaskToolsJobs` around the tool, so the tool sees the
 agent's jobs runtime (TDS-003 FR-46; `src/draive/claude/_bridge.py:150-187` at 909456b;
 `src/draive/mcp/tasks/server.py:134`, `434-440` at 909456b); without one, a task run sees the
-bridge's runtime, as haiway 0.73.1 binds no absence of a runtime (`access.py:454-481`), and the jobs
-its tool starts end with the run, a limitation the user chose to document (D-130; TDS-003 D-86,
-FR-51). haiway's default `concurrency_limit` of 2 applies (`access.py:28-34`). The runtime is
-entered without `observability`, so each try's scope records through the backend of the context
-`Jobs.scope` was entered in, the agent's (`access.py:101-108`;
-`haiway/context/observability.py:965-991`; D-96). Exiting the jobs runtime waits for a task tool
-that ignores its cancellation without a bound (`access.py:57-59`; [Failure modes](#failure-modes)).
+bridge's runtime, as neither haiway 0.73.1 (`access.py:454-481`) nor 0.74.0 (`access.py:465-492` at
+0.74.0) binds the absence of a runtime, and the jobs its tool starts end with the run, a limitation
+the user chose to document (D-130; TDS-003 D-86, FR-51). haiway's default `concurrency_limit` of 2
+applies (`access.py:28-34`). The runtime is entered without `observability`, so each try's scope
+records through the backend of the context `Jobs.scope` was entered in, the agent's
+(`access.py:101-108`; `haiway/context/observability.py:965-991`; D-96). Exiting the jobs runtime
+waits for a task tool that ignores its cancellation without a bound (`access.py:57-59`;
+[Failure modes](#failure-modes)).
 
 **Acceptance:**
 
@@ -5545,10 +5565,10 @@ resource metadata is postponed. The question as asked:
 - **Why it matters:** Blocks the scope of
     [Compatibility and migration](#compatibility-and-migration), `blocking`. Those entries are run
     by Codex and Claude Code, not by `draive.mcp` (`src/draive/codex/config.py:393-470`;
-    `src/draive/claude/config.py:794-796`), and the `DRAIVE_MCP_*` variables carry the secrets of
-    both stdio and HTTP Codex servers (`src/draive/codex/config.py:29`, `53-54`, `537-561`). Codex
-    0.173.0 speaks only the earlier revision by default ([R-39](#references)), so stdio and HTTP
-    entries to legacy servers are what Codex users connect to today.
+    `src/draive/claude/config.py:794-796` at 6d88d83), and the `DRAIVE_MCP_*` variables carry the
+    secrets of both stdio and HTTP Codex servers (`src/draive/codex/config.py:29`, `53-54`,
+    `537-561`). Codex 0.173.0 speaks only the earlier revision by default ([R-39](#references)), so
+    stdio and HTTP entries to legacy servers are what Codex users connect to today.
 - **Options:**
     - **Only `draive.mcp` (Recommended)** — native entries, their tests and the `DRAIVE_MCP_*`
         handling stay unchanged. Recommended because the user gave the answer to OQ-15, which asked
@@ -5787,6 +5807,10 @@ C-17). The question as asked:
     [Required from haiway](#required-from-haiway) and changes the status of RQ-H-5.
 
 ## Unverified
+
+- That haiway 0.74.0, which draive requires since 6d88d83, still provides RQ-H-5 with the costs
+    measured on 0.73.1 was not measured: its native extension `_native/_nstruct` differs from
+    0.73.1's, and no measurement of the brief of D-122 was repeated on it.
 
 - The inventory of current behavior beyond the lines cited above (absence of prompts, notifications,
     `structuredContent` and metrics; test contents) comes from a CodeExplorer report and was not
@@ -6083,7 +6107,7 @@ decision of 2026-12-17 in TDS-003 (its D-86) and the main agent's brief of 2026-
 | [FR-87](#fr-87--extension-fallback)                                  | Extension fallback                                  | [R-3](#references), Extension Negotiation. D-65; TDS-003 FR-4; FR-153.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | 4                   | FR-14, FR-70                                         |
 | [FR-88](#fr-88--initialize-from-legacy-clients)                      | `initialize` from legacy clients                    | [R-3](#references), Backward Compatibility ("SHOULD name the protocol versions it supports in any error it returns to an `initialize` request"); D-6. D-41. D-114.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | 2                   | FR-138                                               |
 | [FR-89](#fr-89--legacy-servers)                                      | Legacy servers                                      | [R-5](#references), Backward Compatibility; D-6. D-40. D-57.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | 4                   | FR-123                                               |
-| [FR-90](#fr-90--claude-code-negotiation-pins)                        | Claude Code negotiation pins                        | D-6; D-23; [R-23](#references), MCP client runtimes; [R-27](#references); `src/draive/claude/launch.py:601-687`. D-64; TDS-002 FR-60. D-99; [R-42](#references). D-117; `src/draive/claude/launch.py:349-356`, `895-941` and `tests/test_claude_launch.py:1646-1723` at e006f4a.                                                                                                                                                                                                                                                                                                                                                                                        | 6                   | —                                                    |
+| [FR-90](#fr-90--claude-code-negotiation-pins)                        | Claude Code negotiation pins                        | D-6; D-23; [R-23](#references), MCP client runtimes; [R-27](#references); `src/draive/claude/launch.py:601-687` at 6d88d83. D-64; TDS-002 FR-60. D-99; [R-42](#references). D-117; `src/draive/claude/launch.py:349-356`, `895-941` and `tests/test_claude_launch.py:1646-1723` at e006f4a.                                                                                                                                                                                                                                                                                                                                                                             | 6                   | —                                                    |
 | [FR-91](#fr-91--claude-code-version-floor)                           | Claude Code version floor                           | [R-40](#references); [R-23](#references), MCP client runtimes; [R-26](#references), 2.1.292; D-6; D-23.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | 1                   | FR-90                                                |
 | [FR-92](#fr-92--legacy-claude-code-failure)                          | Legacy Claude Code failure                          | `src/draive/claude/agent.py:984-991`; D-6.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 1                   | FR-88, FR-90                                         |
 | [FR-93](#fr-93--authorization-configuration-withdrawn)               | Authorization configuration (withdrawn)             | Withdrawn by [D-34](#decisions).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | 0                   | —                                                    |
@@ -6111,7 +6135,7 @@ decision of 2026-12-17 in TDS-003 (its D-86) and the main agent's brief of 2026-
 | [FR-115](#fr-115--bridge-token)                                      | Bridge token                                        | D-24; D-29; D-34; D-82; `src/draive/claude/_storage.py:194-210` (0700 directory today); [R-5](#references), Security & Endpoint 3; derived for 32 octets: 256 bits, beyond guessing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | 4                   | FR-111                                               |
 | [FR-116](#fr-116--claude-code-server-entry)                          | Claude Code server entry                            | D-29; [R-23](#references), HTTP servers and authentication (per WebExplorer); `src/draive/claude/launch.py:224-225`, `342-343`, `869-881`. D-64; TDS-002 FR-59.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | 2                   | FR-115                                               |
 | [FR-117](#fr-117--bridge-lifecycle)                                  | Bridge lifecycle                                    | D-28; D-52; D-77; D-80; `.venv/lib/python3.15/site-packages/uvicorn/server.py:88-113`, `115-205`, `281-308`, `328-346`; `.venv/lib/python3.15/site-packages/uvicorn/config.py:214`, `420-426`; `src/draive/claude/tools.py:101-165`, `175-232`; `src/draive/claude/agent.py:551-562`. D-64. D-114; D-118; D-119; D-120; `src/draive/claude/_bridge.py:24-35`, `123-157` and `tests/test_claude_tools.py:408-477` at e006f4a; `.venv/lib/python3.15/site-packages/uvicorn/protocols/http/h11_impl.py:158-174`, `229-239`; `.venv/lib/python3.15/site-packages/uvicorn/protocols/http/flow_control.py:42-54`; `.venv/lib/python3.15/site-packages/uvicorn/config.py:229`. | 6                   | FR-82, FR-135, FR-161, FR-190, FR-192                |
-| [FR-118](#fr-118--no-sandbox-allowance-for-the-bridge)               | No sandbox allowance for the bridge                 | [R-35](#references) (per WebExplorer); `src/draive/claude/config.py:758-766`; `src/draive/claude/_settings.py:829-834`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | 1                   | —                                                    |
+| [FR-118](#fr-118--no-sandbox-allowance-for-the-bridge)               | No sandbox allowance for the bridge                 | [R-35](#references) (per WebExplorer); `src/draive/claude/config.py:758-766` at 6d88d83; `src/draive/claude/_settings.py:829-834`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | 1                   | —                                                    |
 | [FR-119](#fr-119--relay-removal)                                     | Relay removal                                       | D-20; `src/draive/claude/tools.py:35`, `157`, `172`; `src/draive/claude/_mcp_relay.py:25-55`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | 1                   | —                                                    |
 | [FR-120](#fr-120--process-wide-state-of-the-bridge)                  | Process-wide state of the bridge                    | D-28; D-52; D-61; D-80; `AGENTS.md` Logging & Observability; `.venv/lib/python3.15/site-packages/uvicorn/server.py:101-113`, `197-203`, `282-321`, `328-346`; `.venv/lib/python3.15/site-packages/uvicorn/config.py:304`, `388-430`; `.venv/lib/python3.15/site-packages/uvicorn/protocols/http/h11_impl.py:155-240`, `415-437`. D-116; D-119; D-120; `.venv/lib/python3.15/site-packages/uvicorn/protocols/http/h11_impl.py:58-59`, `483-491`; `src/draive/claude/_bridge.py:160-185` and `tests/test_claude_bridge_runs.py:230-283` at e006f4a.                                                                                                                       | 4                   | FR-117                                               |
 | [FR-121](#fr-121--closing-subscriptions-withdrawn)                   | Closing subscriptions (withdrawn)                   | Withdrawn by [D-71](#decisions).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | 0                   | —                                                    |

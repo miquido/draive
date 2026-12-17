@@ -1,49 +1,56 @@
 # TDS-002 — MCP skills
 
 - Status: implemented
-- Version: 0.14 (round 14: the status set to `implemented` at the final code commit 61d6e42 and the
-    grounding stated against it, with no change of requirement; round 13: the user's decisions of
-    2026-12-16 on parse cost and on OQ-26 applied as D-77 and D-78: frontmatter nested deeper than 8
-    nodes refused while parsing, its closing line searched within a window the byte cap bounds, and
-    `read_skill` parsing `SKILL.md` once, in [Frontmatter values](#frontmatter-values), FR-10, FR-27
-    and FR-35, superseding D-75's depth; a server's own description holding a control character
-    other than whitespace refused at construction in FR-15 and the
-    [`MCPServer`](#mcpserver-tds-001-change) interface, whose `ValueError` cases also name D-73's
-    file URIs, closing OQ-26; the double parse of a remote `instructions()` recorded as C-10 and the
-    order of the size check against the brief as C-11; failure modes, coverage,
-    [Unverified](#unverified) and traceability updated; citations of this round pinned at 7351572 as
-    D-79; round 12: the user's decisions of 2026-12-16 after the security re-check applied as D-70,
-    D-71 and D-74, with the SubtaskManager's D-72, D-73 and D-75: a frontmatter byte cap of 65,536
-    bytes in [Frontmatter values](#frontmatter-values), FR-10 and FR-27, the skill URI rule widened
-    to spaces, separators and bidirectional controls in FR-15 and FR-52, descriptions with
-    non-whitespace control characters refused in FR-52, invalid directory children skipped as FR-70
-    (FR-31, FR-64, FR-69 amended), a server's frontmatter nested too deeply failing its entering in
-    FR-10, and FR-61 re-run when draive moves to a newer Claude Code; FR-40 extended to FR-70; a
-    server's own descriptions with control characters asked as OQ-26; citations of this round pinned
-    at fae116f as D-76; round 11: the user's answers of 2026-12-16 to OQ-21 to OQ-25 applied as D-64
-    to D-68, closing every open question: FR-10, FR-23, FR-27, FR-41, FR-52, FR-58 to FR-61, FR-64,
-    FR-65, [Frontmatter values](#frontmatter-values) and the [`MCPSkillsClient`](#mcpskillsclient)
-    interface amended; the citations of this round pinned at 2cb0a1a as D-69; round 10: the live
-    check of FR-61 run on Claude Code 2.1.348 and failed, recorded as D-58 with A-4, A-5 and FR-60
-    to FR-61 updated and the shipping of `ClaudeCodeConfig.skills` asked as OQ-21; the
-    SubtaskManager's decisions of 2026-12-16 applied as D-59 to D-62 in FR-15, FR-17 and FR-59; the
-    review's open points asked as OQ-22 to OQ-25; citations of this round pinned at a682ef1 as D-63;
-    round 9: the citations of D-56 re-pinned at the landed MCP swap e006f4a and the haiway grounding
-    stated at 0.73.1 as D-57; round 8: the user's decision of 2026-12-15 on Q-10 applied as D-56:
-    the body of `SKILL.md` is returned with every line break turned into `\n`, for `Skill.of` too,
-    in FR-49 and FR-50; round 7: plan step 0.4 of 2026-12-14: the citations re-grounded at 4fa0d24
-    as D-52, the stale rows RQ-7 and RQ-9 and the `--disable-slash-commands` rule corrected as D-53,
-    FR-31 clarified with the dynamic case moved to FR-69 as D-54, and the live probe of Claude Code
-    2.1.346 recorded as D-55; round 6: every haiway citation re-grounded at haiway 0.73.0 as D-51;
-    round 5: the decisions of 2026-12-14 applied as D-37 to D-50 and matched to TDS-001 v0.12; round
-    4: review triage D-28 to D-36)
+- Version: 0.14 (round 14: the grounding moved to 6d88d83, which requires haiway 0.74.0, with no
+    change of requirement or decision; the status set to `implemented` at the final code commit
+    61d6e42 and the grounding stated against it, with no change of requirement; round 13: the user's
+    decisions of 2026-12-16 on parse cost and on OQ-26 applied as D-77 and D-78: frontmatter nested
+    deeper than 8 nodes refused while parsing, its closing line searched within a window the byte
+    cap bounds, and `read_skill` parsing `SKILL.md` once, in
+    [Frontmatter values](#frontmatter-values), FR-10, FR-27 and FR-35, superseding D-75's depth; a
+    server's own description holding a control character other than whitespace refused at
+    construction in FR-15 and the [`MCPServer`](#mcpserver-tds-001-change) interface, whose
+    `ValueError` cases also name D-73's file URIs, closing OQ-26; the double parse of a remote
+    `instructions()` recorded as C-10 and the order of the size check against the brief as C-11;
+    failure modes, coverage, [Unverified](#unverified) and traceability updated; citations of this
+    round pinned at 7351572 as D-79; round 12: the user's decisions of 2026-12-16 after the security
+    re-check applied as D-70, D-71 and D-74, with the SubtaskManager's D-72, D-73 and D-75: a
+    frontmatter byte cap of 65,536 bytes in [Frontmatter values](#frontmatter-values), FR-10 and
+    FR-27, the skill URI rule widened to spaces, separators and bidirectional controls in FR-15 and
+    FR-52, descriptions with non-whitespace control characters refused in FR-52, invalid directory
+    children skipped as FR-70 (FR-31, FR-64, FR-69 amended), a server's frontmatter nested too
+    deeply failing its entering in FR-10, and FR-61 re-run when draive moves to a newer Claude Code;
+    FR-40 extended to FR-70; a server's own descriptions with control characters asked as OQ-26;
+    citations of this round pinned at fae116f as D-76; round 11: the user's answers of 2026-12-16 to
+    OQ-21 to OQ-25 applied as D-64 to D-68, closing every open question: FR-10, FR-23, FR-27, FR-41,
+    FR-52, FR-58 to FR-61, FR-64, FR-65, [Frontmatter values](#frontmatter-values) and the
+    [`MCPSkillsClient`](#mcpskillsclient) interface amended; the citations of this round pinned at
+    2cb0a1a as D-69; round 10: the live check of FR-61 run on Claude Code 2.1.348 and failed,
+    recorded as D-58 with A-4, A-5 and FR-60 to FR-61 updated and the shipping of
+    `ClaudeCodeConfig.skills` asked as OQ-21; the SubtaskManager's decisions of 2026-12-16 applied
+    as D-59 to D-62 in FR-15, FR-17 and FR-59; the review's open points asked as OQ-22 to OQ-25;
+    citations of this round pinned at a682ef1 as D-63; round 9: the citations of D-56 re-pinned at
+    the landed MCP swap e006f4a and the haiway grounding stated at 0.73.1 as D-57; round 8: the
+    user's decision of 2026-12-15 on Q-10 applied as D-56: the body of `SKILL.md` is returned with
+    every line break turned into `\n`, for `Skill.of` too, in FR-49 and FR-50; round 7: plan step
+    0.4 of 2026-12-14: the citations re-grounded at 4fa0d24 as D-52, the stale rows RQ-7 and RQ-9
+    and the `--disable-slash-commands` rule corrected as D-53, FR-31 clarified with the dynamic case
+    moved to FR-69 as D-54, and the live probe of Claude Code 2.1.346 recorded as D-55; round 6:
+    every haiway citation re-grounded at haiway 0.73.0 as D-51; round 5: the decisions of 2026-12-14
+    applied as D-37 to D-50 and matched to TDS-001 v0.12; round 4: review triage D-28 to D-36)
 - Date: 2026-12-17
 - Author: not given by the brief
-- Grounded at: 61d6e42 (branch `feature/mcp-rewrite`, clean), the final code commit of the MCP
-    rewrite: the last commit changing `src/` or `tests/`, followed only by commits changing
-    `specs/`. Citations of draive name the commit they were read at, with
-    `git show <commit>:<path>`, and hold at that commit, each an ancestor of 61d6e42 on the same
-    branch: 7351572 (a descendant of fae116f implementing D-77 and D-78, D-79); fae116f (a
+- Grounded at: 6d88d83 (branch `feature/mcp-rewrite`, clean), the final code commit of the MCP
+    rewrite: the last commit changing `src/` or `tests/`, followed only by commits changing `specs/`
+    and `CHANGELOG.md`. 6d88d83 updates haiway from 0.73.1 to 0.74.0 and the other dependencies:
+    against 61d6e42, the implementation's final commit, it changes `pyproject.toml`, `uv.lock`,
+    `docs/guides/Postgres.md` and one line of `tests/test_mcp_tasks_job.py`, which no citation
+    names, and no line of `src/`, so every citation that holds at 61d6e42 also holds at 6d88d83. The
+    haiway files this document cites (`attributes/state.py`, `context/disposables.py`,
+    `helpers/configuration.py`) are the same in haiway 0.73.1 and 0.74.0, which `.venv` holds since
+    6d88d83 (`diff -rq` of the two installs). Citations of draive name the commit they were read at,
+    with `git show <commit>:<path>`, and hold at that commit, each an ancestor of 61d6e42 on the
+    same branch: 7351572 (a descendant of fae116f implementing D-77 and D-78, D-79); fae116f (a
     descendant of 2cb0a1a implementing D-70 to D-75, D-76); 2cb0a1a (the phase-4 skills code after
     its review, D-69); a682ef1 (D-63); e006f4a (the landed MCP swap, an ancestor of a682ef1; haiway
     0.73.1 and uvicorn 0.56.0 as installed in `.venv`). They were not re-read at 61d6e42: files they
@@ -51,8 +58,12 @@
     body only after its frontmatter passed the cap) and `src/draive/mcp/skills/client.py` (a222775),
     so their line numbers can differ there (`git diff --stat <commit> 61d6e42`). Citations that name
     no commit are read at 4fa0d24 (main at 6dcecab with the specification commits), an ancestor of
-    all of them on the same branch, and describe the system before the MCP rewrite (D-57); commits
-    after 61d6e42 change only this catalog's documents
+    all of them on the same branch, and describe the system before the MCP rewrite (D-57); citations
+    that name 6d88d83 are read there; commits after 6d88d83 change only this catalog's documents and
+    `CHANGELOG.md`. 7bc4353, which D-46 and D-52 name, is "Add MCP rewrite design specs" as
+    committed before the branch was rebased, on main's 328ce70; it is on no branch now. Its rebased
+    counterpart b2675c3 carries the same patch on main's dbd60c1, but the trees of the two differ in
+    22 files of `src/`, so the citations read at 7bc4353 are not rewritten to b2675c3
 - Related: [TDS-001](TDS-001-mcp-core.md) (the MCP core this specification builds on, version 0.12;
     the changes it needed are listed in [Required from TDS-001](#required-from-tds-001) and applied
     there as its D-64); [TDS-003](TDS-003-mcp-tasks.md) (MCP Tasks extension, the specification D-6
@@ -343,16 +354,20 @@ require them, and bind ([C-6](#conflicts-between-sources)).
     one in a `Toolbox` (per CodeExplorer: `src/draive/tools/toolbox.py:109`, `463-491`), so two
     skills' `read_resource` tools collide.
 - `draive.mcp` does not touch skills (per CodeExplorer: no match of `skill` in `src/draive/mcp`).
-    The Claude Code integration disables bundled skills (`src/draive/claude/launch.py:622`) and
-    loads skills only from configured plugin directories (`src/draive/claude/config.py:707-708`,
-    `802`); the Codex integration disables its skill features (`src/draive/codex/config.py:810`,
-    `836`). Nothing in draive writes skill directories or executes skill files (per CodeExplorer).
-- The tools bridge starts only when the run's toolbox has a tool
+    The Claude Code integration disables bundled skills (`src/draive/claude/launch.py:649` at
+    6d88d83) and loads skills only from configured plugin directories
+    (`src/draive/claude/config.py:707-708`, `802` at 6d88d83); the Codex integration disables its
+    skill features (`src/draive/codex/config.py:810`, `836`). Nothing in draive writes skill
+    directories or executes skill files (per CodeExplorer).
+- At 4fa0d24 the tools bridge starts only when the run's toolbox has a tool
     (`src/draive/claude/agent.py:550-562`) and serves
-    `MCPServer(name=TOOLS_SERVER_KEY, tools=toolbox)` (`src/draive/claude/tools.py:136`). A run
-    without plugin directories gets `--disable-slash-commands`
-    (`src/draive/claude/launch.py:844-851`). `ClaudeCodeConfig` is a haiway `Configuration`
-    (`src/draive/claude/config.py:613`), which a `ConfigurationRepository` stores and loads
+    `MCPServer(name=TOOLS_SERVER_KEY, tools=toolbox)` (`src/draive/claude/tools.py:136`). Since
+    FR-59 it starts when the run's toolbox has a tool or its configuration has a skill
+    (`src/draive/claude/agent.py:454`, `557` at 6d88d83) and serves both
+    (`src/draive/claude/_bridge.py:65-68` at 6d88d83). A run without plugin directories gets
+    `--disable-slash-commands` (`src/draive/claude/launch.py:871-880` at 6d88d83).
+    `ClaudeCodeConfig` is a haiway `Configuration` (`src/draive/claude/config.py:613`), which a
+    `ConfigurationRepository` stores and loads
     (`.venv/lib/python3.15/site-packages/haiway/helpers/configuration.py:266-283`).
 - Documentation: `docs/guides/Skills.md` (nav at `mkdocs.yml:107`) states "Unknown top-level
     frontmatter fields raise an error" (`docs/guides/Skills.md:55`), which the code contradicts
@@ -2056,7 +2071,7 @@ never asks the bridge for skills (FR-61, D-58); the guide says it has no effect 
 1. `ClaudeCodeConfig.from_json(ClaudeCodeConfig().to_json())` equals `ClaudeCodeConfig()` (no
     skills), and `to_json()` of a configuration with a skill raises `ValueError` (A-6).
 
-**Source:** D-26; D-45; D-64; `src/draive/claude/config.py:627-816`.
+**Source:** D-26; D-45; D-64; `src/draive/claude/config.py:627-816` at 6d88d83.
 
 ### FR-59 — Bridge with skills
 
@@ -2065,12 +2080,14 @@ has a skill, serve the `MCPServer` of TDS-001 FR-82 with `skills=config.skills` 
 of TDS-001 FR-161, and enter that server in the task of the run before its uvicorn server starts, so
 that the run's timeout and cancellation interrupt the preparation of FR-17.
 
-**Rationale:** Today the bridge starts only with tools (`src/draive/claude/agent.py:550-562`) and
-builds its server from the toolbox alone (`src/draive/claude/tools.py:136`); D-26 adds skills. The
-full constructor call is TDS-001's (D-42: no `close_timeout`, the `grace` goes to uvicorn), and the
-skill entries are prepared when the bridge enters its server (FR-17, D-37). The bridge's host task
-starts uvicorn without interruption, so the server is entered in the run's own task first, where a
-slow loader stays interruptible and no listener exists yet (D-61;
+**Rationale:** Before this change the bridge started only with tools
+(`src/draive/claude/agent.py:550-562`) and built its server from the toolbox alone
+(`src/draive/claude/tools.py:136`); D-26 adds skills, and the bridge now starts with tools or skills
+(`src/draive/claude/agent.py:557` at 6d88d83) and serves both (`src/draive/claude/_bridge.py:65-68`
+at 6d88d83). The full constructor call is TDS-001's (D-42: no `close_timeout`, the `grace` goes to
+uvicorn), and the skill entries are prepared when the bridge enters its server (FR-17, D-37). The
+bridge's host task starts uvicorn without interruption, so the server is entered in the run's own
+task first, where a slow loader stays interruptible and no listener exists yet (D-61;
 `src/draive/claude/_bridge.py:73-90` at a682ef1).
 
 **Acceptance:**
@@ -2089,8 +2106,9 @@ slow loader stays interruptible and no listener exists yet (D-61;
     a682ef1).
 
 **Source:** D-26; D-37; D-42; D-61; D-64; `src/draive/claude/_bridge.py:73-90` at a682ef1;
-`src/draive/claude/agent.py:550-562`; `src/draive/claude/tools.py:136`; TDS-001 FR-82, FR-116,
-FR-161.
+`src/draive/claude/agent.py:550-562`; `src/draive/claude/tools.py:136`;
+`src/draive/claude/agent.py:557` and `src/draive/claude/_bridge.py:65-68` at 6d88d83; TDS-001 FR-82,
+FR-116, FR-161.
 
 **Depends on:** TDS-001 FR-82, TDS-001 FR-116, TDS-001 FR-161
 
@@ -2101,13 +2119,14 @@ set to `1` and omit `--disable-slash-commands` when the live check of FR-61 show
 hides skills the bridge serves, and otherwise get it as every run does, exactly when no plugin
 directory is configured.
 
-**Rationale:** Bundled skills stay off (`src/draive/claude/launch.py:622`), since they are Claude
-Code's own and not the run's; draive passes `--disable-slash-commands` only when no plugin directory
-is configured and already omits it for plugin runs (`src/draive/claude/launch.py:844-851`), which
-run with the same isolated configuration directory (`launch.py:614`) and setting sources
-(`launch.py:537-538`, default none at `src/draive/claude/config.py:807`). On Claude Code 2.1.348 the
-flag hides nothing the bridge serves, since Claude Code never reaches the bridge's skills with or
-without it (A-5; FR-61 as run, D-58), so the flag stays as on every run; the code keeps that rule
+**Rationale:** Bundled skills stay off (`src/draive/claude/launch.py:649` at 6d88d83), since they
+are Claude Code's own and not the run's; draive passes `--disable-slash-commands` only when no
+plugin directory is configured and already omits it for plugin runs
+(`src/draive/claude/launch.py:871-880` at 6d88d83), which run with the same isolated configuration
+directory (`launch.py:641` at 6d88d83) and setting sources (`launch.py:564-565` at 6d88d83, default
+none at `src/draive/claude/config.py:807` at 6d88d83). On Claude Code 2.1.348 the flag hides nothing
+the bridge serves, since Claude Code never reaches the bridge's skills with or without it (A-5;
+FR-61 as run, D-58), so the flag stays as on every run; the code keeps that rule
 (`src/draive/claude/launch.py:871-880` at a682ef1). Omitting it when it hides them is derived from
 D-26 (the run serves the skills): keeping it would leave the configured skills unreachable, and
 rejecting such a configuration would contradict D-26. Passing it when it hides nothing follows the
@@ -2122,7 +2141,7 @@ rule of every run, unchanged (D-53).
 1. Given a run with skills and a plugin directory, then its arguments lack
     `--disable-slash-commands`.
 
-**Source:** D-26; `src/draive/claude/launch.py:622`, `844-851`. D-53; D-58;
+**Source:** D-26; `src/draive/claude/launch.py:649`, `871-880` at 6d88d83. D-53; D-58;
 `src/draive/claude/launch.py:871-880` at a682ef1.
 
 **Depends on:** FR-61
@@ -2524,7 +2543,7 @@ The project is pre-release (D-4): the eager `Skill` is replaced, not kept.
 | `ClaudeCodeToolsBridge.serve`                 | toolbox only                                                            | toolbox and skills (FR-59; TDS-001 FR-82)                                                                                                              |
 | `Skill.resources_tool()` over a dynamic skill | no remote skills                                                        | each returned tool caps the bytes it reads at 16 MiB for as long as it exists; `Skill.resource` stays uncapped (FR-68, D-49)                           |
 
-Callers to migrate, found by `rg` over the repository at the grounded commit:
+Callers to migrate, found by `rg` over the repository at 4fa0d24:
 
 | Caller                                                                                | Uses                                                       | Requirement         |
 | ------------------------------------------------------------------------------------- | ---------------------------------------------------------- | ------------------- |
@@ -2540,7 +2559,7 @@ Callers to migrate, found by `rg` over the repository at the grounded commit:
 | `src/draive/claude/agent.py:550-562`, `src/draive/claude/tools.py:101-136`            | bridge start and server construction                       | FR-59               |
 | `docs/guides/ClaudeCode.md`                                                           | bridge and launch flags                                    | FR-41               |
 
-At the grounded commit the Claude Code and Codex integrations do not use `Skill`
+At 4fa0d24 the Claude Code and Codex integrations do not use `Skill`
 (`src/draive/claude/launch.py:622`, `src/draive/codex/config.py:810`, `836`); Claude Code gains
 skills through FR-58 to FR-60 (D-26), which Claude Code 2.1.348 does not use (D-58, D-64), and Codex
 is unchanged (a non-goal). Rollback is reverting the change; no data is persisted.
@@ -2802,9 +2821,9 @@ name the requirements as they stood when the question was asked.
     draive skills to Claude Code over the Skills extension?
 - **Why it matters:** Out of scope unless chosen. draive disables Claude Code's bundled skills
     (`src/draive/claude/launch.py:622`) and loads skills only from plugin directories
-    (`src/draive/claude/config.py:707-708`, `802`); Claude Code's support of the extension is listed
-    as beta ([R-7](#references), per WebExplorer); executing skill content needs per-skill approval
-    ([R-5](#references)).
+    (`src/draive/claude/config.py:707-708`, `802` at 6d88d83); Claude Code's support of the
+    extension is listed as beta ([R-7](#references), per WebExplorer); executing skill content needs
+    per-skill approval ([R-5](#references)).
 - **Options:**
     - **Not now** — a non-goal of this specification.
     - **Serve skills** — `ClaudeCodeConfig` takes draive skills and the bridge serves them; a live
@@ -3225,7 +3244,7 @@ name the requirements as they stood when the question was asked.
     yet observable on a version that uses them.
 - What `--disable-slash-commands` turns off besides slash commands, and so what a run without it
     exposes beyond the bridge's skills, is not verified against Claude Code's documentation; plugin
-    runs already run without it (`src/draive/claude/launch.py:844-851`).
+    runs already run without it (`src/draive/claude/launch.py:871-880` at 6d88d83).
 - [R-12](#references)'s fallback sentence, the
     `ReadResourceDirectoryResult extends PaginatedResult, CacheableResult` declaration of
     [R-4](#references) (`ttlMs` and `cacheScope` required, `resultType` from `Result`), the R-5
@@ -3385,9 +3404,9 @@ agent's brief of 2026-12-16.
 | [FR-55](#fr-55--cache-of-verified-files)                     | Cache of verified files                     | D-25; D-39; D-40; [R-3](#references), Integrity and verification.                                                                                                                                                                                                                                                                                                                                                                                                                                                     | 1                   | FR-26, TDS-001 FR-172                         |
 | [FR-56](#fr-56--search-tool)                                 | Search tool                                 | D-21.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | 3                   | FR-57                                         |
 | [FR-57](#fr-57--search-matching)                             | Search matching                             | D-21.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | 3                   | —                                             |
-| [FR-58](#fr-58--skills-of-claude-code-runs)                  | Skills of Claude Code runs                  | D-26; D-45; D-64; `src/draive/claude/config.py:627-816`.                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 2                   | —                                             |
-| [FR-59](#fr-59--bridge-with-skills)                          | Bridge with skills                          | D-26; D-37; D-42; D-61; D-64; `src/draive/claude/_bridge.py:73-90` at a682ef1; `src/draive/claude/agent.py:550-562`; `src/draive/claude/tools.py:136`; TDS-001 FR-82, FR-116, FR-161.                                                                                                                                                                                                                                                                                                                                 | 4                   | TDS-001 FR-82, TDS-001 FR-116, TDS-001 FR-161 |
-| [FR-60](#fr-60--claude-code-launch-with-skills)              | Claude Code launch with skills              | D-26; `src/draive/claude/launch.py:622`, `844-851`. D-53; D-58; `src/draive/claude/launch.py:871-880` at a682ef1.                                                                                                                                                                                                                                                                                                                                                                                                     | 3                   | FR-61                                         |
+| [FR-58](#fr-58--skills-of-claude-code-runs)                  | Skills of Claude Code runs                  | D-26; D-45; D-64; `src/draive/claude/config.py:627-816` at 6d88d83.                                                                                                                                                                                                                                                                                                                                                                                                                                                   | 2                   | —                                             |
+| [FR-59](#fr-59--bridge-with-skills)                          | Bridge with skills                          | D-26; D-37; D-42; D-61; D-64; `src/draive/claude/_bridge.py:73-90` at a682ef1; `src/draive/claude/agent.py:550-562`; `src/draive/claude/tools.py:136`; `src/draive/claude/agent.py:557` and `src/draive/claude/_bridge.py:65-68` at 6d88d83; TDS-001 FR-82, FR-116, FR-161.                                                                                                                                                                                                                                           | 4                   | TDS-001 FR-82, TDS-001 FR-116, TDS-001 FR-161 |
+| [FR-60](#fr-60--claude-code-launch-with-skills)              | Claude Code launch with skills              | D-26; `src/draive/claude/launch.py:649`, `871-880` at 6d88d83. D-53; D-58; `src/draive/claude/launch.py:871-880` at a682ef1.                                                                                                                                                                                                                                                                                                                                                                                          | 3                   | FR-61                                         |
 | [FR-61](#fr-61--live-check-of-claude-code-skills)            | Live check of Claude Code skills            | D-26; A-4; A-5. D-55; [R-13](#references); D-58; D-64; D-74; [R-14](#references).                                                                                                                                                                                                                                                                                                                                                                                                                                     | 1                   | —                                             |
 | [FR-62](#fr-62--activation-registry)                         | Activation registry                         | D-33; D-39; [R-3](#references), Integrity and verification.                                                                                                                                                                                                                                                                                                                                                                                                                                                           | 3                   | FR-46                                         |
 | [FR-63](#fr-63--coalesced-file-reads-withdrawn)              | Coalesced file reads (withdrawn)            | Withdrawn by [D-40](#decisions).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | —                   | —                                             |
