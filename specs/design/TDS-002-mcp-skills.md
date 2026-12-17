@@ -1,51 +1,58 @@
 # TDS-002 — MCP skills
 
-- Status: proposed
-- Version: 0.13 (round 13: the user's decisions of 2026-12-16 on parse cost and on OQ-26 applied as
-    D-77 and D-78: frontmatter nested deeper than 8 nodes refused while parsing, its closing line
-    searched within a window the byte cap bounds, and `read_skill` parsing `SKILL.md` once, in
-    [Frontmatter values](#frontmatter-values), FR-10, FR-27 and FR-35, superseding D-75's depth; a
-    server's own description holding a control character other than whitespace refused at
-    construction in FR-15 and the [`MCPServer`](#mcpserver-tds-001-change) interface, whose
-    `ValueError` cases also name D-73's file URIs, closing OQ-26; the double parse of a remote
-    `instructions()` recorded as C-10 and the order of the size check against the brief as C-11;
-    failure modes, coverage, [Unverified](#unverified) and traceability updated; citations of this
-    round pinned at 06fce55 as D-79; round 12: the user's decisions of 2026-12-16 after the security
-    re-check applied as D-70, D-71 and D-74, with the SubtaskManager's D-72, D-73 and D-75: a
-    frontmatter byte cap of 65,536 bytes in [Frontmatter values](#frontmatter-values), FR-10 and
-    FR-27, the skill URI rule widened to spaces, separators and bidirectional controls in FR-15 and
-    FR-52, descriptions with non-whitespace control characters refused in FR-52, invalid directory
-    children skipped as FR-70 (FR-31, FR-64, FR-69 amended), a server's frontmatter nested too
-    deeply failing its entering in FR-10, and FR-61 re-run when draive moves to a newer Claude Code;
-    FR-40 extended to FR-70; a server's own descriptions with control characters asked as OQ-26;
-    citations of this round pinned at cad25c3 as D-76; round 11: the user's answers of 2026-12-16 to
-    OQ-21 to OQ-25 applied as D-64 to D-68, closing every open question: FR-10, FR-23, FR-27, FR-41,
-    FR-52, FR-58 to FR-61, FR-64, FR-65, [Frontmatter values](#frontmatter-values) and the
-    [`MCPSkillsClient`](#mcpskillsclient) interface amended; the citations of this round pinned at
-    f1205d5 as D-69; round 10: the live check of FR-61 run on Claude Code 2.1.348 and failed,
-    recorded as D-58 with A-4, A-5 and FR-60 to FR-61 updated and the shipping of
-    `ClaudeCodeConfig.skills` asked as OQ-21; the SubtaskManager's decisions of 2026-12-16 applied
-    as D-59 to D-62 in FR-15, FR-17 and FR-59; the review's open points asked as OQ-22 to OQ-25;
-    citations of this round pinned at fdde77d as D-63; round 9: the citations of D-56 re-pinned at
-    the landed MCP swap f555c09 and the haiway grounding stated at 0.73.1 as D-57; round 8: the
-    user's decision of 2026-12-15 on Q-10 applied as D-56: the body of `SKILL.md` is returned with
-    every line break turned into `\n`, for `Skill.of` too, in FR-49 and FR-50; round 7: plan step
-    0.4 of 2026-12-14: the citations re-grounded at 73e9ea9 as D-52, the stale rows RQ-7 and RQ-9
-    and the `--disable-slash-commands` rule corrected as D-53, FR-31 clarified with the dynamic case
-    moved to FR-69 as D-54, and the live probe of Claude Code 2.1.346 recorded as D-55; round 6:
-    every haiway citation re-grounded at haiway 0.73.0 as D-51; round 5: the decisions of 2026-12-14
-    applied as D-37 to D-50 and matched to TDS-001 v0.12; round 4: review triage D-28 to D-36)
-- Date: 2026-12-16
+- Status: implemented
+- Version: 0.14 (round 14: the status set to `implemented` at the final code commit 76a8b0d and the
+    grounding stated against it, with no change of requirement; round 13: the user's decisions of
+    2026-12-16 on parse cost and on OQ-26 applied as D-77 and D-78: frontmatter nested deeper than 8
+    nodes refused while parsing, its closing line searched within a window the byte cap bounds, and
+    `read_skill` parsing `SKILL.md` once, in [Frontmatter values](#frontmatter-values), FR-10, FR-27
+    and FR-35, superseding D-75's depth; a server's own description holding a control character
+    other than whitespace refused at construction in FR-15 and the
+    [`MCPServer`](#mcpserver-tds-001-change) interface, whose `ValueError` cases also name D-73's
+    file URIs, closing OQ-26; the double parse of a remote `instructions()` recorded as C-10 and the
+    order of the size check against the brief as C-11; failure modes, coverage,
+    [Unverified](#unverified) and traceability updated; citations of this round pinned at 06fce55 as
+    D-79; round 12: the user's decisions of 2026-12-16 after the security re-check applied as D-70,
+    D-71 and D-74, with the SubtaskManager's D-72, D-73 and D-75: a frontmatter byte cap of 65,536
+    bytes in [Frontmatter values](#frontmatter-values), FR-10 and FR-27, the skill URI rule widened
+    to spaces, separators and bidirectional controls in FR-15 and FR-52, descriptions with
+    non-whitespace control characters refused in FR-52, invalid directory children skipped as FR-70
+    (FR-31, FR-64, FR-69 amended), a server's frontmatter nested too deeply failing its entering in
+    FR-10, and FR-61 re-run when draive moves to a newer Claude Code; FR-40 extended to FR-70; a
+    server's own descriptions with control characters asked as OQ-26; citations of this round pinned
+    at cad25c3 as D-76; round 11: the user's answers of 2026-12-16 to OQ-21 to OQ-25 applied as D-64
+    to D-68, closing every open question: FR-10, FR-23, FR-27, FR-41, FR-52, FR-58 to FR-61, FR-64,
+    FR-65, [Frontmatter values](#frontmatter-values) and the [`MCPSkillsClient`](#mcpskillsclient)
+    interface amended; the citations of this round pinned at f1205d5 as D-69; round 10: the live
+    check of FR-61 run on Claude Code 2.1.348 and failed, recorded as D-58 with A-4, A-5 and FR-60
+    to FR-61 updated and the shipping of `ClaudeCodeConfig.skills` asked as OQ-21; the
+    SubtaskManager's decisions of 2026-12-16 applied as D-59 to D-62 in FR-15, FR-17 and FR-59; the
+    review's open points asked as OQ-22 to OQ-25; citations of this round pinned at fdde77d as D-63;
+    round 9: the citations of D-56 re-pinned at the landed MCP swap f555c09 and the haiway grounding
+    stated at 0.73.1 as D-57; round 8: the user's decision of 2026-12-15 on Q-10 applied as D-56:
+    the body of `SKILL.md` is returned with every line break turned into `\n`, for `Skill.of` too,
+    in FR-49 and FR-50; round 7: plan step 0.4 of 2026-12-14: the citations re-grounded at 73e9ea9
+    as D-52, the stale rows RQ-7 and RQ-9 and the `--disable-slash-commands` rule corrected as D-53,
+    FR-31 clarified with the dynamic case moved to FR-69 as D-54, and the live probe of Claude Code
+    2.1.346 recorded as D-55; round 6: every haiway citation re-grounded at haiway 0.73.0 as D-51;
+    round 5: the decisions of 2026-12-14 applied as D-37 to D-50 and matched to TDS-001 v0.12; round
+    4: review triage D-28 to D-36)
+- Date: 2026-12-17
 - Author: not given by the brief
-- Grounded at: 06fce55 (branch `feature/mcp-rewrite`, a descendant of cad25c3 implementing D-77 and
-    D-78) for the citations that name 06fce55 (D-79); cad25c3 (a descendant of f1205d5 implementing
-    D-70 to D-75) for the citations that name cad25c3 (D-76); f1205d5 (the phase-4 skills code after
-    its review) for the citations that name f1205d5 (D-69); fdde77d for the citations that name
-    fdde77d (D-63); f555c09 (the landed MCP swap, an ancestor of fdde77d; haiway 0.73.1 and uvicorn
-    0.56.0 as installed in `.venv`) for the citations that name f555c09; citations that name no
-    commit are read at 73e9ea9 (main at 6dcecab with the specification commits), an ancestor of both
-    on the same branch, and describe the system before the MCP rewrite (D-57); read with
-    `git show <commit>:<path>`, so uncommitted changes of the worktree are not cited
+- Grounded at: 76a8b0d (branch `feature/mcp-rewrite`, clean), the final code commit of the MCP
+    rewrite: the last commit changing `src/` or `tests/`, followed only by commits changing
+    `specs/`. Citations of draive name the commit they were read at, with
+    `git show <commit>:<path>`, and hold at that commit, each an ancestor of 76a8b0d on the same
+    branch: 06fce55 (a descendant of cad25c3 implementing D-77 and D-78, D-79); cad25c3 (a
+    descendant of f1205d5 implementing D-70 to D-75, D-76); f1205d5 (the phase-4 skills code after
+    its review, D-69); fdde77d (D-63); f555c09 (the landed MCP swap, an ancestor of fdde77d; haiway
+    0.73.1 and uvicorn 0.56.0 as installed in `.venv`). They were not re-read at 76a8b0d: files they
+    cite changed since, among them `src/draive/skills/types.py` (21cfa04, which normalizes a skill
+    body only after its frontmatter passed the cap) and `src/draive/mcp/skills/client.py` (ce6d65f),
+    so their line numbers can differ there (`git diff --stat <commit> 76a8b0d`). Citations that name
+    no commit are read at 73e9ea9 (main at 6dcecab with the specification commits), an ancestor of
+    all of them on the same branch, and describe the system before the MCP rewrite (D-57); commits
+    after 76a8b0d change only this catalog's documents
 - Related: [TDS-001](TDS-001-mcp-core.md) (the MCP core this specification builds on, version 0.12;
     the changes it needed are listed in [Required from TDS-001](#required-from-tds-001) and applied
     there as its D-64); [TDS-003](TDS-003-mcp-tasks.md) (MCP Tasks extension, the specification D-6
@@ -59,10 +66,11 @@ This specification defines draive's implementation of the MCP Skills extension
 skills, and an `MCPServer` serving draive skills. It also defines how skills reach the model and the
 migration of the current skill consumers. Its audience are the draive maintainers who implement it.
 
-The document is `proposed`: the open questions OQ-1 to OQ-26 are resolved
-([Open questions](#open-questions)). The live check of FR-61 failed on Claude Code 2.1.348 (D-58);
-the skills of Claude Code runs ship anyway, documented as without effect, and FR-61 is re-run when
-draive moves to, or is tested against, a newer Claude Code version (D-64, D-74).
+The document is `implemented`: the open questions OQ-1 to OQ-26 are resolved
+([Open questions](#open-questions)), and the implementation is complete at 76a8b0d; nothing of this
+document waits on haiway. The live check of FR-61 failed on Claude Code 2.1.348 (D-58); the skills
+of Claude Code runs ship anyway, documented as without effect, and FR-61 is re-run when draive moves
+to, or is tested against, a newer Claude Code version (D-64, D-74).
 
 ## Normative language
 
