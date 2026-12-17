@@ -286,6 +286,15 @@ async def test_tools_refuse_an_unknown_server_sending_nothing(name: str) -> None
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["mcp_task_status", "mcp_task_cancel"])
+async def test_tools_escape_the_unknown_server_they_report(name: str) -> None:
+    async with two_faked({"tasks/get": [completed()], "tasks/cancel": [{}]}) as (_, _, tools):
+        message = await failure(tools[name], **{**arguments_of(name, "T"), "server": "z\nforged"})
+
+    assert message == "Unknown MCP server: z\\nforged"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["mcp_task_status", "mcp_task_cancel"])
 async def test_tools_report_an_unknown_task(name: str) -> None:
     async with hosting(ok_task) as (url, _, _):
         async with entered(url, "a") as client:

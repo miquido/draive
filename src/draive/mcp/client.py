@@ -44,7 +44,9 @@ from draive.mcp.extensions import (
     MCPExtensionClient,
     MCPResultCompletion,
     MCPSentRequest,
+    decoded,
     expiry,
+    identified,
     listing_deadline,
     loggable,
 )
@@ -760,7 +762,7 @@ class MCPClient:
             "tools/list", limit=self._request_timeout, server=self._identifier
         ):
             while True:
-                page: MCPListToolsResult = _decoded(
+                page: MCPListToolsResult = decoded(
                     MCPListToolsResult,
                     await self._requested(
                         self._opened(),
@@ -871,7 +873,7 @@ class MCPClient:
         result: Mapping[str, BasicValue],
         /,
     ) -> MultimodalContent:
-        called: MCPCallToolResult = _decoded(
+        called: MCPCallToolResult = decoded(
             MCPCallToolResult,
             result,
             method="tools/call",
@@ -1019,7 +1021,7 @@ class MCPClient:
             case _:
                 pass  # none, or stale
 
-        page: MCPListResourcesResult = _decoded(
+        page: MCPListResourcesResult = decoded(
             MCPListResourcesResult,
             await self._requested(
                 self._opened(),
@@ -1114,7 +1116,7 @@ class MCPClient:
 
             raise
 
-        read: MCPReadResourceResult = _decoded(
+        read: MCPReadResourceResult = decoded(
             MCPReadResourceResult,
             result,
             method="resources/read",
@@ -1705,25 +1707,6 @@ async def _released(
         )
 
 
-def _decoded[Result: State](
-    kind: type[Result],
-    result: Mapping[str, BasicValue],
-    /,
-    *,
-    method: str,
-    server: str,
-) -> Result:
-    try:
-        return kind.from_mapping(result, ignore_extra=True)
-
-    # not chained: the exception may quote the received data
-    except TypeError, ValueError, ValidationError:
-        raise MCPInvalidMessage(
-            f"MCP server answered {method} with an invalid result",
-            server=server,
-        ) from None
-
-
 def _content_part(
     block: MCPContentBlock,
     /,
@@ -1963,14 +1946,10 @@ class MCPClients:
         client: MCPClient,
         *clients: MCPClient,
     ) -> None:
-        identified: dict[str, MCPClient] = {}
-        for candidate in (client, *clients):
-            if candidate.identifier in identified:
-                raise ValueError(f"Duplicate MCP client identifier: {candidate.identifier}")
-
-            identified[candidate.identifier] = candidate
-
-        self._clients: Mapping[str, MCPClient] = identified
+        self._clients: Mapping[str, MCPClient] = identified(
+            (client, *clients),
+            identifier=lambda candidate: candidate.identifier,
+        )
         self._state: _Unaggregated | _Aggregated = _Unaggregated()
 
     async def __aenter__(self) -> Sequence[ResourcesRepository | ToolsProvider]:

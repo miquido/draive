@@ -50,7 +50,7 @@ from draive.mcp.skills.server import (
     skill_files,
 )
 from draive.mcp.tasks.server import tasks_extension
-from draive.mcp.tasks.types import MCPServerTasks, check_tasks
+from draive.mcp.tasks.types import MCPServerTasks
 from draive.mcp.types import (
     INVALID_PARAMS,
     MCP_DEFAULT_MESSAGE_LIMIT,
@@ -250,9 +250,6 @@ class MCPServer:
                 else {}
             ),
         }
-        if tasks is not None:
-            check_tasks(tasks)  # TDS-003 FR-27, FR-63
-
         # the derived extensions (FR-153, FR-156, D-72)
         self._extensions: Sequence[MCPServerExtension] = (
             *((SKILLS_EXTENSION,) if self._skill_files else ()),

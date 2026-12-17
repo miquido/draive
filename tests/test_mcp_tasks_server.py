@@ -371,7 +371,7 @@ def test_key_of_32_bytes_is_accepted_and_redacted() -> None:
     assert KEY.hex() not in repr(tasks)
 
 
-@pytest.mark.parametrize("interval", [0.0005, -1.0, float("inf"), float("nan")])
+@pytest.mark.parametrize("interval", [0.0005, -1.0, float("inf"), float("nan"), 1e306])
 def test_poll_interval_out_of_range_is_refused(interval: float) -> None:
     with pytest.raises(ValueError):
         MCPServer(name=server_name(), tasks=MCPServerTasks(key=KEY, poll_interval=interval))

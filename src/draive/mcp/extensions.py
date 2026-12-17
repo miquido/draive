@@ -1,18 +1,26 @@
 import re
 from asyncio import Timeout, timeout
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Mapping,
+)
 from contextlib import asynccontextmanager
 from time import monotonic, monotonic_ns
 from typing import ClassVar, Final, Literal, Protocol, final
 from uuid import UUID
 
-from haiway import BasicValue, Missing, State, ctx
+from haiway import BasicValue, Missing, State, ValidationError, ctx
 
 from draive.mcp.skills.types import MCPServedSkills
 from draive.mcp.types import (
     INVALID_PARAMS,
     MCPClientCapabilities,
     MCPImplementation,
+    MCPInvalidMessage,
     MCPProtocolError,
     MCPTimeout,
 )
@@ -388,3 +396,39 @@ def loggable(
     # other unprintable characters escaped as in a literal so it can not forge log lines
     escaped: str = repr(text[:_LOGGED_TEXT_LIMIT])[1:-1]
     return escaped if len(text) <= _LOGGED_TEXT_LIMIT else f"{escaped}..."
+
+
+def decoded[Result: State](
+    kind: type[Result],
+    result: Mapping[str, BasicValue],
+    /,
+    *,
+    method: str,
+    server: str,
+) -> Result:
+    try:
+        return kind.from_mapping(result, ignore_extra=True)
+
+    # not chained: the exception may quote the received data, a task ID included (TDS-003 FR-41)
+    except TypeError, ValueError, ValidationError:
+        raise MCPInvalidMessage(
+            f"MCP server answered {method} with an invalid result",
+            server=server,
+        ) from None
+
+
+def identified[Item](
+    items: Iterable[Item],
+    /,
+    *,
+    identifier: Callable[[Item], str],
+) -> Mapping[str, Item]:
+    by_identifier: dict[str, Item] = {}
+    for item in items:
+        key: str = identifier(item)
+        if key in by_identifier:
+            raise ValueError(f"Duplicate MCP client identifier: {key}")
+
+        by_identifier[key] = item
+
+    return by_identifier

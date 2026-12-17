@@ -3,14 +3,17 @@ from asyncio import sleep
 from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar, Final, final
 
-from haiway import BasicValue, Missing, State, ValidationError
+from haiway import BasicValue, Missing
 
 from draive.mcp.client import MCPClient
 from draive.mcp.extensions import (
     MCPClientExtension,
     MCPClientSession,
     MCPSentRequest,
+    decoded,
+    identified,
     listing_deadline,
+    loggable,
 )
 from draive.mcp.tasks.types import (
     MCP_TASKS_EXTENSION,
@@ -31,6 +34,9 @@ __all__ = ("MCPTasksClient",)
 
 # wait polls at this interval when the task suggests none above 0 (TDS-003 FR-39, D-32)
 _DEFAULT_POLL_INTERVAL_MS: Final[int] = 1000
+# the tools of MCPTasksClient.tools, named by the handle text as well
+_STATUS_TOOL: Final[str] = "mcp_task_status"
+_CANCEL_TOOL: Final[str] = "mcp_task_cancel"
 
 
 async def _task_handle(
@@ -54,8 +60,8 @@ async def _task_handle(
             {
                 "type": "text",
                 "text": f"Task {task} of tool {tool} on MCP server {server} is {created.status}."
-                f' Call mcp_task_status with server "{server}", tool "{tool}" and task_id'
-                f' "{task}" to read its status and result, or mcp_task_cancel with server'
+                f' Call {_STATUS_TOOL} with server "{server}", tool "{tool}" and task_id'
+                f' "{task}" to read its status and result, or {_CANCEL_TOOL} with server'
                 f' "{server}" and task_id "{task}" to cancel it.',
             }
         ],
@@ -362,15 +368,11 @@ class MCPTasksClient:
         if not clients:
             raise ValueError("MCPTasksClient.tools needs at least one client")
 
-        identified: dict[str, MCPTasksClient] = {}
-        for client in clients:
-            identifier: str = client._client.identifier
-            if identifier in identified:
-                raise ValueError(f"Duplicate MCP client identifier: {identifier}")
-
-            identified[identifier] = client
-
-        tools: Sequence[Tool] = (_status_tool(identified), _cancel_tool(identified))
+        by_identifier: Mapping[str, MCPTasksClient] = identified(
+            clients,
+            identifier=lambda client: client._client.identifier,
+        )
+        tools: Sequence[Tool] = (_status_tool(by_identifier), _cancel_tool(by_identifier))
 
         async def load(**extra: Any) -> Sequence[Tool]:
             return tools
@@ -413,7 +415,7 @@ class MCPTasksClient:
                     server=server,
                 )
 
-        return _decoded(variant, result, method="tasks/get", server=server)
+        return decoded(variant, result, method="tasks/get", server=server)
 
     def __mcp_output__(
         self,
@@ -430,26 +432,7 @@ def _created(
     *,
     server: str,
 ) -> MCPTaskCreated:
-    return _decoded(MCPTaskCreated, result, method="tools/call", server=server)
-
-
-def _decoded[Result: State](
-    kind: type[Result],
-    result: Mapping[str, BasicValue],
-    /,
-    *,
-    method: str,
-    server: str,
-) -> Result:
-    try:
-        return kind.from_mapping(result, ignore_extra=True)
-
-    # not chained: the exception may quote the received data, a task ID included (TDS-003 FR-41)
-    except TypeError, ValueError, ValidationError:
-        raise MCPInvalidMessage(
-            f"MCP server answered {method} with an invalid task",
-            server=server,
-        ) from None
+    return decoded(MCPTaskCreated, result, method="tools/call", server=server)
 
 
 def _unknown_task(
@@ -467,7 +450,7 @@ def _routed(
 ) -> MCPTasksClient:
     client: MCPTasksClient | None = clients.get(server)
     if client is None:
-        raise ToolError(f"Unknown MCP server: {server}")
+        raise ToolError(f"Unknown MCP server: {loggable(server)}")
 
     return client
 
@@ -477,7 +460,7 @@ def _status_tool(
     /,
 ) -> Tool:
     @tool(
-        name="mcp_task_status",
+        name=_STATUS_TOOL,
         description="Read the status of a task of a remote MCP tool, and its result once it"
         " completed, by the server, the tool and the task_id its handle names.",
         parameters={
@@ -541,7 +524,7 @@ def _cancel_tool(
     /,
 ) -> Tool:
     @tool(
-        name="mcp_task_cancel",
+        name=_CANCEL_TOOL,
         description="Request the cancellation of a task of a remote MCP tool, by the server"
         " and the task_id its handle names.",
         parameters={

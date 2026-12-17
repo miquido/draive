@@ -9,7 +9,14 @@ from urllib.parse import unquote
 from haiway import Alias, BasicValue, Meta, Missing, State, ValidationError, ctx
 
 from draive.mcp.client import MCPClient
-from draive.mcp.extensions import MCPClientExtension, expiry, listing_deadline, loggable
+from draive.mcp.extensions import (
+    MCPClientExtension,
+    decoded,
+    expiry,
+    identified,
+    listing_deadline,
+    loggable,
+)
 from draive.mcp.skills.types import (
     MCP_SKILLS_EXTENSION,
     MCPDirectoryReadResult,
@@ -301,15 +308,12 @@ class MCPSkillsClient:
         if skills_limit < 1:
             raise ValueError("MCPSkillsClient.tools needs a skills_limit of at least 1")
 
-        identified: dict[str, MCPSkillsClient] = {}
-        for client in clients:
-            identifier: str = client._client.identifier
-            if identifier in identified:
-                raise ValueError(f"Duplicate MCP client identifier: {identifier}")
-
-            identified[identifier] = client
-
-        return ToolsProvider(loading=_SkillsTools(identified, skills_limit).load)
+        return ToolsProvider(
+            loading=_SkillsTools(
+                identified(clients, identifier=lambda client: client._client.identifier),
+                skills_limit,
+            ).load
+        )
 
     # --- private to draive.mcp: used by the skills tools ---
 
@@ -344,13 +348,14 @@ class MCPSkillsClient:
             server=self._client.identifier,
         ):
             while True:
-                page: _SkillsPage = self._decoded(
+                page: _SkillsPage = decoded(
                     _SkillsPage,
                     await self._client.request(
                         "skills/list",
                         {} if cursor is None else {"cursor": cursor},
                     ),
                     method="skills/list",
+                    server=self._client.identifier,
                 )
                 expiries.append(expiry(page.ttl_ms))
                 for value in page.skills:
@@ -395,7 +400,12 @@ class MCPSkillsClient:
 
             raise
 
-        got: _SkillGot = self._decoded(_SkillGot, result, method="skills/get")
+        got: _SkillGot = decoded(
+            _SkillGot,
+            result,
+            method="skills/get",
+            server=self._client.identifier,
+        )
         remote: _RemoteSkill
         try:
             remote = self._remote(got.skill)
@@ -544,13 +554,14 @@ class MCPSkillsClient:
                 server=self._client.identifier,
             ):
                 while True:
-                    page: MCPDirectoryReadResult = self._decoded(
+                    page: MCPDirectoryReadResult = decoded(
                         MCPDirectoryReadResult,
                         await self._client.request(
                             "resources/directory/read",
                             {"uri": uri} if cursor is None else {"uri": uri, "cursor": cursor},
                         ),
                         method="resources/directory/read",
+                        server=self._client.identifier,
                     )
                     for child in page.resources:
                         try:
@@ -742,11 +753,12 @@ class MCPSkillsClient:
     ) -> ResourceContent:
         contents: MCPReadResourceResult
         try:
-            contents = self._decoded(
+            contents = decoded(
                 MCPReadResourceResult,
                 # the URI as the server sent it, never scoped by the client identifier
                 await self._client.request("resources/read", {"uri": uri}),
                 method="resources/read",
+                server=self._client.identifier,
             )
             match contents.contents:
                 case [MCPTextResourceContents(text=text, mime_type=mime_type)]:
@@ -875,24 +887,6 @@ class MCPSkillsClient:
             return None
 
         return settings
-
-    def _decoded[Result: State](
-        self,
-        kind: type[Result],
-        result: Mapping[str, BasicValue],
-        /,
-        *,
-        method: str,
-    ) -> Result:
-        try:
-            return kind.from_mapping(result, ignore_extra=True)
-
-        # not chained: the exception may quote the received data
-        except TypeError, ValueError, ValidationError:
-            raise MCPInvalidMessage(
-                f"MCP server answered {method} with an invalid result",
-                server=self._client.identifier,
-            ) from None
 
     def _log_invalid(
         self,

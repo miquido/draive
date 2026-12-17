@@ -2,6 +2,7 @@ import base64
 import hmac
 import json
 import math
+import sys
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -118,7 +119,7 @@ def test_key_of_32_bytes_is_accepted_and_redacted() -> None:
 
 @pytest.mark.parametrize(
     "poll_interval",
-    [0.0005, -1.0, 0.0, math.inf, -math.inf, math.nan],
+    [0.0005, -1.0, 0.0, math.inf, -math.inf, math.nan, 1e306, sys.float_info.max],
 )
 def test_poll_interval_out_of_range_is_rejected(poll_interval: float) -> None:
     with pytest.raises(ValueError, match="poll_interval"):

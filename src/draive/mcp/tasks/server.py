@@ -26,6 +26,7 @@ from draive.mcp.tasks.types import (
     MCPTaskCreated,
     MCPTaskRun,
     MCPWorkingTask,
+    check_tasks,
     make_task_id,
     verify_task_id,
 )
@@ -35,6 +36,7 @@ from draive.tools import Tool
 __all__ = ("tasks_extension",)
 
 _INTERNAL_ERROR_MESSAGE: Final[str] = "Internal error"
+_UNKNOWN_TASK_MESSAGE: Final[str] = "Unknown task"
 
 
 @final
@@ -97,21 +99,24 @@ async def _task_run(
         )
         return _MCPTaskOutcome(outcome=_INTERNAL_FAILURE)
 
-    # the principal class of the hosts sharing a store differs (TDS-003 FR-71, A-3)
-    if (argument.principal is None) != (serving.principal is None):
-        ctx.log_error(
-            "MCP task of server %s does not match the authorization of the server",
-            serving.server,
-        )
-        return _MCPTaskOutcome(outcome=_INTERNAL_FAILURE)
-
     try:
-        # a principal this server can not decode fails as any exception (TDS-003 FR-10)
-        principal: State | None = (
-            None
-            if argument.principal is None or serving.principal is None
-            else serving.principal.from_json(argument.principal)
-        )
+        principal: State | None
+        match (argument.principal, serving.principal):
+            case (None, None):
+                principal = None
+
+            # a principal this server can not decode fails as any exception (TDS-003 FR-10)
+            case (str() as principal_json, type() as principal_class):
+                principal = principal_class.from_json(principal_json)
+
+            # the principal class of the hosts sharing a store differs (TDS-003 FR-71, A-3)
+            case (None, type()) | (str(), None):
+                ctx.log_error(
+                    "MCP task of server %s does not match the authorization of the server",
+                    serving.server,
+                )
+                return _MCPTaskOutcome(outcome=_INTERNAL_FAILURE)
+
         # the request context of the tools/call which created the task (TDS-003 FR-11), in a
         # scope without an observability of its own, recording through the try's (FR-56)
         outcome: _MCPTaskCompleted | _MCPTaskError
@@ -154,7 +159,13 @@ def tasks_extension(
 
     A client not declaring it gets its task tools run in the request and ``-32021`` for the
     task methods and for ``taskIds`` subscriptions (TDS-003 FR-4, FR-25).
+
+    Raises
+    ------
+    ValueError
+        When ``tasks`` violates its rules (TDS-003 FR-27, FR-63).
     """
+    check_tasks(tasks)
     return MCPServerExtension(
         identifier=MCP_TASKS_EXTENSION,
         settings={},
@@ -179,7 +190,8 @@ async def _tools_call(
 ) -> Mapping[str, BasicValue]:
     serving: MCPServing = ctx.state(MCPServing)
     # decided by the tool alone, never by a `task` member of the params (TDS-003 FR-2, FR-5);
-    # an unknown tool and invalid params are the core's to answer
+    # only an unknown tool is the core's to answer: a known task tool gets its task whatever
+    # its arguments, which fail within the task (FR-2)
     name: BasicValue = request.params.get("name")
     tool: Tool | None = serving.tool(name) if isinstance(name, str) else None
     if tool is None or tool.execution != "task":
@@ -243,7 +255,7 @@ async def _tasks_get(
     job: UUID = _task_job(tasks, request)
     summary: JobSummary | None = await _summary(job)
     if summary is None:  # evicted or deleted (TDS-003 FR-16)
-        raise MCPProtocolError(INVALID_PARAMS, "Unknown task")
+        raise MCPProtocolError(INVALID_PARAMS, _UNKNOWN_TASK_MESSAGE)
 
     task_id: str = make_task_id(tasks.key, server=ctx.state(MCPServing).server, job=job)
     created: datetime = summary.created.astimezone(UTC)
@@ -310,7 +322,7 @@ async def _tasks_update(
     # acknowledged, inputResponses ignored: a draive task never waits for input (TDS-003
     # FR-17, FR-6)
     if await _summary(_task_job(tasks, request)) is None:
-        raise MCPProtocolError(INVALID_PARAMS, "Unknown task")
+        raise MCPProtocolError(INVALID_PARAMS, _UNKNOWN_TASK_MESSAGE)
 
     return {}
 
@@ -323,7 +335,7 @@ async def _tasks_cancel(
     # recorded and fenced by the store, a settled job unchanged; the running tool is left to
     # run on (TDS-003 FR-18, FR-28)
     if await Jobs.cancel(_task_job(tasks, request)) is Missing:
-        raise MCPProtocolError(INVALID_PARAMS, "Unknown task")
+        raise MCPProtocolError(INVALID_PARAMS, _UNKNOWN_TASK_MESSAGE)
 
     return {}
 
@@ -341,7 +353,7 @@ def _task_job(
         else None
     )
     if job is None:
-        raise MCPProtocolError(INVALID_PARAMS, "Unknown task")
+        raise MCPProtocolError(INVALID_PARAMS, _UNKNOWN_TASK_MESSAGE)
 
     return job
 
@@ -368,14 +380,14 @@ async def _outcome(
 ) -> _MCPTaskCompleted | _MCPTaskError:
     handle: Job[State] | Missing = await Jobs.handle(job)
     if handle is Missing:  # evicted since its summary was read
-        raise MCPProtocolError(INVALID_PARAMS, "Unknown task")
+        raise MCPProtocolError(INVALID_PARAMS, _UNKNOWN_TASK_MESSAGE)
 
     outcome: _MCPTaskOutcome | Missing
     try:
         outcome = await handle.typed(_task_run).result()
 
     except JobMissingException as exc:  # evicted since its summary was read
-        raise MCPProtocolError(INVALID_PARAMS, "Unknown task") from exc
+        raise MCPProtocolError(INVALID_PARAMS, _UNKNOWN_TASK_MESSAGE) from exc
 
     if outcome is Missing:  # a finished job never becomes pending again
         raise RuntimeError("A finished job of a task holds no result")

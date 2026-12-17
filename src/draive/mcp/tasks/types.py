@@ -200,7 +200,11 @@ def check_tasks(
     if len(tasks.key) < _KEY_MINIMUM:
         raise ValueError(f"MCP tasks key has to hold at least {_KEY_MINIMUM} bytes")
 
-    if not math.isfinite(tasks.poll_interval) or tasks.poll_interval < _POLL_INTERVAL_MINIMUM:
+    # milliseconds too: a finite value can still overflow them
+    if (
+        not math.isfinite(tasks.poll_interval * 1000)
+        or tasks.poll_interval < _POLL_INTERVAL_MINIMUM
+    ):
         raise ValueError(
             f"MCP tasks poll_interval has to be finite and at least {_POLL_INTERVAL_MINIMUM}s"
         )
