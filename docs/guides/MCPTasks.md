@@ -136,6 +136,10 @@ app = application(worker)  # no routes, runs the tasks of the store
 - A task keeps the principal captured when it was created, and acts with it. Revoking the token of
     that principal stops its new requests, not the tasks it already started: they still run with the
     principal, and a client with an accepted token and their IDs still reads them.
+- The principal has to come back unchanged from its JSON, as the task run decodes it: a task call
+    whose principal decodes to another value - such as a field of a union of `State` types, decoded
+    as the first type it fits - is refused with `-32603` `Internal error` and no task is created;
+    tag union members so that each decodes as itself.
 - `mcp_task_status` and `mcp_task_cancel` take the server name and the task ID from the model, so a
     malicious server can make the model send it the task ID of another server. Using that ID still
     requires passing the authorization of that server, if it has any.

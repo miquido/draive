@@ -452,6 +452,35 @@ async def test_tools_see_the_jobs_runtime_of_the_agent_in_calls_and_tasks() -> N
 
 
 @pytest.mark.asyncio
+async def test_a_task_of_an_agent_with_jobs_runtime_is_cancelled_on_the_bridge() -> None:
+    started = asyncio.Event()
+    seen = asyncio.Event()
+
+    @tool(execution="task")
+    async def awaiting_cancellation() -> str:
+        started.set()
+        while not await MCPServerTasks.cancel_requested():
+            await asyncio.sleep(0.01)
+
+        seen.set()
+        return "cancelled"
+
+    async with ctx.scope("test"), Jobs.scope(store=InMemoryJobsStore(), concurrency_limit=0):
+        async with ClaudeCodeToolsBridge.serve(
+            Toolbox.of(awaiting_cancellation), grace=1.0
+        ) as bridge:
+            client = _declaring(bridge)
+            async with client:
+                tasks = MCPTasksClient(client)
+                created = await tasks.start("awaiting_cancellation", {})
+                assert isinstance(created, MCPTaskCreated)
+                await asyncio.wait_for(started.wait(), 10)
+                # cancelled in the bridge's runtime, which holds the task, not the agent's
+                await tasks.cancel(created.task_id)
+                await asyncio.wait_for(seen.wait(), 10)
+
+
+@pytest.mark.asyncio
 async def test_tools_of_an_agent_without_jobs_runtime_see_none() -> None:
     async with ctx.scope("test"):
         async with ClaudeCodeToolsBridge.serve(Toolbox.of(listing_jobs), grace=1.0) as bridge:

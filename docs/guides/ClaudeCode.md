@@ -852,8 +852,11 @@ the lock of the session - it may overlap a resumed session.
 
 The bridge serves MCP tasks with a key made for the run, so task identifiers of one run mean nothing
 to another, and keeps them in the in-memory jobs store of the run, which suits its single client.
-With Claude Code 2.1.349 task tools (`execution="task"`) still run synchronously within the call,
-because it does not declare the tasks extension on tool calls; see [MCP tasks](MCPTasks.md).
+That runtime holds the MCP tasks only: the tools see the jobs runtime of the agent's context, or
+none, in plain calls and when the agent has a jobs runtime also within task runs. Without one, a
+tool run as a task still sees the runtime of the run, and the jobs it starts end with the run. With
+Claude Code 2.1.349 task tools (`execution="task"`) still run synchronously within the call, because
+it does not declare the tasks extension on tool calls; see [MCP tasks](MCPTasks.md).
 
 ### Configured skills
 
