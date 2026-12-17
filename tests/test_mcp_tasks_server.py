@@ -720,6 +720,70 @@ async def test_unserializable_principal_stores_no_job(caplog: pytest.LogCaptureF
     )
 
 
+class Admin(State):
+    tenant: str
+    admin: bool = True
+
+
+class Member(State):
+    tenant: str
+
+
+class Membership(State):
+    # haiway decodes a union to its first type that fits, Member's JSON fits Admin
+    who: Admin | Member
+
+
+@tool(execution="task")
+async def membership_reading() -> str:
+    return repr(ctx.state(Membership).who)
+
+
+@pytest.mark.asyncio
+async def test_principal_not_round_tripping_stores_no_job(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    store = InMemoryJobsStore()
+    server = tasks_server(
+        server_name(),
+        membership_reading,
+        authorization=authorization(
+            {
+                "member": Membership(who=Member(tenant="t-secret")),
+                "admin": Membership(who=Admin(tenant="t")),
+            },
+            Membership,
+        ),
+    )
+    async with hosted(server, store=store) as url:
+        error = error_of(
+            await post(
+                url,
+                "tools/call",
+                {"name": "membership_reading", "arguments": {}},
+                token="member",
+            ),
+            status=200,
+        )
+        assert await summaries(store) == ()
+        # a principal decoding back to itself still gets its task
+        created = await create(url, "membership_reading", token="admin")
+        async with asyncio.timeout(10):
+            while (task := await get(url, created["taskId"], token="admin"))["status"] == "working":
+                await asyncio.sleep(0.01)
+
+    assert error == {"code": -32603, "message": "Internal error"}
+    assert task["status"] == "completed"
+    assert "Admin" in text_of(task["result"])
+    assert len(await summaries(store)) == 1
+    assert any(
+        record.levelno == logging.ERROR and "Membership" in record.getMessage()
+        for record in caplog.records
+    )
+    assert not any("t-secret" in record.getMessage() for record in caplog.records)
+
+
 @pytest.mark.asyncio
 async def test_principal_of_the_configured_class_creates_a_task() -> None:
     server = tasks_server(

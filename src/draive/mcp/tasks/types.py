@@ -7,8 +7,19 @@ from datetime import datetime
 from typing import Annotated, Final, Literal, final
 from uuid import UUID
 
-from haiway import Alias, BasicValue, Jobs, JobsMissing, Missing, Sensitive, State, ctx
+from haiway import (
+    Alias,
+    BasicValue,
+    Jobs,
+    JobsBinding,
+    JobsMissing,
+    Missing,
+    Sensitive,
+    State,
+    ctx,
+)
 
+from draive.mcp.extensions import MCPRequest
 from draive.mcp.types import MCPError, MCPException
 
 __all__ = (
@@ -23,6 +34,8 @@ __all__ = (
     "MCPTaskCreated",
     "MCPTaskRun",
     "MCPTaskStatus",
+    "MCPTaskToolsJobs",
+    "MCPTasksJobs",
     "MCPWorkingTask",
     "check_tasks",
     "make_task_id",
@@ -144,7 +157,37 @@ class MCPTaskCancelled(MCPException):
 
 @final
 class MCPTaskRun(State):
-    """Marker of a tool run by a task job, private to ``draive.mcp`` (TDS-003 FR-11, FR-60)."""
+    """Marker of a tool run by a task job, private to ``draive.mcp`` (TDS-003 FR-11, FR-60).
+
+    ``request`` is the very request object the run binds: a request served within the run's
+    context, such as one of a Claude Code bridge the tool runs, binds its own and is no part of
+    the run.
+    """
+
+    request: MCPRequest
+
+
+@final
+class MCPTasksJobs(State):
+    """The jobs runtime holding the tasks of a server, private to ``draive``.
+
+    Bound in the request context by a host whose tasks run on a jobs runtime of their own,
+    apart from the one its tools see, such as the Claude Code bridge: the tasks extension
+    creates, reads and cancels its tasks there. Without it, the runtime bound in the context.
+    """
+
+    binding: JobsBinding
+
+
+@final
+class MCPTaskToolsJobs(State):
+    """The jobs runtime the tools of a task run see, private to ``draive``.
+
+    Bound by such a host, when its caller has a jobs runtime, in the context it enters the
+    runtime of its tasks in: a task run binds it around the tool.
+    """
+
+    binding: JobsBinding
 
 
 @final
@@ -172,14 +215,19 @@ class MCPServerTasks(State):
         bool
             ``True`` inside a task run once its task was cancelled, is no longer held by the
             jobs store, or the jobs runtime running it closed; ``False`` outside a task run,
-            such as for a task tool called without a task.
+            such as for a task tool called without a task or a tool called by a request
+            served within a task run.
 
         Raises
         ------
         RuntimeError
             When haiway reports a task run outside a running job.
         """
-        if not ctx.contains_state(MCPTaskRun):
+        if not ctx.contains_state(MCPTaskRun) or not ctx.contains_state(MCPRequest):
+            return False
+
+        # the request bound last is the run's own only within the run itself
+        if ctx.state(MCPRequest) is not ctx.state(MCPTaskRun).request:
             return False
 
         try:

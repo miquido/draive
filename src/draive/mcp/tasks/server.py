@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime
 from functools import partial
 from typing import Final, Literal, final
@@ -25,6 +26,8 @@ from draive.mcp.tasks.types import (
     MCPServerTasks,
     MCPTaskCreated,
     MCPTaskRun,
+    MCPTasksJobs,
+    MCPTaskToolsJobs,
     MCPWorkingTask,
     check_tasks,
     make_task_id,
@@ -121,9 +124,15 @@ async def _task_run(
         # the request context of the tools/call which created the task (TDS-003 FR-11), in a
         # scope without an observability of its own, recording through the try's (FR-56)
         outcome: _MCPTaskCompleted | _MCPTaskError
-        async with ctx.scope("draive.mcp.task", argument.request, principal, MCPTaskRun()):
+        async with ctx.scope(
+            "draive.mcp.task",
+            argument.request,
+            principal,
+            MCPTaskRun(request=argument.request),
+        ):
             try:  # within the scope, which would log the message of what it raises (C-6)
-                outcome = _MCPTaskCompleted(result=await serving.tools_call(argument.request))
+                with _jobs(MCPTaskToolsJobs):
+                    outcome = _MCPTaskCompleted(result=await serving.tools_call(argument.request))
 
             except MCPProtocolError as exc:  # unknown tool on this host, invalid params (FR-9)
                 outcome = _MCPTaskError(
@@ -199,25 +208,42 @@ async def _tools_call(
         return await core()
 
     principal: State | None = serving.bound_principal()
-    principal_text: str | None
-    try:  # a principal class haiway can not serialize is found here (TDS-003 FR-29)
-        principal_text = None if principal is None else principal.to_json()
+    principal_text: str | None = None
+    if principal is not None:
+        restored: State
+        try:  # a principal class haiway can not serialize is found here (TDS-003 FR-29)
+            principal_text = principal.to_json()
+            # decoded as the job decodes it (FR-11), the class being exactly the server's
+            restored = type(principal).from_json(principal_text)
 
-    except Exception as exc:
-        ctx.log_error(
-            "MCP server %s can not store principal %s of a task: %s",
-            serving.server,
-            type(principal).__name__,
-            type(exc).__name__,
-        )
-        raise MCPProtocolError(INTERNAL_ERROR, _INTERNAL_ERROR_MESSAGE) from exc
+        except Exception as exc:
+            ctx.log_error(
+                "MCP server %s can not store principal %s of a task: %s",
+                serving.server,
+                type(principal).__name__,
+                type(exc).__name__,
+            )
+            raise MCPProtocolError(INTERNAL_ERROR, _INTERNAL_ERROR_MESSAGE) from exc
+
+        # a principal decoding to another value, such as a union member decoded as the first
+        # type it fits, would run the task as someone else - never its value in the log
+        if restored != principal:
+            ctx.log_error(
+                "MCP server %s can not store principal %s of a task: it does not round-trip",
+                serving.server,
+                type(principal).__name__,
+            )
+            raise MCPProtocolError(INTERNAL_ERROR, _INTERNAL_ERROR_MESSAGE)
 
     summary: JobSummary | None
     try:  # answered only once the job is stored (TDS-003 FR-3)
-        job: Job[_MCPTaskOutcome] = await Jobs.spawn(
-            _task_run,
-            _MCPTaskArgument(server=serving.server, request=request, principal=principal_text),
-        )
+        job: Job[_MCPTaskOutcome]
+        with _jobs(MCPTasksJobs):
+            job = await Jobs.spawn(
+                _task_run,
+                _MCPTaskArgument(server=serving.server, request=request, principal=principal_text),
+            )
+
         summary = await _summary(job.identifier)
 
     # a store failure, a rejected argument or no jobs runtime bound; never the argument or the
@@ -335,7 +361,11 @@ async def _tasks_cancel(
 ) -> Mapping[str, BasicValue]:
     # recorded and fenced by the store, a settled job unchanged; the running tool is left to
     # run on (TDS-003 FR-18, FR-28)
-    if await Jobs.cancel(_task_job(tasks, request)) is Missing:
+    job: UUID = _task_job(tasks, request)
+    with _jobs(MCPTasksJobs):
+        cancelled: JobSummary | Missing = await Jobs.cancel(job)
+
+    if cancelled is Missing:
         raise MCPProtocolError(INVALID_PARAMS, _UNKNOWN_TASK_MESSAGE)
 
     return {}
@@ -371,7 +401,9 @@ async def _summary(
     job: UUID,
     /,
 ) -> JobSummary | None:
-    page = await Jobs.query(identifiers=(job,), pagination=Pagination.of(limit=1))
+    with _jobs(MCPTasksJobs):
+        page = await Jobs.query(identifiers=(job,), pagination=Pagination.of(limit=1))
+
     return page.items[0] if page.items else None
 
 
@@ -379,7 +411,10 @@ async def _outcome(
     job: UUID,
     /,
 ) -> _MCPTaskCompleted | _MCPTaskError:
-    handle: Job[State] | Missing = await Jobs.handle(job)
+    handle: Job[State] | Missing
+    with _jobs(MCPTasksJobs):
+        handle = await Jobs.handle(job)
+
     if handle is Missing:  # evicted since its summary was read
         raise MCPProtocolError(INVALID_PARAMS, _UNKNOWN_TASK_MESSAGE)
 
@@ -394,3 +429,12 @@ async def _outcome(
         raise RuntimeError("A finished job of a task holds no result")
 
     return outcome.outcome
+
+
+def _jobs(
+    state: type[MCPTasksJobs | MCPTaskToolsJobs],
+    /,
+) -> AbstractContextManager[None]:
+    # the runtime a host binds apart from the one of its context, the Claude Code bridge's
+    # (TDS-003 FR-46), entered for one use at a time; the one of the context otherwise
+    return ctx.state(state).binding if ctx.contains_state(state) else nullcontext()

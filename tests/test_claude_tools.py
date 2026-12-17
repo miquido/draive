@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 import uvicorn
-from haiway import InMemoryJobsStore, JobsStore, State, ctx
+from haiway import InMemoryJobsStore, Jobs, JobsMissing, JobsStore, Pagination, State, ctx
 
 import draive.mcp.http
 from draive import ToolError, tool
@@ -25,7 +25,8 @@ from draive.claude.tools import (
 from draive.mcp.client import MCPClient
 from draive.mcp.server import MCPServer
 from draive.mcp.tasks.client import MCPTasksClient
-from draive.mcp.tasks.types import MCPTaskCreated
+from draive.mcp.tasks.server import _task_run  # pyright: ignore[reportPrivateUsage]
+from draive.mcp.tasks.types import MCPServerTasks, MCPTaskCreated
 from draive.mcp.types import (
     MCP_META_CLIENT_CAPABILITIES,
     MCP_META_PROTOCOL_VERSION,
@@ -37,6 +38,15 @@ from draive.skills import Skill
 from draive.tools import Toolbox
 from tests._mcp_http import HTTPResult, request
 from tests.test_mcp_tasks_job import Recorder
+from tests.test_mcp_tasks_server import (
+    argument_of,
+    create,
+    hosted,
+    post,
+    result_of,
+    server_name,
+    tasks_server,
+)
 
 
 class _Marker(State):
@@ -355,6 +365,103 @@ async def test_task_tools_run_as_tasks_within_the_context_of_the_agent() -> None
 
     # the task run records through the observability of the agent (TDS-003 FR-56)
     assert "read_marker_task was called" in recorder.logs
+
+
+@tool(description="Check whether the task of the call was cancelled.")
+async def checking_cancellation() -> str:
+    return str(await MCPServerTasks.cancel_requested())
+
+
+@pytest.mark.asyncio
+async def test_a_call_through_the_bridge_of_a_task_run_is_outside_that_run() -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    answers: list[str] = []
+
+    @tool(execution="task")
+    async def running_an_agent() -> str:
+        # an agent run by a task tool calls back through its bridge, in the context of the run
+        async with ClaudeCodeToolsBridge.serve(
+            Toolbox.of(checking_cancellation), grace=1.0
+        ) as bridge:
+            started.set()
+            await cancelled.wait()
+            answers.append(str(await MCPServerTasks.cancel_requested()))
+            client = _client(bridge)
+            async with client:
+                tools = Toolbox.of(await client.tools_fetch())
+                answers.append((await tools.call("checking_cancellation", arguments={})).to_str())
+
+        return "done"
+
+    async with hosted(
+        tasks_server(server_name(), running_an_agent), store=InMemoryJobsStore()
+    ) as url:
+        created = await create(url, "running_an_agent")
+        await asyncio.wait_for(started.wait(), 10)
+        result_of(await post(url, "tasks/cancel", {"taskId": created["taskId"]}))
+        cancelled.set()
+        async with asyncio.timeout(10):
+            while len(answers) < 2:
+                await asyncio.sleep(0.01)
+
+    # the run sees its cancellation, the call it serves on the bridge does not
+    assert answers == ["True", "False"]
+
+
+async def _jobs_listed() -> str:
+    try:
+        page = await Jobs.query(pagination=Pagination.of(limit=100))
+
+    except JobsMissing:
+        return "no jobs runtime"
+
+    return json.dumps(sorted(str(summary.identifier) for summary in page.items))
+
+
+@tool(description="List the jobs of the jobs runtime the tool sees.")
+async def listing_jobs() -> str:
+    return await _jobs_listed()
+
+
+@tool(description="List the jobs of the jobs runtime the tool sees, in a task.", execution="task")
+async def listing_jobs_task() -> str:
+    return await _jobs_listed()
+
+
+@pytest.mark.asyncio
+async def test_tools_see_the_jobs_runtime_of_the_agent_in_calls_and_tasks() -> None:
+    async with ctx.scope("test"), Jobs.scope(store=InMemoryJobsStore(), concurrency_limit=0):
+        # a job of the agent's runtime, never claimed by this spawn-only one
+        job = await Jobs.spawn(_task_run, argument_of(server_name()))
+        async with ClaudeCodeToolsBridge.serve(
+            Toolbox.of(listing_jobs, listing_jobs_task), grace=1.0
+        ) as bridge:
+            client = _declaring(bridge)
+            async with client:
+                called = await Toolbox.of(await client.tools_fetch()).call(
+                    "listing_jobs", arguments={}
+                )
+                tasks = MCPTasksClient(client)
+                created = await tasks.start("listing_jobs_task", {})
+                assert isinstance(created, MCPTaskCreated)  # the task of the bridge's runtime
+                run = await tasks.wait(created.task_id, "listing_jobs_task", timeout=30)
+
+    assert json.loads(called.to_str()) == [str(job.identifier)]
+    assert json.loads(run.to_str()) == [str(job.identifier)]
+
+
+@pytest.mark.asyncio
+async def test_tools_of_an_agent_without_jobs_runtime_see_none() -> None:
+    async with ctx.scope("test"):
+        async with ClaudeCodeToolsBridge.serve(Toolbox.of(listing_jobs), grace=1.0) as bridge:
+            client = _client(bridge)
+            async with client:
+                called = await Toolbox.of(await client.tools_fetch()).call(
+                    "listing_jobs", arguments={}
+                )
+
+    assert called.to_str() == "no jobs runtime"
 
 
 @pytest.mark.asyncio

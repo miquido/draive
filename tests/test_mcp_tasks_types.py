@@ -9,6 +9,7 @@ from uuid import UUID
 import pytest
 from haiway import Jobs, JobsMissing, Missing, State, ctx
 
+from draive.mcp.extensions import MCPRequest
 from draive.mcp.tasks.types import (
     MCPCancelledTask,
     MCPCompletedTask,
@@ -23,7 +24,7 @@ from draive.mcp.tasks.types import (
     make_task_id,
     verify_task_id,
 )
-from draive.mcp.types import MCPError, MCPException
+from draive.mcp.types import MCPClientCapabilities, MCPError, MCPException
 
 KEY: bytes = bytes(range(32))
 SERVER: str = "calc"
@@ -32,6 +33,22 @@ JOB: UUID = UUID("01234567-89ab-cdef-0123-456789abcd00")
 TASK_ID: str = "ASNFZ4mrze8BI0VniavNAEj3mGdGz-jAEVDZWMilq6I_jSqR7DqDHMs39KKy51Xd"
 CREATED: datetime = datetime(2026, 12, 16, 10, 0, tzinfo=UTC)
 UPDATED: datetime = datetime(2026, 12, 16, 10, 0, 5, tzinfo=UTC)
+
+
+def _request() -> MCPRequest:
+    return MCPRequest(
+        method="tools/call",
+        params={"name": "tool", "arguments": {}},
+        meta={},
+        protocol_version="2026-07-28",
+        client_capabilities=MCPClientCapabilities(),
+    )
+
+
+def _task_run() -> tuple[MCPRequest, MCPTaskRun]:
+    # the states the job body binds: the request and the marker naming that very request
+    request: MCPRequest = _request()
+    return (request, MCPTaskRun(request=request))
 
 
 def test_task_id_matches_independent_computation() -> None:
@@ -167,7 +184,7 @@ async def test_cancel_requested_in_task_run_reads_jobs(
 
     monkeypatch.setattr(Jobs, "cancel_requested", staticmethod(cancel_requested))
 
-    async with ctx.scope("test", MCPTaskRun()):
+    async with ctx.scope("test", *_task_run()):
         assert await MCPServerTasks.cancel_requested() is requested
 
 
@@ -180,15 +197,44 @@ async def test_cancel_requested_in_task_run_with_jobs_missing_is_true(
 
     monkeypatch.setattr(Jobs, "cancel_requested", staticmethod(cancel_requested))
 
-    async with ctx.scope("test", MCPTaskRun()):
+    async with ctx.scope("test", *_task_run()):
         assert await MCPServerTasks.cancel_requested() is True
 
 
 @pytest.mark.asyncio
 async def test_cancel_requested_in_task_run_without_jobs_runtime_is_true() -> None:
     # the unpatched haiway call: no runtime runs the job, so it raises JobsMissing
-    async with ctx.scope("test", MCPTaskRun()):
+    async with ctx.scope("test", *_task_run()):
         assert await MCPServerTasks.cancel_requested() is True
+
+
+@pytest.mark.asyncio
+async def test_cancel_requested_in_a_request_served_within_a_task_run_is_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def requested() -> bool:
+        return True  # the task of the run around the request was cancelled
+
+    monkeypatch.setattr(Jobs, "cancel_requested", staticmethod(requested))
+
+    async with ctx.scope("run", *_task_run()):
+        assert await MCPServerTasks.cancel_requested() is True
+        # a request served in the context of the run, a bridge of an agent the tool runs
+        async with ctx.scope("request", _request()):
+            assert await MCPServerTasks.cancel_requested() is False
+
+
+@pytest.mark.asyncio
+async def test_cancel_requested_with_a_marker_but_no_request_is_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def requested() -> bool:
+        raise AssertionError("Jobs.cancel_requested called outside a task run")
+
+    monkeypatch.setattr(Jobs, "cancel_requested", staticmethod(requested))
+
+    async with ctx.scope("test", MCPTaskRun(request=_request())):
+        assert await MCPServerTasks.cancel_requested() is False
 
 
 def test_task_cancelled_is_mcp_exception() -> None:

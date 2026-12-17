@@ -8,7 +8,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from typing import Any, Final, cast, final
 
 import h11
-from haiway import InMemoryJobsStore, Jobs, State, ctx
+from haiway import InMemoryJobsStore, Jobs, JobsMissing, State, ctx
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from uvicorn import Config, Server
 from uvicorn.protocols.http.h11_impl import H11Protocol
@@ -17,7 +17,7 @@ from uvicorn.server import ServerState
 from draive.claude.exceptions import ClaudeCodeUnavailable
 from draive.claude.tools import TOOLS_SERVER_KEY
 from draive.mcp.server import MCPServer
-from draive.mcp.tasks.types import MCPServerTasks
+from draive.mcp.tasks.types import MCPServerTasks, MCPTasksJobs, MCPTaskToolsJobs
 from draive.mcp.types import MCPServerAuthorization
 from draive.skills import Skill
 from draive.tools import Toolbox
@@ -149,26 +149,42 @@ async def _hosted(
 ) -> None:
     try:
         with ctx.updating(serving):
-            async with Jobs.scope(store=InMemoryJobsStore()):
-                # closed by the shutdown of uvicorn, here on every other exit
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as bound:
-                    bound.bind((_HOST, 0))
-                    await _BridgeServer(
-                        _BridgeConfig(
-                            _BridgeApplication(server.endpoint, contextvars.copy_context()),
-                            http=_BridgeProtocol,
-                            # an upgraded connection would leave the deadlines
-                            ws="none",
-                            log_config=None,
-                            access_log=False,
-                            lifespan="off",
-                            # annotated as int, read only by asyncio.timeout - which
-                            # takes the float (uvicorn/server.py:296, 0.56)
-                            timeout_graceful_shutdown=cast(int, grace),
-                        ),
-                        listening=listening,
-                        port=bound.getsockname()[1],
-                    ).serve(sockets=[bound])
+            # the tools see the jobs runtime of the agent, the runtime of the bridge holds its
+            # tasks: calls see none when the agent has none, while task runs then see the
+            # bridge's, as haiway binds no absence of a runtime
+            application: contextvars.Context = contextvars.copy_context()
+            tools_jobs: MCPTaskToolsJobs | None
+            try:
+                tools_jobs = MCPTaskToolsJobs(binding=Jobs.binding())
+
+            except JobsMissing:
+                tools_jobs = None
+
+            with ctx.updating(tools_jobs):  # in the context its task runs are copied from
+                async with Jobs.scope(store=InMemoryJobsStore()):
+                    # closed by the shutdown of uvicorn, here on every other exit
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as bound:
+                        bound.bind((_HOST, 0))
+                        await _BridgeServer(
+                            _BridgeConfig(
+                                _BridgeApplication(
+                                    server.endpoint,
+                                    application,
+                                    MCPTasksJobs(binding=Jobs.binding()),
+                                ),
+                                http=_BridgeProtocol,
+                                # an upgraded connection would leave the deadlines
+                                ws="none",
+                                log_config=None,
+                                access_log=False,
+                                lifespan="off",
+                                # annotated as int, read only by asyncio.timeout - which
+                                # takes the float (uvicorn/server.py:296, 0.56)
+                                timeout_graceful_shutdown=cast(int, grace),
+                            ),
+                            listening=listening,
+                            port=bound.getsockname()[1],
+                        ).serve(sockets=[bound])
 
     # uvicorn exits the process on some failures of its startup, which is to end the run only -
     # out of a task asyncio would raise it out of the event loop
@@ -272,16 +288,18 @@ class _BridgeServer(Server):
 class _BridgeApplication:
     """Serves the endpoint at its path only, every call within a copy of the host context."""
 
-    __slots__ = ("_context", "_endpoint")
+    __slots__ = ("_context", "_endpoint", "_tasks_jobs")
 
     def __init__(
         self,
         endpoint: ASGIApp,
         context: contextvars.Context,
+        tasks_jobs: MCPTasksJobs,
         /,
     ) -> None:
         self._endpoint: ASGIApp = endpoint
         self._context: contextvars.Context = context
+        self._tasks_jobs: MCPTasksJobs = tasks_jobs
 
     async def __call__(
         self,
@@ -347,7 +365,9 @@ class _BridgeApplication:
             await closing({"type": "http.response.body", "body": b""})
             return
 
-        await self._endpoint(scope, bounded, closing)
+        with ctx.updating(self._tasks_jobs):
+            await self._endpoint(scope, bounded, closing)
+
         if overdue:  # the endpoint answers nothing to a client gone before its body ended
             await closing(
                 {
