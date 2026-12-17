@@ -1,18 +1,20 @@
 # TDS-003 — MCP tasks
 
 - Status: proposed
-- Version: 0.10 (round 10: the user's answers of 2026-12-17 to the escalation of phase 5 as D-74 to
-    D-77, with the job ID of task-run logs required from haiway as RQ-H-6, and the main agent's
-    points for the guide of FR-51 as D-78 to D-80; round 9: haiway 0.73.1 pinned and the grounding
-    stated against the landed MCP swap f555c09 as D-73; round 8: TDS-001 D-105 of 2026-12-15
-    applied: task results are no longer checked against an `outputSchema` (FR-32, C-7); round 7:
-    plan step 0.4 of 2026-12-14: the citations re-grounded at 73e9ea9 and every decision ID of
-    TDS-001 named with its document as D-71, and the live probe of Claude Code 2.1.346 recorded as
-    D-72; round 6: haiway 0.73.0 provides RQ-H-4, applied as D-69, and every haiway citation is
-    re-grounded at 0.73.0 as D-70; round 5: the decisions of 2026-12-14 applied as D-46 to D-68 to
-    match TDS-001 version 0.12; round 4: review triage of version 0.3 applied as D-36 to D-45; round
-    3: the answers of 2026-12-11 to OQ-10 to OQ-21 as D-20 to D-30, the main agent's defaults as
-    D-31 to D-34 and its record of implied choices as D-35; no question open)
+- Version: 0.11 (round 11: the user's answer of 2026-12-17 to Q-5 as D-81: `MCPTasksClient.start`
+    sends the called tool's `x-mcp-header` headers (FR-73, FR-40); round 10: the user's answers of
+    2026-12-17 to the escalation of phase 5 as D-74 to D-77, with the job ID of task-run logs
+    required from haiway as RQ-H-6, and the main agent's points for the guide of FR-51 as D-78 to
+    D-80; round 9: haiway 0.73.1 pinned and the grounding stated against the landed MCP swap f555c09
+    as D-73; round 8: TDS-001 D-105 of 2026-12-15 applied: task results are no longer checked
+    against an `outputSchema` (FR-32, C-7); round 7: plan step 0.4 of 2026-12-14: the citations
+    re-grounded at 73e9ea9 and every decision ID of TDS-001 named with its document as D-71, and the
+    live probe of Claude Code 2.1.346 recorded as D-72; round 6: haiway 0.73.0 provides RQ-H-4,
+    applied as D-69, and every haiway citation is re-grounded at 0.73.0 as D-70; round 5: the
+    decisions of 2026-12-14 applied as D-46 to D-68 to match TDS-001 version 0.12; round 4: review
+    triage of version 0.3 applied as D-36 to D-45; round 3: the answers of 2026-12-11 to OQ-10 to
+    OQ-21 as D-20 to D-30, the main agent's defaults as D-31 to D-34 and its record of implied
+    choices as D-35; no question open)
 - Date: 2026-12-17
 - Author: not given by the brief
 - Grounded at: f555c09 (branch `feature/mcp-rewrite`, the landed MCP swap; haiway 0.73.1 and uvicorn
@@ -166,6 +168,7 @@ their meaning here.
 | D-78 | guide point: jobs runtimes of processes that do not host the server (brief of 2026-12-17, plan step 6.1) | FR-51's guide warns that a process that does not host the MCP server but runs a haiway jobs runtime (`Jobs.scope` with `concurrency_limit` above 0) on a store an MCP host uses claims that host's tasks, as every process importing `draive.mcp` registers `draive.mcp.tasks` (FR-7; `src/draive/mcp/server.py:52`, `src/draive/mcp/tasks/server.py:80` at ce6d65f), and fails them (FR-71).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | main agent (brief), 2026-12-17                                               | 2026-12-17 |
 | D-79 | guide point: serializing `MCPServerTasks` (brief of 2026-12-17, plan step 6.1)                           | FR-51's guide warns not to serialize `MCPServerTasks`: haiway's `Sensitive` hides the key only in `repr` and `str`, while `to_json` and `to_mapping` emit it in clear (D-57; `sensitive.py:17-22`, `53-56`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | main agent (brief), 2026-12-17                                               | 2026-12-17 |
 | D-80 | principals after revocation (brief of 2026-12-17)                                                        | A task keeps the principal captured at its creation and acts with it after the token is revoked (D-15); this is known and accepted. FR-51 already lists the point, so no requirement changes.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | main agent (brief), 2026-12-17                                               | 2026-12-17 |
+| D-81 | Q-5: headers of `MCPTasksClient.start` (escalated by the main agent)                                     | Look up the listing: `MCPTasksClient.start` sends the `Mcp-Param-<name>` headers that the called tool's `inputSchema` defines with `x-mcp-header` (TDS-001 FR-38), as the client's remote tool calls send them (`src/draive/mcp/client.py:830-845` at ce6d65f). To know the schema, `start` uses the client's cached tool listing, sending one `tools/list` listing, with its pages, when the cache is empty or expired (TDS-001 FR-17), then one `tools/call`; a tool missing from the listing is called without headers. Until now `start` sent the `tools/call` through the raw-result request without headers (`src/draive/mcp/tasks/client.py:163-166` at ce6d65f), so a tool requiring header-mirrored arguments could reject it. Private only: a private `headers` keyword on the raw-result request (TDS-001 FR-171) and private access to the listed schemas. Amends FR-73 and FR-40.                        | user, 2026-12-17                                                             | 2026-12-17 |
 
 ## Context and scope
 
@@ -702,7 +705,7 @@ class MCPTasksClient:
 | Member      | Signature                                                                                          | Behavior                                                                                                                                                                                      |
 | ----------- | -------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | constructor | `(client: MCPClient, /)`                                                                           | Wraps a client built with `extensions=(MCPTasksClient, ...)` (TDS-001 FR-173); raises `ValueError` for any other client (FR-72); sends nothing; the caller owns, enters and exits the client. |
-| `start`     | `async (tool: str, /, arguments: Mapping[str, BasicValue]) -> MCPTaskCreated \| MultimodalContent` | One `tools/call` through the raw-result request (TDS-001 FR-171): the created task, or the converted result when the server answers at once; `ToolError` for an `isError` result (FR-73).     |
+| `start`     | `async (tool: str, /, arguments: Mapping[str, BasicValue]) -> MCPTaskCreated \| MultimodalContent` | At most one listing, then one `tools/call` with the tool's headers (FR-73) through the raw-result request (TDS-001 FR-171): the task or the converted result; `ToolError` for `isError`.      |
 | `get`       | `async (task_id: str, /) -> MCPTask`                                                               | One `tasks/get` (FR-40); `MCPInvalidMessage` for `input_required` (FR-35); `MCPProtocolError` for a JSON-RPC error, `-32602` for an unknown task.                                             |
 | `wait`      | `async (task_id: str, /, tool: str, *, timeout: float = 3600.0) -> MultimodalContent`              | Polls `tasks/get` until the task is terminal (FR-37, FR-38, FR-39, FR-62, FR-64).                                                                                                             |
 | `cancel`    | `async (task_id: str, /) -> None`                                                                  | One `tasks/cancel` (FR-40).                                                                                                                                                                   |
@@ -1662,8 +1665,9 @@ of status `"success"` holding the handle text of FR-31.
 ### FR-40 — Task handle API
 
 **Statement:** `MCPTasksClient.start`, `get` and `cancel` MUST each send exactly one request through
-the wrapped client (`tools/call`, `tasks/get`, `tasks/cancel`), besides the retries of
-input-required results that TDS-001 FR-28 makes, and keep no task state between calls.
+the wrapped client (`tools/call`, `tasks/get`, `tasks/cancel`), besides the `tools/list` listing of
+FR-73 that `start` sends before it and the retries of input-required results that TDS-001 FR-28
+makes, and keep no task state between calls.
 
 **Rationale:** D-12: callers start, read and cancel tasks and resume them by the task ID they
 persisted, through any entered client of the same server.
@@ -1676,20 +1680,26 @@ persisted, through any entered client of the same server.
     `get(ID)` is awaited, then it returns the task's current `MCPTask`.
 1. When `cancel(ID)` is awaited, then the server receives one `tasks/cancel` with that ID.
 
-**Source:** D-12; [R-4](#references), Clients.
+**Source:** D-12; D-81; [R-4](#references), Clients.
 
 **Depends on:** FR-73
 
 ### FR-73 — Result of `start`
 
-**Statement:** `MCPTasksClient.start` MUST send its `tools/call` through the raw-result request of
-TDS-001 FR-171 and return an `MCPTaskCreated` for `resultType` `"task"`, the output of TDS-001
-FR-166's conversion for `"complete"` or an absent `resultType`, and raise `MCPInvalidMessage` for
-any other `resultType`.
+**Statement:** `MCPTasksClient.start` MUST send at most one `tools/list` listing, with its pages,
+and then one `tools/call` through the raw-result request of TDS-001 FR-171, the listing only when
+the client's cached tool listing (TDS-001 FR-17) is empty or expired, the `tools/call` with the
+`Mcp-Param-<name>` headers of TDS-001 FR-38 for the called tool as that listing describes it and
+with no such header when the tool is absent from the listing, and return an `MCPTaskCreated` for
+`resultType` `"task"`, the output of TDS-001 FR-166's conversion for `"complete"` or an absent
+`resultType`, and raise `MCPInvalidMessage` for any other `resultType`.
 
 **Rationale:** D-52: `start` decodes `resultType` itself, without the completion of FR-31, which
 would return the handle text. An unrecognized `resultType` is invalid as TDS-001 FR-11 treats it
-(derived); input-required results are retried inside the raw-result request (TDS-001 FR-171).
+(derived); input-required results are retried inside the raw-result request (TDS-001 FR-171). D-81:
+the headers need the tool's `inputSchema`, which only the listing carries; a tool absent from it,
+one TDS-001 FR-38 leaves out included, gets no header. The private `headers` keyword the raw-result
+request takes for this (D-81) is not named by TDS-001 FR-171.
 
 **Acceptance:**
 
@@ -1700,10 +1710,19 @@ would return the handle text. An unrecognized `resultType` is invalid as TDS-001
 1. Given a server answering with `resultType` `"other"`, then `start` raises `MCPInvalidMessage`.
 1. Given two concurrent `start` calls on one client answered with tasks `T1` and `T2`, then each
     returns its own task.
+1. Given a server listing tool `t` with property `region` annotated `"x-mcp-header": "Region"`, when
+    `start("t", {"region": "us-west1"})` is awaited, then the `tools/call` POST has
+    `Mcp-Param-Region: us-west1`.
+1. Given an entered client with no cached tool listing, when `start("t", {})` is awaited, then the
+    server receives at most one `tools/list` listing, its pages included, before the `tools/call`;
+    given a listing that `tools_fetch` received and whose `ttlMs` has not passed, then the server
+    receives no `tools/list`.
+1. Given a server whose listing has no tool `u`, when `start("u", {"region": "us-west1"})` is
+    awaited, then the server receives the `tools/call` with no header starting with `Mcp-Param-`.
 
-**Source:** D-52; TDS-001 FR-11, FR-166, FR-171.
+**Source:** D-52; D-81; TDS-001 FR-11, FR-17, FR-38, FR-166, FR-171.
 
-**Depends on:** TDS-001 FR-166, FR-171
+**Depends on:** TDS-001 FR-38, FR-166, FR-171
 
 ### FR-48 — Reading a task's result (withdrawn)
 
@@ -2884,7 +2903,7 @@ review triage of 2026-12-14, D-69 and D-70 to the main agent's brief of 2026-12-
 and D-71 and D-72 to the main agent's brief of 2026-12-14 (plan step 0.4), D-73 to the main agent's
 brief of 2026-12-16 (haiway 0.73.1 and the landed MCP swap), D-74 to D-77 to the user's answers of
 2026-12-17 to the escalation of phase 5, and D-78 to D-80 to the main agent's brief of 2026-12-17
-(plan step 6.1).
+(plan step 6.1), and D-81 to the user's answer of 2026-12-17 to Q-5.
 
 | ID                                                                | Title                                               | Source                                                                                                                                                                                | Acceptance | Depends on                          |
 | ----------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | ----------------------------------- |
@@ -2927,7 +2946,7 @@ brief of 2026-12-16 (haiway 0.73.1 and the landed MCP swap), D-74 to D-77 to the
 | [FR-37](#fr-37--wait-bound)                                       | Wait bound                                          | D-24; D-33; `runtime.py:398-447`.                                                                                                                                                     | 2          | —                                   |
 | [FR-38](#fr-38--failed-polls)                                     | Failed polls                                        | D-34; TDS-001 FR-20, FR-89, FR-123.                                                                                                                                                   | 2          | —                                   |
 | [FR-39](#fr-39--poll-cadence)                                     | Poll cadence                                        | D-32; [R-4](#references), Polling.                                                                                                                                                    | 2          | —                                   |
-| [FR-40](#fr-40--task-handle-api)                                  | Task handle API                                     | D-12; [R-4](#references), Clients.                                                                                                                                                    | 3          | FR-73                               |
+| [FR-40](#fr-40--task-handle-api)                                  | Task handle API                                     | D-12; D-81; [R-4](#references), Clients.                                                                                                                                              | 3          | FR-73                               |
 | [FR-41](#fr-41--client-logs)                                      | Client logs                                         | D-10; TDS-001 FR-72.                                                                                                                                                                  | 1          | —                                   |
 | [FR-42](#fr-42--status-tool)                                      | Status tool                                         | D-11; D-44; [R-4](#references), Clients, Polling.                                                                                                                                     | 2          | FR-44                               |
 | [FR-43](#fr-43--cancel-tool)                                      | Cancel tool                                         | D-25; [R-4](#references), Cancellation.                                                                                                                                               | 1          | FR-44                               |
@@ -2960,7 +2979,7 @@ brief of 2026-12-16 (haiway 0.73.1 and the landed MCP swap), D-74 to D-77 to the
 | [FR-70](#fr-70--task-jobs-only-in-server-runtimes-withdrawn)      | Task jobs only in server runtimes (withdrawn)       | —                                                                                                                                                                                     | —          | —                                   |
 | [FR-71](#fr-71--mismatched-task-runs)                             | Mismatched task runs                                | D-40; D-47; D-53; D-65; TDS-001 FR-111, FR-147, TDS-001 D-76; `executor.py:280`; `postgres/jobs.py:653-656`. D-74.                                                                    | 5          | FR-7, FR-8, FR-68, RQ-H-6           |
 | [FR-72](#fr-72--client-wrapper-construction)                      | Client wrapper construction                         | D-50; D-55; TDS-001 FR-173.                                                                                                                                                           | 2          | TDS-001 FR-173                      |
-| [FR-73](#fr-73--result-of-start)                                  | Result of `start`                                   | D-52; TDS-001 FR-11, FR-166, FR-171.                                                                                                                                                  | 4          | TDS-001 FR-166, FR-171              |
+| [FR-73](#fr-73--result-of-start)                                  | Result of `start`                                   | D-52; D-81; TDS-001 FR-11, FR-17, FR-38, FR-166, FR-171.                                                                                                                              | 7          | TDS-001 FR-38, FR-166, FR-171       |
 | [NFR-1](#nfr-1--strict-typing-and-state-rules)                    | Strict typing and `State` rules                     | D-7; TDS-001 NFR-1, NFR-2.                                                                                                                                                            | 1          | —                                   |
 | [NFR-2](#nfr-2--type-specific-helpers-on-the-class)               | Type-specific helpers on the class                  | D-7; TDS-001 NFR-7.                                                                                                                                                                   | 1          | —                                   |
 | [NFR-3](#nfr-3--no-blocking-of-the-event-loop)                    | No blocking of the event loop                       | D-7; `AGENTS.md`, Concurrency & Async.                                                                                                                                                | 1          | —                                   |
