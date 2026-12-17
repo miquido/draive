@@ -1,15 +1,17 @@
 # TDS-001 — MCP core
 
 - Status: proposed
-- Version: 0.23 (round 23: the attribute `request_timeout` of `MCPClientSession` (D-126) made
-    normative and tested as FR-194 and D-127, cited at cad25c3; round 22: TDS-002 D-66, the user's
-    decision of 2026-12-16 on TDS-002 OQ-23, applied to the private extension seam as D-126:
-    `MCPClientSession` gains `request_timeout`, and the listing deadline helper of FR-19 moves from
-    `client.py` into `extensions.py` as `listing_deadline`, the core's behavior unchanged; its
-    citation in [Unverified](#unverified) re-pinned at 7c4fc7f; round 21: the user's decision of
-    2026-12-16 on OQ-37 applied as D-124: haiway 0.73.1's refusal of JSON values nested about 35,000
-    levels or more accepted, C-17 resolved and OQ-37 closed; the citations of the haiway 0.73.1 pin
-    re-pinned at ac3f768 as D-125; the responsibilities of the Claude Code integration in
+- Version: 0.24 (round 24: the user's decision of 2026-12-17 in TDS-003 (its D-82) applied as D-128:
+    FR-171 records the private keyword-only `headers` argument of the raw-result request, cited at
+    9c31484; round 23: the attribute `request_timeout` of `MCPClientSession` (D-126) made normative
+    and tested as FR-194 and D-127, cited at cad25c3; round 22: TDS-002 D-66, the user's decision of
+    2026-12-16 on TDS-002 OQ-23, applied to the private extension seam as D-126: `MCPClientSession`
+    gains `request_timeout`, and the listing deadline helper of FR-19 moves from `client.py` into
+    `extensions.py` as `listing_deadline`, the core's behavior unchanged; its citation in
+    [Unverified](#unverified) re-pinned at 7c4fc7f; round 21: the user's decision of 2026-12-16 on
+    OQ-37 applied as D-124: haiway 0.73.1's refusal of JSON values nested about 35,000 levels or
+    more accepted, C-17 resolved and OQ-37 closed; the citations of the haiway 0.73.1 pin re-pinned
+    at ac3f768 as D-125; the responsibilities of the Claude Code integration in
     [Components and responsibilities](#components-and-responsibilities) no longer name the
     connection cap D-120 removed; round 20: haiway 0.73.1 provides RQ-H-5 and draive pins it,
     applied as D-122: A-10 closed, the exposure of decoding cost removed from
@@ -50,7 +52,7 @@
     D-78, the main agent's review triage as D-79 to D-91 and D-95, the user's answers of 2026-12-14
     as D-92 and D-94 and the main agent's triage of D-92 as D-93; round 11: TDS-003 v0.4 applied as
     D-66, the answers of 2026-12-12 as D-67 and D-68)
-- Date: 2026-12-16
+- Date: 2026-12-17
 - Author: not given by the brief
 - Grounded at: f555c09 (branch `feature/mcp-rewrite`, the landed MCP swap; haiway 0.73.1, uvicorn
     0.56.0 and h11 0.16.0 as installed in `.venv`) for the citations that name f555c09; ac3f768, the
@@ -61,7 +63,8 @@
     specification commits), an ancestor of f555c09 on the same branch, and describe the system
     before the rewrite (D-123); 7c4fc7f, a descendant of ac3f768 on the same branch, for the
     citations that name 7c4fc7f (D-126); cad25c3, a descendant of 7c4fc7f on the same branch, for
-    the citations that name cad25c3 (D-127); uncommitted changes under `specs/` only; MCP pages
+    the citations that name cad25c3 (D-127); 9c31484, a descendant of cad25c3 on the same branch,
+    for the citations that name 9c31484 (D-128); uncommitted changes under `specs/` only; MCP pages
     quoted for D-71 are cited at `modelcontextprotocol/modelcontextprotocol` commit
     e913a6032fb7dcb9862ddf25953f07cbc6f2c563
 - Related: [TDS-002](TDS-002-mcp-skills.md) (MCP skills, built on this core; its "Required from
@@ -258,6 +261,7 @@ bind the protocol, not this document.
 | D-125 | citations of the haiway 0.73.1 pin (brief of 2026-12-16)                                                                      | haiway 0.73.1 is pinned by commit ac3f768 on `feature/mcp-rewrite`, the child of f555c09, which changes only `pyproject.toml`, `uv.lock`, `tests/test_mcp_types.py` and `specs/` (`git show --stat ac3f768`): the two citations D-122 gave as uncommitted on f555c09, `pyproject.toml:27` and `tests/test_mcp_types.py:121-138`, are re-pinned at ac3f768, where each cited block was found at its lines (`git show ac3f768:<path>`); every citation at f555c09 stays, as none names those files. No statement about the system changed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | main agent (brief), 2026-12-16                                                                                                             | 2026-12-16 |
 | D-126 | TDS-002 [OQ-23](TDS-002-mcp-skills.md#oq-23--overall-deadline-of-paged-skills-listings): seam for the skills listing deadline | TDS-002 D-66 ("Core's deadline") applied to the private extension seam (D-72): `MCPClientSession` gains the attribute `request_timeout: float`, equal to the client's `request_timeout` setting and readable from the session `__mcp_session__()` returns before the client is entered, and the helper of the listing deadline of FR-19 (D-103) moves from `src/draive/mcp/client.py` (`_listing_deadline`) into `src/draive/mcp/extensions.py` as `listing_deadline`, so that `MCPSkillsClient` bounds its paged listings by it (TDS-002 FR-23, FR-64). Implemented by 7c4fc7f (`extensions.py:209-212`, `359-380`; `client.py:637`, `1218`, `1438-1440`). The core's behavior is unchanged: no requirement changes.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | user, 2026-12-16 (TDS-002 D-66)                                                                                                            | 2026-12-16 |
 | D-127 | `request_timeout` of `MCPClientSession` (brief of 2026-12-16)                                                                 | The attribute of D-126 becomes the requirement FR-194, checked by the test `test_session_holds_the_request_timeout_of_its_client` (`tests/test_mcp_client_extensions.py:348-352` at cad25c3); D-126's "no requirement changes" stays true of the core's behavior, which FR-194 states without changing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | main agent (brief), 2026-12-16                                                                                                             | 2026-12-16 |
+| D-128 | the `headers` keyword of the raw-result request, and tools the listing skips (TDS-003 D-82, escalated by the main agent)      | "Spec: skipped = unlisted": FR-171 records that the raw-result request takes a private keyword-only argument `headers: Mapping[str, str]`, no headers by default, which `MCPTasksClient.start` uses to send the `Mcp-Param-<name>` headers of FR-38 that the called tool's listed `inputSchema` defines with `x-mcp-header` (TDS-003 D-81, FR-73). The request is `MCPClientSession.raw_request(method, params, /, *, timeout: float \| None = None, headers: Mapping[str, str] = NO_HEADERS)` (`src/draive/mcp/extensions.py:233-244` at 9c31484), private to `draive.mcp` as the session `MCPClient.__mcp_session__()` returns (`client.py:1235-1251` at 9c31484) is, and neither `MCPClientSession` nor `NO_HEADERS` is exported (`src/draive/mcp/__init__.py` at 9c31484); the headers go with every POST of the request, its input-required retries included (`client.py:1253-1295` at 9c31484); the caller is `src/draive/mcp/tasks/client.py:170-174` at 9c31484. A tool the client leaves out of its listing under FR-59 counts as not listed for those headers (TDS-003 D-82). Amends FR-171.                                                                                                                                                                                                                         | user, 2026-12-17 (TDS-003 D-82)                                                                                                            | 2026-12-17 |
 
 ## Context and scope
 
@@ -4121,13 +4125,20 @@ FR-171 instead of a completion.
 **Statement:** `draive.mcp` MUST give its extension code a private request on the entered client
 that sends a request as `MCPClient.request` does, input-required results included (FR-28, FR-29),
 and returns the result object as received for every other `resultType`, without calling any client
-extension's completion (FR-86).
+extension's completion (FR-86); the request takes a keyword-only argument `headers` of type
+`Mapping[str, str]`, no headers by default, and sends its entries as HTTP headers with every POST of
+the request, its input-required retries included.
 
 **Rationale:** Internal contract (D-72). D-75: `MCPTasksClient.start` reads the created task through
 this request and decodes `resultType` itself (TDS-003), which replaces the per-call future that
 FR-170 had a completion resolve. Everything else a request does (request metadata, authentication,
 timeout, the MRTR retry) stays, so a task tool's input-required answer behaves as for any call
-(derived: D-75 skips only the completions).
+(derived: D-75 skips only the completions). D-128: `MCPTasksClient.start` passes the headers of
+FR-38 for the called tool through `headers` (TDS-003 FR-73); the request is
+`MCPClientSession.raw_request(method, params, /, *, timeout=None, headers=NO_HEADERS)`
+(`src/draive/mcp/extensions.py:233-244` at 9c31484), reached only through the private
+`MCPClient.__mcp_session__()` (`src/draive/mcp/client.py:1235-1251` at 9c31484), and sends `headers`
+with each POST of its retry loop (`client.py:1253-1295` at 9c31484).
 
 **Acceptance:**
 
@@ -4137,8 +4148,12 @@ timeout, the MRTR retry) stays, so a task tool's input-required answer behaves a
 1. Given a server answering the first `tools/call` with
     `{"resultType":"input_required",  "requestState":"s1"}` and the second with a complete result,
     then the raw-result request returns the complete result.
+1. Given the same server, when the raw-result request of that `tools/call` is awaited with
+    `headers={"Mcp-Param-Region": "us-west1"}`, then both POSTs carry `Mcp-Param-Region: us-west1`.
+1. Given a raw-result request awaited without `headers`, then its POST carries no header starting
+    with `Mcp-Param-`.
 
-**Source:** D-72; D-75.
+**Source:** D-72; D-75; D-128.
 
 **Depends on:** FR-28, FR-86, FR-146
 
@@ -5916,8 +5931,9 @@ Q-5 to Q-8, D-108 to the coordinator within D-107, D-110 to D-112 to the user's 
 D-118 and D-119 to the SubtaskManager within D-114, and D-120 and D-121 to the user's answers of
 2026-12-15 to Q-4 and Q-5 of the R2 re-check, and D-122 and D-123 to the main agent's brief of
 2026-12-16 (haiway 0.73.1 and the landed MCP swap), D-124 to the user's answer of 2026-12-16 to
-OQ-37, D-125 and D-127 to the main agent's briefs of 2026-12-16, and D-126 to the user's decision of
-2026-12-16 in TDS-002 (its D-66) ([Decisions](#decisions)).
+OQ-37, D-125 and D-127 to the main agent's briefs of 2026-12-16, D-126 to the user's decision of
+2026-12-16 in TDS-002 (its D-66), and D-128 to the user's decision of 2026-12-17 in TDS-003 (its
+D-82) ([Decisions](#decisions)).
 
 | ID                                                                   | Title                                               | Source                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Acceptance criteria | Depends on                                           |
 | -------------------------------------------------------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- | ---------------------------------------------------- |
@@ -6091,7 +6107,7 @@ OQ-37, D-125 and D-127 to the main agent's briefs of 2026-12-16, and D-126 to th
 | [FR-168](#fr-168--extension-members-of-an-acknowledgement-withdrawn) | Extension members of an acknowledgement (withdrawn) | Withdrawn by [D-71](#decisions).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | 0                   | —                                                    |
 | [FR-169](#fr-169--serving-state-of-the-lifespan-withdrawn)           | Serving state of the lifespan (withdrawn)           | Withdrawn by [D-69](#decisions).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | 0                   | —                                                    |
 | [FR-170](#fr-170--context-of-a-result-completion-withdrawn)          | Context of a result completion (withdrawn)          | Withdrawn by [D-75](#decisions).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | 0                   | —                                                    |
-| [FR-171](#fr-171--raw-result-request-for-extensions)                 | Raw-result request for extensions                   | D-72; D-75.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | 2                   | FR-28, FR-86, FR-146                                 |
+| [FR-171](#fr-171--raw-result-request-for-extensions)                 | Raw-result request for extensions                   | D-72; D-75; D-128.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | 4                   | FR-28, FR-86, FR-146                                 |
 | [FR-172](#fr-172--single-use-client)                                 | Single-use client                                   | D-73.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | 3                   | FR-13                                                |
 | [FR-173](#fr-173--client-extensions-by-wrapper-class)                | Client extensions by wrapper class                  | D-73; D-78; [R-3](#references), Extension Negotiation.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | 4                   | FR-68                                                |
 | [FR-174](#fr-174--observability-scope-of-the-endpoint)               | Observability scope of the endpoint                 | D-92; D-93; D-95; `.venv/lib/python3.15/site-packages/haiway/context/scope.py:84-91`, `93-109`; `haiway/context/access.py:155-165`, `207-212`; `haiway/context/observability.py:806-836`, `965-1008`, `1060-1093`, `1237-1306`; `haiway/context/identifier.py:152-153`; `haiway/context/presets.py:274-284`; `haiway/opentelemetry/observability.py:128-134`, `903-910`, `927`; `haiway/starlette/context.py:73-76`, `283-337`; `haiway/starlette/trace.py:8-40`; `haiway/starlette/types.py:9-30`; `haiway/starlette/middleware.py:184-193`.                                                                                                                           | 8                   | —                                                    |
