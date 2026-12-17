@@ -592,6 +592,27 @@ async def test_start_calls_a_tool_skipped_by_the_client_without_headers() -> Non
 
 
 @pytest.mark.asyncio
+async def test_start_sends_the_headers_of_the_last_tool_listed_under_a_name() -> None:
+    # the last one is used, as the tools a toolbox of the client calls keep the last one
+    scripts: Mapping[str, Sequence[Answer]] = {
+        "tools/list": [
+            {
+                "tools": [
+                    {"name": "t", "inputSchema": _REGION},
+                    {"name": "t", "inputSchema": {"type": "object"}},
+                ]
+            }
+        ],
+        "tools/call": [{**task("working"), "resultType": "task"}],
+    }
+    async with faked(scripts) as (url, recorded):
+        async with entered(url) as client:
+            await MCPTasksClient(client).start("t", {"region": "eu"})
+
+    assert recorded.headers("tools/call", "mcp-param-region") == [None]
+
+
+@pytest.mark.asyncio
 async def test_start_raises_a_listing_failure_calling_nothing() -> None:
     async with faked({"tools/list": [Fail(-32601)]}) as (url, recorded):
         async with entered(url) as client:

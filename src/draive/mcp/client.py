@@ -821,8 +821,9 @@ class MCPClient:
                 continue
 
             tools.append(self._remote_tool(tool, schemas, meta=meta))
-            # a name listed twice is the server's error, the first one is looked up
-            schemas_by_name.setdefault(tool.name, schemas)
+            # a name listed twice is the server's error, the last one is looked up as a
+            # toolbox of ``tools`` keeps the last one
+            schemas_by_name[tool.name] = schemas
 
         # a listing is as fresh as its stalest page (FR-17)
         return _ToolListing(tools=tuple(tools), schemas=schemas_by_name, expires=min(expiries))
