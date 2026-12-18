@@ -114,8 +114,10 @@ class ClaudeCodeToolsBridge:
             When the ``mcp`` extra is not installed or the server fails to start, which includes
             the failure of preparing the entries of the skills.
         ValueError
-            When two skills have one name, or a skill is dynamic, as of an ``MCPSkillsClient``;
-            the server serves only skills listing their files.
+            When two skills have one name, a skill description holds a control character other
+            than whitespace, a skill file path holds a control, space or bidirectional character,
+            or a skill is dynamic, as of an ``MCPSkillsClient``; the server serves only skills
+            listing their files.
         """
         try:
             from draive.claude._bridge import bridged

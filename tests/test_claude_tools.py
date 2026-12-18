@@ -5,7 +5,7 @@ import socket
 import sys
 import time
 from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +35,7 @@ from draive.mcp.types import (
 )
 from draive.resources import ResourceContent
 from draive.skills import Skill
-from draive.tools import Toolbox
+from draive.tools import Tool, Toolbox
 from tests._mcp_http import HTTPResult, request
 from tests.test_mcp_tasks_job import Recorder
 from tests.test_mcp_tasks_server import (
@@ -967,6 +967,82 @@ async def test_a_call_within_the_grace_completes_before_the_listener_ends() -> N
     assert result.status == 200
     assert isinstance(result.json, Mapping)
     assert result.json["result"]["content"] == [{"type": "text", "text": "slow done"}]
+
+
+def _lasting_task(
+    started: Mapping[str, asyncio.Event],
+    released: Mapping[str, asyncio.Event],
+    outcomes: dict[str, str],
+) -> Tool:
+    @tool(execution="task")
+    async def lasting(key: str) -> str:
+        started[key].set()
+        try:
+            await released[key].wait()
+
+        except asyncio.CancelledError:
+            outcomes[key] = "cancelled"
+            raise
+
+        outcomes[key] = "finished"
+        return key
+
+    return lasting
+
+
+async def _tasks_started(bridge: ClaudeCodeToolsBridge, *keys: str) -> None:
+    client = _declaring(bridge)
+    async with client:
+        tasks = MCPTasksClient(client)
+        for key in keys:
+            assert isinstance(await tasks.start("lasting", {"key": key}), MCPTaskCreated)
+
+
+@pytest.mark.asyncio
+async def test_the_exit_waits_the_grace_for_the_running_task_runs_and_starts_no_other() -> None:
+    keys = ("first", "second", "pending")
+    started = {key: asyncio.Event() for key in keys}
+    released = {key: asyncio.Event() for key in keys}
+    outcomes: dict[str, str] = {}
+    async with ctx.scope("test"):
+        serving = ClaudeCodeToolsBridge.serve(
+            Toolbox.of(_lasting_task(started, released, outcomes)), grace=30.0
+        )
+        bridge = await serving.__aenter__()
+        await _tasks_started(bridge, "first", "second")
+        await asyncio.wait_for(started["first"].wait(), 10)
+        await asyncio.wait_for(started["second"].wait(), 10)
+        await _tasks_started(bridge, "pending")  # both slots of the run taken
+        exiting = asyncio.create_task(serving.__aexit__(None, None, None))
+        # without the grace the exit cancels the runs as soon as uvicorn stopped, well within it
+        await asyncio.wait((exiting,), timeout=1.0)
+        assert outcomes == {}
+        released["first"].set()
+        # a slot freed during the grace starts no pending task
+        with suppress(TimeoutError):
+            await asyncio.wait_for(started["pending"].wait(), 1.0)
+
+        assert not started["pending"].is_set()
+        released["second"].set()
+        await asyncio.wait_for(exiting, 10)
+
+    assert outcomes == {"first": "finished", "second": "finished"}
+
+
+@pytest.mark.asyncio
+async def test_the_exit_cancels_a_task_run_outlasting_the_grace() -> None:
+    started = {"run": asyncio.Event()}
+    outcomes: dict[str, str] = {}
+    async with ctx.scope("test"):
+        serving = ClaudeCodeToolsBridge.serve(
+            Toolbox.of(_lasting_task(started, {"run": asyncio.Event()}, outcomes)), grace=0.1
+        )
+        bridge = await serving.__aenter__()
+        await _tasks_started(bridge, "run")
+        await asyncio.wait_for(started["run"].wait(), 10)
+        await asyncio.wait_for(serving.__aexit__(None, None, None), 10)
+
+    assert outcomes == {"run": "cancelled"}
 
 
 @pytest.mark.asyncio

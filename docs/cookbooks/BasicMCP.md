@@ -259,6 +259,20 @@ carry secrets. Only the type of the exception is logged. A call of an unknown to
 result but a protocol error, `-32602` with `Unknown tool: <name>`, and an unexpected failure of the
 server is answered with `-32603` `Internal error`.
 
+### Connecting Other Clients
+
+`MCPServer` speaks only the MCP revision `2026-07-28` over Streamable HTTP. A client which does not
+use that revision by default has to opt into it - as of the versions checked in December 2026:
+
+- Codex 0.177.x: enable the feature `mcp_2026_07_28`, with `mcp_2026_07_28 = true` under
+    `[features]` of its `config.toml` or `-c features.mcp_2026_07_28=true`.
+- MCP Inspector 2.19: run it with `--protocol-era modern` (or `auto`).
+- The official TypeScript SDK v2 client: set `versionNegotiation` of its `ClientOptions` to
+    `{ mode: 'auto' }` or `{ pin: '2026-07-28' }`.
+
+A client which speaks an earlier revision is refused cleanly, with HTTP 400 and the JSON-RPC error
+`-32022`.
+
 ## Extensions: Skills and Tasks
 
 `MCPServer(skills=...)` serves [Agent Skills](../guides/Skills.md#skills-over-mcp) and

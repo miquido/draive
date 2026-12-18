@@ -2,7 +2,7 @@ import asyncio
 import json
 from base64 import b64encode
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import pytest
@@ -14,7 +14,7 @@ from draive.mcp.server import MCPServer
 from draive.mcp.types import MCP_PROTOCOL_VERSION, MCPException, MCPInvalidMessage
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.resources import ResourceContent, ResourceReference
-from draive.tools import Tool, ToolError, tool
+from draive.tools import Tool, Toolbox, ToolError, tool
 from tests._mcp_http import Delay, FakeMCPServer, Hang, Respond, Step, serve
 
 # --- helpers ---
@@ -853,6 +853,50 @@ async def test_a_name_clashing_after_prefixing_is_rejected() -> None:
     ) as (clients, _):
         with pytest.raises(ValueError, match="b_x"):
             await clients.tools_fetch()
+
+
+@asynccontextmanager
+async def _listing_aggregated(
+    **listings: Sequence[str],
+) -> AsyncIterator[MCPClients]:
+    servers: Mapping[str, FakeMCPServer] = {
+        identifier: FakeMCPServer(
+            scripts={
+                "server/discover": (_discovered(),),
+                "tools/list": (_listed(2, *(_remote(name) for name in names)),),
+            }
+        )
+        for identifier, names in listings.items()
+    }
+    async with AsyncExitStack() as stack:
+        clients = MCPClients(
+            *[
+                MCPClient.streamable_http(
+                    identifier, url=f"{await stack.enter_async_context(serve(server))}/mcp"
+                )
+                for identifier, server in servers.items()
+            ]
+        )
+        async with clients:
+            yield clients
+
+
+@pytest.mark.asyncio
+async def test_a_name_listed_twice_by_one_server_passes_through() -> None:
+    async with _listing_aggregated(a=["x", "x"], b=["y"]) as clients:
+        tools = await clients.tools_fetch()
+
+        assert [remote.name for remote in tools] == ["x", "x", "y"]
+        # the toolbox keeps the last one
+        assert Toolbox.of(tools).tools["x"] is tools[1]
+
+
+@pytest.mark.asyncio
+async def test_a_name_listed_twice_by_one_server_is_prefixed_when_another_lists_it() -> None:
+    async with _listing_aggregated(a=["x", "x"], b=["x"]) as clients:
+        tools = await clients.tools_fetch()
+
+        assert [remote.name for remote in tools] == ["a_x", "a_x", "b_x"]
 
 
 @pytest.mark.asyncio

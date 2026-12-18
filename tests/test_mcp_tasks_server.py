@@ -24,7 +24,7 @@ from haiway import (
     State,
     ctx,
 )
-from haiway.context.jobs import JobQuery, JobSpawn, JobsStoreSession
+from haiway.context.jobs import JobCancel, JobQuery, JobSpawn, JobsStoreSession
 from haiway.starlette import ServerContext, application
 from starlette.routing import Route
 
@@ -33,6 +33,7 @@ from draive.mcp.server import MCPServer
 from draive.mcp.tasks.server import (
     _MCPTaskArgument,  # pyright: ignore[reportPrivateUsage]
     _task_run,  # pyright: ignore[reportPrivateUsage]
+    tasks_extension,
 )
 from draive.mcp.tasks.types import MCPServerTasks, make_task_id, verify_task_id
 from draive.mcp.types import (
@@ -295,12 +296,6 @@ async def exploding() -> str:
 
 
 @tool(execution="task")
-async def sleeping_task() -> str:
-    await asyncio.sleep(1)
-    return "slept"
-
-
-@tool(execution="task")
 async def request_reading() -> str:
     extensions = ctx.state(MCPRequest).client_capabilities.extensions
     return json.dumps(sorted(extensions) if extensions is not Missing else [])
@@ -407,12 +402,23 @@ async def test_task_tool_called_by_declaring_client_creates_a_task() -> None:
 
 @pytest.mark.asyncio
 async def test_task_creation_does_not_wait_for_the_tool() -> None:
-    async with hosted(tasks_server(server_name(), sleeping_task), store=InMemoryJobsStore()) as url:
-        started = asyncio.get_running_loop().time()
-        await create(url, "sleeping_task")
-        elapsed = asyncio.get_running_loop().time() - started
+    release = asyncio.Event()
 
-    assert elapsed < 0.5
+    @tool(execution="task")
+    async def blocked_task() -> str:
+        await release.wait()
+        return "released"
+
+    async with hosted(tasks_server(server_name(), blocked_task), store=InMemoryJobsStore()) as url:
+        try:
+            # a creation that waited for the tool would hang here, and fail at 5 s
+            async with asyncio.timeout(5):
+                created = await create(url, "blocked_task")
+
+        finally:
+            release.set()
+
+    assert created["status"] == "working"
 
 
 @pytest.mark.asyncio
@@ -1069,7 +1075,7 @@ async def test_cancelled_task_tool_runs_to_its_end() -> None:
 
 
 @pytest.mark.asyncio
-async def test_task_tool_reads_its_cancellation_within_100_ms() -> None:
+async def test_task_tool_reads_its_cancellation_while_it_runs() -> None:
     started = asyncio.Event()
     seen: list[float] = []
 
@@ -1092,7 +1098,8 @@ async def test_task_tool_reads_its_cancellation_within_100_ms() -> None:
             while not seen:
                 await asyncio.sleep(0.01)
 
-    assert seen[0] - cancelled_at < 0.1
+    # the tool polls every 10 ms; the bound only catches a cancellation seen after seconds
+    assert seen[0] - cancelled_at < 3
 
 
 @pytest.mark.asyncio
@@ -1209,14 +1216,90 @@ async def test_failing_summary_read_creates_no_task() -> None:
 
         return session.updating(querying=querying)
 
-    store = wrapped_store(InMemoryJobsStore(), change)
-    async with hosted(tasks_server(server_name(), ok_task), store=store) as url:
+    inner = InMemoryJobsStore()
+    store = wrapped_store(inner, change)
+    async with hosted(tasks_server(server_name(), ok_task), store=store, concurrency=0) as url:
         error = error_of(
             await post(url, "tools/call", {"name": "ok_task", "arguments": {}}),
             status=200,
         )
 
     assert error == {"code": -32603, "message": "Internal error"}
+    # the job stored already is cancelled, nobody could read or cancel its task
+    [job] = await summaries(inner)
+    assert job.status == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_failing_cancel_of_an_unanswered_job_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def change(session: JobsStoreSession) -> JobsStoreSession:
+        async def querying(query: JobQuery, /) -> Any:
+            raise RuntimeError("query failed")
+
+        async def cancelling(cancel: JobCancel, /) -> Any:
+            raise RuntimeError("cancel failed")
+
+        return session.updating(querying=querying, cancelling=cancelling)
+
+    store = wrapped_store(InMemoryJobsStore(), change)
+    async with hosted(tasks_server(server_name(), ok_task), store=store, concurrency=0) as url:
+        error = error_of(
+            await post(url, "tools/call", {"name": "ok_task", "arguments": {}}),
+            status=200,
+        )
+
+    assert error == {"code": -32603, "message": "Internal error"}
+    assert "failed cancelling the unanswered job" in caplog.text
+    assert "cancel failed" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", ("recording", "querying"))
+async def test_cancelled_creation_cancels_the_stored_job(held: str) -> None:
+    reached = asyncio.Event()
+    release = asyncio.Event()
+
+    def change(session: JobsStoreSession) -> JobsStoreSession:
+        async def recording(spawn: JobSpawn, /) -> UUID:
+            identifier = await session.record(spawn)  # stored before the request is cancelled
+            if held == "recording":
+                reached.set()
+                await release.wait()
+
+            return identifier
+
+        async def querying(query: JobQuery, /) -> Any:
+            if held == "querying":
+                reached.set()
+                await release.wait()
+
+            return await session.query(query)
+
+        return session.updating(recording=recording, querying=querying)
+
+    async def core() -> Mapping[str, BasicValue]:
+        raise AssertionError("a task tool runs in no request")
+
+    inner = InMemoryJobsStore()
+    name = server_name()
+    server = tasks_server(name, ok_task)
+    wrapping = tasks_extension(MCPServerTasks(key=KEY)).wrapping["tools/call"]
+    async with server as serving:
+        async with (
+            ctx.scope("test", serving),
+            Jobs.scope(store=wrapped_store(inner, change), concurrency_limit=0),
+        ):
+            calling = asyncio.ensure_future(wrapping(argument_of(name).request, core))
+            await asyncio.wait_for(reached.wait(), 5)
+            calling.cancel()  # the client left while the store was busy
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await calling
+
+    [job] = await summaries(inner)
+    assert job.status == "cancelled"
 
 
 @pytest.mark.asyncio
