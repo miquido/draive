@@ -49,6 +49,7 @@ from draive.mcp.extensions import (
     identified,
     loggable,
     overall_deadline,
+    paged,
 )
 from draive.mcp.http import MCPHTTPTransport, transport_owned
 from draive.mcp.peer import NO_HEADERS, MCPPeer
@@ -775,32 +776,13 @@ class MCPClient:
 
     async def _tools_listed(self) -> _ToolListing:
         listed: list[MCPTool] = []
-        expiries: list[int] = []
-        cursor: str | None = None
-        requested: set[str | None] = {cursor}
-        async with overall_deadline(
-            "tools/list", limit=self._request_timeout, server=self._identifier
-        ):
-            while True:
-                page: MCPListToolsResult = decoded(
-                    MCPListToolsResult,
-                    await self._requested(
-                        self._opened(),
-                        "tools/list",
-                        {} if cursor is None else {"cursor": cursor},
-                        None,
-                    ),
-                    method="tools/list",
-                    server=self._identifier,
-                )
-                expiries.append(expiry(page.ttl_ms))
-                listed.extend(page.tools)
-                # a cursor requested before means the server cycles (FR-19)
-                if page.next_cursor is Missing or page.next_cursor in requested:
-                    break
-
-                cursor = page.next_cursor
-                requested.add(cursor)
+        expires: int = await paged(
+            self.__mcp_session__(),
+            "tools/list",
+            {},
+            MCPListToolsResult,
+            lambda page: listed.extend(page.tools),
+        )
 
         meta: Meta = self._meta()
         tools: list[CoroutineTool[..., MultimodalContent]] = []
@@ -825,8 +807,7 @@ class MCPClient:
             # toolbox of ``tools`` keeps the last one
             schemas_by_name[tool.name] = schemas
 
-        # a listing is as fresh as its stalest page (FR-17)
-        return _ToolListing(tools=tuple(tools), schemas=schemas_by_name, expires=min(expiries))
+        return _ToolListing(tools=tuple(tools), schemas=schemas_by_name, expires=expires)
 
     def _remote_tool(
         self,

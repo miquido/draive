@@ -10,7 +10,7 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from time import monotonic, monotonic_ns
-from typing import ClassVar, Final, Literal, Protocol, final
+from typing import ClassVar, Final, Literal, Protocol, Self, final
 from uuid import UUID
 
 from haiway import BasicValue, Missing, State, ValidationError, ctx
@@ -425,7 +425,20 @@ def routed[Client](
     return client
 
 
-def decoded[Result: State](
+class _Decodable(Protocol):
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, BasicValue], /, *, ignore_extra: bool) -> Self: ...
+
+
+class _Page(_Decodable, Protocol):
+    @property
+    def next_cursor(self) -> str | Missing: ...
+
+    @property
+    def ttl_ms(self) -> int | Missing: ...
+
+
+def decoded[Result: _Decodable](
     kind: type[Result],
     result: Mapping[str, BasicValue],
     /,
@@ -442,6 +455,39 @@ def decoded[Result: State](
             f"MCP server answered {method} with an invalid result",
             server=server,
         ) from None
+
+
+async def paged[Page: _Page](
+    session: MCPClientSession,
+    method: str,
+    params: Mapping[str, BasicValue],
+    kind: type[Page],
+    each: Callable[[Page], None],
+    /,
+) -> int:
+    # every page of a listing within one deadline (FR-19, D-103), handed to ``each``; the
+    # listing is as fresh as its stalest page, each counted from its receipt (TDS-002 FR-24)
+    expiries: list[int] = []
+    cursor: str | None = None
+    requested: set[str | None] = {cursor}
+    async with overall_deadline(method, limit=session.request_timeout, server=session.identifier):
+        while True:
+            page: Page = decoded(
+                kind,
+                await session.request(
+                    method, params if cursor is None else {**params, "cursor": cursor}
+                ),
+                method=method,
+                server=session.identifier,
+            )
+            expiries.append(expiry(page.ttl_ms))
+            each(page)
+            # a cursor requested before means the server cycles (FR-19, TDS-002 FR-23, FR-64)
+            if page.next_cursor is Missing or page.next_cursor in requested:
+                return min(expiries)
+
+            cursor = page.next_cursor
+            requested.add(cursor)
 
 
 def identified[Item](

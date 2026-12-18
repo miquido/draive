@@ -15,7 +15,7 @@ from draive.mcp.extensions import (
     expiry,
     identified,
     loggable,
-    overall_deadline,
+    paged,
     routed,
 )
 from draive.mcp.skills.types import (
@@ -339,43 +339,20 @@ class MCPSkillsClient:
 
     async def _listing_requested(self) -> _Listing:
         skills: list[_RemoteSkill] = []
-        expiries: list[int] = []
-        cursor: str | None = None
-        requested: set[str | None] = {cursor}
-        # one deadline over every page, as for the core listings (TDS-001 FR-19)
-        async with overall_deadline(
-            "skills/list",
-            limit=self._client.__mcp_session__().request_timeout,
-            server=self._client.identifier,
-        ):
-            while True:
-                page: _SkillsPage = decoded(
-                    _SkillsPage,
-                    await self._client.request(
-                        "skills/list",
-                        {} if cursor is None else {"cursor": cursor},
-                    ),
-                    method="skills/list",
-                    server=self._client.identifier,
-                )
-                expiries.append(expiry(page.ttl_ms))
-                for value in page.skills:
-                    try:
-                        skills.append(self._remote(value))
 
-                    # one invalid entry does not hide the others (FR-52)
-                    except ValueError as exc:
-                        self._log_invalid(value, exc)
+        def listed(page: _SkillsPage) -> None:
+            for value in page.skills:
+                try:
+                    skills.append(self._remote(value))
 
-                # a cursor requested before means the server cycles (FR-23)
-                if page.next_cursor is Missing or page.next_cursor in requested:
-                    break
+                # one invalid entry does not hide the others (FR-52)
+                except ValueError as exc:
+                    self._log_invalid(value, exc)
 
-                cursor = page.next_cursor
-                requested.add(cursor)
-
-        # a listing is as fresh as its stalest page (FR-24)
-        return _Listing(skills=tuple(skills), expires=min(expiries))
+        expires: int = await paged(
+            self._client.__mcp_session__(), "skills/list", {}, _SkillsPage, listed
+        )
+        return _Listing(skills=tuple(skills), expires=expires)
 
     async def __mcp_skill__(
         self,
@@ -545,48 +522,33 @@ class MCPSkillsClient:
             return _DirectoryUnavailable()  # no directory read is sent (FR-31)
 
         children: list[MCPResource] = []
-        cursor: str | None = None
-        requested: set[str | None] = {cursor}
-        try:
-            # one deadline over every page, as for the core listings (TDS-001 FR-19)
-            async with overall_deadline(
-                "resources/directory/read",
-                limit=self._client.__mcp_session__().request_timeout,
-                server=self._client.identifier,
-            ):
-                while True:
-                    page: MCPDirectoryReadResult = decoded(
-                        MCPDirectoryReadResult,
-                        await self._client.request(
-                            "resources/directory/read",
-                            {"uri": uri} if cursor is None else {"uri": uri, "cursor": cursor},
-                        ),
-                        method="resources/directory/read",
-                        server=self._client.identifier,
+
+        def listed(page: MCPDirectoryReadResult) -> None:
+            for child in page.resources:
+                try:
+                    check_directory_child(child)
+
+                # one invalid child does not hide the others (FR-52)
+                except ValueError as exc:
+                    ctx.log_warning(
+                        "MCP skills client %s skipped the invalid child %s of %s: %s",
+                        self._client.identifier,
+                        loggable(child.uri),
+                        loggable(uri),
+                        exc,  # the rule violated, never a value
                     )
-                    for child in page.resources:
-                        try:
-                            check_directory_child(child)
+                    continue
 
-                        # one invalid child does not hide the others (FR-52)
-                        except ValueError as exc:
-                            ctx.log_warning(
-                                "MCP skills client %s skipped the invalid child %s of %s: %s",
-                                self._client.identifier,
-                                loggable(child.uri),
-                                loggable(uri),
-                                exc,  # the rule violated, never a value
-                            )
-                            continue
+                children.append(child)
 
-                        children.append(child)
-
-                    # a cursor requested before means the server cycles (FR-64)
-                    if page.next_cursor is Missing or page.next_cursor in requested:
-                        break
-
-                    cursor = page.next_cursor
-                    requested.add(cursor)
+        try:
+            await paged(
+                self._client.__mcp_session__(),
+                "resources/directory/read",
+                {"uri": uri},
+                MCPDirectoryReadResult,
+                listed,
+            )
 
         # a passed deadline fails as a page timing out does (FR-34)
         except MCPException as exc:
