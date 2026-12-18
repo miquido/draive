@@ -3,7 +3,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime
 from functools import partial
-from typing import Final, Literal, final
+from typing import Final, Literal, TypedDict, final
 from uuid import UUID
 
 from haiway import (
@@ -70,6 +70,14 @@ class _MCPTaskError(State):
 class _MCPTaskOutcome(State):
     # one State class as the job result, which haiway requires (TDS-003 D-36)
     outcome: _MCPTaskCompleted | _MCPTaskError
+
+
+class _TaskFields(TypedDict):
+    task_id: str
+    created_at: datetime
+    last_updated_at: datetime
+    ttl_ms: None
+    poll_interval_ms: int
 
 
 _INTERNAL_FAILURE: Final[_MCPTaskError] = _MCPTaskError(
@@ -272,12 +280,13 @@ async def _tools_call(
     return {
         "resultType": "task",
         **MCPTaskCreated(
-            task_id=make_task_id(tasks.key, server=serving.server, job=job.identifier),
             status="working",  # whatever the job did meanwhile (TDS-003 FR-3)
-            created_at=created,
-            last_updated_at=created,
-            ttl_ms=None,  # unlimited (TDS-003 FR-19)
-            poll_interval_ms=_poll_interval_ms(tasks),
+            **_task_fields(
+                tasks,
+                task_id=make_task_id(tasks.key, server=serving.server, job=job.identifier),
+                created=created,
+                updated=created,
+            ),
         ).to_basic_object(),
     }
 
@@ -334,27 +343,19 @@ async def _tasks_get(
     task_id: str = make_task_id(tasks.key, server=ctx.state(MCPServing).server, job=job)
     created: datetime = summary.created.astimezone(UTC)
     updated: datetime = summary.updated.astimezone(UTC)
-    poll_interval_ms: int = _poll_interval_ms(tasks)
+    fields: _TaskFields = _task_fields(tasks, task_id=task_id, created=created, updated=updated)
     outcome: _MCPTaskCompleted | _MCPTaskError
     match summary.status:
         case "pending" | "claimed":
             return MCPWorkingTask(
-                task_id=task_id,
                 status="working",
-                created_at=created,
-                last_updated_at=updated,
-                ttl_ms=None,
-                poll_interval_ms=poll_interval_ms,
+                **fields,
             ).to_basic_object()
 
         case "cancelled":
             return MCPCancelledTask(
-                task_id=task_id,
                 status="cancelled",
-                created_at=created,
-                last_updated_at=updated,
-                ttl_ms=None,
-                poll_interval_ms=poll_interval_ms,
+                **fields,
             ).to_basic_object()
 
         case "failed":  # haiway keeps an exception type only (TDS-003 FR-21)
@@ -366,24 +367,16 @@ async def _tasks_get(
     match outcome:
         case _MCPTaskCompleted():
             return MCPCompletedTask(
-                task_id=task_id,
                 status="completed",
-                created_at=created,
-                last_updated_at=updated,
-                ttl_ms=None,
-                poll_interval_ms=poll_interval_ms,
+                **fields,
                 result=outcome.result,
             ).to_basic_object()
 
         case _MCPTaskError():
             return MCPFailedTask(
-                task_id=task_id,
                 status="failed",
                 status_message=outcome.message,  # a fixed text of draive (TDS-003 FR-65)
-                created_at=created,
-                last_updated_at=updated,
-                ttl_ms=None,
-                poll_interval_ms=poll_interval_ms,
+                **fields,
                 error=MCPError(code=outcome.code, message=outcome.message, data=outcome.data),
             ).to_basic_object()
 
@@ -436,12 +429,22 @@ def _task_job(
     return job
 
 
-def _poll_interval_ms(
+def _task_fields(
     tasks: MCPServerTasks,
     /,
-) -> int:
-    # integer milliseconds, at least 1 for a checked interval (TDS-003 FR-20, FR-63)
-    return round(tasks.poll_interval * 1000)
+    *,
+    task_id: str,
+    created: datetime,
+    updated: datetime,
+) -> _TaskFields:
+    return _TaskFields(
+        task_id=task_id,
+        created_at=created,
+        last_updated_at=updated,
+        ttl_ms=None,  # unlimited (TDS-003 FR-19)
+        # integer milliseconds, at least 1 for a checked interval (TDS-003 FR-20, FR-63)
+        poll_interval_ms=round(tasks.poll_interval * 1000),
+    )
 
 
 async def _summary(
