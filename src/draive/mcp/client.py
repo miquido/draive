@@ -2228,7 +2228,7 @@ class MCPClients:
         MCPException
             When the clients are not entered, or any failure of a client.
         ValueError
-            When two tools share a name after the renaming, naming them.
+            When tools of different origins share a name after the renaming, naming them.
         """
         clients: Sequence[MCPClient] = self._aggregated().tools
         if mcp_server is not None:
@@ -2244,20 +2244,29 @@ class MCPClients:
         listed_by: Counter[str] = Counter(
             name for listing in listings for name in {tool.name for tool in listing}
         )
-        tools: Sequence[Tool] = tuple(
-            tool.updating(name=f"{client.identifier}_{tool.name}")
-            if listed_by[tool.name] > 1
-            else tool
+        # origin: the client and the name the server lists
+        entries: Sequence[tuple[tuple[str, str], Tool]] = tuple(
+            (
+                (client.identifier, tool.name),
+                tool.updating(name=f"{client.identifier}_{tool.name}")
+                if listed_by[tool.name] > 1
+                else tool,
+            )
             for client, listing in zip(clients, listings, strict=True)
             for tool in listing
         )
-        # a renamed tool can meet a name another client keeps
+        # a name listed twice by one server passes through as the client passes it, a renamed
+        # tool can meet a name of another origin
         if clashing := sorted(
-            name for name, count in Counter(tool.name for tool in tools).items() if count > 1
+            name
+            for name, count in Counter(
+                name for name, _ in {(tool.name, origin) for origin, tool in entries}
+            ).items()
+            if count > 1
         ):
             raise ValueError(f"MCP tools share their names: {', '.join(clashing)}")
 
-        return tools
+        return tuple(tool for _, tool in entries)
 
     def _aggregated(self) -> _Aggregated:
         match self._state:
