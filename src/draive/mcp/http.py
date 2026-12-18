@@ -111,10 +111,15 @@ _ERROR_STATUS: Final[Mapping[int, int]] = {
     UNSUPPORTED_PROTOCOL_VERSION: 400,
     METHOD_NOT_FOUND: 404,
 }
-# Methods whose Mcp-Name header carries a parameter, by the name of that parameter (FR-40)
+# Methods whose Mcp-Name header carries a parameter, by the name of that parameter: the core
+# methods (FR-40) and those of the tasks extension (its Streamable HTTP routing headers)
 _NAMED_PARAMETERS: Final[Mapping[str, str]] = {
     "tools/call": "name",
     "resources/read": "uri",
+    "prompts/get": "name",
+    "tasks/get": "taskId",
+    "tasks/update": "taskId",
+    "tasks/cancel": "taskId",
 }
 # The visible ASCII a quoted string holds without escaping, no `"` and no `\` (FR-111)
 _QUOTABLE: Final[re.Pattern[str]] = re.compile(r"[\t\x20\x21\x23-\x5b\x5d-\x7e]*")

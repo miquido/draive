@@ -121,7 +121,15 @@ class Dispatcher:
 
     def _result(self, mcp: MCPRequest, serving: MCPServing) -> Mapping[str, BasicValue]:
         match mcp.method:
-            case "server/discover" | "tools/list" | "resources/read":
+            case (
+                "server/discover"
+                | "tools/list"
+                | "resources/read"
+                | "prompts/get"
+                | "tasks/get"
+                | "tasks/update"
+                | "tasks/cancel"
+            ):
                 return {"method": mcp.method}
 
             case "tools/call":
@@ -644,6 +652,19 @@ async def test_notification_with_mismatching_headers_is_unaddressed_header_misma
         ("tools/call", {"name": "b"}, "b", 200),
         ("resources/read", {"uri": "a://x"}, "a://x", 200),
         ("resources/read", {"uri": "a://x"}, "a://y", 400),
+        ("prompts/get", {"name": "p"}, "p", 200),
+        ("prompts/get", {"name": "p"}, "q", 400),
+        ("prompts/get", {"name": "p"}, None, 400),
+        ("tasks/get", {"taskId": "t-1"}, "t-1", 200),
+        ("tasks/get", {"taskId": "t-1"}, "t-2", 400),
+        ("tasks/get", {"taskId": "t-1"}, None, 400),
+        ("tasks/get", {"taskId": "zadanie-ł"}, "=?base64?emFkYW5pZS3Fgg==?=", 200),
+        ("tasks/update", {"taskId": "t-1"}, "t-1", 200),
+        ("tasks/update", {"taskId": "t-1"}, "t-2", 400),
+        ("tasks/update", {"taskId": "t-1"}, None, 400),
+        ("tasks/cancel", {"taskId": "t-1"}, "t-1", 200),
+        ("tasks/cancel", {"taskId": "t-1"}, "t-2", 400),
+        ("tasks/cancel", {"taskId": "t-1"}, None, 400),
         ("tools/list", {}, "anything", 200),
     ],
     ids=[
@@ -656,6 +677,19 @@ async def test_notification_with_mismatching_headers_is_unaddressed_header_misma
         "plain",
         "uri",
         "other-uri",
+        "prompt",
+        "other-prompt",
+        "no-prompt-name",
+        "task-get",
+        "task-get-other-id",
+        "task-get-no-name",
+        "task-get-encoded",
+        "task-update",
+        "task-update-other-id",
+        "task-update-no-name",
+        "task-cancel",
+        "task-cancel-other-id",
+        "task-cancel-no-name",
         "unnamed-method",
     ],
 )

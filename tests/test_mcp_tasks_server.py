@@ -116,9 +116,15 @@ async def post(
         ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
         ("Mcp-Method", method),
     ]
-    name: BasicValue = arguments.get("name")
-    if method == "tools/call" and isinstance(name, str):
-        headers.append(("Mcp-Name", name))
+    match method, arguments:  # Mcp-Name of FR-40 and of the tasks extension's routing headers
+        case ("tools/call", {"name": str() as name}) | (
+            "tasks/get" | "tasks/update" | "tasks/cancel",
+            {"taskId": str() as name},
+        ):
+            headers.append(("Mcp-Name", name))
+
+        case _:
+            pass
 
     if token is not None:
         headers.append(("Authorization", f"Bearer {token}"))
@@ -862,7 +868,6 @@ def _altered(task_id: str) -> str:
         _altered,
         lambda _: make_task_id(b"o" * 32, server="unused", job=uuid4()),
         lambda _: None,
-        lambda _: 7,
     ],
 )
 @pytest.mark.asyncio
@@ -879,6 +884,40 @@ async def test_unreachable_task_is_unknown(
         )
 
     assert error == {"code": -32602, "message": "Unknown task"}
+
+
+@pytest.mark.parametrize("method", ["tasks/get", "tasks/update", "tasks/cancel"])
+@pytest.mark.asyncio
+async def test_task_id_no_string_is_header_mismatch(method: str) -> None:
+    # no Mcp-Name header equals a taskId that is no string, as for the name of tools/call
+    async with hosted(tasks_server(server_name(), ok_task), store=InMemoryJobsStore()) as url:
+        error = error_of(await post(url, method, {"taskId": 7}), status=400)
+
+    assert error == {"code": -32020, "message": "Header mismatch"}
+
+
+@pytest.mark.parametrize("method", ["tasks/get", "tasks/update", "tasks/cancel"])
+@pytest.mark.parametrize("named", [(), (("Mcp-Name", "another-task"),)], ids=["missing", "other"])
+@pytest.mark.asyncio
+async def test_task_request_not_named_by_its_task_is_header_mismatch(
+    method: str,
+    named: tuple[tuple[str, str], ...],
+) -> None:
+    async with hosted(tasks_server(server_name(), ok_task), store=InMemoryJobsStore()) as url:
+        created = await create(url, "ok_task")
+        result = await request(
+            "POST",
+            url,
+            headers=[
+                ("Content-Type", "application/json"),
+                ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
+                ("Mcp-Method", method),
+                *named,
+            ],
+            body=message(method, {"taskId": created["taskId"]}),
+        )
+
+    assert error_of(result, status=400) == {"code": -32020, "message": "Header mismatch"}
 
 
 @pytest.mark.asyncio

@@ -428,6 +428,42 @@ async def test_resource_read_is_named_by_uri() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "params", "name"),
+    [
+        ("prompts/get", {"name": "greeting"}, "greeting"),
+        ("tasks/get", {"taskId": "task-1"}, "task-1"),
+        ("tasks/update", {"taskId": "task-1", "inputResponses": {}}, "task-1"),
+        ("tasks/cancel", {"taskId": "task-1"}, "task-1"),
+        ("tasks/get", {"taskId": "zadanie-ł"}, "=?base64?emFkYW5pZS3Fgg==?="),
+        # task IDs come from the server, a header is never built of them unencoded
+        ("tasks/get", {"taskId": "a\r\nb"}, "=?base64?YQ0KYg==?="),
+        ("tasks/get", {"taskId": " a"}, "=?base64?IGE=?="),
+        ("tasks/get", {"taskId": "=?base64?YQ==?="}, "=?base64?PT9iYXNlNjQ/WVE9PT89?="),
+    ],
+    ids=[
+        "prompt",
+        "task-get",
+        "task-update",
+        "task-cancel",
+        "task-encoded",
+        "task-line-break",
+        "task-edge-space",
+        "task-encoded-shape",
+    ],
+)
+async def test_prompt_and_task_requests_are_named(
+    method: str,
+    params: Mapping[str, BasicValue],
+    name: str,
+) -> None:
+    async with served((method, (Respond(body=_result(1)),))) as (running, server):
+        await running.peer.request(method, params)
+
+    assert server.requests[0].headers.get_all("mcp-name") == (name,)
+
+
+@pytest.mark.asyncio
 async def test_request_without_named_parameter_has_no_name_header() -> None:
     async with served(("tools/list", (Respond(body=_result(1)),))) as (running, server):
         await running.peer.request("tools/list", {})
