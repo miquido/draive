@@ -339,7 +339,7 @@ async def _task_runs_settled(
                                 running.append(job)
 
                         case "finished" | "failed" | "cancelled":
-                            pass  # settled since it was listed
+                            pass  # excluded by the query, listed for exhaustiveness
 
                 if page.token is None:
                     break

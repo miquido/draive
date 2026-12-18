@@ -100,6 +100,25 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         assert all(arg.name in self._keyword_arguments for arg in self._positional_arguments)  # nosec: B101
         assert self._variadic_positional_arguments is None  # nosec: B101
 
+        self._configure(
+            name=name,
+            description=description,
+            parameters=parameters,
+            handling=handling,
+            meta=meta,
+            execution=execution,
+        )
+
+    def _configure(
+        self,
+        *,
+        name: str,
+        description: str | None,
+        parameters: ModelToolParametersSpecification | None,
+        handling: ModelToolHandling,
+        meta: Meta,
+        execution: ToolExecution,
+    ) -> None:
         self.name: str = name
         self.description: str | None = description
         self._declared_parameters: ModelToolParametersSpecification | None = parameters
@@ -194,35 +213,34 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         Self
             Updated tool instance.
         """
+        name = name or self.name
+        description = description if description is not None else self.description
+        parameters = parameters if parameters is not None else self._declared_parameters
+        handling = handling if handling is not None else self.handling
+        execution = execution if execution is not None else self.execution
+        updated_meta: Meta = Meta.of(meta) if meta is not None else self.specification.meta
         if function is None or function is self._call:
-            # the same function was already accepted and its schema inferred, copying
-            # keeps both instead of resolving them again
+            # the same function was already accepted, a copy keeps it instead of resolving
+            # its signature and result again
             updated: Self = copy(self)
-            updated.name = name or self.name
-            updated.description = description if description is not None else self.description
-            declared: ModelToolParametersSpecification | None = (
-                parameters if parameters is not None else self._declared_parameters
+            updated._configure(
+                name=name,
+                description=description,
+                parameters=parameters,
+                handling=handling,
+                meta=updated_meta,
+                execution=execution,
             )
-            updated._declared_parameters = declared
-            updated.parameters = declared if declared is not None else self.parameters
-            updated.specification = ModelToolFunctionSpecification(
-                name=updated.name,
-                description=updated.description,
-                parameters=updated.parameters,
-                meta=Meta.of(meta) if meta is not None else self.specification.meta,
-            )
-            updated.handling = handling if handling is not None else self.handling
-            updated.execution = execution if execution is not None else self.execution
             return updated
 
         return self.__class__(
             function,
-            name=name or self.name,
-            description=description if description is not None else self.description,
-            parameters=parameters if parameters is not None else self._declared_parameters,
-            handling=handling if handling is not None else self.handling,
-            execution=execution if execution is not None else self.execution,
-            meta=Meta.of(meta) if meta is not None else self.specification.meta,
+            name=name,
+            description=description,
+            parameters=parameters,
+            handling=handling,
+            execution=execution,
+            meta=updated_meta,
         )
 
 
