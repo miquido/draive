@@ -24,7 +24,7 @@ from draive.mcp.types import (
     MCPProtocolError,
     MCPTimeout,
 )
-from draive.tools import Tool
+from draive.tools import Tool, ToolError
 
 __all__ = (
     "MCPClientExtension",
@@ -409,6 +409,20 @@ def loggable(
     # other unprintable characters escaped as in a literal so it can not forge log lines
     escaped: str = repr(text[:_LOGGED_TEXT_LIMIT])[1:-1]
     return escaped if len(text) <= _LOGGED_TEXT_LIMIT else f"{escaped}..."
+
+
+def routed[Client](
+    clients: Mapping[str, Client],
+    server: str,
+    /,
+) -> Client:
+    # the server a model names, refused visibly to the model when unknown, its name escaped
+    # as the text of a tool error is logged (TDS-002 FR-36, TDS-003 FR-47)
+    client: Client | None = clients.get(server)
+    if client is None:
+        raise ToolError(f"Unknown MCP server: {loggable(server)}")
+
+    return client
 
 
 def decoded[Result: State](

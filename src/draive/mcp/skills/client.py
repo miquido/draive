@@ -16,6 +16,7 @@ from draive.mcp.extensions import (
     identified,
     loggable,
     overall_deadline,
+    routed,
 )
 from draive.mcp.skills.types import (
     MCP_SKILLS_EXTENSION,
@@ -1077,26 +1078,13 @@ class _SkillsTools:
             for server, remote in listed
         )
 
-    def _client(
-        self,
-        server: str,
-        /,
-    ) -> MCPSkillsClient:
-        client: MCPSkillsClient | None = self._clients.get(server)
-        if client is None:
-            raise ToolError(
-                f"Unknown skill server `{server}`, the servers are: {', '.join(self._clients)}"
-            )
-
-        return client
-
     async def _read_skill(
         self,
         server: str,
         uri: str,
         /,
     ) -> str:
-        client: MCPSkillsClient = self._client(server)
+        client: MCPSkillsClient = routed(self._clients, server)
         remote: _RemoteSkill
         content: ResourceContent
         parsed: ParsedSkillFile
@@ -1125,7 +1113,7 @@ class _SkillsTools:
         uri: str,
         /,
     ) -> str | ResourceContent:
-        client: MCPSkillsClient = self._client(server)
+        client: MCPSkillsClient = routed(self._clients, server)
         # the activation found now is the one the whole call uses (FR-62)
         activation: _Activation = self._activation(server, uri)
         read: _SkillRead

@@ -364,6 +364,15 @@ async def test_read_skill_of_an_unknown_server_names_it() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["read_skill", "read_skill_resource"])
+async def test_read_skill_escapes_the_unknown_server_it_reports(name: str) -> None:
+    async with _loaded(_serving(_described("a", "Alpha"))) as tools:
+        message: str = await _failed(tools[name], server="z\nforged", uri=_A)
+
+    assert message == "Unknown MCP server: z\\nforged"
+
+
+@pytest.mark.asyncio
 async def test_read_skill_of_a_skill_the_server_does_not_serve_names_the_server_and_uri() -> None:
     async with _loaded(_serving(_described("a", "Alpha"))) as tools:
         message: str = await _failed(
