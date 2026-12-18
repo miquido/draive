@@ -186,8 +186,10 @@ async with ctx.scope("app", disposables=(MCPClients(      # one disposable aggre
   the server still enforces them). A tool whose schema cannot be translated faithfully is skipped
   with a warning, the rest of the server's tools still load.
 - Serve your own: `MCPServer(name=, version=, instructions=, resources=, tools=Toolbox | [Tool],
-  skills=, tasks=, authorization=MCPServerAuthorization(authorizing=, principal=), allowed_origins=,
-  message_limit=, observability=)`. Mount `server.endpoint` with an exact `Route("/mcp", ...)` (a
+  skills=, tasks=, authorization=MCPServerAuthorization(authorizing=, principal=), allowed_hosts=,
+  allowed_origins=, message_limit=, observability=)`; `allowed_hosts` is loopback only by default
+  (421 for any other `Host`), so a server reached under a real hostname lists it. Mount
+  `server.endpoint` with an exact `Route("/mcp", ...)` (a
   `Mount` answers `POST` with a 307 the client does not follow) in `haiway.starlette.application(
   ServerContext(disposables=(server,)), ...)`: the host must list the server among its disposables,
   one server per host, and tools reach its other disposables and the principal through `ctx`. Or

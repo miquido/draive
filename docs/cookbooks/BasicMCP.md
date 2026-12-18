@@ -215,12 +215,28 @@ server = MCPServer(
         principal=Caller,
         challenge={"realm": "orders"},  # parameters of the WWW-Authenticate challenge of a 401
     ),
+    allowed_hosts=("orders.example.com",),  # loopback only by default
     allowed_origins=("https://app.example.com",),  # a request without Origin is accepted
 )
 ```
 
 With the default `allowed_origins=()` the endpoint answers every request carrying an `Origin` header
 with 403, so browser-based clients need their origins listed.
+
+`allowed_hosts` lists the `Host` header values the endpoint answers, against DNS rebinding: a page
+whose hostname an attacker re-points at a private address reaches the server under that hostname,
+which is not listed. The default accepts loopback only, `localhost`, `127.0.0.1` and `[::1]`, so a
+server reached under a real hostname, or behind a proxy forwarding the public `Host`, has to list
+that hostname. A request whose `Host` is missing, repeated or not listed is answered with 421 before
+any other check. The check sees the `Host` a proxy forwards: a proxy which rewrites it to its
+upstream address passes the loopback default for every request, so such a proxy has to filter `Host`
+itself or forward the original. An entry is a host with an optional port: without a port it accepts
+the host on any port, with one that port only. Clients leave out the default port of the scheme
+(`Host: mcp.example.com` for 443), so list a host served on its default port without a port.
+Hostnames compare without regard to case, IPv6 addresses are written in brackets (`[::1]`,
+`[::1]:8000`) and compare by address, and nothing else is normalized: `localhost.` is not
+`localhost`. There are no wildcards; an entry which is not a host with an optional port, such as
+`*.example.com` or `https://example.com`, raises `ValueError` when the server is built.
 
 `authorizing` runs once per request, inside the host context, before the body of the request is
 read: a client without an accepted token makes the endpoint read nothing. An exception of
@@ -264,6 +280,8 @@ server is answered with `-32603` `Internal error`.
 `MCPServer` speaks only the MCP revision `2026-07-28` over Streamable HTTP. A client which does not
 use that revision by default has to opt into it - as of the versions checked in December 2026:
 
+- Claude Code 2.1.352: set `MCP_PROTOCOL_NEGOTIATION=auto` (and `MCP_SDK_GENERATION=v2`) in its
+    environment, which draive does for its Claude Code runs with MCP servers.
 - Codex 0.177.x: enable the feature `mcp_2026_07_28`, with `mcp_2026_07_28 = true` under
     `[features]` of its `config.toml` or `-c features.mcp_2026_07_28=true`.
 - MCP Inspector 2.19: run it with `--protocol-era modern` (or `auto`).

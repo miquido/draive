@@ -35,6 +35,7 @@ from draive.mcp.http import (
     _message,
 )
 from draive.mcp.http import _error as _error_body
+from draive.mcp.server import MCPServer
 from draive.mcp.skills.types import MCPServedSkills
 from draive.mcp.types import (
     MCP_META_CLIENT_CAPABILITIES,
@@ -272,6 +273,7 @@ def _endpoint(
     *,
     identity: UUID,
     authorization: MCPServerAuthorization | None = None,
+    allowed_hosts: Sequence[str] = ("127.0.0.1",),
     allowed_origins: Sequence[str] = (),
     message_limit: int = 67_108_864,
     observability: Any = None,
@@ -281,6 +283,7 @@ def _endpoint(
         identity=identity,
         dispatch=dispatcher,
         authorization=authorization,
+        allowed_hosts=allowed_hosts,
         allowed_origins=allowed_origins,
         message_limit=message_limit,
         observability=observability,
@@ -329,6 +332,7 @@ async def _served(
     dispatcher: Dispatcher,
     *,
     authorization: MCPServerAuthorization | None = None,
+    allowed_hosts: Sequence[str] = ("127.0.0.1",),
     allowed_origins: Sequence[str] = (),
     message_limit: int = 67_108_864,
 ) -> AsyncGenerator[str]:
@@ -337,6 +341,7 @@ async def _served(
         dispatcher,
         identity=identity,
         authorization=authorization,
+        allowed_hosts=allowed_hosts,
         allowed_origins=allowed_origins,
         message_limit=message_limit,
     )
@@ -950,6 +955,151 @@ async def test_origin_is_checked_before_method_and_authorization() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allowed", "hosts", "status"),
+    [
+        (("127.0.0.1",), ["127.0.0.1"], 200),
+        (("127.0.0.1",), ["evil.example"], 421),
+        (("127.0.0.1",), [], 421),
+        (("127.0.0.1",), ["127.0.0.1", "127.0.0.1"], 421),
+        (("localhost",), ["localhost:8000"], 200),
+        (("localhost:8000",), ["localhost:8000"], 200),
+        (("localhost:8000",), ["localhost:8001"], 421),
+        (("localhost:8000",), ["localhost"], 421),
+        (("LocalHost",), ["LOCALHOST:1"], 200),
+        (("[::1]",), ["[::1]"], 200),
+        (("[::1]",), ["[::1]:8000"], 200),
+        (("[::1]:8000",), ["[::1]:8000"], 200),
+        (("[::1]:8000",), ["[::1]:9000"], 421),
+        (("[::1]",), ["[0:0:0:0:0:0:0:1]"], 200),
+        (("[::1]",), ["::1"], 421),
+        (("[::1]",), ["[::g]"], 421),
+        (("localhost",), ["localhost."], 421),
+        (("localhost",), ["localhost:"], 421),
+        (("localhost",), ["localhost:99999"], 421),
+        (("localhost",), ["user@localhost"], 421),
+        (("evil.example",), ["evil.example, localhost"], 421),
+    ],
+    ids=[
+        "allowed",
+        "not-allowed",
+        "missing",
+        "repeated",
+        "entry-without-port-any-port",
+        "entry-with-port-same-port",
+        "entry-with-port-other-port",
+        "entry-with-port-no-port",
+        "case-insensitive",
+        "ipv6",
+        "ipv6-entry-without-port-any-port",
+        "ipv6-entry-with-port-same-port",
+        "ipv6-entry-with-port-other-port",
+        "ipv6-by-address",
+        "ipv6-without-brackets",
+        "ipv6-malformed",
+        "trailing-dot",
+        "empty-port",
+        "port-out-of-range",
+        "userinfo",
+        "list",
+    ],
+)
+async def test_host_outside_allowed_hosts_is_misdirected(
+    allowed: tuple[str, ...],
+    hosts: list[str],
+    status: int,
+) -> None:
+    dispatcher = Dispatcher()
+    identity = uuid4()
+    endpoint = _endpoint(dispatcher, identity=identity, allowed_hosts=allowed)
+    method = "server/discover"
+    messages = [{"type": "http.request", "body": json.dumps(_body(method)).encode()}]
+    sent: list[Mapping[str, Any]] = []
+
+    async def receive() -> Mapping[str, Any]:
+        if messages:
+            return messages.pop()
+
+        return await asyncio.get_running_loop().create_future()  # no disconnect
+
+    async def send(message: Mapping[str, Any]) -> None:
+        sent.append(message)
+
+    scope: Scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp",
+        "headers": [
+            *((b"host", host.encode()) for host in hosts),
+            *((name.lower().encode(), value.encode()) for name, value in _headers(method)),
+        ],
+    }
+    await _hosted(endpoint, _serving(identity))(scope, receive, send)
+
+    assert sent[0]["status"] == status
+    assert len(dispatcher.requests) == (1 if status == 200 else 0)
+
+
+@pytest.mark.asyncio
+async def test_host_is_checked_before_origin_method_and_authorization() -> None:
+    dispatcher = Dispatcher()
+    async with _served(
+        dispatcher,
+        authorization=_authorization(),
+        allowed_hosts=("localhost",),  # the client sends 127.0.0.1:<port>
+    ) as url:
+        post = await _post(url, "server/discover", extra=[("Origin", "https://evil.example")])
+        get = await request("GET", url, headers=[("Origin", "https://evil.example")])
+
+    assert post.status == 421
+    assert get.status == 421
+    assert dispatcher.requests == []
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "",
+        "https://example.com",
+        "example.com/",
+        "*.example.com",
+        "user@example.com",
+        " localhost",
+        "localhost:",
+        "localhost:65536",
+        "::1",
+        "[::1",
+        "[127.0.0.1]",
+    ],
+)
+def test_malformed_allowed_host_is_rejected(entry: str) -> None:
+    with pytest.raises(ValueError, match="allowed_hosts"):
+        _endpoint(Dispatcher(), identity=uuid4(), allowed_hosts=("localhost", entry))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("host", "status"),
+    [
+        ("127.0.0.1", 200),
+        ("127.0.0.1:8000", 200),
+        ("localhost", 200),
+        ("localhost:8000", 200),
+        ("[::1]", 200),
+        ("[::1]:8000", 200),
+        ("evil.example", 421),
+        ("evil.example:8000", 421),
+    ],
+)
+async def test_server_allows_loopback_hosts_by_default(host: str, status: int) -> None:
+    server = MCPServer(name="s", version="1")
+    async with serve(server.asgi(), lifespan="on") as url:
+        result = await _post(url + "/mcp", "server/discover", extra=[("Host", host)])
+
+    assert result.status == status
+
+
+@pytest.mark.asyncio
 async def test_body_over_default_message_limit_is_too_large() -> None:
     dispatcher = Dispatcher()
     async with _served(dispatcher) as url:
@@ -1288,6 +1438,7 @@ async def test_request_without_accepted_token_is_refused_without_reading_its_bod
         "method": "POST",
         "path": "/mcp",
         "headers": [
+            (b"host", b"127.0.0.1"),
             *((name.lower().encode(), value.encode()) for name, value in _headers("tools/list")),
             (b"content-length", b"8388608"),
             *authorization,
@@ -1435,6 +1586,7 @@ async def test_shadowed_endpoint_is_unavailable_and_the_serving_one_serves(
         identity=uuid4(),
         dispatch=shadowed,
         authorization=None,
+        allowed_hosts=("127.0.0.1",),
         allowed_origins=(),
         message_limit=1024,
         observability=None,
@@ -1444,6 +1596,7 @@ async def test_shadowed_endpoint_is_unavailable_and_the_serving_one_serves(
         identity=serving_identity,
         dispatch=serving,
         authorization=None,
+        allowed_hosts=("127.0.0.1",),
         allowed_origins=(),
         message_limit=1024,
         observability=None,
@@ -1842,6 +1995,7 @@ async def main():
         identity=identity,
         dispatch=dispatch,
         authorization=None,
+        allowed_hosts=("127.0.0.1",),
         allowed_origins=(),
         message_limit=1024,
         observability=OpenTelemetry.observability,
@@ -1876,6 +2030,7 @@ async def main():
         "root_path": "",
         "query_string": b"",
         "headers": [
+            (b"host", b"127.0.0.1"),
             (b"mcp-protocol-version", b"2026-07-28"),
             (b"mcp-method", b"server/discover"),
             (b"traceparent", b"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),

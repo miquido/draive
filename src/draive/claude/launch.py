@@ -100,6 +100,12 @@ _INHERITED_ENV: Final[Sequence[str]] = (
 
 # the addresses of the draive tools, never reached through a proxy
 _LOOPBACK: Final[Sequence[str]] = ("127.0.0.1", "localhost")
+# MCP servers of draive serve the current protocol only, which Claude Code negotiates with them on
+# its v2 runtime, the earlier handshake is refused
+_NEGOTIATION: Final[Mapping[str, str]] = {
+    "MCP_SDK_GENERATION": "v2",
+    "MCP_PROTOCOL_NEGOTIATION": "auto",
+}
 
 # variables of the environment which carry credentials, redacted from whatever is reported
 _SENSITIVE_ENV: Final[Sequence[str]] = ("OTEL_EXPORTER_OTLP_HEADERS",)
@@ -315,7 +321,9 @@ class ClaudeCodeLaunch(State):
             ``NO_PROXY`` and ``no_proxy``, over whatever the inherited and configured ones say;
             either of the two which is unset or empty starts from the value of the other. The
             ``env`` of the settings, which Claude Code applies over its environment, gets the
-            same whenever it sets any of these variables.
+            same whenever it sets any of these variables. A run without it whose configuration
+            has MCP servers gets the two ``MCP_*`` variables only where the inherited and
+            configured environment leave them unset.
         budget
             Limit of the process duration in seconds, ``timeout`` of the configuration when
             not given.
@@ -354,6 +362,10 @@ class ClaudeCodeLaunch(State):
         if tools_server is not None:
             settings = _bridge_settings(settings, environment)
             environment = {**environment, **_bridge_environment(environment)}
+
+        elif config.mcp_servers:
+            # a default only, the inherited and configured environment of the run may undo it
+            environment = {**_NEGOTIATION, **environment}
 
         cls.verify_sandbox(config, environment)
         launch: Self = cls(
@@ -908,13 +920,7 @@ def _bridge_environment(
         missing: Sequence[str] = tuple(host for host in _LOOPBACK if host not in present)
         bypassed[name] = ",".join((previous, *missing)) if previous else ",".join(_LOOPBACK)
 
-    return {
-        # the draive tools serve the current protocol only, which Claude Code negotiates with them
-        # on its v2 runtime, the earlier handshake is refused
-        "MCP_SDK_GENERATION": "v2",
-        "MCP_PROTOCOL_NEGOTIATION": "auto",
-        **bypassed,
-    }
+    return {**_NEGOTIATION, **bypassed}
 
 
 def _bridge_settings(

@@ -176,7 +176,10 @@ ClaudeCodeConfig(
 
 `mcp_servers` accepts HTTP entries only (`type` of `http` or `sse` with a `url`): an entry with
 `command`, without `type` or of the type `stdio` is refused with a validation error naming the
-server.
+server. A run with `mcp_servers` sets `MCP_SDK_GENERATION=v2` and `MCP_PROTOCOL_NEGOTIATION=auto`
+unless `env` or `inherit_env` give them (the `env` of `settings` applies over them too), so that
+Claude Code asks each server for the current MCP revision first, the only one a draive `MCPServer`
+speaks, and falls back to the earlier handshake for servers which do not speak it.
 
 An allowlist keeps only the connectors matching it and the servers of `mcp_servers`. It drops every
 other MCP server - including the ones brought by plugins or subagents, which draive does not look
@@ -814,7 +817,9 @@ without the other. `NO_PROXY` and `no_proxy` of the run name `127.0.0.1` and `lo
 entries they hold already, so a proxy configured for the process never sees the loopback requests
 and the token. The run also sets `MCP_SDK_GENERATION=v2` and `MCP_PROTOCOL_NEGOTIATION=auto` - the
 bridge speaks only the current MCP revision, which Claude Code negotiates with it on its v2 runtime.
-An agent with neither tools nor skills starts no server and sets none of these.
+Unlike for the `mcp_servers` alone, these values replace the ones `env` and `inherit_env` give. An
+agent with neither tools nor skills starts no server and sets none of these, except the two `MCP_*`
+variables when it has `mcp_servers`.
 
 The bridge limits slow clients so that they can not hold its connections open:
 
