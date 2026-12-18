@@ -452,6 +452,10 @@ async def test_mcp_tools_fetch_skips_tools_with_unsupported_schemas(warnings: li
                 _listed(
                     2,
                     _remote("any", {"type": "object", "properties": {"x": {}}}),
+                    _remote(
+                        "patterned",
+                        {"type": "object", "patternProperties": {"^a": {"type": "string"}}},
+                    ),
                     _remote("valid", {"type": "object", "properties": {}}),
                 ),
             ),
@@ -461,6 +465,7 @@ async def test_mcp_tools_fetch_skips_tools_with_unsupported_schemas(warnings: li
 
     assert [remote.name for remote in tools] == ["valid"]
     assert any("tool any" in warning for warning in warnings)
+    assert any("tool patterned" in warning for warning in warnings)
 
 
 @pytest.mark.asyncio

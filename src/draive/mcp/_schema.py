@@ -67,6 +67,11 @@ _DROPPED_KEYWORDS: Final[frozenset[str]] = frozenset(
 _SPECIFICATION_SUBSCHEMAS: Final[frozenset[str]] = frozenset(
     ("additionalProperties", "anyOf", "items", "prefixItems", "properties", "propertyNames")
 )
+# in-place subschemas the translation drops, which only constrain what is accepted; the names
+# they evaluate count for `unevaluatedProperties` though
+_ANNOTATING_KEYWORDS: Final[frozenset[str]] = frozenset(
+    ("$dynamicRef", "$recursiveRef", "dependencies", "dependentSchemas", "else", "if", "then")
+)
 _STRUCTURAL_KEYWORDS: Final[frozenset[str]] = frozenset(
     ("additionalProperties", "enum", "items", "prefixItems", "properties", "required", "type")
 )
@@ -523,6 +528,7 @@ class _Translation:
         node: dict[str, BasicValue] = {
             key: value for key, value in schema.items() if key not in _DROPPED_KEYWORDS
         }
+        _verify_keywords(schema, path=path)
         reference: BasicValue = node.pop("$ref", None)
         branches: BasicValue = node.pop("allOf", None)
         _normalized_alternatives(node, path=path)
@@ -719,6 +725,46 @@ class _Translation:
             return resolved
 
         raise SchemaRejected(f"{path} references {_quoted(reference)} which is not a definition")
+
+
+def _verify_keywords(
+    schema: Mapping[str, BasicValue],
+    /,
+    *,
+    path: str,
+) -> None:
+    # arrays are translated open, so `unevaluatedItems` only constrains and is dropped
+    match schema.get("unevaluatedProperties"):
+        case None | True:
+            pass
+
+        case False if not any(
+            isinstance(subschema, Mapping) and not _ANNOTATING_KEYWORDS.isdisjoint(subschema)
+            for subschema in (schema, *_in_place_branches(schema))
+        ):
+            pass  # closes as the translation does
+
+        case _:  # a schema, or names a dropped subschema evaluates, opens what it closes
+            raise SchemaRejected(f"{path}.unevaluatedProperties can not be translated")
+
+    if "patternProperties" in schema:  # the translation closes the names it accepts
+        raise SchemaRejected(f"{path}.patternProperties can not be translated")
+
+
+def _in_place_branches(
+    schema: Mapping[str, BasicValue],
+    /,
+) -> Sequence[BasicValue]:
+    branches: list[BasicValue] = []
+    for keyword in ("allOf", "anyOf", "oneOf"):
+        match schema.get(keyword):
+            case [*elements]:
+                branches.extend(elements)
+
+            case _:
+                pass
+
+    return branches
 
 
 def _schemas(

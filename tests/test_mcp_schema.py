@@ -376,6 +376,56 @@ def test_mcp_tool_parameters_keep_every_alternative_of_root_branches() -> None:
         },
         {"type": "object", "additionalProperties": {"type": "string"}},
         {"type": "string"},
+        # keywords which accept what the translation does not
+        {"type": "object", "patternProperties": {"^a": {"type": "string"}}},
+        {
+            "type": "object",
+            "properties": {
+                "a": {"type": "object", "patternProperties": {"^a": {"type": "string"}}}
+            },
+        },
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "unevaluatedProperties": {"type": "string"},
+        },
+        # names a dropped subschema evaluates, which the closed translation refuses
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "if": {"required": ["a"]},
+            "then": {"properties": {"b": {"type": "string"}}},
+            "unevaluatedProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "if": {"properties": {"b": {"const": 1}}, "required": ["b"]},
+            "unevaluatedProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "dependentSchemas": {"a": {"properties": {"b": {"type": "string"}}}},
+            "unevaluatedProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "allOf": [{"if": {"required": ["a"]}, "then": {"properties": {"b": {}}}}],
+            "unevaluatedProperties": False,
+        },
+        {
+            "type": "object",
+            "anyOf": [
+                {
+                    "properties": {"k": {"const": "x"}},
+                    "if": {"required": ["k"]},
+                    "then": {"properties": {"b": {"type": "string"}}},
+                }
+            ],
+            "unevaluatedProperties": False,
+        },
         # malformed schemas
         {"type": "object", "properties": True},
         {"type": "object", "properties": {"q": {"type": "string"}}, "required": "q"},
@@ -795,6 +845,57 @@ def test_anchors_which_are_no_strings_skip_at_most_their_tool(schema: dict[str, 
             "unevaluatedProperties": False,
             "properties": {"a": {"type": "object", "unevaluatedProperties": False}},
         },
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "dependencies": {"a": ["b"]},
+        },
+        {"type": "object", "properties": {"a": {"type": "string"}}, "unevaluatedProperties": True},
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "if": {"required": ["a"]},
+            "then": {"properties": {"b": {"type": "string"}}},
+        },
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "dependencies": {"a": {"properties": {"b": {"type": "string"}}}},
+        },
+        {"type": "object", "properties": {"a": {"type": "object", "$dynamicRef": "#node"}}},
+        {
+            "type": "object",
+            "properties": {
+                "a": {
+                    "type": "array",
+                    "prefixItems": [{"type": "string"}],
+                    "unevaluatedItems": {"type": "string"},
+                }
+            },
+        },
+        {
+            "type": "object",
+            "properties": {"country": {"type": "string"}, "code": {"type": "string"}},
+            "allOf": [
+                {
+                    "if": {"properties": {"country": {"const": "US"}}},
+                    "then": {"properties": {"code": {"pattern": "^[0-9]{5}$"}}},
+                },
+            ],
+        },
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "if": {"properties": {"a": {"const": "x"}}},
+            "then": {"required": ["b"]},
+            "else": {"properties": {"b": {"const": "y"}}},
+        },
+        {"type": "object", "properties": {"a": {"type": "string"}}, "if": {"required": ["a"]}},
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "dependentSchemas": {"a": {"required": ["b"]}},
+        },
     ],
     ids=[
         "unique_items",
@@ -803,6 +904,16 @@ def test_anchors_which_are_no_strings_skip_at_most_their_tool(schema: dict[str, 
         "unknown_dialect",
         "remote_reference_outside_the_translation",
         "nested_unevaluated",
+        "required_dependencies",
+        "open_unevaluated",
+        "conditional_declaring_more",
+        "dependent_schema",
+        "dynamic_reference",
+        "unevaluated_items",
+        "conditionals_of_all_of",
+        "constraining_conditional",
+        "lone_if",
+        "constraining_dependent_schema",
     ],
 )
 def test_input_schemas_are_not_checked_beyond_their_translation(
