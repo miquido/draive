@@ -61,7 +61,7 @@
 - The `mcp` extra installs `haiway[httpx]`, `haiway[starlette]`, `starlette` and `uvicorn` in place
     of the `mcp` and `httpx2` packages. `httpx2` is no longer required by the extra itself, it comes
     through `haiway[httpx]`.
-- Dependencies updated: draive requires haiway 0.74.0, anthropic 2.22, openai 3.72, boto3 1.45,
+- Dependencies updated: draive requires haiway 0.74.2, anthropic 2.22, openai 3.72, boto3 1.45,
     cohere 7.4 and mistralai 3.12. haiway 0.74 changes the Postgres job store: job tables created by
     an earlier haiway must be dropped and recreated, and the default `waking="notifications"` needs a
     pool with `connection_limit` of at least 2 (or pass `waking="polling"`).

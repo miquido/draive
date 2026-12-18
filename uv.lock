@@ -662,7 +662,7 @@ requires-dist = [
     { name = "cohere", marker = "extra == 'cohere-bedrock'", specifier = "~=7.4" },
     { name = "fastapi", marker = "extra == 'fastapi'", specifier = "~=0.168" },
     { name = "google-genai", marker = "extra == 'gemini'", specifier = "~=3.9.0" },
-    { name = "haiway", specifier = "~=0.74.0" },
+    { name = "haiway", specifier = "~=0.74.2" },
     { name = "haiway", extras = ["fastapi"], marker = "extra == 'fastapi'" },
     { name = "haiway", extras = ["httpx"], marker = "extra == 'httpx'" },
     { name = "haiway", extras = ["httpx"], marker = "extra == 'mcp'" },
@@ -902,16 +902,16 @@ wheels = [
 
 [[package]]
 name = "haiway"
-version = "0.74.0"
+version = "0.74.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/fa/dc/800777912df6bdac1e2702fd2b76ff51c309c6ea101ecd2ce5b274f66cd5/haiway-0.74.0.tar.gz", hash = "sha256:ccbe89adc066374ffacd47433cbf4c0ceb2b54d32e8cd158ff7d3c3b4df5f7e8", size = 448695, upload-time = "2026-12-17T11:30:25.585Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/24/46/7b88cdf1f8dfe5b370e5cdc4f6ba8fea5bb6d624b0a7b6cf71ecb1ae8e69/haiway-0.74.2.tar.gz", hash = "sha256:1cae9e1765b713ac5543acf05495bfc85da942ddbfbb494e99acbc01fb10030b", size = 451474, upload-time = "2026-12-18T08:30:32.387Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b3/18/923669d3ee4827108fbcd4ebae13105a919594ec0d8a0b6b20e87401ed3b/haiway-0.74.0-cp315-cp315-macosx_11_0_arm64.whl", hash = "sha256:c50cc13400a474ad751f810d342ccfe43d90e21500a76b3288f8384f0a68872e", size = 481201, upload-time = "2026-12-17T11:30:18.289Z" },
-    { url = "https://files.pythonhosted.org/packages/49/3e/0bd3fa6270af2072411b9f9173a2e4f34d9ce80a71d17c3f541ec8b7759f/haiway-0.74.0-cp315-cp315-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:9cfe4b2224a2b2ea2a7e03f5729674fdc1dd6a931698229cf742a6018698f6ea", size = 723472, upload-time = "2026-12-17T11:30:20.06Z" },
-    { url = "https://files.pythonhosted.org/packages/3b/12/cbbcc11adde5aefbb29fbb796adebb2acac65e5e15639f027115b6df346f/haiway-0.74.0-cp315-cp315-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d916db5076e21686b2ee9761308508d148517a5a31310d64d1ea1d8255200c09", size = 724542, upload-time = "2026-12-17T11:30:21.182Z" },
-    { url = "https://files.pythonhosted.org/packages/5b/e6/02d9eff4e543471838eb499f7714320c69a7e4a69fb85f1802d77dd7d99a/haiway-0.74.0-cp315-cp315-musllinux_1_2_aarch64.whl", hash = "sha256:2db5e03b0a2a2562ab484de05fc0364b30c00b5bffec57710aef667bb0edf0f3", size = 719274, upload-time = "2026-12-17T11:30:22.262Z" },
-    { url = "https://files.pythonhosted.org/packages/b8/0d/2546605057e23bfaf478b1a9d4081f746b1d85015fdd4058a3839dd27764/haiway-0.74.0-cp315-cp315-musllinux_1_2_x86_64.whl", hash = "sha256:01f08d198a92ed045a664f0656b3f322fcde3f6d0e6c2882bad61ad5a856c68c", size = 720188, upload-time = "2026-12-17T11:30:23.422Z" },
-    { url = "https://files.pythonhosted.org/packages/c5/5e/d67d83afb9ae37ac5013073f1bf97b584387b2395375001c4df9755b3b09/haiway-0.74.0-cp315-cp315-win_amd64.whl", hash = "sha256:fb0da4ec10f11901cf30244105b220809460be29cc9e09f7701587998ffc9d5b", size = 482999, upload-time = "2026-12-17T11:30:24.505Z" },
+    { url = "https://files.pythonhosted.org/packages/73/56/9cce55606565f9553328884a78712c8fb8da1357fdff46d85342ddd2ba80/haiway-0.74.2-cp315-cp315-macosx_11_0_arm64.whl", hash = "sha256:4923782577e004d8d4682f30ee8aa91d0bbc9c19e4944e39fecb3c1da4e2a5ce", size = 486570, upload-time = "2026-12-18T08:30:25.293Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/f3/8bf8726a3d96737df3b638238e38a711823b01bbcb95e33a34098495f117/haiway-0.74.2-cp315-cp315-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:2160aecf046ccb9b5d70d1a7b4facb7289186c6e45ba640291445346cc5683f9", size = 728846, upload-time = "2026-12-18T08:30:26.837Z" },
+    { url = "https://files.pythonhosted.org/packages/51/67/1eb6624cd4acd0a3f06286ecd646aa0c296c314696a8de10885cc630886b/haiway-0.74.2-cp315-cp315-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:1be5b7f246a8c7aec6bc7ef9685c1213ea44c28f9cb100a089ea9ccd0c1ce2cb", size = 729917, upload-time = "2026-12-18T08:30:28.254Z" },
+    { url = "https://files.pythonhosted.org/packages/e2/4d/56a19109f5f6462504b57d0461b04dfc586aa536a8e35cf53b4200307100/haiway-0.74.2-cp315-cp315-musllinux_1_2_aarch64.whl", hash = "sha256:ecb0efa027231a3eaf6195c555848911b6511a190e22fff5ab2e99fdffd8a01e", size = 724648, upload-time = "2026-12-18T08:30:29.266Z" },
+    { url = "https://files.pythonhosted.org/packages/d7/b4/04df9259c305fd62a9659cc996a7743d9cadac1fde9c3db77ac987027ab1/haiway-0.74.2-cp315-cp315-musllinux_1_2_x86_64.whl", hash = "sha256:7312dcc00443ad4e50bd0cfd06856aa7ee2c141e6fecdaa7543b3e4495be2c65", size = 725562, upload-time = "2026-12-18T08:30:30.238Z" },
+    { url = "https://files.pythonhosted.org/packages/a5/21/b4252a2b455d3addf141365102d972d3250e5296e6e583f813f787fdaabd/haiway-0.74.2-cp315-cp315-win_amd64.whl", hash = "sha256:bddc0a0330be2f7c7ac04109b2987c0de0bf4f9978148d5ab87155a8cc6cb004", size = 488211, upload-time = "2026-12-18T08:30:31.397Z" },
 ]
 
 [package.optional-dependencies]
