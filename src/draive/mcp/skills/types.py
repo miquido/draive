@@ -63,6 +63,13 @@ class MCPSkillFile(State):
     size: Annotated[int, Verifier(_verified_size)]
 
 
+def _root(
+    uri: str,
+    /,
+) -> str:
+    return uri.removesuffix("SKILL.md")
+
+
 @final
 class MCPSkillManifest(State):
     """``Skill`` of the extension schema whose ``resources`` lists the skill's files."""
@@ -74,7 +81,7 @@ class MCPSkillManifest(State):
     @property
     def root(self) -> str:
         """URI of the skill's root directory, with the trailing slash."""
-        return self.uri.removesuffix("SKILL.md")
+        return _root(self.uri)
 
 
 @final
@@ -88,7 +95,7 @@ class MCPDynamicSkillManifest(State):
     @property
     def root(self) -> str:
         """URI of the skill's root directory, with the trailing slash."""
-        return self.uri.removesuffix("SKILL.md")
+        return _root(self.uri)
 
 
 type MCPSkillEntry = MCPSkillManifest | MCPDynamicSkillManifest

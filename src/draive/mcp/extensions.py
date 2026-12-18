@@ -471,7 +471,8 @@ async def paged[Page: _Page](
     /,
 ) -> int:
     # every page of a listing within one deadline (FR-19, D-103), handed to ``each``; the
-    # listing is as fresh as its stalest page, each counted from its receipt (TDS-002 FR-24)
+    # listing is as fresh as its stalest page (FR-17), each counted from its receipt
+    # (TDS-002 FR-24)
     expiries: list[int] = []
     cursor: str | None = None
     requested: set[str | None] = {cursor}
