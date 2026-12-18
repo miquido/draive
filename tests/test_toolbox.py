@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
-from enum import StrEnum
+from enum import Enum, Flag, IntEnum, ReprEnum, StrEnum
 from functools import wraps
 from typing import Annotated, Any, Literal, Protocol
 
@@ -10,6 +10,7 @@ from haiway import Meta
 
 from draive import (
     ArtifactContent,
+    CoroutineTool,
     ModelToolRequest,
     ModelToolResponse,
     ModelTools,
@@ -558,6 +559,8 @@ async def test_handle_generator_tool_reports_invalid_arguments_to_the_model() ->
 type _Number = int
 type _Content = Multimodal
 type _Nested = Sequence[_Nested | str]
+type _Rec = _Rec | int  # pyright: ignore[reportGeneralTypeIssues]
+type _GenericRec[T] = _GenericRec[T] | int  # pyright: ignore[reportGeneralTypeIssues]
 
 
 class _Described(Protocol):
@@ -740,6 +743,53 @@ class _Later(StrEnum):
     TEXT = "text"
 
 
+class _Plain(Enum):
+    ONE = 1
+
+
+class _Count(IntEnum):
+    ONE = 1
+
+
+class _Bits(Flag):
+    ONE = 1
+
+
+async def _rec():
+    raise NotImplementedError
+
+
+# the checker can't resolve a self-referencing alias, so it is not declared in the signature
+_rec.__annotations__ = {"return": _Rec}
+
+
+async def _generic_rec():
+    raise NotImplementedError
+
+
+_generic_rec.__annotations__ = {"return": _GenericRec[str]}
+
+
+async def _enum() -> Enum:
+    raise NotImplementedError
+
+
+async def _repr_enum() -> ReprEnum:
+    raise NotImplementedError
+
+
+async def _plain_enum() -> _Plain:
+    raise NotImplementedError
+
+
+async def _int_enum() -> _Count:
+    raise NotImplementedError
+
+
+async def _flag() -> _Bits:
+    raise NotImplementedError
+
+
 @pytest.mark.parametrize(
     ("function", "declared"),
     [
@@ -754,6 +804,9 @@ class _Later(StrEnum):
         (_int_alias, "`_Number`"),
         (_int_string, "`int`"),
         (_wrapped_int, "`int`"),
+        (_plain_enum, "`tests.test_toolbox._Plain`"),
+        (_int_enum, "`tests.test_toolbox._Count`"),
+        (_flag, "`tests.test_toolbox._Bits`"),
     ],
 )
 def test_tool_rejects_result_never_being_content(
@@ -802,9 +855,85 @@ def test_tool_rejects_result_never_being_content(
         _wrapped_str,
         _declaring_coroutine,
         _stream,
+        _rec,
+        _generic_rec,
+        _enum,
+        _repr_enum,
     ],
 )
 def test_tool_accepts_result_which_can_be_content(
     function: Callable[..., Any],
 ) -> None:
     assert tool(function).name == function.__name__
+
+
+def _checked_tool() -> CoroutineTool[[], Any]:
+    return CoroutineTool(
+        _str,
+        name="checked",
+        description=None,
+        parameters=None,
+        handling="response",
+        meta=Meta.empty,
+    )
+
+
+def test_coroutine_tool_rejects_result_never_being_content() -> None:
+    function: Callable[..., Coroutine[None, None, Any]] = _int
+    with pytest.raises(TypeError, match="`int` is never multimodal content"):
+        CoroutineTool(
+            function,  # pyright: ignore[reportArgumentType]
+            name="checked",
+            description=None,
+            parameters=None,
+            handling="response",
+            meta=Meta.empty,
+        )
+
+
+def test_tool_updating_rejects_function_result_never_being_content() -> None:
+    function: Callable[..., Coroutine[None, None, Any]] = _int
+    with pytest.raises(TypeError, match="`int` is never multimodal content"):
+        _checked_tool().updating(function=function)
+
+
+@pytest.mark.asyncio
+async def test_tool_updating_same_function_copies_without_checking_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = _checked_tool()
+
+    def fail(*_: Any) -> bool:
+        raise AssertionError("result checked again")
+
+    monkeypatch.setattr("draive.tools.function._excludes", fail)
+    updated = original.updating(name="renamed", description="described")
+
+    assert updated is not original
+    assert (original.name, original.description) == ("checked", None)
+    assert updated.name == "renamed"
+    assert updated.specification.name == "renamed"
+    assert updated.specification.description == "described"
+    assert updated.parameters == original.parameters
+    assert updated.handling == original.handling
+    assert updated.execution == original.execution
+    with pytest.raises(AssertionError):
+        original.updating(function=_content)
+
+    monkeypatch.undo()
+    assert [part async for part in _ok_tool().updating(name="x").call()] == [TextContent.of("ok")]
+
+
+async def _ok() -> str:
+    return "ok"
+
+
+def _ok_tool() -> CoroutineTool[[], str]:
+    return CoroutineTool(
+        _ok,
+        name="ok",
+        description=None,
+        parameters=None,
+        handling="response",
+        meta=Meta.empty,
+    )

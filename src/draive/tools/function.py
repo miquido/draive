@@ -6,6 +6,8 @@ from collections.abc import (
     MutableMapping,
     MutableSequence,
 )
+from copy import copy
+from enum import StrEnum
 from inspect import formatannotation, isasyncgenfunction, iscoroutinefunction, unwrap
 from types import UnionType
 from typing import (
@@ -192,8 +194,29 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         Self
             Updated tool instance.
         """
+        if function is None or function is self._call:
+            # the same function was already accepted and its schema inferred, copying
+            # keeps both instead of resolving them again
+            updated: Self = copy(self)
+            updated.name = name or self.name
+            updated.description = description if description is not None else self.description
+            declared: ModelToolParametersSpecification | None = (
+                parameters if parameters is not None else self._declared_parameters
+            )
+            updated._declared_parameters = declared
+            updated.parameters = declared if declared is not None else self.parameters
+            updated.specification = ModelToolFunctionSpecification(
+                name=updated.name,
+                description=updated.description,
+                parameters=updated.parameters,
+                meta=Meta.of(meta) if meta is not None else self.specification.meta,
+            )
+            updated.handling = handling if handling is not None else self.handling
+            updated.execution = execution if execution is not None else self.execution
+            return updated
+
         return self.__class__(
-            function or self._call,
+            function,
             name=name or self.name,
             description=description if description is not None else self.description,
             parameters=parameters if parameters is not None else self._declared_parameters,
@@ -207,9 +230,50 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
 class CoroutineTool[**Args, Result: Multimodal = MultimodalContent](
     _ToolFunction[Args, Coroutine[None, None, Result]]
 ):
-    """Tool adapter wrapping an async function returning multimodal content."""
+    """Tool adapter wrapping an async function returning multimodal content.
+
+    Raises
+    ------
+    TypeError
+        When the wrapped function declares a return type of which no value is
+        multimodal content, i.e. ``int``, ``None`` or ``list[str]`` - a union with a
+        content type, i.e. ``str | None``, is accepted. Raised on construction, also
+        when the function is replaced through ``updating``.
+    """
 
     __slots__ = ()
+
+    def __init__(
+        self,
+        /,
+        function: Callable[Args, Coroutine[None, None, Result]],
+        *,
+        name: str,
+        description: str | None,
+        parameters: ModelToolParametersSpecification | None,
+        handling: ModelToolHandling,
+        meta: Meta,
+        execution: ToolExecution = "inline",
+    ) -> None:
+        super().__init__(
+            function,
+            name=name,
+            description=description,
+            parameters=parameters,
+            handling=handling,
+            meta=meta,
+            execution=execution,
+        )
+        # resolved again only after the function was resolved, so its errors stay first
+        type_hints: dict[str, Any] = get_type_hints(function, include_extras=True)
+        if "return" in type_hints and _excludes(type_hints["return"], _CONTENT_TYPES, frozenset()):
+            raise TypeError(
+                f"Unsupported result of tool `{name}`,"
+                f" `{formatannotation(type_hints['return'])}` is never multimodal content,"
+                " tools have to return one of"
+                f" {', '.join(kind.__name__ for kind in _CONTENT_TYPES)}"
+                " - convert other values i.e. to a string"
+            )
 
     async def call(
         self,
@@ -397,10 +461,10 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
         If the provided callable is neither an async coroutine function nor an
         async generator function. Streaming tools have to be async generators -
         an arbitrary async iterable cannot release its resources deterministically
-        when a consumer closes the stream early. Also raised when an async function
-        declares a return type of which no value is multimodal content, i.e. ``int``,
-        ``None`` or ``list[str]`` - a union with a content type, i.e. ``str | None``,
-        is accepted.
+        when a consumer closes the stream early. Also raised, by ``CoroutineTool``,
+        when an async function declares a return type of which no value is multimodal
+        content, i.e. ``int``, ``None`` or ``list[str]`` - a union with a content type,
+        i.e. ``str | None``, is accepted.
     """
 
     @overload
@@ -418,7 +482,7 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
         | Callable[Arg, Coroutine[None, None, Res]],
     ) -> CoroutineTool[Arg, Res] | GeneratorTool[Arg]:
         if iscoroutinefunction(unwrap(function)):
-            coroutine_tool = CoroutineTool[Arg, Res](
+            return CoroutineTool[Arg, Res](
                 function=function,  # pyright: ignore[reportArgumentType]
                 name=name or function.__name__,
                 description=description,
@@ -427,18 +491,6 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
                 execution=execution,
                 meta=Meta.of(meta),
             )
-            # resolved again only after the tool resolved them, so its errors stay first
-            type_hints: dict[str, Any] = get_type_hints(function, include_extras=True)
-            if "return" in type_hints and _excludes(type_hints["return"], _CONTENT_TYPES):
-                raise TypeError(
-                    f"Unsupported result of tool `{coroutine_tool.name}`,"
-                    f" `{formatannotation(type_hints['return'])}` is never multimodal content,"
-                    " tools have to return one of"
-                    f" {', '.join(kind.__name__ for kind in _CONTENT_TYPES)}"
-                    " - convert other values i.e. to a string"
-                )
-
-            return coroutine_tool
 
         if isasyncgenfunction(unwrap(function)):
             return GeneratorTool[Arg](
@@ -469,31 +521,36 @@ _CONTENT_TYPES: tuple[type[Any], ...] = get_args(Multimodal)
 def _excludes(
     annotation: Any,
     kinds: tuple[type[Any], ...],
+    visited: frozenset[TypeAliasType],
     /,
 ) -> bool:
     # true only when no value of the annotation can be an instance of kinds, anything
     # not classified with confidence is assumed to allow one - a false rejection of a
-    # working tool is worse than a call failing later
-    if isinstance(annotation, TypeAliasType):
-        return _excludes(annotation.__value__, kinds)
+    # working tool is worse than a call failing later. visited are the aliases being
+    # classified, one met again refers to itself and is not classifiable
+    origin: Any = get_origin(annotation)
+    # parameters of a generic alias are not substituted
+    alias: Any = annotation if isinstance(annotation, TypeAliasType) else origin
+    if isinstance(alias, TypeAliasType):
+        if alias in visited:
+            return False
+
+        return _excludes(alias.__value__, kinds, visited | {alias})
 
     if isinstance(annotation, UnionType):
-        return all(_excludes(member, kinds) for member in get_args(annotation))
+        return all(_excludes(member, kinds, visited) for member in get_args(annotation))
 
-    origin: Any = get_origin(annotation)
     if origin is Annotated:
-        return _excludes(get_args(annotation)[0], kinds)
+        return _excludes(get_args(annotation)[0], kinds, visited)
 
     if origin is Literal:
         return not any(isinstance(value, kinds) for value in get_args(annotation))
-
-    if isinstance(origin, TypeAliasType):  # parameters of a generic alias are not substituted
-        return _excludes(origin.__value__, kinds)
 
     return _class_excludes(
         origin if origin is not None else annotation,
         get_args(annotation),
         kinds,
+        visited,
     )
 
 
@@ -501,6 +558,7 @@ def _class_excludes(
     declared: Any,
     arguments: tuple[Any, ...],
     kinds: tuple[type[Any], ...],
+    visited: frozenset[TypeAliasType],
     /,
 ) -> bool:
     if not isinstance(declared, type) or declared in (object, Any):
@@ -508,13 +566,16 @@ def _class_excludes(
 
     if issubclass(declared, Awaitable):
         # a plain wrapper of a coroutine function may declare the coroutine it returns
-        return bool(arguments) and _excludes(arguments[-1], kinds)
+        return bool(arguments) and _excludes(arguments[-1], kinds, visited)
 
     try:
         if issubclass(declared, kinds):
             return False
 
-        wider: tuple[type[Any], ...] = tuple(kind for kind in kinds if issubclass(kind, declared))
+        # StrEnum members are str, so the enums it derives from can hold them
+        wider: tuple[type[Any], ...] = tuple(
+            kind for kind in (*kinds, StrEnum) if issubclass(kind, declared)
+        )
         # str is the only kind which is a container too, of its own elements - a container
         # of elements of a class unrelated to str is never str
         foreign_elements: bool = any(
@@ -528,4 +589,4 @@ def _class_excludes(
     except TypeError:  # protocols without runtime checks can't be compared
         return False
 
-    return all(kind is str and foreign_elements for kind in wider)
+    return all(issubclass(kind, str) and foreign_elements for kind in wider)
