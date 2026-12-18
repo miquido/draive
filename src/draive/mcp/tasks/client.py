@@ -12,8 +12,8 @@ from draive.mcp.extensions import (
     MCPSentRequest,
     decoded,
     identified,
-    listing_deadline,
-    loggable,
+    overall_deadline,
+    routed,
 )
 from draive.mcp.tasks.types import (
     MCP_TASKS_EXTENSION,
@@ -283,7 +283,7 @@ class MCPTasksClient:
 
         server: str = self._client.identifier
         # one deadline over every read and sleep; the task is left running (TDS-003 FR-37)
-        async with listing_deadline("tasks/get", limit=timeout, server=server):
+        async with overall_deadline("tasks/get", limit=timeout, server=server):
             while True:
                 # a failed read ends the wait as it is (TDS-003 FR-38)
                 match await self.get(task_id):
@@ -451,18 +451,6 @@ def _unknown_task(
     return ToolError(f"Task is unknown or expired on MCP server {server}")
 
 
-def _routed(
-    clients: Mapping[str, MCPTasksClient],
-    server: str,
-    /,
-) -> MCPTasksClient:
-    client: MCPTasksClient | None = clients.get(server)
-    if client is None:
-        raise ToolError(f"Unknown MCP server: {loggable(server)}")
-
-    return client
-
-
 def _status_tool(
     clients: Mapping[str, MCPTasksClient],
     /,
@@ -487,7 +475,7 @@ def _status_tool(
         tool: str,
         task_id: str,
     ) -> str | MultimodalContent:
-        client: MCPTasksClient = _routed(clients, server)
+        client: MCPTasksClient = routed(clients, server)
         task: MCPTask | MCPInputRequiredTask
         try:
             task = await client.__mcp_task__(task_id)
@@ -549,7 +537,7 @@ def _cancel_tool(
         server: str,
         task_id: str,
     ) -> str:
-        client: MCPTasksClient = _routed(clients, server)
+        client: MCPTasksClient = routed(clients, server)
         try:
             await client.cancel(task_id)
 

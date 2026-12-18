@@ -301,7 +301,8 @@ def _extension(
 
 
 def _extended(server: MCPServer, *extensions: MCPServerExtension) -> MCPServer:
-    return server._extended(*extensions)  # pyright: ignore[reportPrivateUsage]
+    server._extensions = (*server._extensions, *extensions)  # pyright: ignore[reportPrivateUsage]
+    return server
 
 
 async def _echo(request: MCPRequest) -> Mapping[str, BasicValue]:

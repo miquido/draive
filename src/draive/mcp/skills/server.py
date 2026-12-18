@@ -6,8 +6,7 @@ from typing import Final
 from haiway import BasicValue, ctx
 
 from draive.mcp.extensions import (
-    RESULT_CACHE_SCOPE,
-    RESULT_TTL_MS,
+    RESULT_CACHE,
     MCPRequest,
     MCPServerExtension,
     MCPServing,
@@ -235,8 +234,7 @@ async def _skills_list(
     check_no_cursor(request)
     return MCPListSkillsResult(
         skills=ctx.state(MCPServing).skills.entries,
-        ttl_ms=RESULT_TTL_MS,
-        cache_scope=RESULT_CACHE_SCOPE,
+        **RESULT_CACHE,
     ).to_basic_object()
 
 
@@ -251,8 +249,7 @@ async def _skills_get(
         if entry.uri == uri:
             return MCPGetSkillResult(
                 skill=entry,
-                ttl_ms=RESULT_TTL_MS,
-                cache_scope=RESULT_CACHE_SCOPE,
+                **RESULT_CACHE,
             ).to_basic_object()
 
     raise MCPProtocolError(INVALID_PARAMS, "Skill not found", {"uri": uri})
@@ -272,8 +269,7 @@ async def _directory_read(
 
     return MCPDirectoryReadResult(
         resources=children,
-        ttl_ms=RESULT_TTL_MS,
-        cache_scope=RESULT_CACHE_SCOPE,
+        **RESULT_CACHE,
     ).to_basic_object()
 
 

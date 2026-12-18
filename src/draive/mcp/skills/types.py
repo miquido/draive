@@ -63,6 +63,13 @@ class MCPSkillFile(State):
     size: Annotated[int, Verifier(_verified_size)]
 
 
+def _root(
+    uri: str,
+    /,
+) -> str:
+    return uri.removesuffix("SKILL.md")
+
+
 @final
 class MCPSkillManifest(State):
     """``Skill`` of the extension schema whose ``resources`` lists the skill's files."""
@@ -70,6 +77,11 @@ class MCPSkillManifest(State):
     uri: str
     frontmatter: Mapping[str, BasicValue]
     resources: Sequence[MCPSkillFile]
+
+    @property
+    def root(self) -> str:
+        """URI of the skill's root directory, with the trailing slash."""
+        return _root(self.uri)
 
 
 @final
@@ -79,6 +91,11 @@ class MCPDynamicSkillManifest(State):
     uri: str
     frontmatter: Mapping[str, BasicValue]
     resources: Literal["dynamic"]
+
+    @property
+    def root(self) -> str:
+        """URI of the skill's root directory, with the trailing slash."""
+        return _root(self.uri)
 
 
 type MCPSkillEntry = MCPSkillManifest | MCPDynamicSkillManifest
@@ -220,8 +237,7 @@ def _check_files(
     if entry.uri not in uris:
         raise ValueError("Skill entry files do not list its SKILL.md")
 
-    root: str = entry.uri.removesuffix("SKILL.md")  # keeps the slash ending the root
-    if any(not uri.startswith(root) for uri in uris):
+    if any(not uri.startswith(entry.root) for uri in uris):
         raise ValueError("Skill entry lists a file outside its root")
 
     if len(set(uris)) != len(uris):

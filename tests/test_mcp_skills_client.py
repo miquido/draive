@@ -545,6 +545,27 @@ async def test_listing_is_reused_only_until_its_ttl_passes() -> None:
     assert len(server.sent("skills/list")) == 2
 
 
+@pytest.mark.asyncio
+async def test_listing_lifetime_counts_each_page_from_its_receipt() -> None:
+    class Paged(_Skills):
+        async def __call__(self, method: str, params: Mapping[str, Any]) -> _Answer:
+            if params.get("cursor") == "c":
+                await asyncio.sleep(1.0)
+                return {"skills": [_entry("b")], "ttlMs": 60_000}
+
+            return {"skills": [_entry("a")], "nextCursor": "c", "ttlMs": 2_000}
+
+    server = _Server(Paged())
+    async with _client(server) as skills:
+        await skills.skills()
+        await skills.skills()  # within 2 s of the first page, 1 s after it
+        await asyncio.sleep(1.5)
+        # past 2 s of the first page by 0.5 s, though within 2 s of the listing's end
+        await skills.skills()
+
+    assert server.sent("skills/list") == [{}, {"cursor": "c"}, {}, {"cursor": "c"}]
+
+
 # --- FR-43: loading by URI ---
 
 

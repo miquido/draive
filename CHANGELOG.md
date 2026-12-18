@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.127.2
+
+### Changed
+
+- The skills tools of `MCPSkillsClient.tools(...)` answer an unknown server with
+    `Unknown MCP server: <server>`, as the tasks tools do, and no longer list the known servers.
+- Internal refactoring of `draive.mcp`: one owner each for routing a model-given server name,
+    following listing cursors, the fields of task answers, the cache fields of results and the root
+    of a skill entry; `MCPServer._extended` removed.
+
+### Fixed
+
+- The skills tools escape the server name and the skill URI a model passes before quoting them in
+    an error, which draive logs, so they can no longer forge log lines.
+
 ## 0.127.1
 
 ### Fixed

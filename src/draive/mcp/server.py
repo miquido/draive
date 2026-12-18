@@ -1,4 +1,3 @@
-import copy
 import json
 from asyncio import CancelledError
 from base64 import b64decode
@@ -33,8 +32,7 @@ from starlette.routing import Route
 from starlette.types import ASGIApp
 
 from draive.mcp.extensions import (
-    RESULT_CACHE_SCOPE,
-    RESULT_TTL_MS,
+    RESULT_CACHE,
     MCPRequest,
     MCPServerExtension,
     MCPServing,
@@ -263,19 +261,6 @@ class MCPServer:
         # built here so that its configuration errors surface at construction
         self._endpoint: MCPEndpoint = self._prepared_endpoint(observability=observability)
 
-    def _extended(
-        self,
-        *extensions: MCPServerExtension,
-    ) -> MCPServer:
-        # private seam: a server like this one which also registers `extensions`, as the
-        # derived skills and tasks extensions will (D-72); the copy is a distinct server
-        # with an identity and an endpoint of its own (FR-114), bound to the copy
-        extended: MCPServer = copy.copy(self)
-        extended._extensions = (*self._extensions, *extensions)
-        extended._identity = uuid4()
-        extended._endpoint = extended._prepared_endpoint(observability=self._observability)
-        return extended
-
     async def __aenter__(self) -> State:
         """Enter the server as a haiway ``Disposable`` of its host (FR-131).
 
@@ -493,8 +478,7 @@ class MCPServer:
                 else Missing,
             ),
             instructions=self._instructions,
-            ttl_ms=RESULT_TTL_MS,
-            cache_scope=RESULT_CACHE_SCOPE,
+            **RESULT_CACHE,
         ).to_basic_object()
 
     def _subscription(
@@ -534,8 +518,7 @@ class MCPServer:
         check_no_cursor(request)
         return MCPListToolsResult(
             tools=self._tools_listing,
-            ttl_ms=RESULT_TTL_MS,
-            cache_scope=RESULT_CACHE_SCOPE,
+            **RESULT_CACHE,
         ).to_basic_object()
 
     async def _tools_call(
@@ -582,8 +565,7 @@ class MCPServer:
         check_no_cursor(request)
         return MCPListResourcesResult(
             resources=self._resources_listing,
-            ttl_ms=RESULT_TTL_MS,
-            cache_scope=RESULT_CACHE_SCOPE,
+            **RESULT_CACHE,
         ).to_basic_object()
 
     async def _templates_list(
@@ -593,8 +575,7 @@ class MCPServer:
         check_no_cursor(request)
         return MCPListResourceTemplatesResult(
             resource_templates=self._templates_listing,
-            ttl_ms=RESULT_TTL_MS,
-            cache_scope=RESULT_CACHE_SCOPE,
+            **RESULT_CACHE,
         ).to_basic_object()
 
     async def _resources_read(
@@ -613,8 +594,7 @@ class MCPServer:
         if skill_file is not None:
             return MCPReadResourceResult(
                 contents=(skill_file,),
-                ttl_ms=RESULT_TTL_MS,
-                cache_scope=RESULT_CACHE_SCOPE,
+                **RESULT_CACHE,
             ).to_basic_object()
 
         resource: Resource
@@ -641,8 +621,7 @@ class MCPServer:
 
         return MCPReadResourceResult(
             contents=(_resource_contents(resource, uri=uri),),
-            ttl_ms=RESULT_TTL_MS,
-            cache_scope=RESULT_CACHE_SCOPE,
+            **RESULT_CACHE,
         ).to_basic_object()
 
 

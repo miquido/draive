@@ -14,8 +14,9 @@ from draive.mcp.extensions import (
     decoded,
     expiry,
     identified,
-    listing_deadline,
     loggable,
+    paged,
+    routed,
 )
 from draive.mcp.skills.types import (
     MCP_SKILLS_EXTENSION,
@@ -88,7 +89,7 @@ class _RemoteSkill(State):
     @property
     def directory(self) -> str:
         """URI of the skill's root directory, without a trailing slash."""
-        return self.entry.uri.removesuffix(f"/{_SKILL_FILE}")
+        return self.entry.root.removesuffix("/")
 
     def covers(
         self,
@@ -338,43 +339,20 @@ class MCPSkillsClient:
 
     async def _listing_requested(self) -> _Listing:
         skills: list[_RemoteSkill] = []
-        expiries: list[int] = []
-        cursor: str | None = None
-        requested: set[str | None] = {cursor}
-        # one deadline over every page, as for the core listings (TDS-001 FR-19)
-        async with listing_deadline(
-            "skills/list",
-            limit=self._client.__mcp_session__().request_timeout,
-            server=self._client.identifier,
-        ):
-            while True:
-                page: _SkillsPage = decoded(
-                    _SkillsPage,
-                    await self._client.request(
-                        "skills/list",
-                        {} if cursor is None else {"cursor": cursor},
-                    ),
-                    method="skills/list",
-                    server=self._client.identifier,
-                )
-                expiries.append(expiry(page.ttl_ms))
-                for value in page.skills:
-                    try:
-                        skills.append(self._remote(value))
 
-                    # one invalid entry does not hide the others (FR-52)
-                    except ValueError as exc:
-                        self._log_invalid(value, exc)
+        def listed(page: _SkillsPage) -> None:
+            for value in page.skills:
+                try:
+                    skills.append(self._remote(value))
 
-                # a cursor requested before means the server cycles (FR-23)
-                if page.next_cursor is Missing or page.next_cursor in requested:
-                    break
+                # one invalid entry does not hide the others (FR-52)
+                except ValueError as exc:
+                    self._log_invalid(value, exc)
 
-                cursor = page.next_cursor
-                requested.add(cursor)
-
-        # a listing is as fresh as its stalest page (FR-24)
-        return _Listing(skills=tuple(skills), expires=min(expiries))
+        expires: int = await paged(
+            self._client.__mcp_session__(), "skills/list", {}, _SkillsPage, listed
+        )
+        return _Listing(skills=tuple(skills), expires=expires)
 
     async def __mcp_skill__(
         self,
@@ -544,48 +522,33 @@ class MCPSkillsClient:
             return _DirectoryUnavailable()  # no directory read is sent (FR-31)
 
         children: list[MCPResource] = []
-        cursor: str | None = None
-        requested: set[str | None] = {cursor}
-        try:
-            # one deadline over every page, as for the core listings (TDS-001 FR-19)
-            async with listing_deadline(
-                "resources/directory/read",
-                limit=self._client.__mcp_session__().request_timeout,
-                server=self._client.identifier,
-            ):
-                while True:
-                    page: MCPDirectoryReadResult = decoded(
-                        MCPDirectoryReadResult,
-                        await self._client.request(
-                            "resources/directory/read",
-                            {"uri": uri} if cursor is None else {"uri": uri, "cursor": cursor},
-                        ),
-                        method="resources/directory/read",
-                        server=self._client.identifier,
+
+        def listed(page: MCPDirectoryReadResult) -> None:
+            for child in page.resources:
+                try:
+                    check_directory_child(child)
+
+                # one invalid child does not hide the others (FR-52)
+                except ValueError as exc:
+                    ctx.log_warning(
+                        "MCP skills client %s skipped the invalid child %s of %s: %s",
+                        self._client.identifier,
+                        loggable(child.uri),
+                        loggable(uri),
+                        exc,  # the rule violated, never a value
                     )
-                    for child in page.resources:
-                        try:
-                            check_directory_child(child)
+                    continue
 
-                        # one invalid child does not hide the others (FR-52)
-                        except ValueError as exc:
-                            ctx.log_warning(
-                                "MCP skills client %s skipped the invalid child %s of %s: %s",
-                                self._client.identifier,
-                                loggable(child.uri),
-                                loggable(uri),
-                                exc,  # the rule violated, never a value
-                            )
-                            continue
+                children.append(child)
 
-                        children.append(child)
-
-                    # a cursor requested before means the server cycles (FR-64)
-                    if page.next_cursor is Missing or page.next_cursor in requested:
-                        break
-
-                    cursor = page.next_cursor
-                    requested.add(cursor)
+        try:
+            await paged(
+                self._client.__mcp_session__(),
+                "resources/directory/read",
+                {"uri": uri},
+                MCPDirectoryReadResult,
+                listed,
+            )
 
         # a passed deadline fails as a page timing out does (FR-34)
         except MCPException as exc:
@@ -606,7 +569,7 @@ class MCPSkillsClient:
 
         received: MCPReceivedSkill = skill_entry(value)
         name: str = received.name
-        root: str = received.entry.uri.removesuffix(_SKILL_FILE)  # keeps the slash ending it
+        root: str = received.entry.root
         match received.entry:
             case MCPSkillManifest() as entry:
                 files: Mapping[str, MCPSkillFile] = {
@@ -817,7 +780,7 @@ class MCPSkillsClient:
             # an unknown file or directory (FR-34, FR-69)
             return SkillResourceMissing(
                 name,
-                path=uri.removeprefix(entry.uri.removesuffix(_SKILL_FILE)),
+                path=uri.removeprefix(entry.root),
             )
 
         return SkillLoadingFailed(name, source=f"{self._client.identifier} {uri}")
@@ -861,7 +824,7 @@ class MCPSkillsClient:
         self._invalidations += 1
         self._listing = None
         self._entries.pop(entry.uri, None)
-        root: str = entry.uri.removesuffix(_SKILL_FILE)
+        root: str = entry.root
         self._files = {
             key: content for key, content in self._files.items() if not key[0].startswith(root)
         }
@@ -1077,26 +1040,13 @@ class _SkillsTools:
             for server, remote in listed
         )
 
-    def _client(
-        self,
-        server: str,
-        /,
-    ) -> MCPSkillsClient:
-        client: MCPSkillsClient | None = self._clients.get(server)
-        if client is None:
-            raise ToolError(
-                f"Unknown skill server `{server}`, the servers are: {', '.join(self._clients)}"
-            )
-
-        return client
-
     async def _read_skill(
         self,
         server: str,
         uri: str,
         /,
     ) -> str:
-        client: MCPSkillsClient = self._client(server)
+        client: MCPSkillsClient = routed(self._clients, server)
         remote: _RemoteSkill
         content: ResourceContent
         parsed: ParsedSkillFile
@@ -1107,7 +1057,7 @@ class _SkillsTools:
 
         except (SkillException, MCPException) as exc:
             raise ToolError(
-                f"Reading skill `{uri}` of server `{server}` failed: {_failure(exc)}"
+                f"Reading skill `{loggable(uri)}` of server `{server}` failed: {_failure(exc)}"
             ) from exc
 
         reads: SkillReads = SkillReads()
@@ -1125,7 +1075,7 @@ class _SkillsTools:
         uri: str,
         /,
     ) -> str | ResourceContent:
-        client: MCPSkillsClient = self._client(server)
+        client: MCPSkillsClient = routed(self._clients, server)
         # the activation found now is the one the whole call uses (FR-62)
         activation: _Activation = self._activation(server, uri)
         read: _SkillRead
@@ -1134,7 +1084,7 @@ class _SkillsTools:
 
         except (SkillException, MCPException) as exc:
             raise ToolError(
-                f"Reading `{uri}` of server `{server}` failed: {_failure(exc)}"
+                f"Reading `{loggable(uri)}` of server `{server}` failed: {_failure(exc)}"
             ) from exc
 
         match read:
@@ -1158,7 +1108,7 @@ class _SkillsTools:
                 return activation.reads.result(
                     activation.remote.skill,
                     content,
-                    failure=f"Reading `{uri}` of server `{server}` failed",
+                    failure=f"Reading `{loggable(uri)}` of server `{server}` failed",
                 )
 
     def _activation(
@@ -1174,8 +1124,8 @@ class _SkillsTools:
         ]
         if not covering:
             raise ToolError(
-                f"`{uri}` of server `{server}` is no file of a skill read in this session,"
-                " call read_skill for the skill first"
+                f"`{loggable(uri)}` of server `{server}` is no file of a skill read in this"
+                " session, call read_skill for the skill first"
             )
 
         # the innermost skill when roots are nested

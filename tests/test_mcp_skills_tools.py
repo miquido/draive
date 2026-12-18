@@ -364,6 +364,15 @@ async def test_read_skill_of_an_unknown_server_names_it() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["read_skill", "read_skill_resource"])
+async def test_read_skill_escapes_the_unknown_server_it_reports(name: str) -> None:
+    async with _loaded(_serving(_described("a", "Alpha"))) as tools:
+        message: str = await _failed(tools[name], server="z\nforged", uri=_A)
+
+    assert message == "Unknown MCP server: z\\nforged"
+
+
+@pytest.mark.asyncio
 async def test_read_skill_of_a_skill_the_server_does_not_serve_names_the_server_and_uri() -> None:
     async with _loaded(_serving(_described("a", "Alpha"))) as tools:
         message: str = await _failed(
@@ -373,6 +382,30 @@ async def test_read_skill_of_a_skill_the_server_does_not_serve_names_the_server_
     assert "docs" in message
     assert "skill://missing/SKILL.md" in message
     assert "unavailable" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["read_skill", "read_skill_resource"])
+async def test_read_skill_escapes_the_uri_it_reports(name: str) -> None:
+    async with _loaded(_serving(_described("a", "Alpha"))) as tools:
+        message: str = await _failed(
+            tools[name], server="docs", uri="skill://missing/x\nforged/SKILL.md"
+        )
+
+    assert "\n" not in message
+    assert "skill://missing/x\\nforged/SKILL.md" in message
+
+
+@pytest.mark.asyncio
+async def test_read_skill_resource_escapes_the_uri_of_a_failed_read() -> None:
+    async with _loaded(_serving(_described("a", "Alpha"))) as tools:
+        await _text(tools["read_skill"], server="docs", uri=_A)
+        message: str = await _failed(
+            tools["read_skill_resource"], server="docs", uri="skill://a/x\nforged.md"
+        )
+
+    assert "\n" not in message
+    assert "skill://a/x\\nforged.md" in message
 
 
 @pytest.mark.asyncio

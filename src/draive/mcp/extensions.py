@@ -10,7 +10,7 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from time import monotonic, monotonic_ns
-from typing import ClassVar, Final, Literal, Protocol, final
+from typing import ClassVar, Final, Literal, Protocol, ReadOnly, Self, TypedDict, final
 from uuid import UUID
 
 from haiway import BasicValue, Missing, State, ValidationError, ctx
@@ -24,7 +24,7 @@ from draive.mcp.types import (
     MCPProtocolError,
     MCPTimeout,
 )
-from draive.tools import Tool
+from draive.tools import Tool, ToolError
 
 __all__ = (
     "MCPClientExtension",
@@ -317,9 +317,14 @@ class MCPExtensionClient(Protocol):
 
 # --- private to draive.mcp ---
 
-# cache fields of every cacheable result a server sends, constants (FR-16, D-15)
-RESULT_TTL_MS: Final[int] = 0
-RESULT_CACHE_SCOPE: Final[Literal["private"]] = "private"
+
+class _ResultCache(TypedDict):
+    ttl_ms: ReadOnly[int]
+    cache_scope: ReadOnly[Literal["private"]]
+
+
+# cache fields of every cacheable result a server sends, splatted into each (FR-16, D-15)
+RESULT_CACHE: Final[_ResultCache] = {"ttl_ms": 0, "cache_scope": "private"}
 # characters of a received text a log line holds at most
 _LOGGED_TEXT_LIMIT: Final[int] = 128
 
@@ -377,17 +382,18 @@ def expiry(
 
 
 @asynccontextmanager
-async def listing_deadline(
+async def overall_deadline(
     method: str,
     /,
     *,
     limit: float,
     server: str,
 ) -> AsyncGenerator[None]:
-    """Bound every page of one listing by one deadline of ``limit`` seconds, raising
-    ``MCPTimeout`` with ``method`` when it passes (FR-19, D-103)."""
-    # one deadline over every page of a listing, as a server can issue a fresh cursor forever;
-    # each page keeps its own request timeout, which never ends later than this one
+    """Bound a sequence of requests by one deadline of ``limit`` seconds, raising
+    ``MCPTimeout`` with ``method`` when it passes: every page of one listing (FR-19, D-103),
+    every read and sleep of a task wait (TDS-003 FR-37)."""
+    # one deadline over the whole sequence, as a server can issue a fresh cursor or keep a task
+    # working forever; each request keeps its own timeout, which never ends later than this one
     deadline: Timeout = timeout(limit)
     try:
         async with deadline:
@@ -410,7 +416,34 @@ def loggable(
     return escaped if len(text) <= _LOGGED_TEXT_LIMIT else f"{escaped}..."
 
 
-def decoded[Result: State](
+def routed[Client](
+    clients: Mapping[str, Client],
+    server: str,
+    /,
+) -> Client:
+    # the server a model names, refused visibly to the model when unknown, its name escaped
+    # as the text of a tool error is logged (TDS-002 FR-36, TDS-003 FR-47)
+    client: Client | None = clients.get(server)
+    if client is None:
+        raise ToolError(f"Unknown MCP server: {loggable(server)}")
+
+    return client
+
+
+class _Decodable(Protocol):
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, BasicValue], /, *, ignore_extra: bool) -> Self: ...
+
+
+class _Page(_Decodable, Protocol):
+    @property
+    def next_cursor(self) -> str | Missing: ...
+
+    @property
+    def ttl_ms(self) -> int | Missing: ...
+
+
+def decoded[Result: _Decodable](
     kind: type[Result],
     result: Mapping[str, BasicValue],
     /,
@@ -427,6 +460,40 @@ def decoded[Result: State](
             f"MCP server answered {method} with an invalid result",
             server=server,
         ) from None
+
+
+async def paged[Page: _Page](
+    session: MCPClientSession,
+    method: str,
+    params: Mapping[str, BasicValue],
+    kind: type[Page],
+    each: Callable[[Page], None],
+    /,
+) -> int:
+    # every page of a listing within one deadline (FR-19, D-103), handed to ``each``; the
+    # listing is as fresh as its stalest page (FR-17), each counted from its receipt
+    # (TDS-002 FR-24)
+    expiries: list[int] = []
+    cursor: str | None = None
+    requested: set[str | None] = {cursor}
+    async with overall_deadline(method, limit=session.request_timeout, server=session.identifier):
+        while True:
+            page: Page = decoded(
+                kind,
+                await session.request(
+                    method, params if cursor is None else {**params, "cursor": cursor}
+                ),
+                method=method,
+                server=session.identifier,
+            )
+            expiries.append(expiry(page.ttl_ms))
+            each(page)
+            # a cursor requested before means the server cycles (FR-19, TDS-002 FR-23, FR-64)
+            if page.next_cursor is Missing or page.next_cursor in requested:
+                return min(expiries)
+
+            cursor = page.next_cursor
+            requested.add(cursor)
 
 
 def identified[Item](
