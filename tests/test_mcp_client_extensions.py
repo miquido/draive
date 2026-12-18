@@ -450,7 +450,8 @@ async def _echo(request: MCPRequest) -> Mapping[str, BasicValue]:
 
 @pytest.mark.asyncio
 async def test_request_sends_an_extension_method() -> None:
-    server = MCPServer(name="s", version="1")._extended(  # pyright: ignore[reportPrivateUsage]
+    server = MCPServer(name="s", version="1")
+    server._extensions = (  # pyright: ignore[reportPrivateUsage]
         MCPServerExtension(
             identifier=_IDENTIFIER,
             settings={"k": 1},
@@ -458,7 +459,7 @@ async def test_request_sends_an_extension_method() -> None:
             methods={"x/echo": _echo},
             wrapping={},
             subscription_members=(),
-        )
+        ),
     )
     async with serve(server.asgi(), lifespan="on") as url:
         client = MCPClient.streamable_http(url=f"{url}/mcp", extensions=(_wrapper(),))

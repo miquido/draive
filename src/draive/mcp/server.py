@@ -1,4 +1,3 @@
-import copy
 import json
 from asyncio import CancelledError
 from base64 import b64decode
@@ -262,19 +261,6 @@ class MCPServer:
         self._identity: UUID = uuid4()
         # built here so that its configuration errors surface at construction
         self._endpoint: MCPEndpoint = self._prepared_endpoint(observability=observability)
-
-    def _extended(
-        self,
-        *extensions: MCPServerExtension,
-    ) -> MCPServer:
-        # private seam: a server like this one which also registers `extensions`, as the
-        # derived skills and tasks extensions will (D-72); the copy is a distinct server
-        # with an identity and an endpoint of its own (FR-114), bound to the copy
-        extended: MCPServer = copy.copy(self)
-        extended._extensions = (*self._extensions, *extensions)
-        extended._identity = uuid4()
-        extended._endpoint = extended._prepared_endpoint(observability=self._observability)
-        return extended
 
     async def __aenter__(self) -> State:
         """Enter the server as a haiway ``Disposable`` of its host (FR-131).

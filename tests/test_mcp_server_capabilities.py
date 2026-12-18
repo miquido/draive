@@ -143,7 +143,8 @@ async def test_capabilities_follow_the_configured_features(
 
 @pytest.mark.asyncio
 async def test_registered_extensions_are_advertised() -> None:
-    server = MCPServer(name="s", tools=[add])._extended(  # pyright: ignore[reportPrivateUsage]
+    server = MCPServer(name="s", tools=[add])
+    server._extensions = (  # pyright: ignore[reportPrivateUsage]
         _extension("x.example/e", {"a": True}),
         _extension("x.example/f", {}),
     )
