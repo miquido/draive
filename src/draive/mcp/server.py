@@ -32,8 +32,7 @@ from starlette.routing import Route
 from starlette.types import ASGIApp
 
 from draive.mcp.extensions import (
-    RESULT_CACHE_SCOPE,
-    RESULT_TTL_MS,
+    RESULT_CACHE,
     MCPRequest,
     MCPServerExtension,
     MCPServing,
@@ -479,8 +478,7 @@ class MCPServer:
                 else Missing,
             ),
             instructions=self._instructions,
-            ttl_ms=RESULT_TTL_MS,
-            cache_scope=RESULT_CACHE_SCOPE,
+            **RESULT_CACHE,
         ).to_basic_object()
 
     def _subscription(
@@ -520,8 +518,7 @@ class MCPServer:
         check_no_cursor(request)
         return MCPListToolsResult(
             tools=self._tools_listing,
-            ttl_ms=RESULT_TTL_MS,
-            cache_scope=RESULT_CACHE_SCOPE,
+            **RESULT_CACHE,
         ).to_basic_object()
 
     async def _tools_call(
@@ -568,8 +565,7 @@ class MCPServer:
         check_no_cursor(request)
         return MCPListResourcesResult(
             resources=self._resources_listing,
-            ttl_ms=RESULT_TTL_MS,
-            cache_scope=RESULT_CACHE_SCOPE,
+            **RESULT_CACHE,
         ).to_basic_object()
 
     async def _templates_list(
@@ -579,8 +575,7 @@ class MCPServer:
         check_no_cursor(request)
         return MCPListResourceTemplatesResult(
             resource_templates=self._templates_listing,
-            ttl_ms=RESULT_TTL_MS,
-            cache_scope=RESULT_CACHE_SCOPE,
+            **RESULT_CACHE,
         ).to_basic_object()
 
     async def _resources_read(
@@ -599,8 +594,7 @@ class MCPServer:
         if skill_file is not None:
             return MCPReadResourceResult(
                 contents=(skill_file,),
-                ttl_ms=RESULT_TTL_MS,
-                cache_scope=RESULT_CACHE_SCOPE,
+                **RESULT_CACHE,
             ).to_basic_object()
 
         resource: Resource
@@ -627,8 +621,7 @@ class MCPServer:
 
         return MCPReadResourceResult(
             contents=(_resource_contents(resource, uri=uri),),
-            ttl_ms=RESULT_TTL_MS,
-            cache_scope=RESULT_CACHE_SCOPE,
+            **RESULT_CACHE,
         ).to_basic_object()
 
 

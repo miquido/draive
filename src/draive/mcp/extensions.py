@@ -10,7 +10,7 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from time import monotonic, monotonic_ns
-from typing import ClassVar, Final, Literal, Protocol, Self, final
+from typing import ClassVar, Final, Literal, Protocol, ReadOnly, Self, TypedDict, final
 from uuid import UUID
 
 from haiway import BasicValue, Missing, State, ValidationError, ctx
@@ -317,9 +317,14 @@ class MCPExtensionClient(Protocol):
 
 # --- private to draive.mcp ---
 
-# cache fields of every cacheable result a server sends, constants (FR-16, D-15)
-RESULT_TTL_MS: Final[int] = 0
-RESULT_CACHE_SCOPE: Final[Literal["private"]] = "private"
+
+class _ResultCache(TypedDict):
+    ttl_ms: ReadOnly[int]
+    cache_scope: ReadOnly[Literal["private"]]
+
+
+# cache fields of every cacheable result a server sends, splatted into each (FR-16, D-15)
+RESULT_CACHE: Final[_ResultCache] = {"ttl_ms": 0, "cache_scope": "private"}
 # characters of a received text a log line holds at most
 _LOGGED_TEXT_LIMIT: Final[int] = 128
 
