@@ -205,7 +205,8 @@ async def _refused(host: str, port: int) -> bool:
     try:
         _, writer = await asyncio.open_connection(host, port)
 
-    except ConnectionRefusedError:
+    # a listener closing during the handshake resets it instead of refusing
+    except ConnectionRefusedError, ConnectionResetError:
         return True
 
     writer.close()
