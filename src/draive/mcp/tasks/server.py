@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime
@@ -35,6 +36,7 @@ from draive.mcp.tasks.types import (
 )
 from draive.mcp.types import INTERNAL_ERROR, INVALID_PARAMS, MCPError, MCPProtocolError
 from draive.tools import Tool
+from draive.utils._tasks import completed
 
 __all__ = ("tasks_extension",)
 
@@ -235,16 +237,22 @@ async def _tools_call(
             )
             raise MCPProtocolError(INTERNAL_ERROR, _INTERNAL_ERROR_MESSAGE)
 
+    # answered only once the job is stored (TDS-003 FR-3); the store is not interrupted midway,
+    # so a job stored for a request cancelled meanwhile is known, and cancelled before the
+    # cancellation propagates - its ID would never reach the client
+    creating: asyncio.Task[tuple[Job[_MCPTaskOutcome], JobSummary | None]] = asyncio.create_task(
+        _created(serving.server, request, principal_text)
+    )
+    job: Job[_MCPTaskOutcome]
     summary: JobSummary | None
-    try:  # answered only once the job is stored (TDS-003 FR-3)
-        job: Job[_MCPTaskOutcome]
-        with _jobs(MCPTasksJobs):
-            job = await Jobs.spawn(
-                _task_run,
-                _MCPTaskArgument(server=serving.server, request=request, principal=principal_text),
-            )
+    try:
+        job, summary = await completed(creating)
 
-        summary = await _summary(job.identifier)
+    except asyncio.CancelledError:
+        if not creating.cancelled() and creating.exception() is None:
+            await completed(asyncio.create_task(_withdrawn(creating.result()[0].identifier)))
+
+        raise
 
     # a store failure, a rejected argument or no jobs runtime bound; never the argument or the
     # exception's message in the log (TDS-003 FR-55, FR-26)
@@ -272,6 +280,45 @@ async def _tools_call(
             poll_interval_ms=_poll_interval_ms(tasks),
         ).to_basic_object(),
     }
+
+
+async def _created(
+    server: str,
+    request: MCPRequest,
+    principal: str | None,
+    /,
+) -> tuple[Job[_MCPTaskOutcome], JobSummary | None]:
+    job: Job[_MCPTaskOutcome]
+    with _jobs(MCPTasksJobs):
+        job = await Jobs.spawn(
+            _task_run,
+            _MCPTaskArgument(server=server, request=request, principal=principal),
+        )
+
+    try:
+        return (job, await _summary(job.identifier))
+
+    except Exception:  # answered as a failure, the task never reaches the client (FR-55)
+        await _withdrawn(job.identifier)
+        raise
+
+
+async def _withdrawn(
+    job: UUID,
+    /,
+) -> None:
+    # a task whose ID was never answered: nobody could read or cancel it
+    try:
+        with _jobs(MCPTasksJobs):
+            await Jobs.cancel(job)
+
+    except Exception as exc:
+        ctx.log_error(
+            "MCP server %s failed cancelling the unanswered job %s of a task: %s",
+            ctx.state(MCPServing).server,
+            job,
+            type(exc).__name__,
+        )
 
 
 async def _tasks_get(

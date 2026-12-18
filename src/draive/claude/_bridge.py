@@ -8,7 +8,18 @@ from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from typing import Any, Final, cast, final
 
 import h11
-from haiway import InMemoryJobsStore, Jobs, JobsMissing, State, ctx
+from haiway import (
+    InMemoryJobsStore,
+    Job,
+    Jobs,
+    JobsMissing,
+    JobSummary,
+    Missing,
+    Paginated,
+    Pagination,
+    State,
+    ctx,
+)
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from uvicorn import Config, Server
 from uvicorn.protocols.http.h11_impl import H11Protocol
@@ -36,6 +47,8 @@ _BODY_DEADLINE: Final[float] = 10.0
 # once - uvicorn ends a kept-alive connection idle after 5 s, but not one sending nothing at all
 # or headers a byte at a time, which would otherwise hold its connection open for good
 _HEADER_DEADLINE: Final[float] = 10.0
+# tasks of the run listed at once when it ends, a page of the jobs query
+_TASKS_PAGE: Final[int] = 100
 
 
 @final
@@ -96,8 +109,9 @@ async def bridged(
             yield f"http://{_HOST}:{listener.port}{_PATH}"
 
         finally:
-            # uvicorn closes the listener, waits for the calls in flight at most the grace and
-            # cancels the rest, then the jobs runtime is exited, the server after it
+            # uvicorn closes the listener, waits for the calls in flight and the task runs at most
+            # the grace and cancels the calls left, then the jobs runtime is exited, cancelling
+            # the task runs left, the server after it
             listener.should_exit = True
             await completed(host)
 
@@ -282,6 +296,66 @@ class _BridgeServer(Server):
     ) -> None:
         await super().startup(sockets=sockets)
         self._listening.set_result(self)
+
+    async def shutdown(
+        self,
+        sockets: list[socket.socket] | None = None,
+    ) -> None:
+        # the task runs get the grace of the calls in flight, alongside them - the jobs runtime
+        # cancels the ones still running once it is exited
+        settling: asyncio.Task[None] = asyncio.create_task(
+            _task_runs_settled(self.config.timeout_graceful_shutdown)
+        )
+        try:
+            await super().shutdown(sockets=sockets)
+
+        finally:
+            await completed(settling)
+
+
+async def _task_runs_settled(
+    grace: float | None,
+    /,
+) -> None:
+    # within the jobs runtime of the bridge: the tasks still pending never start, nothing would
+    # read their outcome, and the running ones are waited for until they settle or the grace ends
+    try:
+        async with asyncio.timeout(grace):
+            running: list[Job[State]] = []
+            pagination: Pagination = Pagination.of(limit=_TASKS_PAGE)
+            while True:
+                page: Paginated[JobSummary] = await Jobs.query(
+                    statuses=("pending", "claimed"),
+                    pagination=pagination,
+                )
+                for summary in page.items:
+                    match summary.status:
+                        case "pending":
+                            await Jobs.cancel(summary.identifier)
+
+                        case "claimed":
+                            job: Job[State] | Missing = await Jobs.handle(summary.identifier)
+                            if job is not Missing:  # gone once settled meanwhile
+                                running.append(job)
+
+                        case "finished" | "failed" | "cancelled":
+                            pass  # settled since it was listed
+
+                if page.token is None:
+                    break
+
+                pagination = page.pagination
+
+            # whatever their outcome, read by nobody once the run ends
+            await asyncio.gather(*(job.wait() for job in running), return_exceptions=True)
+
+    except TimeoutError:
+        pass  # the grace ended, the jobs runtime cancels them
+
+    except Exception as exc:  # the message can carry anything, the type only
+        ctx.log_error(
+            f"Claude Code tools server failed settling its tasks with {type(exc).__name__}"
+        )
 
 
 @final
