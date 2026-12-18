@@ -119,6 +119,11 @@ app = application(worker)  # no routes, runs the tasks of the store
     is `True` once its task was cancelled, is no longer held by the store or the runtime running it
     closed, and returns `False` outside a task run. Check it between the steps of a long tool and
     return.
+- Task tools have to check it. A cancelled task reports `cancelled` at once, but a tool which never
+    checks keeps its place in the jobs runtime until it ends, up to the time limit of a task (one
+    hour by default). The runtime runs only so many tasks at once, so such tools hold places later
+    tasks wait for - on the Claude Code bridge, which runs two tasks at once, two of them block the
+    tasks of the run.
 - A try interrupted by a runtime stop is given back to the store and runs again, from the start, on
     this or another runtime: write task tools to be safe to run twice.
 - A tool which ignores cancellation delays the exit of `Jobs.scope`, the runtime of the host, until

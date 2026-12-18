@@ -21,6 +21,9 @@
 
 ### Added
 
+- The [MCP tasks](docs/guides/MCPTasks.md) guide says that a cancelled task tool which never checks
+    `MCPServerTasks.cancel_requested()` keeps its place in the jobs runtime until it ends, two of
+    them blocking the tasks of a Claude Code run. Cancellation stays cooperative.
 - The [Basic MCP](docs/cookbooks/BasicMCP.md) cookbook says how Codex, MCP Inspector and the
     TypeScript SDK connect to `MCPServer`.
 

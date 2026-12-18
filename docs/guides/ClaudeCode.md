@@ -856,7 +856,9 @@ That runtime holds the MCP tasks only: the tools see the jobs runtime of the age
 none, in plain calls and when the agent has a jobs runtime also within task runs. Without one, a
 tool run as a task still sees the runtime of the run, and the jobs it starts end with the run. With
 Claude Code 2.1.349 task tools (`execution="task"`) still run synchronously within the call, because
-it does not declare the tasks extension on tool calls; see [MCP tasks](MCPTasks.md).
+it does not declare the tasks extension on tool calls; see [MCP tasks](MCPTasks.md). Should it run
+them as tasks, the bridge runs two at once, and a cancelled task tool which never checks
+`MCPServerTasks.cancel_requested()` keeps its place until it ends, up to the time limit of a task.
 
 ### Configured skills
 
