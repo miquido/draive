@@ -1,65 +1,75 @@
 # TDS-003 — MCP tasks
 
 - Status: implemented
-- Version: 0.14 (round 14: the grounding moved to 6d88d83, which requires haiway 0.74.0, with no
-    change of requirement or decision; the user's decision of 2026-12-17 on what a task run on the
-    Claude Code bridge of an agent without a jobs runtime sees, as D-86: the gap is documented, not
-    fixed (FR-46, FR-51), and leaves [Unverified](#unverified); the status set to `implemented` at
-    the final code commit 61d6e42, with [RQ-H-6](#rq-h-6--identifier-of-the-running-job) the one
-    change still outstanding on haiway; the grounding stated against 61d6e42, the record of
-    questions asked outside [Open questions](#open-questions) completed with D-81 and D-82, and D-38
-    annotated with the current name of its marker; round 13: the user's answers of 2026-12-17 to the
-    review of the implementation as D-83 to D-85: a principal that does not decode back to itself is
-    refused at task creation (FR-29, FR-51), `MCPServerTasks.cancel_requested()` is `False` in a
-    request served within a task run (FR-11, FR-60), and tools served through the Claude Code bridge
-    see the agent's jobs runtime, the bridge's own serving only its tasks (FR-46), with the case of
-    an agent without a jobs runtime recorded in [Unverified](#unverified); round 12: the user's
-    answer of 2026-12-17 on tools the listing skips as D-82: a tool `tools_fetch` leaves out counts
-    as not listed, so `start` sends it no `x-mcp-header` headers (FR-73); round 11: the user's
-    answer of 2026-12-17 to Q-5 as D-81: `MCPTasksClient.start` sends the called tool's
-    `x-mcp-header` headers (FR-73, FR-40); round 10: the user's answers of 2026-12-17 to the
-    escalation of phase 5 as D-74 to D-77, with the job ID of task-run logs required from haiway as
-    RQ-H-6, and the main agent's points for the guide of FR-51 as D-78 to D-80; round 9: haiway
-    0.73.1 pinned and the grounding stated against the landed MCP swap e006f4a as D-73; round 8:
-    TDS-001 D-105 of 2026-12-15 applied: task results are no longer checked against an
-    `outputSchema` (FR-32, C-7); round 7: plan step 0.4 of 2026-12-14: the citations re-grounded at
-    4fa0d24 and every decision ID of TDS-001 named with its document as D-71, and the live probe of
-    Claude Code 2.1.346 recorded as D-72; round 6: haiway 0.73.0 provides RQ-H-4, applied as D-69,
-    and every haiway citation is re-grounded at 0.73.0 as D-70; round 5: the decisions of 2026-12-14
-    applied as D-46 to D-68 to match TDS-001 version 0.12; round 4: review triage of version 0.3
-    applied as D-36 to D-45; round 3: the answers of 2026-12-11 to OQ-10 to OQ-21 as D-20 to D-30,
-    the main agent's defaults as D-31 to D-34 and its record of implied choices as D-35; no question
-    open)
-- Date: 2026-12-17
+- Version: 0.15 (round 15: the user's decision of 2026-12-18 after the interop testing as D-87, with
+    the main agent's derived D-88: `MCPTasksClient` names its task requests with `Mcp-Name` (FR-74),
+    the server answers a task request whose `Mcp-Name` is missing or mismatching with 400 and
+    `-32020` (FR-75), and a `taskId` that is no string gets that answer over HTTP instead of
+    FR-16's; the grounding moved to the code commit 24bc06a; round 14: the grounding moved to
+    6d88d83, which requires haiway 0.74.0, with no change of requirement or decision; the user's
+    decision of 2026-12-17 on what a task run on the Claude Code bridge of an agent without a jobs
+    runtime sees, as D-86: the gap is documented, not fixed (FR-46, FR-51), and leaves
+    [Unverified](#unverified); the status set to `implemented` at the final code commit 61d6e42,
+    with [RQ-H-6](#rq-h-6--identifier-of-the-running-job) the one change still outstanding on
+    haiway; the grounding stated against 61d6e42, the record of questions asked outside
+    [Open questions](#open-questions) completed with D-81 and D-82, and D-38 annotated with the
+    current name of its marker; round 13: the user's answers of 2026-12-17 to the review of the
+    implementation as D-83 to D-85: a principal that does not decode back to itself is refused at
+    task creation (FR-29, FR-51), `MCPServerTasks.cancel_requested()` is `False` in a request served
+    within a task run (FR-11, FR-60), and tools served through the Claude Code bridge see the agent's
+    jobs runtime, the bridge's own serving only its tasks (FR-46), with the case of an agent without
+    a jobs runtime recorded in [Unverified](#unverified); round 12: the user's answer of 2026-12-17
+    on tools the listing skips as D-82: a tool `tools_fetch` leaves out counts as not listed, so
+    `start` sends it no `x-mcp-header` headers (FR-73); round 11: the user's answer of 2026-12-17 to
+    Q-5 as D-81: `MCPTasksClient.start` sends the called tool's `x-mcp-header` headers (FR-73,
+    FR-40); round 10: the user's answers of 2026-12-17 to the escalation of phase 5 as D-74 to D-77,
+    with the job ID of task-run logs required from haiway as RQ-H-6, and the main agent's points for
+    the guide of FR-51 as D-78 to D-80; round 9: haiway 0.73.1 pinned and the grounding stated
+    against the landed MCP swap e006f4a as D-73; round 8: TDS-001 D-105 of 2026-12-15 applied: task
+    results are no longer checked against an `outputSchema` (FR-32, C-7); round 7: plan step 0.4 of
+    2026-12-14: the citations re-grounded at 4fa0d24 and every decision ID of TDS-001 named with its
+    document as D-71, and the live probe of Claude Code 2.1.346 recorded as D-72; round 6: haiway
+    0.73.0 provides RQ-H-4, applied as D-69, and every haiway citation is re-grounded at 0.73.0 as
+    D-70; round 5: the decisions of 2026-12-14 applied as D-46 to D-68 to match TDS-001 version
+    0.12; round 4: review triage of version 0.3 applied as D-36 to D-45; round 3: the answers of
+    2026-12-11 to OQ-10 to OQ-21 as D-20 to D-30, the main agent's defaults as D-31 to D-34 and its
+    record of implied choices as D-35; no question open)
+- Date: 2026-12-18
 - Author: not given by the brief
-- Grounded at: 6d88d83 (branch `feature/mcp-rewrite`, clean), the final code commit of this
-    document: the last commit changing `src/` or `tests/`, followed only by commits changing
-    `specs/` and `CHANGELOG.md`. 6d88d83 updates haiway from 0.73.1 to 0.74.0 and the other
-    dependencies: against 61d6e42, the implementation's final commit, it changes `pyproject.toml`,
-    `uv.lock`, `docs/guides/Postgres.md` and line 382 of `tests/test_mcp_tasks_job.py` (`Job.wait()`
-    without `interval`), and no line of `src/`, so every citation that holds at 61d6e42 also holds
-    at 6d88d83; citations of haiway name 0.73.1 or 0.74.0 as
-    [haiway jobs as found](#haiway-jobs-as-found) states. Citations of draive name the commit they
-    were read at, with `git show <commit>:<path>`, and hold at that commit: e006f4a (the landed MCP
-    swap; haiway 0.73.1 and uvicorn 0.56.0 as installed in `.venv`), 533d7e1 (its child, which
+- Grounded at: 24bc06a (branch `feature/mcp-rewrite`, clean), the final code commit of this
+    document: the last commit changing `src/` or `tests/`; the citations that name 24bc06a are read
+    there. Against 6d88d83, 24bc06a and its parent 4fc4d39 change only `src/draive/mcp/http.py`,
+    `src/draive/mcp/_schema.py`, `tests/test_mcp_endpoint.py`, `tests/test_mcp_schema.py`,
+    `tests/test_mcp_tasks_server.py`, `tests/test_mcp_tools.py` and `tests/test_mcp_transport.py`
+    besides `specs/` and `CHANGELOG.md` (D-87, D-88), and no citation that names 6d88d83 or 61d6e42
+    names one of those files, so every such citation also holds at 24bc06a; a citation of one of
+    those files at an earlier commit, such as `tests/test_mcp_tasks_server.py:742-784` at 909456b in
+    [Unverified](#unverified), holds at that commit only. 6d88d83 updates haiway from 0.73.1 to
+    0.74.0 and the other dependencies: against 61d6e42, the implementation's final commit, it
+    changes `pyproject.toml`, `uv.lock`, `docs/guides/Postgres.md` and line 382 of
+    `tests/test_mcp_tasks_job.py` (`Job.wait()` without `interval`), and no line of `src/`, so every
+    citation that holds at 61d6e42 also holds at 6d88d83; citations of haiway name 0.73.1 or 0.74.0
+    as [haiway jobs as found](#haiway-jobs-as-found) states. Citations of draive name the commit
+    they were read at, with `git show <commit>:<path>`, and hold at that commit: e006f4a (the landed
+    MCP swap; haiway 0.73.1 and uvicorn 0.56.0 as installed in `.venv`), 533d7e1 (its child, which
     changes only `pyproject.toml`, `uv.lock`, `tests/test_mcp_types.py` and `specs/` to pin haiway
     0.73.1), a222775 (the implementation of this document, phase 5), 2601347 (whose `src/` is that
     of d65fb40, which makes `start` send the listed headers) and 909456b (which implements D-83 to
     D-85), each an ancestor of 61d6e42 on the same branch. Between 909456b and 61d6e42, `src/` is
     unchanged and `tests/` differs only in `tests/test_claude_tools.py`, where 61d6e42 inserts a
     test at line 454, so every citation at 909456b also holds at 61d6e42 except that file's lines
-    after 451, which [Unverified](#unverified) gives at both commits; citations at the earlier commits
-    were not re-read at 61d6e42, and files they cite changed since
+    after 451, which [Unverified](#unverified) gives at both commits; citations at the earlier
+    commits were not re-read at 61d6e42, and files they cite changed since
     (`git diff --stat <commit> 61d6e42`). Citations that name no commit are read at 4fa0d24 (main at
     6dcecab with the specification commits), an ancestor of e006f4a on the same branch, and describe
     the system before the MCP rewrite (D-73); `docs/guides/ClaudeCode.md` is cited at 61d6e42
-    (D-86); commits after 6d88d83 change only this catalog's documents and `CHANGELOG.md`; the MCP
-    subscriptions page is cited at `modelcontextprotocol/modelcontextprotocol` commit
-    e913a6032fb7dcb9862ddf25953f07cbc6f2c563. 7bc4353, which D-60, D-71 and
-    [Unverified](#unverified) name, is "Add MCP rewrite design specs" as committed before the branch
-    was rebased, on main's 328ce70; it is on no branch now. Its rebased counterpart b2675c3 carries
-    the same patch on main's dbd60c1, but the trees of the two differ in 22 files of `src/`, so the
-    citations read at 7bc4353 are not rewritten to b2675c3
+    (D-86); commits between 6d88d83 and 4fc4d39 change only this catalog's documents and
+    `CHANGELOG.md`; the MCP subscriptions page is cited at
+    `modelcontextprotocol/modelcontextprotocol` commit e913a6032fb7dcb9862ddf25953f07cbc6f2c563.
+    7bc4353, which D-60, D-71 and [Unverified](#unverified) name, is "Add MCP rewrite design specs"
+    as committed before the branch was rebased, on main's 328ce70; it is on no branch now. Its
+    rebased counterpart b2675c3 carries the same patch on main's dbd60c1, but the trees of the two
+    differ in 22 files of `src/`, so the citations read at 7bc4353 are not rewritten to b2675c3
 - Related: [TDS-001](TDS-001-mcp-core.md) (the MCP core this specification builds on, version 0.12,
     which applies the changes listed in [Required from TDS-001](#required-from-tds-001));
     [TDS-002](TDS-002-mcp-skills.md) (the extension layering this document follows)
@@ -210,6 +220,8 @@ their meaning here.
 | D-84 | `cancel_requested()` in a call made through the Claude Code bridge of a task run (review of the implementation, escalated by the main agent) | Isolate: False, as FR-60 states: an ordinary call that a Claude Code agent run by a task tool makes back through its bridge runs in a copy of the task run's context and is outside that run, so `MCPServerTasks.cancel_requested()` returns `False` there. The run marker `MCPTaskRun` carries the very `MCPRequest` object the run binds (`src/draive/mcp/tasks/types.py:159-166`, `src/draive/mcp/tasks/server.py:124-131` at 909456b), and the helper reads the job only when the bound `MCPRequest` is that object (`types.py:226-231` at 909456b). FR-11 and FR-60 say so and FR-60 gains acceptance 5 to 7; no other requirement changes.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | user, 2026-12-17                                                             | 2026-12-17 |
 | D-85 | jobs runtime the tools served through the Claude Code bridge see (review of the implementation, escalated by the main agent)                 | Partly superseded by D-86 (the case of an agent without a jobs runtime is documented, not awaited). Fix: scope tasks only: the bridge's per-run jobs runtime serves only the bridge's own MCP task handling (creating, reading and cancelling its tasks and running their jobs); tools served through the bridge see the jobs runtime bound in the context of the agent's caller, or none. Since the core swap they saw the bridge's runtime, so a tool using the application's durable jobs inside a Claude Code run reached the wrong store. The bridge copies its request context before it enters its own `Jobs.scope` and binds, per request, the private state `MCPTasksJobs` holding a haiway `JobsBinding` of its runtime, which the tasks extension enters to spawn, query, read and cancel its tasks; it binds `MCPTaskToolsJobs` holding a binding of the agent's runtime, when the agent has one, in the context its runtime is entered in, and a task run enters it around the tool (`src/draive/claude/_bridge.py:150-187`, `291-302`, `368`; `src/draive/mcp/tasks/server.py:134`, `241`, `365`, `404`, `415`, `434-440`; `src/draive/mcp/tasks/types.py:170-190` at 909456b; haiway `context/jobs/access.py:454-481`, `runtime.py:267-317`, `executor.py:113-117`). FR-46 and TDS-001 FR-136 and FR-161 (TDS-001 D-129) follow. A task run of an agent without a jobs runtime still sees the bridge's runtime, as haiway 0.73.1 has no public way to bind the absence of a runtime; that case awaits a decision of the user and is recorded in [Unverified](#unverified). | user, 2026-12-17                                                             | 2026-12-17 |
 | D-86 | what a task run on the Claude Code bridge of an agent without a jobs runtime sees (D-85, escalated by the main agent)                        | "Document the gap", with no change of haiway for it: a tool run as a task through the Claude Code bridge, when the agent's context binds no jobs runtime, keeps seeing the bridge's per-run jobs runtime, because haiway 0.73.1 has no public way to bind the absence of a jobs runtime, and the jobs such a tool starts are lost when the run ends. FR-46 states the case and FR-51 has the Claude Code guide state it, as `docs/guides/ClaudeCode.md:853-859` at 61d6e42 does; the item leaves [Unverified](#unverified).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | user, 2026-12-17                                                             | 2026-12-17 |
+| D-87 | `Mcp-Name` on task requests (interop testing of 2026-12-18, escalated by the main agent)                                                     | "Fix both sides": `MCPTasksClient` sends `Mcp-Name` equal to the `taskId` of its `tasks/get` and `tasks/cancel` (FR-74), as the extension requires ("the client MUST set the `Mcp-Name` header to the value of `params.taskId`", [R-4](#references), `specification/2026-07-28/tasks.md:511` at `cc9aaac` and `09781e8`, and `specification/draft/tasks.md:511` at `09781e8`), and the server answers a `tasks/get`, `tasks/update` or `tasks/cancel` whose `Mcp-Name` is missing or mismatching with 400 and `-32020` `Header mismatch`, as TDS-001 FR-40 answers `tools/call` (FR-75). The main agent reported that servers on the official TypeScript SDK (server-everything 2.4.1) rejected every task read and cancel of `MCPTasksClient` (7 of 7), so tasks started there could never be read or cancelled, and that the server accepted such requests where the MCP conformance suite expects `-32020`. Both sides read one table of the core (`src/draive/mcp/http.py:114-123`, `816-824`, `1121-1145` at 24bc06a, changed by 4fc4d39), and the server's check is step 8 of TDS-001 FR-138, before the extension's handlers. Applied in TDS-001 as its D-131.                                                                                                                                                                                                                                                                                                                                                                                                                     | user, 2026-12-18                                                             | 2026-12-18 |
+| D-88 | a `taskId` that is no string over HTTP (main agent's brief of 2026-12-18, derived from D-87)                                                 | A `taskId` that is present, not `null` and no string, such as `7`, equals no `Mcp-Name` value, so the endpoint answers it with 400 and `-32020` `Header mismatch` (FR-75), as it answers a `tools/call` whose `name` is no string, and FR-16's `-32602` `Unknown task` no longer reaches it over HTTP, the one transport `MCPServer` serves (its `endpoint`, `src/draive/mcp/server.py:315-316` at 24bc06a); an absent or `null` `taskId` still gets FR-16's error. Tested by `test_unreachable_task_is_unknown` and `test_task_id_no_string_is_header_mismatch` (`tests/test_mcp_tasks_server.py:862-896` at 24bc06a). Applied in TDS-001 as part of its D-132. Amends FR-16.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | main agent (brief), 2026-12-18                                               | 2026-12-18 |
 
 ## Context and scope
 
@@ -1332,12 +1344,16 @@ every request is TDS-001 FR-111 ([R-4](#references), Auth binding).
 **Statement:** The server MUST answer `tasks/get`, `tasks/update` and `tasks/cancel` with the same
 error, `-32602` and message `Unknown task`, whenever `taskId` is absent, not a string, not 64
 base64url characters, carries a tag unequal by `hmac.compare_digest` to the tag FR-14 makes for its
-job ID and the server's name, or names a job the store does not hold.
+job ID and the server's name, or names a job the store does not hold, each for a request that passed
+the checks of TDS-001 FR-138 up to its dispatch.
 
 **Rationale:** D-10: a bad or foreign tag answers like an unknown task; one message for all cases
 reveals nothing about which check failed. `compare_digest` avoids "content-based short circuiting"
 ([R-19](#references)). The server name inside the tag keeps a task ID made for one server from
-reaching another server's job, also under a shared key (D-47). Tasks do not expire (D-22).
+reaching another server's job, also under a shared key (D-47). Tasks do not expire (D-22). Over
+HTTP, the only transport of `MCPServer`, a `taskId` that is present, not `null` and no string never
+passes the header check of FR-75, so it gets FR-75's `-32020` instead (D-88); an absent or `null`
+`taskId` reaches this check.
 
 **Acceptance:**
 
@@ -1348,9 +1364,46 @@ reaching another server's job, also under a shared key (D-47). Tasks do not expi
     error.
 1. Given a job in the same store and a task ID made for it under the server's key with another
     server name, then `tasks/cancel` answers the same error and the job is not cancelled.
+1. Given a `tasks/get`, `tasks/update` or `tasks/cancel` POST whose `taskId` is `null` and which
+    carries no `Mcp-Name`, then the response is `-32602` `Unknown task`.
+1. Given a `tasks/get`, `tasks/update` or `tasks/cancel` POST whose `taskId` is `7`, then the
+    response is FR-75's 400 with `-32020` `Header mismatch`, not `Unknown task`.
 
 **Source:** D-10; D-47; [R-4](#references), Protocol Errors; [R-19](#references);
-`memory.py:403-409`.
+`memory.py:403-409`. D-88; `tests/test_mcp_tasks_server.py:862-896` at 24bc06a.
+
+### FR-75 — Task requests not named by their task
+
+**Statement:** The server's endpoint MUST answer a `tasks/get`, `tasks/update` or `tasks/cancel`
+POST whose body carries a `taskId` that is not `null` and whose `Mcp-Name` header is missing or,
+after Base64 decoding, unequal to that `taskId` with status 400 and
+`{"code": -32020, "message": "Header mismatch"}`, at step 8 of TDS-001 FR-138, before FR-16 and
+without reading or changing the task.
+
+**Rationale:** D-87: the extension has the client set `Mcp-Name` to `params.taskId`
+([R-4](#references), `tasks.md:511`), and the core answers a missing or mismatching standard header
+with 400 and `-32020` (TDS-001 FR-40, D-131); the check is the core's, from one table for both sides
+(`src/draive/mcp/http.py:114-123`, `816-824` at 24bc06a), so it applies to these methods whether or
+not the server serves this extension (TDS-001 FR-138). A `taskId` that is no string equals no header
+value (D-88).
+
+**Acceptance:**
+
+1. Given a created task `T`, when a `tasks/get`, `tasks/update` or `tasks/cancel` POST with `taskId`
+    `T` carries no `Mcp-Name`, or `Mcp-Name: another-task`, then the response is 400 with
+    `{"code": -32020, "message": "Header mismatch"}`.
+1. Given a working task `T`, when a `tasks/cancel` POST with `taskId` `T` carries
+    `Mcp-Name: another-task`, then a following `tasks/get` of `T` carrying `Mcp-Name` `T` reports
+    `working`.
+1. Given the same task, when the POST carries `Mcp-Name` `T`, then the request is answered as FR-12,
+    FR-17 or FR-18 state.
+1. Given a `taskId` of `7`, then the response is the same 400 with `-32020`.
+
+**Source:** D-87; D-88; [R-4](#references), Streamable HTTP: Routing Headers; TDS-001 FR-40, FR-138;
+`src/draive/mcp/http.py:114-123`, `694-705`, `816-824` and `tests/test_mcp_tasks_server.py:889-921`
+at 24bc06a.
+
+**Depends on:** TDS-001 FR-40, FR-138
 
 ### FR-27 — Task key
 
@@ -1781,6 +1834,35 @@ persisted, through any entered client of the same server.
 **Source:** D-12; D-81; [R-4](#references), Clients.
 
 **Depends on:** FR-73
+
+### FR-74 — Task requests named by their task
+
+**Statement:** Each `tasks/get` and `tasks/cancel` that `MCPTasksClient` sends, those of `get`,
+`wait`, `cancel` and of the status and cancel tools included, MUST carry `Mcp-Name` equal to its
+`taskId`, encoded as TDS-001 FR-37 states.
+
+**Rationale:** D-87: the extension requires the header ("the client MUST set the `Mcp-Name` header
+to the value of `params.taskId`", [R-4](#references), `tasks.md:511`), and servers that enforce it
+reject task requests without it. The tasks client sends both methods through the wrapped client's
+`request` (`src/draive/mcp/tasks/client.py:340`, `392-399` at 24bc06a), whose HTTP transport names
+every request by the table of TDS-001 FR-37 (`src/draive/mcp/http.py:114-123`, `1121-1145` at
+24bc06a, TDS-001 D-131). The tasks client sends no `tasks/update` (`src/draive/mcp/tasks/` at
+24bc06a has no such request).
+
+**Acceptance:**
+
+1. Given an entered client with the extension and a task ID `T`, when `get(T)` is awaited, then the
+    `tasks/get` POST carries `Mcp-Name` `T`.
+1. When `cancel(T)` is awaited, then the `tasks/cancel` POST carries `Mcp-Name` `T`.
+1. Given a server answering the first `tasks/get` of `T` with `working` and the second with
+    `completed`, when `wait(T, tool="t", timeout=5)` is awaited, then both `tasks/get` POSTs carry
+    `Mcp-Name` `T`.
+
+**Source:** D-87; [R-4](#references), Streamable HTTP: Routing Headers; TDS-001 FR-37;
+`src/draive/mcp/tasks/client.py:340`, `392-399`, `src/draive/mcp/http.py:114-123`, `1121-1145` and
+`tests/test_mcp_transport.py:430-463` at 24bc06a.
+
+**Depends on:** TDS-001 FR-37
 
 ### FR-73 — Result of `start`
 
@@ -2523,15 +2605,15 @@ compatibility and migration; **Life** resource lifecycle. "DM" refers to [Data m
 | Host jobs runtime      | FR-3, FR-68 (TDS-001 FR-131, FR-137) | N/A: settings of the host, checked by haiway (C-9) | FR-55 (no runtime bound)                                                                        | FR-23 (shared store), FR-71               | FR-23, FR-60, FR-69                                     | DM private context states (serving state)                        | N/A: concurrency is the host's (D-46)                                              | FR-71 (shared store)                                                                                                                             | N/A: the host's settings (TDS-001 Settings) | FR-56 (RQ-H-4 for a `ServerContext` host)  | FR-51 (Postgres schema, one store per server) | DM lifecycle (TDS-001 FR-131, FR-161)           |
 | Task key               | FR-27                                | FR-27 (31 and 32 bytes)                            | FR-27                                                                                           | N/A: read-only                            | N/A: draive persists no key                             | N/A: no state                                                    | FR-27                                                                              | FR-27, FR-26, A-6                                                                                                                                | FR-27                                       | FR-26                                      | FR-51 (rotation)                              | DM `MCPServerTasks` (application owns)          |
 | Task IDs and access    | FR-14, FR-15                         | FR-16                                              | FR-16                                                                                           | N/A: computed per call                    | FR-23 (valid across restarts)                           | N/A: no state of their own                                       | N/A: fixed 64 characters                                                           | FR-15, FR-16, FR-14 (D-47)                                                                                                                       | FR-27                                       | FR-26                                      | FR-51 (rotation, renaming)                    | N/A: derived per call                           |
-| `tasks/get`            | FR-12, FR-13                         | FR-16                                              | FR-16                                                                                           | FR-12 (consistent read)                   | FR-23                                                   | FR-12                                                            | FR-20                                                                              | FR-15                                                                                                                                            | FR-20 (D-31)                                | FR-26                                      | N/A: new                                      | N/A: reads only                                 |
-| `tasks/update`         | FR-17                                | FR-17 (`inputResponses` ignored)                   | FR-16                                                                                           | N/A: changes nothing                      | N/A: changes nothing                                    | FR-17 (task unchanged), FR-6                                     | N/A: `inputResponses` ignored; message size is TDS-001's                           | FR-15                                                                                                                                            | N/A: no setting                             | FR-26                                      | N/A: new                                      | N/A: allocates nothing                          |
-| `tasks/cancel`         | FR-18                                | FR-16                                              | FR-16                                                                                           | FR-18 (idempotent, fenced by the store)   | FR-28                                                   | FR-18                                                            | N/A: one task per call                                                             | FR-15, FR-16 (server name in the tag)                                                                                                            | N/A: no setting                             | FR-26                                      | N/A: new                                      | FR-18                                           |
+| `tasks/get`            | FR-12, FR-13                         | FR-16, FR-75                                       | FR-16, FR-75                                                                                    | FR-12 (consistent read)                   | FR-23                                                   | FR-12                                                            | FR-20                                                                              | FR-15                                                                                                                                            | FR-20 (D-31)                                | FR-26                                      | N/A: new                                      | N/A: reads only                                 |
+| `tasks/update`         | FR-17                                | FR-17 (`inputResponses` ignored), FR-75            | FR-16, FR-75                                                                                    | N/A: changes nothing                      | N/A: changes nothing                                    | FR-17 (task unchanged), FR-6                                     | N/A: `inputResponses` ignored; message size is TDS-001's                           | FR-15                                                                                                                                            | N/A: no setting                             | FR-26                                      | N/A: new                                      | N/A: allocates nothing                          |
+| `tasks/cancel`         | FR-18                                | FR-16, FR-75                                       | FR-16, FR-75                                                                                    | FR-18 (idempotent, fenced by the store)   | FR-28                                                   | FR-18                                                            | N/A: one task per call                                                             | FR-15, FR-16 (server name in the tag)                                                                                                            | N/A: no setting                             | FR-26                                      | N/A: new                                      | FR-18                                           |
 | TTL and expiry         | FR-19                                | N/A: server value                                  | FR-16 (evicted job)                                                                             | N/A: constant                             | N/A: constant                                           | N/A: constant `null`                                             | N/A: unlimited (D-22)                                                              | N/A: no caller input                                                                                                                             | N/A: no setting (D-22)                      | N/A: nothing to report                     | N/A: new                                      | DM lifecycle (store retention)                  |
 | Task subscriptions     | FR-59                                | FR-59 (`taskIds`)                                  | FR-25                                                                                           | N/A: nothing pushed, ended at once (D-48) | FR-61 (resubscribing client)                            | N/A: no notification state (TDS-001 FR-25)                       | N/A: no agreed task ID                                                             | FR-25                                                                                                                                            | N/A: no setting (D-27)                      | FR-26                                      | N/A: new                                      | N/A: no stream held (TDS-001 FR-25)             |
 | Client declaration     | FR-30                                | N/A: no input                                      | FR-30 (server without the extension)                                                            | N/A: constant                             | N/A: per request                                        | N/A: no state                                                    | N/A: constant `{}`                                                                 | FR-30 (opt-in, D-4)                                                                                                                              | FR-30                                       | N/A: nothing to report                     | FR-51                                         | N/A: allocates nothing                          |
 | Client wrapper         | FR-72                                | FR-72 (client with or without the extension)       | FR-72                                                                                           | N/A: immutable wrapper                    | N/A: keeps nothing                                      | N/A: no state of its own (TDS-001 Client state)                  | N/A: one client                                                                    | N/A: no trust boundary                                                                                                                           | FR-72 (`extensions`)                        | N/A: nothing to report                     | FR-51                                         | FR-72 (the caller owns the client)              |
 | Task completion        | FR-31, FR-45                         | FR-31 (any initial status)                         | TDS-001 FR-11                                                                                   | N/A: sends no request                     | N/A: keeps nothing                                      | DM wire types                                                    | N/A: one text block                                                                | FR-41, FR-51                                                                                                                                     | FR-30                                       | FR-41                                      | N/A: new                                      | N/A: allocates nothing                          |
-| Handle API             | FR-40, FR-73                         | FR-35, FR-40, FR-73                                | FR-35, FR-40, FR-73                                                                             | TDS-001 NFR-5, FR-73 (concurrent starts)  | FR-40 (stateless resume)                                | DM wire types                                                    | FR-37 (`wait`)                                                                     | FR-41                                                                                                                                            | N/A: no setting                             | FR-41                                      | N/A: new                                      | FR-40 (caller owns client and IDs)              |
+| Handle API             | FR-40, FR-73, FR-74                  | FR-35, FR-40, FR-73                                | FR-35, FR-40, FR-73                                                                             | TDS-001 NFR-5, FR-73 (concurrent starts)  | FR-40 (stateless resume)                                | DM wire types                                                    | FR-37 (`wait`)                                                                     | FR-41                                                                                                                                            | N/A: no setting                             | FR-41                                      | N/A: new                                      | FR-40 (caller owns client and IDs)              |
 | Result conversion      | FR-32                                | FR-32 (listed tool or not)                         | FR-32, FR-62                                                                                    | N/A: one conversion per read              | FR-40 (stateless resume)                                | DM wire types                                                    | N/A: result as received                                                            | FR-32                                                                                                                                            | N/A: no setting                             | FR-41                                      | N/A: new                                      | N/A: allocates nothing                          |
 | Status tool            | FR-42, FR-44                         | FR-44, FR-47                                       | FR-33, FR-34, FR-47, FR-66                                                                      | TDS-001 NFR-5                             | N/A: one request per call                               | DM wire types                                                    | N/A: one tool                                                                      | FR-41, FR-44 (routing)                                                                                                                           | N/A: no setting                             | FR-41                                      | N/A: new                                      | N/A: the provider holds clients only            |
 | Cancel tool            | FR-43                                | FR-44, FR-47                                       | FR-47                                                                                           | TDS-001 NFR-5                             | N/A: one request per call                               | FR-18 (server side)                                              | N/A: one tool                                                                      | FR-41, FR-44 (routing)                                                                                                                           | N/A: no setting                             | FR-41                                      | N/A: new                                      | N/A: the provider holds clients only            |
@@ -2958,6 +3040,15 @@ stood when asked.
 
 ## Unverified
 
+- Round 15 (D-87, D-88): the interop findings behind D-87 (servers on the official TypeScript SDK,
+    server-everything 2.4.1, rejecting 7 of 7 task reads and cancels; the conformance suite
+    expecting `-32020`) are the main agent's report of 2026-12-18 and were not reproduced here. The
+    tests cited at 24bc06a were run here at 24bc06a (`tests/test_mcp_transport.py`,
+    `test_mcp_tasks_server.py` and the other test modules the commit changed: 506 passed). No test
+    sends `get`, `wait` or `cancel` of `MCPTasksClient` and checks its `Mcp-Name`: FR-74 rests on
+    `tests/test_mcp_transport.py:430-463`, which checks the header on requests sent through the
+    transport, and on the client's sending both methods through `request`, read in
+    `src/draive/mcp/tasks/client.py:340`, `392-399` at 24bc06a.
 - Statements attributed to [R-1](#references) to [R-12](#references), [R-16](#references) to
     [R-18](#references) are per WebExplorer; quotes came from fetches through a summarizer that caps
     quotes at about 125 characters, so no section was copied byte for byte, and the schema fields of
@@ -3095,7 +3186,8 @@ brief of 2026-12-16 (haiway 0.73.1 and the landed MCP swap), D-74 to D-77 to the
 (plan step 6.1), and D-81 to the user's answer of 2026-12-17 to Q-5, and D-82 to the user's answer
 of 2026-12-17 on tools the listing skips, and D-83 to D-85 to the user's answers of 2026-12-17 to
 the review of the implementation, and D-86 to the user's answer of 2026-12-17 on the bridge's jobs
-runtime in task runs.
+runtime in task runs, and D-87 to the user's answer of 2026-12-18 after the interop testing, and
+D-88 to the main agent's brief of 2026-12-18.
 
 | ID                                                                | Title                                               | Source                                                                                                                                                                                                            | Acceptance | Depends on                            |
 | ----------------------------------------------------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | ------------------------------------- |
@@ -3114,7 +3206,7 @@ runtime in task runs.
 | [FR-13](#fr-13--task-times)                                       | Task times                                          | [R-6](#references); `types.py:568-639`.                                                                                                                                                                           | 1          | —                                     |
 | [FR-14](#fr-14--task-ids)                                         | Task IDs                                            | D-10; D-47; [R-19](#references); [R-20](#references); [R-4](#references), Security.                                                                                                                               | 1          | —                                     |
 | [FR-15](#fr-15--task-access)                                      | Task access                                         | D-10; [R-4](#references), Security; TDS-001 FR-111.                                                                                                                                                               | 2          | FR-16                                 |
-| [FR-16](#fr-16--unknown-tasks)                                    | Unknown tasks                                       | D-10; D-47; [R-4](#references), Protocol Errors; [R-19](#references); `memory.py:403-409`.                                                                                                                        | 5          | —                                     |
+| [FR-16](#fr-16--unknown-tasks)                                    | Unknown tasks                                       | D-10; D-47; [R-4](#references), Protocol Errors; [R-19](#references); `memory.py:403-409`. D-88; `tests/test_mcp_tasks_server.py:862-896` at 24bc06a.                                                             | 7          | —                                     |
 | [FR-17](#fr-17--tasksupdate)                                      | `tasks/update`                                      | D-39; [R-4](#references), `tasks/update`; FR-6.                                                                                                                                                                   | 2          | FR-16                                 |
 | [FR-18](#fr-18--taskscancel)                                      | `tasks/cancel`                                      | D-17; [R-4](#references), Cancellation; `access.py:376-415`.                                                                                                                                                      | 3          | FR-16                                 |
 | [FR-19](#fr-19--task-ttl)                                         | Task TTL                                            | D-22; [R-6](#references).                                                                                                                                                                                         | 1          | —                                     |
@@ -3172,6 +3264,8 @@ runtime in task runs.
 | [FR-71](#fr-71--mismatched-task-runs)                             | Mismatched task runs                                | D-40; D-47; D-53; D-65; TDS-001 FR-111, FR-147, TDS-001 D-76; `executor.py:280`; `postgres/jobs.py:653-656`. D-74.                                                                                                | 5          | FR-7, FR-8, FR-68, RQ-H-6             |
 | [FR-72](#fr-72--client-wrapper-construction)                      | Client wrapper construction                         | D-50; D-55; TDS-001 FR-173.                                                                                                                                                                                       | 2          | TDS-001 FR-173                        |
 | [FR-73](#fr-73--result-of-start)                                  | Result of `start`                                   | D-52; D-81; D-82; TDS-001 FR-11, FR-17, FR-38, FR-59, FR-166, FR-171.                                                                                                                                             | 8          | TDS-001 FR-38, FR-166, FR-171         |
+| [FR-74](#fr-74--task-requests-named-by-their-task)                | Task requests named by their task                   | D-87; [R-4](#references), Routing Headers; TDS-001 FR-37; `src/draive/mcp/tasks/client.py:340`, `392-399`, `src/draive/mcp/http.py:114-123`, `1121-1145` and `tests/test_mcp_transport.py:430-463` at 24bc06a.    | 3          | TDS-001 FR-37                         |
+| [FR-75](#fr-75--task-requests-not-named-by-their-task)            | Task requests not named by their task               | D-87; D-88; [R-4](#references), Streamable HTTP: Routing Headers; TDS-001 FR-40, FR-138; `src/draive/mcp/http.py:114-123`, `694-705`, `816-824` and `tests/test_mcp_tasks_server.py:889-921` at 24bc06a.          | 4          | TDS-001 FR-40, FR-138                 |
 | [NFR-1](#nfr-1--strict-typing-and-state-rules)                    | Strict typing and `State` rules                     | D-7; TDS-001 NFR-1, NFR-2.                                                                                                                                                                                        | 1          | —                                     |
 | [NFR-2](#nfr-2--type-specific-helpers-on-the-class)               | Type-specific helpers on the class                  | D-7; TDS-001 NFR-7.                                                                                                                                                                                               | 1          | —                                     |
 | [NFR-3](#nfr-3--no-blocking-of-the-event-loop)                    | No blocking of the event loop                       | D-7; `AGENTS.md`, Concurrency & Async.                                                                                                                                                                            | 1          | —                                     |
