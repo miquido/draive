@@ -24,6 +24,7 @@ from draive.claude import (
 from draive.claude.events import ClaudeCodeEvent
 from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.process import run_process
+from draive.resources import ResourceContent
 from draive.skills import Skill
 from tests._claude_cli import write_fake_claude, write_fake_sandbox_tools
 
@@ -218,6 +219,48 @@ async def test_a_skill_failing_to_prepare_fails_the_run_before_claude_code_is_la
         await run.chunks(tools=())
 
     assert isinstance(failed.value.__cause__, ValueError)
+    assert not run.record.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("skills", "message"),
+    [
+        (
+            [
+                Skill.of("notes", description="Notes.", instructions="Use notes."),
+                Skill.of("notes", description="Notes too.", instructions="Use notes."),
+            ],
+            "Two skills are named notes",
+        ),
+        (
+            [Skill.of("notes", description="Notes\x1b[2J.", instructions="Use notes.")],
+            "control character",
+        ),
+        (
+            [
+                Skill.of(
+                    "notes",
+                    description="Notes.",
+                    instructions="Use notes.",
+                    files={"my file.md": ResourceContent.of(b"x", mime_type="text/markdown")},
+                )
+            ],
+            "file path",
+        ),
+    ],
+)
+async def test_a_misconfigured_skill_fails_the_run_with_a_value_error_before_launching(
+    tmp_path: Path,
+    skills: Sequence[Skill],
+    message: str,
+) -> None:
+    run = _Run(tmp_path, "echo")
+    run.config = run.config.updating(skills=skills)
+
+    with pytest.raises(ValueError, match=message):
+        await run.chunks(tools=())
+
     assert not run.record.exists()
 
 

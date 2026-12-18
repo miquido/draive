@@ -205,8 +205,10 @@ def claude_code_agent(
     ValueError
         When the message or the working directory is not supported, or a tool can not be exposed
         to Claude Code - its handling is not ``response`` or its name is not accepted. A run
-        also raises it at its start when ``ClaudeCodeConfig.skills`` holds two skills of one
-        name or a dynamic skill.
+        also raises it at its start, before Claude Code is launched, when
+        ``ClaudeCodeConfig.skills`` holds two skills of one name, a dynamic skill, a skill whose
+        description holds a control character other than whitespace, or a skill file path
+        holding a control, space or bidirectional character.
     """
     toolbox: Toolbox = Toolbox.of(tools)
     if toolbox.tools:
