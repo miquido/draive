@@ -284,9 +284,11 @@ skill with listed files is verified against the entry it was listed in - its siz
 digest and, for `SKILL.md`, its frontmatter - and a failure raises `SkillVerificationFailed` and
 drops what the client kept of that skill, so the next use refreshes it. A dynamic skill lists no
 files: only the frontmatter of its `SKILL.md` is checked, and its other files are read unverified.
-The client keeps the listing for the `ttlMs` the server sets. A server that does not declare the
-extension gives an empty list from `skills()` and `SkillUnavailable` with `reason="unsupported"`
-from `skill(uri)`.
+Each read of a remote `SKILL.md` parses its frontmatter again, twice for `instructions()`: a normal
+file costs well under a millisecond, while a worst-case one at the 64 KiB frontmatter limit can cost
+about 1 to 1.5 s per read. The client keeps the listing for the `ttlMs` the server sets. A server
+that does not declare the extension gives an empty list from `skills()` and `SkillUnavailable` with
+`reason="unsupported"` from `skill(uri)`.
 
 The client skips an entry that does not pass the same name and description rules as a local skill
 (see [SKILL.md Frontmatter](#skillmd-frontmatter)), whose description holds a control character

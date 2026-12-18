@@ -8,15 +8,18 @@
     is the seam's `paged`; a server name a model gives is routed by the seam's `routed`; the cache
     fields of server results have one owner, `RESULT_CACHE`; `MCPServer._extended` is removed; D-126
     and the [Extensions](#extensions) bullet on the deadline helper updated, cited at f9882999; the
-    grounding moved to f9882999; round 28: the main agent's 0.127.1 follow-up fixes of 2026-12-18 as
-    D-135 and D-136: `MCPClients.tools_fetch` passes a name one server lists twice through and
-    refuses only tools of different origins sharing a final name (FR-63), and the tools bridge's
-    shutdown settles the run's task jobs within the grace of the calls in flight (FR-117, TDS-003
-    FR-77); the `_bridge.py` citations of FR-136 and FR-161 re-pinned at 17f2f2f; the grounding
-    moved to the code commit 17f2f2f; round 27: the user's decisions of 2026-12-18 after the interop
-    testing applied as D-131 and D-133, with the main agent's derived D-132 and D-134: `Mcp-Name` is
-    sent and checked for `prompts/get`, `tasks/get`, `tasks/update` and `tasks/cancel` as for
-    `tools/call` and `resources/read` (FR-37, FR-40, FR-138), and a tool whose `inputSchema` holds
+    grounding moved to f9882999; after the round, the user's decision of 2026-12-18 to leave the
+    skills of the serving state as they are, as D-139: the type-only dependency of the private seam
+    on `draive.mcp.skills.types` accepted, with no change of requirement, cited at 28274e28; round
+    28: the main agent's 0.127.1 follow-up fixes of 2026-12-18 as D-135 and D-136:
+    `MCPClients.tools_fetch` passes a name one server lists twice through and refuses only tools of
+    different origins sharing a final name (FR-63), and the tools bridge's shutdown settles the
+    run's task jobs within the grace of the calls in flight (FR-117, TDS-003 FR-77); the `_bridge.py`
+    citations of FR-136 and FR-161 re-pinned at 17f2f2f; the grounding moved to the code commit
+    17f2f2f; round 27: the user's decisions of 2026-12-18 after the interop testing applied as D-131
+    and D-133, with the main agent's derived D-132 and D-134: `Mcp-Name` is sent and checked for
+    `prompts/get`, `tasks/get`, `tasks/update` and `tasks/cancel` as for `tools/call` and
+    `resources/read` (FR-37, FR-40, FR-138), and a tool whose `inputSchema` holds
     `patternProperties`, an `unevaluatedProperties` schema, or `unevaluatedProperties: false` next
     to a subschema the translation drops is skipped with a warning (FR-59); the grounding moved to
     the code commit 24bc06a; round 26: the grounding moved to 6d88d83, which requires haiway 0.74.0,
@@ -31,64 +34,70 @@
     and the tools it serves see the agent's jobs runtime (FR-136, FR-161, FR-137), cited at 909456b;
     round 24: the user's decision of 2026-12-17 in TDS-003 (its D-82) applied as D-128: FR-171
     records the private keyword-only `headers` argument of the raw-result request, cited at 2601347;
-    round 23: the attribute `request_timeout` of `MCPClientSession` (D-126) made normative and tested
-    as FR-194 and D-127, cited at fae116f; round 22: TDS-002 D-66, the user's decision of 2026-12-16
-    on TDS-002 OQ-23, applied to the private extension seam as D-126: `MCPClientSession` gains
-    `request_timeout`, and the listing deadline helper of FR-19 moves from `client.py` into
+    round 23: the attribute `request_timeout` of `MCPClientSession` (D-126) made normative and
+    tested as FR-194 and D-127, cited at fae116f; round 22: TDS-002 D-66, the user's decision of
+    2026-12-16 on TDS-002 OQ-23, applied to the private extension seam as D-126: `MCPClientSession`
+    gains `request_timeout`, and the listing deadline helper of FR-19 moves from `client.py` into
     `extensions.py` as `listing_deadline`, the core's behavior unchanged; its citation in
     [Unverified](#unverified) re-pinned at db2445b; round 21: the user's decision of 2026-12-16 on
     OQ-37 applied as D-124: haiway 0.73.1's refusal of JSON values nested about 35,000 levels or
     more accepted, C-17 resolved and OQ-37 closed; the citations of the haiway 0.73.1 pin re-pinned
     at 533d7e1 as D-125; the responsibilities of the Claude Code integration in
-    [Components and responsibilities](#components-and-responsibilities) no longer name the
-    connection cap D-120 removed; round 20: haiway 0.73.1 provides RQ-H-5 and draive pins it,
-    applied as D-122: A-10 closed, the exposure of decoding cost removed from
-    [Failure modes](#failure-modes), the refusal of very deep nesting recorded as C-17 with OQ-37
-    open; the citations of the `mcp-swap` commits re-pinned at the landed e006f4a as D-123; round
-    19: the user's decisions of 2026-12-15 on Q-4 and Q-5 of the R2 re-check applied as D-120 and
-    D-121: the connection cap of the tools bridge removed, with the exposure that remains accepted
-    in [Failure modes](#failure-modes) and FR-193 stating that open connections never refuse a
-    request (FR-117, FR-190), and malformed request metadata answered `-32602` after the version
-    check (FR-7, FR-138 step 9); round 18: the decisions of 2026-12-15 on the R2 review applied: the
-    user's answers to Q-1 to Q-3 as D-114 to D-116, the main agent's triage as D-117 and the
-    SubtaskManager's choices within Q-1 as D-118 and D-119: the endpoint decides authorization from
-    the headers before it reads the body (FR-138, FR-111, FR-88, C-5 moot), the tools bridge caps
-    its connections at 64 and bounds the headers and the body of a request by deadlines of 10 s with
-    `Connection: close` on answers that leave the body unread (FR-117, FR-190 to FR-192), `NO_PROXY`
-    and `no_proxy` seeded from each other (FR-128), the process' logging configuration left
-    untouched by the bridge (FR-120, C-6 moot), and the pins and the proxy bypass applied to the
-    settings' `env` (FR-90, FR-128, FR-84); round 17: the user's decisions of 2026-12-15 on Q-9,
-    Q-11 and Q-12 applied as D-110 to D-112, with the coordinator's D-113: configured headers named
-    like a header of the transport refused at construction with `ValidationError` as FR-189, the
-    deadline of FR-20 started before the authentication hook, `MCP_DEFAULT_MESSAGE_LIMIT` lowered to
-    16 MiB with its remaining linear cost in [Failure modes](#failure-modes), and `const`,
-    `default`, `enum`, `examples` values and property names no longer read as references in FR-59;
-    round 16: the user's decisions of 2026-12-15 on Q-5 to Q-8 applied as D-105 to D-107 and D-109,
-    with the coordinator's D-108: the client checks no call arguments and no `structuredContent`
-    against the server's schemas, which withdraws FR-74 and FR-176 to FR-183, the translated
-    parameters are held to `MCP_SCHEMA_VALUE_LIMIT` as FR-186, and methods a server does not handle
-    are recorded as `unknown` as FR-187 and FR-188; round 15: the user's decisions of 2026-12-15
-    applied as D-101 to D-104: the cost of decoding before authorization requested from haiway as
-    RQ-H-5, costly schema shapes refused and `pattern` not evaluated as FR-176 to FR-183, one deadline
-    over the pages of a listing in FR-19 and the resource page cache bounded as FR-184, and the
-    server of `MCPProtocolError` optional as FR-185; round 14: plan step 0.4 of 2026-12-14: the
-    trust boundary of the bridge token corrected, the citations re-grounded at 4fa0d24 as D-98, the
-    live probes of Claude Code 2.1.346 and codex-cli 0.177.0 recorded as D-99, and the bridge token
-    kept out of reported output as FR-175 and D-100; round 13: haiway 0.73.0 provides TDS-003
-    RQ-H-4, applied as D-96, and every haiway citation is re-grounded at 0.73.0 as D-97; round 12:
-    the user's decisions of 2026-12-14 applied as D-69 to D-75, the SubtaskManager's as D-76 to
-    D-78, the main agent's review triage as D-79 to D-91 and D-95, the user's answers of 2026-12-14
-    as D-92 and D-94 and the main agent's triage of D-92 as D-93; round 11: TDS-003 v0.4 applied as
-    D-66, the answers of 2026-12-12 as D-67 and D-68)
+    [Components and responsibilities](#components-and-responsibilities) no longer name the connection
+    cap D-120 removed; round 20: haiway 0.73.1 provides RQ-H-5 and draive pins it, applied as D-122:
+    A-10 closed, the exposure of decoding cost removed from [Failure modes](#failure-modes), the
+    refusal of very deep nesting recorded as C-17 with OQ-37 open; the citations of the `mcp-swap`
+    commits re-pinned at the landed e006f4a as D-123; round 19: the user's decisions of 2026-12-15
+    on Q-4 and Q-5 of the R2 re-check applied as D-120 and D-121: the connection cap of the tools
+    bridge removed, with the exposure that remains accepted in [Failure modes](#failure-modes) and
+    FR-193 stating that open connections never refuse a request (FR-117, FR-190), and malformed
+    request metadata answered `-32602` after the version check (FR-7, FR-138 step 9); round 18: the
+    decisions of 2026-12-15 on the R2 review applied: the user's answers to Q-1 to Q-3 as D-114 to
+    D-116, the main agent's triage as D-117 and the SubtaskManager's choices within Q-1 as D-118 and
+    D-119: the endpoint decides authorization from the headers before it reads the body (FR-138,
+    FR-111, FR-88, C-5 moot), the tools bridge caps its connections at 64 and bounds the headers and
+    the body of a request by deadlines of 10 s with `Connection: close` on answers that leave the
+    body unread (FR-117, FR-190 to FR-192), `NO_PROXY` and `no_proxy` seeded from each other
+    (FR-128), the process' logging configuration left untouched by the bridge (FR-120, C-6 moot),
+    and the pins and the proxy bypass applied to the settings' `env` (FR-90, FR-128, FR-84); round
+    17: the user's decisions of 2026-12-15 on Q-9, Q-11 and Q-12 applied as D-110 to D-112, with the
+    coordinator's D-113: configured headers named like a header of the transport refused at
+    construction with `ValidationError` as FR-189, the deadline of FR-20 started before the
+    authentication hook, `MCP_DEFAULT_MESSAGE_LIMIT` lowered to 16 MiB with its remaining linear
+    cost in [Failure modes](#failure-modes), and `const`, `default`, `enum`, `examples` values and
+    property names no longer read as references in FR-59; round 16: the user's decisions of
+    2026-12-15 on Q-5 to Q-8 applied as D-105 to D-107 and D-109, with the coordinator's D-108: the
+    client checks no call arguments and no `structuredContent` against the server's schemas, which
+    withdraws FR-74 and FR-176 to FR-183, the translated parameters are held to
+    `MCP_SCHEMA_VALUE_LIMIT` as FR-186, and methods a server does not handle are recorded as
+    `unknown` as FR-187 and FR-188; round 15: the user's decisions of 2026-12-15 applied as D-101 to
+    D-104: the cost of decoding before authorization requested from haiway as RQ-H-5, costly schema
+    shapes refused and `pattern` not evaluated as FR-176 to FR-183, one deadline over the pages of a
+    listing in FR-19 and the resource page cache bounded as FR-184, and the server of
+    `MCPProtocolError` optional as FR-185; round 14: plan step 0.4 of 2026-12-14: the trust boundary
+    of the bridge token corrected, the citations re-grounded at 4fa0d24 as D-98, the live probes of
+    Claude Code 2.1.346 and codex-cli 0.177.0 recorded as D-99, and the bridge token kept out of
+    reported output as FR-175 and D-100; round 13: haiway 0.73.0 provides TDS-003 RQ-H-4, applied as
+    D-96, and every haiway citation is re-grounded at 0.73.0 as D-97; round 12: the user's decisions
+    of 2026-12-14 applied as D-69 to D-75, the SubtaskManager's as D-76 to D-78, the main agent's
+    review triage as D-79 to D-91 and D-95, the user's answers of 2026-12-14 as D-92 and D-94 and
+    the main agent's triage of D-92 as D-93; round 11: TDS-003 v0.4 applied as D-66, the answers of
+    2026-12-12 as D-67 and D-68)
 - Date: 2026-12-18
 - Author: not given by the brief
 - Grounded at: f9882999 (branch `refactor/mcp`, clean before this round's edits of `specs/`), the
     last commit of the refactoring round D-137 and D-138 record; the citations that name f9882999
-    are read there. f9882999 descends from 7ba18d54 on `main` (release 0.127.1, the squash of
-    `fix/mcp-follow-ups` onto 121b5618) through 28cb1935, fc452302, 1dcae1e3, eb76d996, 2b1cb265 and
-    0697397c, which with f9882999 change `src/draive/mcp/client.py`, `extensions.py`, `server.py`,
-    `skills/client.py`, `skills/server.py`, `skills/types.py`, `tasks/client.py`, `tasks/server.py`,
-    `tests/test_mcp_client_extensions.py`, `tests/test_mcp_server_capabilities.py`,
+    are read there. D-139, recorded after the round, cites 28274e28 (the branch's HEAD then, with
+    uncommitted changes of the main agent outside `specs/`), which descends from f9882999 through
+    fb18bf36 and fd1d46ab; against f9882999 it changes in `src/` and `tests/` only
+    `src/draive/mcp/extensions.py` (a comment in `paged`, which moves its lines after 474 down by
+    one), `src/draive/mcp/skills/client.py`, `src/draive/mcp/skills/types.py` and
+    `tests/test_mcp_skills_tools.py` (`git diff --stat f9882999 28274e28`), so a citation naming
+    f9882999 holds at f9882999. f9882999 descends from 7ba18d54 on `main` (release 0.127.1, the
+    squash of `fix/mcp-follow-ups` onto 121b5618) through 28cb1935, fc452302, 1dcae1e3, eb76d996,
+    2b1cb265 and 0697397c, which with f9882999 change `src/draive/mcp/client.py`, `extensions.py`,
+    `server.py`, `skills/client.py`, `skills/server.py`, `skills/types.py`, `tasks/client.py`,
+    `tasks/server.py`, `tests/test_mcp_client_extensions.py`, `tests/test_mcp_server_capabilities.py`,
     `tests/test_mcp_server_handlers.py`, `tests/test_mcp_skills_client.py` and
     `tests/test_mcp_skills_tools.py` (`git diff --stat 7ba18d54 f9882999`), so a citation of one of
     those files at an earlier commit holds at that commit only. Against 17f2f2f, 7ba18d54 changes in
@@ -356,6 +365,7 @@ bind the protocol, not this document.
 | D-136 | task jobs of the tools bridge at the run's exit ([TDS-003](TDS-003-mcp-tasks.md) D-91, 0.127.1 follow-up fixes)                                                                                | Alongside uvicorn's shutdown and bounded by the same `grace`, which uvicorn takes as `timeout_graceful_shutdown`, the bridge cancels its pending task jobs and waits for its claimed ones to settle, as TDS-003 FR-77 states; exiting its jobs runtime then cancels the task runs still running (`src/draive/claude/_bridge.py:111-116`, `197`, `300-358` at 17f2f2f). The `_bridge.py` citations of FR-136 and FR-161 are re-pinned at 17f2f2f; the decision records D-129 and D-130 keep theirs, which hold at their commits. Amends FR-117.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | main agent (0.127.1 follow-up fixes)                                                                                                       | 2026-12-18 |
 | D-137 | private seam after the MCP refactoring round (brief of 2026-12-18: "MCP refactoring round, behavior-preserving")                                                                               | No requirement changes. (a) The deadline helper of FR-19 that D-126 named `listing_deadline` is `overall_deadline(method, /, *, limit, server)`, the same async context manager, which also bounds every read and sleep of `MCPTasksClient.wait` (TDS-003 FR-37) (fc452302; `src/draive/mcp/extensions.py:384-406` at f9882999). (b) `paged(session, method, params, kind, each, /)` reads the pages of one listing within that deadline of the session's `request_timeout`, stops on a cursor requested before, hands each page to `each` and returns the expiry of the stalest page, each counted from its receipt; `tools/list` and TDS-002's `skills/list` and `resources/directory/read` use it, while `resources/list` keeps its loop for its page cache (FR-184) (2b1cb265; `extensions.py:465-495`, `src/draive/mcp/client.py:777-785`, `973` at f9882999). (c) `routed(clients, server, /)` raises the `ToolError` `Unknown MCP server: <server>` of TDS-003 FR-47 for the skills and tasks tools alike (1dcae1e3; `extensions.py:409-430` at f9882999; TDS-002 D-80). (d) `RESULT_CACHE`, a read-only mapping of `ttl_ms` `0` and `cache_scope` `"private"`, replaces `RESULT_TTL_MS` and `RESULT_CACHE_SCOPE` as the one owner of FR-16's values (0697397c; `extensions.py:321-327` at f9882999). Amends D-126.                                                                                                                                                                                                 | main agent (MCP refactoring round)                                                                                                         | 2026-12-18 |
 | D-138 | test-only seam and citations of round 29 (MCP refactoring round, brief of 2026-12-18)                                                                                                          | `MCPServer._extended`, a private copy of a server with more extensions that only tests used, is removed (28cb1935): no requirement or decision named it, and the tests register an extension by setting the server's `_extensions` (`tests/test_mcp_server_handlers.py:303-305` at f9882999). The [Extensions](#extensions) bullet on the deadline helper names `overall_deadline` and `paged`. Citations added in round 29 name f9882999 and are read there; earlier citations keep their commits. TDS-002 records the `root` of a skill entry (its D-81), TDS-003 `_task_fields` (its D-93).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | main agent (MCP refactoring round)                                                                                                         | 2026-12-18 |
+| D-139 | skills held by the core's serving state (asked 2026-12-18 by the main agent after the MCP refactoring round)                                                                                   | "Leave as is": `MCPServing`, the serving state of the private seam, keeps its field `skills: MCPServedSkills` (`src/draive/mcp/extensions.py:148-180` at 28274e28), a type the seam imports from `draive.mcp.skills.types` (`extensions.py:18`, `src/draive/mcp/skills/types.py:135` at 28274e28). The core thus depends on the skills package, which builds on it, for one type; there is no import cycle, as `draive.mcp.skills.types` imports from the core only `draive.mcp.types` (`src/draive/mcp/skills/types.py:7-8` at 28274e28). Accepted as it is. Rejected: `MCPServer.__aenter__` returning two states, the serving state and one of the served skills, which would change its public return type ([`MCPServer`](#mcpserver), `async () -> State`), FR-131 and TDS-002 FR-17. No code or requirement changes.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | user, 2026-12-18                                                                                                                           | 2026-12-18 |
 
 ## Context and scope
 
@@ -1058,7 +1068,8 @@ round 2 is gone with the stdio transport (D-20).
 Entering an `MCPServer` returns a new private serving `State` holding the server it belongs to and
 the skill entries prepared for it (FR-131); the server itself keeps no state between enterings, so
 the serving state needs no transitions: it exists from entering to exit. The endpoint reads it from
-its host context on every request (FR-114).
+its host context on every request (FR-114). The entries are of the skills package's type, so the
+core's private seam depends on that package for one type (D-139).
 
 | Host context holds                                                 | Endpoint outcome         |
 | ------------------------------------------------------------------ | ------------------------ |
@@ -6166,7 +6177,8 @@ decision of 2026-12-17 in TDS-003 (its D-86) and the main agent's brief of 2026-
 D-133 to the user's decisions of 2026-12-18 after the interop testing (D-131 in TDS-003, its D-87),
 and D-132 and D-134 to the main agent's brief of 2026-12-18, and D-135 and D-136 to the main agent's
 0.127.1 follow-up fixes of 2026-12-18 (D-136 in TDS-003, its D-91), and D-137 and D-138 to the main
-agent's MCP refactoring round of 2026-12-18 ([Decisions](#decisions)).
+agent's MCP refactoring round of 2026-12-18, and D-139 to the user's decision of 2026-12-18 on the
+skills of the serving state ([Decisions](#decisions)).
 
 | ID                                                                   | Title                                               | Source                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Acceptance criteria | Depends on                                           |
 | -------------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- | ---------------------------------------------------- |
