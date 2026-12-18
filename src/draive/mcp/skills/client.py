@@ -89,7 +89,7 @@ class _RemoteSkill(State):
     @property
     def directory(self) -> str:
         """URI of the skill's root directory, without a trailing slash."""
-        return self.entry.uri.removesuffix(f"/{_SKILL_FILE}")
+        return self.entry.root.removesuffix("/")
 
     def covers(
         self,
@@ -569,7 +569,7 @@ class MCPSkillsClient:
 
         received: MCPReceivedSkill = skill_entry(value)
         name: str = received.name
-        root: str = received.entry.uri.removesuffix(_SKILL_FILE)  # keeps the slash ending it
+        root: str = received.entry.root
         match received.entry:
             case MCPSkillManifest() as entry:
                 files: Mapping[str, MCPSkillFile] = {
@@ -780,7 +780,7 @@ class MCPSkillsClient:
             # an unknown file or directory (FR-34, FR-69)
             return SkillResourceMissing(
                 name,
-                path=uri.removeprefix(entry.uri.removesuffix(_SKILL_FILE)),
+                path=uri.removeprefix(entry.root),
             )
 
         return SkillLoadingFailed(name, source=f"{self._client.identifier} {uri}")
@@ -824,7 +824,7 @@ class MCPSkillsClient:
         self._invalidations += 1
         self._listing = None
         self._entries.pop(entry.uri, None)
-        root: str = entry.uri.removesuffix(_SKILL_FILE)
+        root: str = entry.root
         self._files = {
             key: content for key, content in self._files.items() if not key[0].startswith(root)
         }
