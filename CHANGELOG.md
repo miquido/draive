@@ -65,7 +65,7 @@
     cohere 7.4 and mistralai 3.12. haiway 0.74 changes the Postgres job store: job tables created by
     an earlier haiway must be dropped and recreated, and the default `waking="notifications"` needs a
     pool with `connection_limit` of at least 2 (or pass `waking="polling"`).
-- Development uses uv 0.13.16.
+- Development uses uv 0.14.0, ruff 0.17.8 and the GIL build of Python 3.15 (`.python-version` is `3.15+gil`).
 
 ### Removed
 

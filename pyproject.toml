@@ -71,7 +71,7 @@ dev = [
   "pytest~=9.2",
   "pytest-asyncio~=1.5",
   "pytest-cov~=7.1",
-  "ruff~=0.17",
+  "ruff~=0.17.8",
 ]
 docs = [
   "draive[cohere,cohere_bedrock,openai,openai_realtime,anthropic,anthropic_bedrock,mistral,gemini,ollama,systemone,bedrock,aws,vllm,mcp,opentelemetry,httpx,starlette,fastapi,postgres,rabbitmq,qdrant,surrealdb,surrealdb_embedded]",
@@ -86,7 +86,7 @@ docs = [
 ]
 
 [tool.uv]
-required-version = "==0.13.16"
+required-version = "==0.14.0"
 default-groups = "all"
 
 [tool.pytest.ini_options]
