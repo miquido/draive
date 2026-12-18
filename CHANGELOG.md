@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.127.3
+
+### Changed
+
+- **Breaking:** `MCPServer` checks the `Host` header of every request against the new
+    `allowed_hosts`, against DNS rebinding: a request whose `Host` is missing, repeated or not
+    listed is answered with 421 before any other check. The default accepts loopback only
+    (`localhost`, `127.0.0.1`, `[::1]`, on any port), so a server reached under a real hostname, or
+    behind a proxy forwarding the public `Host`, has to list it. See
+    [Server Authorization](docs/cookbooks/BasicMCP.md#server-authorization).
+- A Claude Code run with `mcp_servers` and no draive tools or skills sets
+    `MCP_SDK_GENERATION=v2` and `MCP_PROTOCOL_NEGOTIATION=auto` unless `env`, `inherit_env` or the
+    `env` of `settings` give them, so its connection to a draive `MCPServer`, which speaks only the current MCP revision, no
+    longer depends on the default of Claude Code; servers of earlier revisions still connect.
+- The [MCP cookbook](docs/cookbooks/BasicMCP.md#connecting-other-clients) lists Claude Code among
+    the clients connecting to `MCPServer`.
+- haiway 0.74.3: on macOS too, what a Claude Code or Codex run leaves running is found by the
+    `HAIWAY_SUBPROCESS` marker and stopped with the run, except Apple system binaries and processes
+    which rewrote their arguments, which only the snapshots of the process tree find. The guides,
+    docstrings and tests no longer say the marker is Linux only.
+
 ## 0.127.2
 
 ### Changed

@@ -73,15 +73,15 @@ CodexConfig(
 ```
 
 A `shell_environment_policy` table in `settings` replaces the whole default table, including
-`inherit = "none"` and the path. Draive adds the marker of the run (`HAIWAY_SUBPROCESS`, Linux
-only), `TMPDIR`, `HOME` and `TMPPREFIX` to `set` either way. Setting the marker (on Linux), `TMPDIR`
-or `HOME` in `settings["shell_environment_policy"]["set"]` raises `ValueError` when the run starts.
-With an include list (`include_only`, or `filters` with an include rule), Draive adds its managed
-variables (`HOME`, `TMPDIR`, `TMPPREFIX` and the process marker on Linux) to it, because Codex
-applies the list after `set`; an empty `include_only` is left empty. Draive also always excludes the
-`DRAIVE_MCP_*` variables, which carry the secrets of [MCP servers](#mcp-servers), from the
-environment of commands - even with `inherit = "all"`. It adds the exclusion to the form the caller
-uses, `filters` or the legacy `exclude` array.
+`inherit = "none"` and the path. Draive adds the marker of the run (`HAIWAY_SUBPROCESS`), `TMPDIR`,
+`HOME` and `TMPPREFIX` to `set` either way. Setting the marker, `TMPDIR` or `HOME` in
+`settings["shell_environment_policy"]["set"]` raises `ValueError` when the run starts. With an
+include list (`include_only`, or `filters` with an include rule), Draive adds its managed variables
+(`HOME`, `TMPDIR`, `TMPPREFIX` and the process marker) to it, because Codex applies the list after
+`set`; an empty `include_only` is left empty. Draive also always excludes the `DRAIVE_MCP_*`
+variables, which carry the secrets of [MCP servers](#mcp-servers), from the environment of commands
+\- even with `inherit = "all"`. It adds the exclusion to the form the caller uses, `filters` or the
+legacy `exclude` array.
 
 Commands get `HOME=<root>/shell-home` and `TMPDIR=<root>/shell-tmp`, both separate from the `home`
 and `tmp` of the app-server in the same root, which commands can not write. The app-server runs
@@ -762,22 +762,23 @@ each bounded by it:
     `turn/interrupt` and waits for the turn to end, both within one bound: 2 steps,
 - haiway snapshots the descendants, waits for the process to exit after its input is closed,
     snapshots again, waits for the process group after SIGTERM, snapshots once more when it
-    survived, on Linux finds the processes carrying the marker, kills the recorded and the
-    discovered descendants, and waits for the process to exit: 8 steps on Linux, 7 on macOS, which
-    has no marker.
+    survived, finds the processes carrying the marker, kills the recorded and the discovered
+    descendants, and waits for the process to exit: 8 steps.
 
-That is up to about 10 × `stop_grace` on Linux and 9 on macOS, as a ceiling: each wait ends as soon
-as what it waits for happens. The ephemeral directories are removed afterwards.
+That is up to about 10 × `stop_grace`, as a ceiling: each wait ends as soon as what it waits for
+happens. The ephemeral directories are removed afterwards.
 
 Codex runs its commands in sessions or process groups of their own, which a signal to the group of
 the app-server never reaches. Draive records the descendants of the app-server before the interrupt,
-while it is still their parent, and they are killed once it is gone. On Linux the commands also
-carry the marker `HAIWAY_SUBPROCESS` of the run, which draive copies into the shell environment
-policy (`inherit = "none"` would drop it), so a command which was detached and orphaned before the
-record is found by it. The marker is visible to the app-server and its commands and is not a secret.
-On macOS haiway sets no marker, so only the records are used there: a command which detaches after
-the last snapshot, or whose spawner exits before any, can outlive the invocation, as one which drops
-the marker on Linux can. Use an external container when the whole workload must be disposable.
+while it is still their parent, and they are killed once it is gone. The commands also carry the
+marker `HAIWAY_SUBPROCESS` of the run, which draive copies into the shell environment policy
+(`inherit = "none"` would drop it), so a command which was detached and orphaned before the record
+is found by it. The marker is visible to the app-server and its commands and is not a secret. A
+command which drops the marker can outlive the invocation. On macOS the marker is read from the
+environment of each process, which Apple system binaries (such as `/bin/sh` or `/bin/sleep`) do not
+reveal, and a process which rewrote its arguments in place is missed, so only the records cover
+those: a command which detaches after the last snapshot, or whose spawner exits before any, can
+outlive the invocation there. Use an external container when the whole workload must be disposable.
 
 When the invocation delivered its result and only stopping the process, or what it left running,
 fails, it raises `CodexUnavailable`. When it failed or was cancelled already, the failure of the

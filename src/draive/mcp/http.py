@@ -4,6 +4,7 @@ import json
 import re
 from asyncio import FIRST_COMPLETED, wait
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
+from ipaddress import IPv6Address
 from logging import Logger
 from math import isfinite
 from typing import Any, Final, Literal, cast, final
@@ -125,6 +126,12 @@ _NAMED_PARAMETERS: Final[Mapping[str, str]] = {
 _QUOTABLE: Final[re.Pattern[str]] = re.compile(r"[\t\x20\x21\x23-\x5b\x5d-\x7e]*")
 # A header value encoded by its sender (FR-37)
 _BASE64_VALUE: Final[re.Pattern[str]] = re.compile(r"=\?base64\?(?P<payload>.*)\?=")
+# A Host value, uri-host [ ":" port ] (RFC 9110): an IPv6 literal in brackets, or a name of
+# RFC 3986 unreserved characters, which leaves out wildcards and sub-delimiters on purpose
+_HOST: Final[re.Pattern[str]] = re.compile(
+    r"(?:\[(?P<address>[0-9A-Fa-f:.]+)\]|(?P<name>[A-Za-z0-9._~-]+))(?::(?P<port>[0-9]{1,5}))?"
+)
+_PORTS: Final[range] = range(65536)
 
 
 @final
@@ -208,6 +215,12 @@ class MCPEndpoint:
         Routing and handling of the requests which pass the checks.
     authorization
         Authorization of the requests (FR-111), ``None`` to ignore ``Authorization``.
+    allowed_hosts
+        The ``Host`` values accepted, each a host with an optional port: one without a port
+        accepts its host on any port, one with a port that port only. Hosts compare without
+        regard to case, IPv6 addresses in brackets (``[::1]``) by their address. A request
+        whose ``Host`` is missing, repeated or not accepted is answered with 421 before any
+        other check, against DNS rebinding.
     allowed_origins
         The ``Origin`` values accepted; a request without ``Origin`` is accepted (FR-40).
     message_limit
@@ -219,12 +232,14 @@ class MCPEndpoint:
     Raises
     ------
     ValueError
-        When ``message_limit`` is below 1024, or a ``challenge`` parameter of
+        When ``message_limit`` is below 1024, an ``allowed_hosts`` entry is no host with an
+        optional port (a port from 0 to 65535), or a ``challenge`` parameter of
         ``authorization`` has a name which is no HTTP token or a value which is no quoted
         string without escapes (FR-111).
     """
 
     __slots__ = (
+        "_allowed_hosts",
         "_allowed_origins",
         "_authorization",
         "_dispatch",
@@ -242,12 +257,22 @@ class MCPEndpoint:
         identity: UUID,
         dispatch: MCPEndpointDispatch,
         authorization: MCPServerAuthorization | None,
+        allowed_hosts: Collection[str],
         allowed_origins: Collection[str],
         message_limit: int,
         observability: Observability | Logger | ObservabilityPreparing | None,
     ) -> None:
         if message_limit < MESSAGE_LIMIT_MINIMUM:
             raise ValueError(f"message_limit has to be at least {MESSAGE_LIMIT_MINIMUM}")
+
+        hosts: set[tuple[str, int | None]] = set()
+        for entry in allowed_hosts:
+            match _host(entry):
+                case None:
+                    raise ValueError(f"allowed_hosts holds {entry!r}, which is no host")
+
+                case host:
+                    hosts.add(host)
 
         self._server_name: str = server_info.name
         self._server_info: Mapping[str, BasicValue] = server_info.to_mapping()
@@ -262,6 +287,7 @@ class MCPEndpoint:
                 challenge=_challenge(authorization.challenge),
             )
         )
+        self._allowed_hosts: frozenset[tuple[str, int | None]] = frozenset(hosts)
         self._allowed_origins: frozenset[str] = frozenset(allowed_origins)
         self._message_limit: int = message_limit
         self._observability: Observability | Logger | ObservabilityPreparing | None = observability
@@ -311,11 +337,8 @@ class MCPEndpoint:
         receive: Receive,
     ) -> _Response | _Notification | _Admitted | Literal["disconnected"]:
         headers: Mapping[str, Sequence[str]] = _headers(scope)
-        if any(origin not in self._allowed_origins for origin in headers.get("origin", ())):
-            return _Response(status=403)
-
-        if scope["method"] != "POST":
-            return _Response(status=405, headers=(("allow", "POST"),))
+        if (refused := self._refused(scope["method"], headers)) is not None:
+            return refused
 
         # before the body, so that a client without the token makes the endpoint read nothing
         match await self._principal(headers.get("authorization", ())):
@@ -373,6 +396,35 @@ class MCPEndpoint:
                     principal=principal,
                     serving=serving,
                 )
+
+    def _refused(
+        self,
+        method: str,
+        headers: Mapping[str, Sequence[str]],
+    ) -> _Response | None:
+        # the Host first, so that a request under a name not served learns nothing else
+        if not self._host_allowed(headers.get("host", ())):
+            return _Response(status=421)
+
+        if any(origin not in self._allowed_origins for origin in headers.get("origin", ())):
+            return _Response(status=403)
+
+        if method != "POST":
+            return _Response(status=405, headers=(("allow", "POST"),))
+
+        return None
+
+    def _host_allowed(
+        self,
+        values: Sequence[str],
+        /,
+    ) -> bool:
+        match [_host(value) for value in values]:
+            case [(name, port)]:
+                return (name, port) in self._allowed_hosts or (name, None) in self._allowed_hosts
+
+            case _:  # none, repeated or malformed
+                return False
 
     async def _principal(
         self,
@@ -610,6 +662,29 @@ def _headers(
         headers.setdefault(name.decode("latin-1").lower(), []).append(value.decode("latin-1"))
 
     return headers
+
+
+def _host(
+    value: str,
+    /,
+) -> tuple[str, int | None] | None:
+    # the normalized host and port of a Host value or an allowed_hosts entry, None when malformed
+    parsed: re.Match[str] | None = _HOST.fullmatch(value)
+    if parsed is None:
+        return None
+
+    port: int | None = None if parsed["port"] is None else int(parsed["port"])
+    if port is not None and port not in _PORTS:
+        return None
+
+    if parsed["name"] is not None:
+        return parsed["name"].lower(), port
+
+    try:
+        return f"[{IPv6Address(parsed['address']).compressed}]", port
+
+    except ValueError:
+        return None
 
 
 async def _body(

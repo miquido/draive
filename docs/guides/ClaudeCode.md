@@ -176,7 +176,10 @@ ClaudeCodeConfig(
 
 `mcp_servers` accepts HTTP entries only (`type` of `http` or `sse` with a `url`): an entry with
 `command`, without `type` or of the type `stdio` is refused with a validation error naming the
-server.
+server. A run with `mcp_servers` sets `MCP_SDK_GENERATION=v2` and `MCP_PROTOCOL_NEGOTIATION=auto`
+unless `env` or `inherit_env` give them (the `env` of `settings` applies over them too), so that
+Claude Code asks each server for the current MCP revision first, the only one a draive `MCPServer`
+speaks, and falls back to the earlier handshake for servers which do not speak it.
 
 An allowlist keeps only the connectors matching it and the servers of `mcp_servers`. It drops every
 other MCP server - including the ones brought by plugins or subagents, which draive does not look
@@ -814,7 +817,9 @@ without the other. `NO_PROXY` and `no_proxy` of the run name `127.0.0.1` and `lo
 entries they hold already, so a proxy configured for the process never sees the loopback requests
 and the token. The run also sets `MCP_SDK_GENERATION=v2` and `MCP_PROTOCOL_NEGOTIATION=auto` - the
 bridge speaks only the current MCP revision, which Claude Code negotiates with it on its v2 runtime.
-An agent with neither tools nor skills starts no server and sets none of these.
+Unlike for the `mcp_servers` alone, these values replace the ones `env` and `inherit_env` give. An
+agent with neither tools nor skills starts no server and sets none of these, except the two `MCP_*`
+variables when it has `mcp_servers`.
 
 The bridge limits slow clients so that they can not hold its connections open:
 
@@ -885,10 +890,10 @@ tools with longer ones.
 the instructions template, waiting for the session of the thread, preparing the directories, serving
 the draive tools and resolving the credential. The process gets what is left, so the call takes
 `timeout`, plus the time of stopping the process - up to about 10 × `stop_grace` plus twice the
-greater of `stop_grace` and one second on Linux, one `stop_grace` less on macOS, in the worst case
-derived below -, up to `stop_grace` for the cleanup of the tool calls in flight and a brief local
-cleanup. A step which does not finish in time raises `ClaudeCodeTimedOut` before the process is
-started. A loader or a resolution which blocks the event loop can not be interrupted.
+greater of `stop_grace` and one second, in the worst case derived below -, up to `stop_grace` for
+the cleanup of the tool calls in flight and a brief local cleanup. A step which does not finish in
+time raises `ClaudeCodeTimedOut` before the process is started. A loader or a resolution which
+blocks the event loop can not be interrupted.
 
 A run ends with its result. Everything else - the deadline, abandoning the call, cancelling the
 task, a failure of the consumer, a failing permission handler - stops the process. The deadline does
@@ -912,15 +917,14 @@ bounded by it, a flush of the input by at least one second, and the worst case i
     come first,
 - haiway snapshots the descendants, waits for the process to exit after its input is closed,
     snapshots again, waits for the process group after `SIGTERM`, snapshots once more when it
-    survived, on Linux finds the processes carrying the marker, kills the recorded and the
-    discovered descendants, and waits for the process to exit: 8 steps on Linux, 7 on macOS, which
-    has no marker.
+    survived, finds the processes carrying the marker, kills the recorded and the discovered
+    descendants, and waits for the process to exit: 8 steps.
 
-That is up to about 10 × `stop_grace` plus twice the greater of `stop_grace` and one second on
-Linux, and one `stop_grace` less on macOS. It is a ceiling: each wait ends as soon as what it waits
-for happens. Permission handlers which still return a decision after the stop cancelled them send
-their replies before the interrupt, each with a flush bounded the same way, so every such reply can
-add the greater of `stop_grace` and one second while the process does not read its input.
+That is up to about 10 × `stop_grace` plus twice the greater of `stop_grace` and one second. It is a
+ceiling: each wait ends as soon as what it waits for happens. Permission handlers which still return
+a decision after the stop cancelled them send their replies before the interrupt, each with a flush
+bounded the same way, so every such reply can add the greater of `stop_grace` and one second while
+the process does not read its input.
 
 The result of the turn, when it arrives, ends the stopping. An interrupted or timed out run leaves
 its session resumable, the next call of the thread continues it. The output is read until the
@@ -940,12 +944,14 @@ What the tools left running is stopped with the run. The descendants of the proc
 before the interrupt, while the process still is their parent, and killed (`SIGKILL`, their own
 process groups included) once it is gone - also the commands which run in sessions or process groups
 of their own, which a signal to the group of the process never reaches, and the ones the interrupt
-left without a parent. On Linux, every process the CLI starts also carries the marker
-`HAIWAY_SUBPROCESS` in its environment, which is not a secret, and the processes carrying it are
-killed as well, i.e. a `nohup` or a `setsid` command of the agent which was orphaned before the
-record. A command which drops the marker is not found by it. On macOS there is no marker, so a
-process which leaves the tree before any snapshot can outlive the run there. Run agents which have
-`Bash` within a container or a disposable environment.
+left without a parent. Every process the CLI starts also carries the marker `HAIWAY_SUBPROCESS` in
+its environment, which is not a secret, and the processes carrying it are killed as well, i.e. a
+`nohup` or a `setsid` command of the agent which was orphaned before the record. A command which
+drops the marker is not found by it. On macOS the marker is read from the environment of each
+process, which Apple system binaries (such as `/bin/sh` or `/bin/sleep`) do not reveal, and a
+process which rewrote its arguments in place (as the process title of Node.js does) is missed, so
+such a process which leaves the tree before any snapshot can outlive the run there. Run agents which
+have `Bash` within a container or a disposable environment.
 
 When the run delivered a successful result and only stopping the process, or what it left running,
 fails, the call raises `ClaudeCodeUnavailable`. When the run failed - also by its result, such as

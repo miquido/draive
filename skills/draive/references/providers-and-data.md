@@ -151,9 +151,9 @@ config, tools: Toolbox | Iterable[Tool] = Toolbox.empty, meta)`.
   `max_budget_usd`, `timeout` (the turn is interrupted so Claude Code stops its own commands, then the
   process is released to haiway: stdin closed, SIGTERM, SIGKILL, each wait bounded by `stop_grace`,
   the flush of the interrupt by at least one second;
-  descendants recorded before the interrupt are killed, on Linux also detached commands carrying
-  the `HAIWAY_SUBPROCESS` marker, on macOS a command which leaves the tree before a snapshot can
-  outlive the run), `stop_grace`.
+  descendants recorded before the interrupt are killed, also detached commands carrying the
+  `HAIWAY_SUBPROCESS` marker; on macOS Apple system binaries and processes rewriting their arguments
+  are not found by it, and one which leaves the tree before a snapshot can outlive the run), `stop_grace`.
 - Telemetry: `ClaudeCodeTelemetry` exports Claude Code's OTLP metrics/events (traces are beta) and
   continues the trace of the calling agent (`TRACEPARENT`); draive also records `model.*` usage
   (provider `claude_code`) and `agent.claude_code.cost`.
@@ -186,8 +186,10 @@ async with ctx.scope("app", disposables=(MCPClients(      # one disposable aggre
   the server still enforces them). A tool whose schema cannot be translated faithfully is skipped
   with a warning, the rest of the server's tools still load.
 - Serve your own: `MCPServer(name=, version=, instructions=, resources=, tools=Toolbox | [Tool],
-  skills=, tasks=, authorization=MCPServerAuthorization(authorizing=, principal=), allowed_origins=,
-  message_limit=, observability=)`. Mount `server.endpoint` with an exact `Route("/mcp", ...)` (a
+  skills=, tasks=, authorization=MCPServerAuthorization(authorizing=, principal=), allowed_hosts=,
+  allowed_origins=, message_limit=, observability=)`; `allowed_hosts` is loopback only by default
+  (421 for any other `Host`), so a server reached under a real hostname lists it. Mount
+  `server.endpoint` with an exact `Route("/mcp", ...)` (a
   `Mount` answers `POST` with a 307 the client does not follow) in `haiway.starlette.application(
   ServerContext(disposables=(server,)), ...)`: the host must list the server among its disposables,
   one server per host, and tools reach its other disposables and the principal through `ctx`. Or

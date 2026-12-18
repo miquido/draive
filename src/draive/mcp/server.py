@@ -134,6 +134,13 @@ class MCPServer:
         ``None`` serves no tasks.
     authorization
         Authorization of the requests (FR-111), ``None`` to serve without authorization.
+    allowed_hosts
+        The ``Host`` values accepted, loopback only by default (``localhost``, ``127.0.0.1``
+        and ``[::1]``); a server reached under any other name has to list it. Each is a host
+        with an optional port: one without a port accepts its host on any port, one with a
+        port that port only. Hosts compare without regard to case, IPv6 addresses in brackets
+        by their address. A request whose ``Host`` is missing, repeated or not accepted is
+        answered with 421 before any other check, against DNS rebinding.
     allowed_origins
         The ``Origin`` values accepted; a request without ``Origin`` is accepted.
     message_limit
@@ -145,7 +152,8 @@ class MCPServer:
     Raises
     ------
     ValueError
-        When ``message_limit`` is below 1024, a ``challenge`` parameter of ``authorization``
+        When ``message_limit`` is below 1024, an ``allowed_hosts`` entry is no host with an
+        optional port (a port from 0 to 65535), a ``challenge`` parameter of ``authorization``
         is invalid (FR-111), a ``Resource`` holds content other than ``ResourceContent``,
         two skills share a name, a skill description holds a control character other than
         whitespace, a skill file URI (``skill://<name>/<path>``) is the URI of a resource or
@@ -163,6 +171,7 @@ class MCPServer:
     """
 
     __slots__ = (
+        "_allowed_hosts",
         "_allowed_origins",
         "_authorization",
         "_core",
@@ -182,7 +191,7 @@ class MCPServer:
         "_tools_listing",
     )
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - keyword-only settings of the server, each optional
         self,
         *,
         name: str,
@@ -194,6 +203,7 @@ class MCPServer:
         skills: Iterable[Skill] = (),
         tasks: MCPServerTasks | None = None,
         authorization: MCPServerAuthorization | None = None,
+        allowed_hosts: Collection[str] = ("localhost", "127.0.0.1", "[::1]"),
         allowed_origins: Collection[str] = (),
         message_limit: int = MCP_DEFAULT_MESSAGE_LIMIT,
         observability: Observability | Logger | ObservabilityPreparing | None = None,
@@ -254,6 +264,7 @@ class MCPServer:
             *((tasks_extension(tasks),) if tasks is not None else ()),
         )
         self._authorization: MCPServerAuthorization | None = authorization
+        self._allowed_hosts: Collection[str] = tuple(allowed_hosts)
         self._allowed_origins: Collection[str] = tuple(allowed_origins)
         self._message_limit: int = message_limit
         self._observability: Observability | Logger | ObservabilityPreparing | None = observability
@@ -359,6 +370,7 @@ class MCPServer:
             identity=self._identity,
             dispatch=self._dispatch,
             authorization=self._authorization,
+            allowed_hosts=self._allowed_hosts,
             allowed_origins=self._allowed_origins,
             message_limit=self._message_limit,
             observability=observability,

@@ -1,7 +1,6 @@
 import json
 import os
 import pwd
-import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -1735,6 +1734,54 @@ def test_a_run_without_tools_gets_neither_the_pins_nor_the_proxy_bypass() -> Non
     assert "mcpServers" not in launch.initialize_request()
 
 
+_CONFIGURED_SERVERS = {"docs": {"type": "http", "url": "https://mcp.example.com/mcp"}}
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+def test_a_run_with_configured_servers_negotiates_the_protocol_without_the_proxy_bypass() -> None:
+    launch = _launch_of(
+        ClaudeCodeConfig(
+            mcp_servers=_CONFIGURED_SERVERS,
+            settings={"env": {"NO_PROXY": "a", "MCP_PROTOCOL_NEGOTIATION": "legacy"}},
+        )
+    )
+
+    assert launch.environment["MCP_SDK_GENERATION"] == "v2"
+    assert launch.environment["MCP_PROTOCOL_NEGOTIATION"] == "auto"
+    assert "NO_PROXY" not in launch.environment
+    assert "no_proxy" not in launch.environment
+    assert launch.settings["env"] == {"NO_PROXY": "a", "MCP_PROTOCOL_NEGOTIATION": "legacy"}
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+@pytest.mark.parametrize(
+    ("inherited", "configured"),
+    [
+        ({}, {"MCP_PROTOCOL_NEGOTIATION": "legacy", "MCP_SDK_GENERATION": "v1"}),
+        ({"MCP_PROTOCOL_NEGOTIATION": "legacy", "MCP_SDK_GENERATION": "v1"}, {}),
+    ],
+    ids=["configured", "inherited"],
+)
+def test_the_environment_of_a_run_with_configured_servers_overrides_the_pins(
+    monkeypatch: pytest.MonkeyPatch,
+    inherited: dict[str, str],
+    configured: dict[str, str],
+) -> None:
+    for name, value in inherited.items():
+        monkeypatch.setenv(name, value)
+
+    environment = _launch_of(
+        ClaudeCodeConfig(
+            mcp_servers=_CONFIGURED_SERVERS,
+            env=configured,
+            inherit_env=tuple(inherited),
+        )
+    ).environment
+
+    assert environment["MCP_PROTOCOL_NEGOTIATION"] == "legacy"
+    assert environment["MCP_SDK_GENERATION"] == "v1"
+
+
 @pytest.mark.parametrize("tools", [("Bash",), ("Bash", "Read")])
 def test_the_tools_server_adds_nothing_to_the_sandbox(tools: tuple[str, ...]) -> None:
     config = ClaudeCodeConfig(tools=tools)
@@ -1836,7 +1883,6 @@ def test_reserved_variables_are_refused_by_env_and_by_the_env_of_settings(name: 
         ClaudeCodeConfig(settings={"env": {name: "x"}})
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="processes are marked on Linux only")
 def test_the_variables_of_the_process_marker_are_refused() -> None:
     for name in SubprocessMarker.fresh().environment:
         with pytest.raises(ValidationError, match="reserved"):
