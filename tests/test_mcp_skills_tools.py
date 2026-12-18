@@ -385,6 +385,18 @@ async def test_read_skill_of_a_skill_the_server_does_not_serve_names_the_server_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["read_skill", "read_skill_resource"])
+async def test_read_skill_escapes_the_uri_it_reports(name: str) -> None:
+    async with _loaded(_serving(_described("a", "Alpha"))) as tools:
+        message: str = await _failed(
+            tools[name], server="docs", uri="skill://missing/x\nforged/SKILL.md"
+        )
+
+    assert "\n" not in message
+    assert "skill://missing/x\\nforged/SKILL.md" in message
+
+
+@pytest.mark.asyncio
 async def test_read_skill_names_the_failure_class_of_a_failed_request() -> None:
     class Hanging(_Skills):
         async def __call__(self, method: str, params: Mapping[str, Any]) -> _Answer:

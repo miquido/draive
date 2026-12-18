@@ -1057,7 +1057,7 @@ class _SkillsTools:
 
         except (SkillException, MCPException) as exc:
             raise ToolError(
-                f"Reading skill `{uri}` of server `{server}` failed: {_failure(exc)}"
+                f"Reading skill `{loggable(uri)}` of server `{server}` failed: {_failure(exc)}"
             ) from exc
 
         reads: SkillReads = SkillReads()
@@ -1084,7 +1084,7 @@ class _SkillsTools:
 
         except (SkillException, MCPException) as exc:
             raise ToolError(
-                f"Reading `{uri}` of server `{server}` failed: {_failure(exc)}"
+                f"Reading `{loggable(uri)}` of server `{server}` failed: {_failure(exc)}"
             ) from exc
 
         match read:
@@ -1108,7 +1108,7 @@ class _SkillsTools:
                 return activation.reads.result(
                     activation.remote.skill,
                     content,
-                    failure=f"Reading `{uri}` of server `{server}` failed",
+                    failure=f"Reading `{loggable(uri)}` of server `{server}` failed",
                 )
 
     def _activation(
@@ -1124,8 +1124,8 @@ class _SkillsTools:
         ]
         if not covering:
             raise ToolError(
-                f"`{uri}` of server `{server}` is no file of a skill read in this session,"
-                " call read_skill for the skill first"
+                f"`{loggable(uri)}` of server `{server}` is no file of a skill read in this"
+                " session, call read_skill for the skill first"
             )
 
         # the innermost skill when roots are nested
