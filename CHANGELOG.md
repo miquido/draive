@@ -16,6 +16,10 @@
     longer depends on the default of Claude Code; servers of earlier revisions still connect.
 - The [MCP cookbook](docs/cookbooks/BasicMCP.md#connecting-other-clients) lists Claude Code among
     the clients connecting to `MCPServer`.
+- haiway 0.74.3: on macOS too, what a Claude Code or Codex run leaves running is found by the
+    `HAIWAY_SUBPROCESS` marker and stopped with the run, except Apple system binaries and processes
+    which rewrote their arguments, which only the snapshots of the process tree find. The guides,
+    docstrings and tests no longer say the marker is Linux only.
 
 ## 0.127.2
 

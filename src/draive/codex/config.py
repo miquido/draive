@@ -527,12 +527,13 @@ class CodexConfig(Configuration):
         Teardown then closes the app-server input and waits for it to exit, sends SIGTERM
         to its process group and waits again, then kills the group and every recorded
         descendant, also one orphaned since, with the descendants recorded again before
-        each step. On Linux the commands carrying the marker of the run are killed as well.
-        A command can survive on macOS, which has no marker, when it detaches and loses its
-        parent between two records, or was orphaned by an app-server crash; on Linux when it
-        also drops the marker (``HAIWAY_SUBPROCESS``). Cleanup can extend beyond
-        the invocation deadline. When the run succeeded but its process could not be
-        stopped, it raises ``CodexUnavailable``.
+        each step. The commands carrying the marker of the run are killed as well. A command
+        can survive when it detaches and loses its parent between two records, or was orphaned
+        by an app-server crash, and also drops the marker (``HAIWAY_SUBPROCESS``), or is not
+        found by it: on macOS Apple system binaries (such as ``/bin/sh``) hide their
+        environment, and a process which rewrote its arguments in place is missed. Cleanup
+        can extend beyond the invocation deadline. When the run succeeded but its process
+        could not be stopped, it raises ``CodexUnavailable``.
     max_output_bytes
         Maximum cumulative app-server stdout bytes, including protocol messages;
         defaults to 16 MiB. Stderr is drained; its redacted tail is attached to ``CodexEnded``
@@ -558,7 +559,7 @@ class CodexConfig(Configuration):
         default table; dotted keys override individual nested values. Stored in a
         private configuration file rather than process arguments. ``TMPDIR`` and ``HOME``
         in ``shell_environment_policy.set`` are managed by Draive, as is the process marker
-        of the run on Linux, setting them raises ``ValueError`` when the run starts. With an include
+        of the run, setting them raises ``ValueError`` when the run starts. With an include
         list (``include_only`` or ``filters`` with an include rule), Draive adds its managed names
         to it, as Codex applies the list after ``set``.
     environment

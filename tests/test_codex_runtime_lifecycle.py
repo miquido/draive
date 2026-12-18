@@ -2,7 +2,6 @@ import asyncio
 import json
 import os
 import stat
-import sys
 import time
 import tomllib
 from collections.abc import Iterable
@@ -245,7 +244,7 @@ async def test_policy_carries_the_marker_of_the_app_server(tmp_path: Path) -> No
     entry = _events(tmp_path)[0]
     policy = tomllib.loads(entry["config"])["shell_environment_policy"]
     assert policy["set"].get("HAIWAY_SUBPROCESS") == entry["marker"]
-    assert ("HAIWAY_SUBPROCESS" in policy["set"]) == (sys.platform == "linux")
+    assert "HAIWAY_SUBPROCESS" in policy["set"]
 
 
 @pytest.mark.asyncio
@@ -253,11 +252,10 @@ async def test_every_run_has_a_marker_of_its_own(tmp_path: Path) -> None:
     await _run(tmp_path, _config(tmp_path))
     await _run(tmp_path, _config(tmp_path))
     first, second = (entry["marker"] for entry in _events(tmp_path) if "marker" in entry)
-    assert (first != second) == (sys.platform == "linux")
+    assert first != second
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(sys.platform != "linux", reason="the marker is Linux only")
 @pytest.mark.parametrize(
     "settings",
     [

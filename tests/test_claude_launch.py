@@ -1,7 +1,6 @@
 import json
 import os
 import pwd
-import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -1884,7 +1883,6 @@ def test_reserved_variables_are_refused_by_env_and_by_the_env_of_settings(name: 
         ClaudeCodeConfig(settings={"env": {name: "x"}})
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="processes are marked on Linux only")
 def test_the_variables_of_the_process_marker_are_refused() -> None:
     for name in SubprocessMarker.fresh().environment:
         with pytest.raises(ValidationError, match="reserved"):

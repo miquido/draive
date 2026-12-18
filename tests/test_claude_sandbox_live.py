@@ -362,8 +362,8 @@ async def test_commands_get_no_credentials_of_the_process(
     # the variables of `env` are meant for the commands
     assert "configured-value" in environment
     assert "env-secret-value" in environment
-    # what finds the leftovers of a run, Linux only
-    assert ("HAIWAY_SUBPROCESS=" in environment) == (sys.platform == "linux")
+    # what finds the leftovers of a run, on Linux and macOS
+    assert "HAIWAY_SUBPROCESS=" in environment
 
 
 @pytest.mark.asyncio
