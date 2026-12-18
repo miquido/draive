@@ -1,6 +1,30 @@
 # Changelog
 
-## 0.128.0
+## 0.127.1
+
+### Fixed
+
+- `CoroutineTool` refuses a function whose declared result is never multimodal content however it
+    is built: constructed directly and through `updating(function=...)` too, not only by `tool`. A
+    copy keeping its function is not checked again. A self-referencing type alias is accepted
+    instead of raising `RecursionError`, and so are `Enum` and `ReprEnum`, as `StrEnum` members are
+    text.
+- `MCPClients.tools_fetch` passes through a tool name one server lists twice, as `MCPClient` does,
+    instead of raising `ValueError`; tools of different servers sharing a name after renaming are
+    still refused.
+- A `tools/call` of a task tool cancelled while its job is stored no longer leaves a running task
+    whose ID never reached the client: the stored job is cancelled, as is one whose summary could not
+    be read.
+- When a Claude Code run ends, the task jobs of its tools server get the grace of the calls in
+    flight, and the pending ones are cancelled instead of starting.
+- The docstrings of Claude Code runs list every skill configuration error raised as `ValueError`.
+
+### Added
+
+- The [Basic MCP](docs/cookbooks/BasicMCP.md) cookbook says how Codex, MCP Inspector and the
+    TypeScript SDK connect to `MCPServer`.
+
+## 0.127.0
 
 ### Added
 
@@ -38,6 +62,22 @@
 - Claude Code runs serve their skills: `ClaudeCodeConfig.skills` are served by the draive MCP server
     of the run. They have no effect yet with Claude Code 2.1.348, which reaches no skills of the
     server.
+- Logins kept in the macOS keychain are supported by `ClaudeCodeLocalLogin`.
+- `draive` re-exports `JobObservabilityPreparing` of haiway 0.73.0.
+- `claude_code_agent` of `draive.claude` yields a `claude_code.usage` event for each API request
+    of the main agent, with its model, message, tokens and `ttft_ms`, as a live view that does not
+    feed the metrics; `events_of` reports them as `ClaudeCodeRequestStarted` and
+    `ClaudeCodeRequestFinished`.
+- `claude_code.result` and `claude_code.failed` (for `ClaudeCodeErrored` and
+    `ClaudeCodeStructuredOutputMissing`) carry the same statistics of the run: `models` (tokens,
+    cost, context window and maximum output of each model), `thinking_tokens`,
+    `web_search_requests`, `ttft_ms`, `terminal_reason`, `denied_tools` (names only, never the
+    input), `session_cost_usd`, `session_duration_api_ms`, and `model` and `version` of the start
+    of the run. `ClaudeCodeUsage` gained `thinking_tokens`, `web_search_requests`,
+    `context_window` and `max_output_tokens`, `ClaudeCodeResult` gained `ttft_ms`,
+    `terminal_reason`, `thinking_tokens` and `web_search_requests`, `ClaudeCodeSuccess` gained
+    `terminal_reason`. The thinking tokens are recorded as reasoning output tokens, and the cost
+    of each model as the `agent.claude_code.cost` counter.
 
 ### Changed
 
@@ -66,43 +106,6 @@
     an earlier haiway must be dropped and recreated, and the default `waking="notifications"` needs a
     pool with `connection_limit` of at least 2 (or pass `waking="polling"`).
 - Development uses uv 0.14.0, ruff 0.17.8 and the GIL build of Python 3.15 (`.python-version` is `3.15+gil`).
-
-### Removed
-
-- **Breaking:** `MCPClient.stdio` and `MCPClient.sse`: `draive.mcp` supports HTTP only, stdio
-    servers are unsupported. Use `MCPClient.streamable_http`.
-- **Breaking:** `MCPServer.run_stdio`, `MCPServer.prepare_asgi`,
-    `MCPServer.prepare_streamable_http_asgi` and `MCPServer.run`, with the `disposables` of the
-    `MCPServer` constructor. Mount `MCPServer.endpoint` or use `MCPServer.asgi(...)`. See the
-    migration section of the
-    [Basic MCP](docs/cookbooks/BasicMCP.md#migrating-from-the-sdk-based-api) cookbook.
-- **Breaking:** the relay process of the Claude Code tools (`draive.claude._mcp_relay`) and its Unix
-    socket.
-- **Breaking:** `CodexStdioMCPServer` and `CodexMCPServer` of `draive.codex`.
-
-## 0.127.0
-
-### Added
-
-- Logins kept in the macOS keychain are supported by `ClaudeCodeLocalLogin`.
-- `draive` re-exports `JobObservabilityPreparing` of haiway 0.73.0.
-- `claude_code_agent` of `draive.claude` yields a `claude_code.usage` event for each API request
-    of the main agent, with its model, message, tokens and `ttft_ms`, as a live view that does not
-    feed the metrics; `events_of` reports them as `ClaudeCodeRequestStarted` and
-    `ClaudeCodeRequestFinished`.
-- `claude_code.result` and `claude_code.failed` (for `ClaudeCodeErrored` and
-    `ClaudeCodeStructuredOutputMissing`) carry the same statistics of the run: `models` (tokens,
-    cost, context window and maximum output of each model), `thinking_tokens`,
-    `web_search_requests`, `ttft_ms`, `terminal_reason`, `denied_tools` (names only, never the
-    input), `session_cost_usd`, `session_duration_api_ms`, and `model` and `version` of the start
-    of the run. `ClaudeCodeUsage` gained `thinking_tokens`, `web_search_requests`,
-    `context_window` and `max_output_tokens`, `ClaudeCodeResult` gained `ttft_ms`,
-    `terminal_reason`, `thinking_tokens` and `web_search_requests`, `ClaudeCodeSuccess` gained
-    `terminal_reason`. The thinking tokens are recorded as reasoning output tokens, and the cost
-    of each model as the `agent.claude_code.cost` counter.
-
-### Changed
-
 - **Breaking:** `ClaudeCodeLocalLogin` of `draive.claude` no longer lets draive renew the login. Each
     run reads the login from where Claude Code stores it - the keychain on
     macOS, `<config directory>/.credentials.json` elsewhere - and writes the access token, its
@@ -158,6 +161,16 @@
 
 ### Removed
 
+- **Breaking:** `MCPClient.stdio` and `MCPClient.sse`: `draive.mcp` supports HTTP only, stdio
+    servers are unsupported. Use `MCPClient.streamable_http`.
+- **Breaking:** `MCPServer.run_stdio`, `MCPServer.prepare_asgi`,
+    `MCPServer.prepare_streamable_http_asgi` and `MCPServer.run`, with the `disposables` of the
+    `MCPServer` constructor. Mount `MCPServer.endpoint` or use `MCPServer.asgi(...)`. See the
+    migration section of the
+    [Basic MCP](docs/cookbooks/BasicMCP.md#migrating-from-the-sdk-based-api) cookbook.
+- **Breaking:** the relay process of the Claude Code tools (`draive.claude._mcp_relay`) and its Unix
+    socket.
+- **Breaking:** `CodexStdioMCPServer` and `CodexMCPServer` of `draive.codex`.
 - **Breaking:** `ClaudeCodeResolving` and `ClaudeCodeRunner.resolving` of `draive.claude`. Only runs
     of `claude_code_agent` support a `ClaudeCodeLocalLogin`, a launch of your own
     (`ClaudeCodeLaunch` with `runner.running`) takes a key or a token only - `run_process` refuses
