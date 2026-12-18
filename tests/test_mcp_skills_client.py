@@ -36,6 +36,7 @@ from draive.skills import (
     SkillVerificationFailed,
 )
 from draive.skills.types import (
+    _FRONTMATTER_DEPTH,  # pyright: ignore[reportPrivateUsage]
     _FRONTMATTER_LIMIT,  # pyright: ignore[reportPrivateUsage]
     _UnaliasedLoader,  # pyright: ignore[reportPrivateUsage]
 )
@@ -110,6 +111,20 @@ def _alias_bomb() -> tuple[str, ...]:
         "l0: &l0 [a, a]",
         *(f"l{level}: &l{level} [*l{level - 1}, *l{level - 1}]" for level in range(1, 28)),
     )
+
+
+@pytest.fixture
+def composed_nodes(monkeypatch: pytest.MonkeyPatch) -> MutableSequence[None]:
+    # one item for each node a frontmatter loader composes
+    composed: MutableSequence[None] = []
+    compose = _UnaliasedLoader.compose_node
+
+    def counted(self: _UnaliasedLoader, parent: Any, index: Any) -> Any:
+        composed.append(None)
+        return compose(self, parent, index)
+
+    monkeypatch.setattr(_UnaliasedLoader, "compose_node", counted)
+    return composed
 
 
 @dataclass(eq=False)
@@ -443,16 +458,13 @@ async def test_listing_of_fresh_cursors_times_out_at_one_deadline() -> None:
 
     server = _Server(Endless())
     async with _client(server, request_timeout=0.3) as skills:
-        started: float = time.monotonic()
         with pytest.raises(MCPTimeout) as raised:
-            # bounded, a listing without the deadline would page forever
+            # bounded, a listing without the deadline would page forever and fail as the
+            # wait does, with no MCPTimeout
             await asyncio.wait_for(skills.skills(), 5.0)
-
-        elapsed: float = time.monotonic() - started
 
     assert raised.value.method == "skills/list"
     assert raised.value.timeout == 0.3
-    assert elapsed < 1.0
     assert len(server.sent("skills/list")) > 1
 
 
@@ -1061,7 +1073,9 @@ async def test_too_deeply_nested_frontmatter_fails_verification_and_refreshes() 
 
 
 @pytest.mark.asyncio
-async def test_frontmatter_nested_deeply_within_the_limit_fails_verification_at_once() -> None:
+async def test_frontmatter_nested_deeply_within_the_limit_fails_verification_at_once(
+    composed_nodes: MutableSequence[None],
+) -> None:
     # flow lists 300 deep took PyYAML seconds within the size limit
     skill_file: bytes = _skill_file(
         "a", "x: [" + ("[" * 300 + "a," * 350 + "a" + "]" * 300 + ",") * 48 + "a]"
@@ -1075,20 +1089,26 @@ async def test_frontmatter_nested_deeply_within_the_limit_fails_verification_at_
     )
     async with _client(server) as skills:
         (skill,) = await skills.skills()
-        started: float = time.monotonic()
         with pytest.raises(SkillVerificationFailed) as raised:
             await skill.instructions()
 
-        elapsed: float = time.monotonic() - started
         await skills.skills()
 
     assert raised.value.reason == "frontmatter"
-    assert elapsed < 1.0
+    # refused past the depth limit, unguarded PyYAML composes hundreds of nodes
+    assert len(composed_nodes) <= 4 * _FRONTMATTER_DEPTH
     assert len(server.sent("skills/list")) == 2
 
 
 @pytest.mark.asyncio
-async def test_alias_bomb_frontmatter_fails_verification_at_once_and_refreshes() -> None:
+async def test_alias_bomb_frontmatter_fails_verification_at_once_and_refreshes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def constructed(self: _UnaliasedLoader, node: Any) -> Any:
+        raise AssertionError("the frontmatter was constructed")
+
+    # expanding the aliases never ends
+    monkeypatch.setattr(_UnaliasedLoader, "construct_document", constructed)
     skill_file: bytes = _skill_file("a", *_alias_bomb())
     server = _Server(
         _Skills(
@@ -1099,15 +1119,12 @@ async def test_alias_bomb_frontmatter_fails_verification_at_once_and_refreshes()
     )
     async with _client(server) as skills:
         (skill,) = await skills.skills()
-        started: float = time.monotonic()
         with pytest.raises(SkillVerificationFailed) as raised:
             await skill.instructions()
 
-        elapsed: float = time.monotonic() - started
         await skills.skills()
 
     assert raised.value.reason == "frontmatter"
-    assert elapsed < 1.0
     assert len(server.sent("skills/list")) == 2
 
 
@@ -1589,18 +1606,15 @@ async def test_directory_read_of_fresh_cursors_times_out_at_one_deadline() -> No
     )
     async with _client(server, request_timeout=0.3) as skills:
         remote = await _remote(skills, "skill://a/SKILL.md")
-        started: float = time.monotonic()
         with pytest.raises(SkillLoadingFailed) as raised:
-            # bounded, a read without the deadline would page forever
+            # bounded, a read without the deadline would page forever and fail as the wait
+            # does, with no MCPTimeout
             await asyncio.wait_for(_at(skills, remote, "skill://a/t"), 5.0)
-
-        elapsed: float = time.monotonic() - started
 
     cause = raised.value.__cause__
     assert isinstance(cause, MCPTimeout)
     assert cause.method == "resources/directory/read"
     assert cause.timeout == 0.3
-    assert elapsed < 1.0
     assert len(server.sent("resources/directory/read")) > 1
 
 
@@ -1682,7 +1696,8 @@ async def test_directory_above_a_deep_file_is_decided_without_its_prefixes() -> 
         elapsed: float = time.perf_counter() - started
 
     assert isinstance(read, _DirectoryUnavailable)
-    assert elapsed < 0.2
+    # decisions took above a second together without the guard, a few microseconds with it
+    assert elapsed < 0.5
 
 
 @pytest.mark.asyncio

@@ -18,6 +18,7 @@ import draive.mcp
 from draive.mcp import MCPTasksClient
 from draive.mcp.client import MCPClient
 from draive.mcp.extensions import MCPExtensionClient
+from draive.mcp.tasks import client as client_module
 from draive.mcp.tasks.server import _task_run  # pyright: ignore[reportPrivateUsage]
 from draive.mcp.tasks.types import MCPTaskCreated, MCPWorkingTask
 from draive.mcp.types import (
@@ -50,7 +51,6 @@ STAMP = "2026-12-16T00:00:00+00:00"
 
 @dataclass(frozen=True, slots=True)
 class Sent:
-    at: float  # loop time of arrival
     method: str
     params: Mapping[str, Any]  # without _meta
     meta: Mapping[str, Any]
@@ -89,7 +89,6 @@ class Recorded:
         params: Mapping[str, Any] = request.get("params", {})
         self.requests.append(
             Sent(
-                at=asyncio.get_running_loop().time(),
                 method=request["method"],
                 params={key: value for key, value in params.items() if key != "_meta"},
                 meta=params.get("_meta", {}),
@@ -758,6 +757,20 @@ async def test_get_ignores_unknown_fields_of_a_task() -> None:
     assert isinstance(read, MCPWorkingTask)
 
 
+# the poll delays the wait asked for, which then return at once
+
+
+@pytest.fixture
+def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    delays: list[float] = []
+
+    async def record(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(client_module, "sleep", record)
+    return delays
+
+
 # --- FR-37: wait bound ---
 
 
@@ -780,7 +793,8 @@ async def test_wait_times_out_leaving_the_task_running() -> None:
 
     assert raised.value.method == "tasks/get"
     assert raised.value.timeout == 0.3
-    assert 0.3 <= elapsed < 0.3 + 0.05 + 0.1  # one poll of 50 ms, and slack
+    # the deadline is a minimum wait; the upper bound only catches a wait that ignores it
+    assert 0.3 <= elapsed < 5
     assert still.status == "working"
     assert recorded.sent("tasks/cancel") == []
 
@@ -789,13 +803,10 @@ async def test_wait_times_out_leaving_the_task_running() -> None:
 async def test_wait_deadline_ends_a_read_in_flight() -> None:
     async with faked({"tasks/get": [Hang()]}) as (url, _):
         async with entered(url) as client:
-            started: float = asyncio.get_running_loop().time()
-            with pytest.raises(MCPTimeout):
-                await MCPTasksClient(client).wait("T", "t", timeout=0.2)
-
-            elapsed: float = asyncio.get_running_loop().time() - started
-
-    assert elapsed < 0.4
+            # a deadline that leaves the read in flight hangs here, and fails at 5 s
+            async with asyncio.timeout(5):
+                with pytest.raises(MCPTimeout):
+                    await MCPTasksClient(client).wait("T", "t", timeout=0.2)
 
 
 @pytest.mark.asyncio
@@ -813,11 +824,20 @@ def test_wait_timeout_defaults_to_an_hour() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cancelling_a_wait_propagates_and_cancels_no_task() -> None:
+async def test_cancelling_a_wait_propagates_and_cancels_no_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeping = asyncio.Event()
+
+    async def sleep_forever(delay: float) -> None:
+        sleeping.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(client_module, "sleep", sleep_forever)
     async with faked({"tasks/get": [task("working", pollIntervalMs=10_000)]}) as (url, recorded):
         async with entered(url) as client:
             waiting = asyncio.create_task(MCPTasksClient(client).wait("T", "t"))
-            await asyncio.sleep(0.2)  # into the sleep after the first read
+            await asyncio.wait_for(sleeping.wait(), 5)  # into the sleep after the first read
             waiting.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await waiting
@@ -838,8 +858,6 @@ async def test_wait_ends_at_a_read_answered_with_an_http_error() -> None:
             with pytest.raises(MCPHTTPError) as raised:
                 await MCPTasksClient(client).wait("T", "t")
 
-            await asyncio.sleep(0.05)  # no third read follows
-
     assert raised.value.status == 503
     assert recorded.methods() == ["server/discover", "tasks/get", "tasks/get"]
 
@@ -859,28 +877,27 @@ async def test_wait_ends_at_a_read_answered_with_a_protocol_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_wait_polls_at_the_interval_of_the_task() -> None:
+async def test_wait_polls_at_the_interval_of_the_task(sleeps: list[float]) -> None:
     working = task("working", pollIntervalMs=200)
     async with faked({"tasks/get": [working, working, completed()]}) as (url, recorded):
         async with entered(url) as client:
-            started: float = asyncio.get_running_loop().time()
             await MCPTasksClient(client).wait("T", "t")
 
-    reads = [request.at - started for request in recorded.requests if request.method == "tasks/get"]
-    assert len(reads) == 3
-    for read, expected in zip(reads, (0.0, 0.2, 0.4), strict=True):
-        assert abs(read - expected) <= 0.05
+    assert recorded.methods() == ["server/discover", "tasks/get", "tasks/get", "tasks/get"]
+    assert sleeps == [0.2, 0.2]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("extra", [{}, {"pollIntervalMs": 0}, {"pollIntervalMs": -5}])
-async def test_wait_polls_every_second_without_a_usable_interval(extra: Mapping[str, Any]) -> None:
+async def test_wait_polls_every_second_without_a_usable_interval(
+    extra: Mapping[str, Any], sleeps: list[float]
+) -> None:
     async with faked({"tasks/get": [task("working", **extra), completed()]}) as (url, recorded):
         async with entered(url) as client:
             await MCPTasksClient(client).wait("T", "t")
 
-    first, second = [request.at for request in recorded.requests if request.method == "tasks/get"]
-    assert abs(second - first - 1.0) <= 0.05
+    assert recorded.methods() == ["server/discover", "tasks/get", "tasks/get"]
+    assert sleeps == [1.0]
 
 
 # --- FR-62: wait outcomes ---

@@ -1,6 +1,5 @@
 import logging
 import sys
-import time
 import unicodedata
 from base64 import b64decode
 from collections.abc import AsyncIterator, Mapping, MutableSequence
@@ -29,6 +28,7 @@ from draive.mcp.types import (
 from draive.resources import Resource, ResourceContent
 from draive.skills import Skill, SkillResource, SkillResourceMissing
 from draive.skills.types import (
+    _FRONTMATTER_DEPTH,  # pyright: ignore[reportPrivateUsage]
     _FRONTMATTER_LIMIT,  # pyright: ignore[reportPrivateUsage]
     ParsedSkillFile,
     _UnaliasedLoader,  # pyright: ignore[reportPrivateUsage]
@@ -572,12 +572,23 @@ def _nested(prefix: str, unit: str, suffix: str) -> bytes:
         _nested("x:\n", "".join(" " * i + f"k{i}:\n" for i in range(1, 9)) + " " * 9 + "v\n", ""),
     ],
 )
-def test_frontmatter_nested_too_deeply_is_refused_at_once(skill_file: bytes) -> None:
-    started: float = time.monotonic()
+def test_frontmatter_nested_too_deeply_is_refused_at_once(
+    skill_file: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    composed: MutableSequence[None] = []  # one item for each node composed
+    compose = _UnaliasedLoader.compose_node
+
+    def counted(self: _UnaliasedLoader, parent: Any, index: Any) -> Any:
+        composed.append(None)
+        return compose(self, parent, index)
+
+    monkeypatch.setattr(_UnaliasedLoader, "compose_node", counted)
     with pytest.raises(ValueError, match="nests nodes deeper than 8"):
         ParsedSkillFile.with_values(skill_file)
 
-    assert time.monotonic() - started < 1.0
+    # refused past the depth limit, unguarded PyYAML composes hundreds of nodes
+    assert len(composed) <= 4 * _FRONTMATTER_DEPTH
 
 
 def test_frontmatter_nesting_eight_nodes_is_parsed() -> None:
