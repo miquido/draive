@@ -7,40 +7,42 @@
     cancels its pending task jobs and gives its running ones the grace of the calls in flight
     (FR-77); the `_bridge.py` citations of FR-46 and [Unverified](#unverified) re-pinned at 17f2f2f;
     a cancelled task's hold on its jobs runtime's concurrency recorded as the open question OQ-22,
-    which blocks no requirement; the grounding moved to the code commit 17f2f2f; round 15: the
-    user's decision of 2026-12-18 after the interop testing as D-87, with the main agent's derived
-    D-88: `MCPTasksClient` names its task requests with `Mcp-Name` (FR-74), the server answers a
-    task request whose `Mcp-Name` is missing or mismatching with 400 and `-32020` (FR-75), and a
-    `taskId` that is no string gets that answer over HTTP instead of FR-16's; the grounding moved to
-    the code commit 24bc06a; round 14: the grounding moved to 6d88d83, which requires haiway 0.74.0,
-    with no change of requirement or decision; the user's decision of 2026-12-17 on what a task run
-    on the Claude Code bridge of an agent without a jobs runtime sees, as D-86: the gap is
-    documented, not fixed (FR-46, FR-51), and leaves [Unverified](#unverified); the status set to
-    `implemented` at the final code commit 61d6e42, with
-    [RQ-H-6](#rq-h-6--identifier-of-the-running-job) the one change still outstanding on haiway; the
-    grounding stated against 61d6e42, the record of questions asked outside
+    which blocks no requirement; the bound of FR-28 acceptance 2 set to the 3 s its test asserts
+    since d5c48ac, which loosened 100 ms against CI delays with the 10 ms poll unchanged; haiway
+    0.74.2 checked for [RQ-H-6](#rq-h-6--identifier-of-the-running-job), still outstanding; the
+    grounding moved to the code commit 17f2f2f; round 15: the user's decision of 2026-12-18 after
+    the interop testing as D-87, with the main agent's derived D-88: `MCPTasksClient` names its task
+    requests with `Mcp-Name` (FR-74), the server answers a task request whose `Mcp-Name` is missing
+    or mismatching with 400 and `-32020` (FR-75), and a `taskId` that is no string gets that answer
+    over HTTP instead of FR-16's; the grounding moved to the code commit 24bc06a; round 14: the
+    grounding moved to 6d88d83, which requires haiway 0.74.0, with no change of requirement or
+    decision; the user's decision of 2026-12-17 on what a task run on the Claude Code bridge of an
+    agent without a jobs runtime sees, as D-86: the gap is documented, not fixed (FR-46, FR-51), and
+    leaves [Unverified](#unverified); the status set to `implemented` at the final code commit
+    61d6e42, with [RQ-H-6](#rq-h-6--identifier-of-the-running-job) the one change still outstanding
+    on haiway; the grounding stated against 61d6e42, the record of questions asked outside
     [Open questions](#open-questions) completed with D-81 and D-82, and D-38 annotated with the
     current name of its marker; round 13: the user's answers of 2026-12-17 to the review of the
     implementation as D-83 to D-85: a principal that does not decode back to itself is refused at
     task creation (FR-29, FR-51), `MCPServerTasks.cancel_requested()` is `False` in a request served
-    within a task run (FR-11, FR-60), and tools served through the Claude Code bridge see the
-    agent's jobs runtime, the bridge's own serving only its tasks (FR-46), with the case of an agent
-    without a jobs runtime recorded in [Unverified](#unverified); round 12: the user's answer of
-    2026-12-17 on tools the listing skips as D-82: a tool `tools_fetch` leaves out counts as not
-    listed, so `start` sends it no `x-mcp-header` headers (FR-73); round 11: the user's answer of
-    2026-12-17 to Q-5 as D-81: `MCPTasksClient.start` sends the called tool's `x-mcp-header` headers
-    (FR-73, FR-40); round 10: the user's answers of 2026-12-17 to the escalation of phase 5 as D-74
-    to D-77, with the job ID of task-run logs required from haiway as RQ-H-6, and the main agent's
-    points for the guide of FR-51 as D-78 to D-80; round 9: haiway 0.73.1 pinned and the grounding
-    stated against the landed MCP swap e006f4a as D-73; round 8: TDS-001 D-105 of 2026-12-15
-    applied: task results are no longer checked against an `outputSchema` (FR-32, C-7); round 7:
-    plan step 0.4 of 2026-12-14: the citations re-grounded at 4fa0d24 and every decision ID of
-    TDS-001 named with its document as D-71, and the live probe of Claude Code 2.1.346 recorded as
-    D-72; round 6: haiway 0.73.0 provides RQ-H-4, applied as D-69, and every haiway citation is
-    re-grounded at 0.73.0 as D-70; round 5: the decisions of 2026-12-14 applied as D-46 to D-68 to
-    match TDS-001 version 0.12; round 4: review triage of version 0.3 applied as D-36 to D-45; round
-    3: the answers of 2026-12-11 to OQ-10 to OQ-21 as D-20 to D-30, the main agent's defaults as
-    D-31 to D-34 and its record of implied choices as D-35; no question open)
+    within a task run (FR-11, FR-60), and tools served through the Claude Code bridge see the agent's
+    jobs runtime, the bridge's own serving only its tasks (FR-46), with the case of an agent without
+    a jobs runtime recorded in [Unverified](#unverified); round 12: the user's answer of 2026-12-17
+    on tools the listing skips as D-82: a tool `tools_fetch` leaves out counts as not listed, so
+    `start` sends it no `x-mcp-header` headers (FR-73); round 11: the user's answer of 2026-12-17 to
+    Q-5 as D-81: `MCPTasksClient.start` sends the called tool's `x-mcp-header` headers (FR-73,
+    FR-40); round 10: the user's answers of 2026-12-17 to the escalation of phase 5 as D-74 to D-77,
+    with the job ID of task-run logs required from haiway as RQ-H-6, and the main agent's points for
+    the guide of FR-51 as D-78 to D-80; round 9: haiway 0.73.1 pinned and the grounding stated
+    against the landed MCP swap e006f4a as D-73; round 8: TDS-001 D-105 of 2026-12-15 applied: task
+    results are no longer checked against an `outputSchema` (FR-32, C-7); round 7: plan step 0.4 of
+    2026-12-14: the citations re-grounded at 4fa0d24 and every decision ID of TDS-001 named with its
+    document as D-71, and the live probe of Claude Code 2.1.346 recorded as D-72; round 6: haiway
+    0.73.0 provides RQ-H-4, applied as D-69, and every haiway citation is re-grounded at 0.73.0 as
+    D-70; round 5: the decisions of 2026-12-14 applied as D-46 to D-68 to match TDS-001 version
+    0.12; round 4: review triage of version 0.3 applied as D-36 to D-45; round 3: the answers of
+    2026-12-11 to OQ-10 to OQ-21 as D-20 to D-30, the main agent's defaults as D-31 to D-34 and its
+    record of implied choices as D-35; no question open)
 - Date: 2026-12-18
 - Author: not given by the brief
 - Grounded at: 17f2f2f (branch `fix/mcp-follow-ups`), the code commit of the follow-up fixes this
@@ -114,11 +116,11 @@ The document is `implemented`: every question is resolved but
 blocks no requirement (see [Open questions](#open-questions)), and the implementation is complete at
 61d6e42, with the follow-up fixes of D-89 to D-91 at 17f2f2f.
 [RQ-H-4](#rq-h-4--job-tries-within-the-applications-observability) (D-66) is provided by haiway
-0.73.0 (D-69); draive pinned haiway 0.73.1 (D-73) and requires haiway 0.74.0 since 6d88d83
-(`pyproject.toml:27`). One change stays outstanding on haiway, the only one, also in 0.74.0:
-[RQ-H-6](#rq-h-6--identifier-of-the-running-job) (D-74), for the job ID in the log records of task
-runs (FR-26, FR-71). The live check of Claude Code (FR-61) of 2026-12-16 passed with task tools run
-synchronously, and the bridge keeps its tasks (D-77).
+0.73.0 (D-69); draive pinned haiway 0.73.1 (D-73), required haiway 0.74.0 at 6d88d83 and requires
+0.74.2 at 17f2f2f (`pyproject.toml:27` at each). One change stays outstanding on haiway, the only
+one, also in 0.74.2: [RQ-H-6](#rq-h-6--identifier-of-the-running-job) (D-74), for the job ID in the
+log records of task runs (FR-26, FR-71). The live check of Claude Code (FR-61) of 2026-12-16 passed
+with task tools run synchronously, and the bridge keeps its tasks (D-77).
 
 ## Normative language
 
@@ -249,9 +251,9 @@ their meaning here.
 | D-86 | what a task run on the Claude Code bridge of an agent without a jobs runtime sees (D-85, escalated by the main agent)                        | "Document the gap", with no change of haiway for it: a tool run as a task through the Claude Code bridge, when the agent's context binds no jobs runtime, keeps seeing the bridge's per-run jobs runtime, because haiway 0.73.1 has no public way to bind the absence of a jobs runtime, and the jobs such a tool starts are lost when the run ends. FR-46 states the case and FR-51 has the Claude Code guide state it, as `docs/guides/ClaudeCode.md:853-859` at 61d6e42 does; the item leaves [Unverified](#unverified).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | user, 2026-12-17                                                             | 2026-12-17 |
 | D-87 | `Mcp-Name` on task requests (interop testing of 2026-12-18, escalated by the main agent)                                                     | "Fix both sides": `MCPTasksClient` sends `Mcp-Name` equal to the `taskId` of its `tasks/get` and `tasks/cancel` (FR-74), as the extension requires ("the client MUST set the `Mcp-Name` header to the value of `params.taskId`", [R-4](#references), `specification/2026-07-28/tasks.md:511` at `cc9aaac` and `09781e8`, and `specification/draft/tasks.md:511` at `09781e8`), and the server answers a `tasks/get`, `tasks/update` or `tasks/cancel` whose `Mcp-Name` is missing or mismatching with 400 and `-32020` `Header mismatch`, as TDS-001 FR-40 answers `tools/call` (FR-75). The main agent reported that servers on the official TypeScript SDK (server-everything 2.4.1) rejected every task read and cancel of `MCPTasksClient` (7 of 7), so tasks started there could never be read or cancelled, and that the server accepted such requests where the MCP conformance suite expects `-32020`. Both sides read one table of the core (`src/draive/mcp/http.py:114-123`, `816-824`, `1121-1145` at 24bc06a, changed by 4fc4d39), and the server's check is step 8 of TDS-001 FR-138, before the extension's handlers. Applied in TDS-001 as its D-131.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | user, 2026-12-18                                                             | 2026-12-18 |
 | D-88 | a `taskId` that is no string over HTTP (main agent's brief of 2026-12-18, derived from D-87)                                                 | A `taskId` that is present, not `null` and no string, such as `7`, equals no `Mcp-Name` value, so the endpoint answers it with 400 and `-32020` `Header mismatch` (FR-75), as it answers a `tools/call` whose `name` is no string, and FR-16's `-32602` `Unknown task` no longer reaches it over HTTP, the one transport `MCPServer` serves (its `endpoint`, `src/draive/mcp/server.py:315-316` at 24bc06a); an absent or `null` `taskId` still gets FR-16's error. Tested by `test_unreachable_task_is_unknown` and `test_task_id_no_string_is_header_mismatch` (`tests/test_mcp_tasks_server.py:862-896` at 24bc06a). Applied in TDS-001 as part of its D-132. Amends FR-16.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | main agent (brief), 2026-12-18                                               | 2026-12-18 |
-| D-89 | a `tools/call` of a task tool cancelled while its job is being stored (0.127.1 follow-up fixes)                                              | The request waits for the store: `Jobs.spawn` and the summary read run in a task of their own that the request waits for, so a cancellation of the request does not interrupt them midway; when `Jobs.spawn` stored a job, the server cancels it with `Jobs.cancel` and then propagates the cancellation. The task ID of that job never reached the client, so nobody could read or cancel it, and its tool would have run to its end (`src/draive/mcp/tasks/server.py:240-255`, `285-321` and `tests/test_mcp_tasks_server.py:1258-1301` at 17f2f2f). Adds FR-76.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | main agent (0.127.1 follow-up fixes)                                         | 2026-12-18 |
-| D-90 | a failed summary read after a stored task job (0.127.1 follow-up fixes)                                                                      | The server cancels with `Jobs.cancel` the job `Jobs.spawn` stored before the summary read failed, and still answers `-32603` with no task; a failing `Jobs.cancel` is logged with the server name, the job ID and the exception type, never a task ID or the exception's message. Until now that job ran its tool with no task ID delivered (`src/draive/mcp/tasks/server.py:285-321` and `tests/test_mcp_tasks_server.py:1211-1255` at 17f2f2f). Amends FR-55 and [Failure modes](#failure-modes).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | main agent (0.127.1 follow-up fixes)                                         | 2026-12-18 |
-| D-91 | task jobs of the Claude Code bridge at the run's exit (0.127.1 follow-up fixes)                                                              | Alongside uvicorn's shutdown and bounded by the same grace, the `grace` of the bridge (the agent's `stop_grace`) that uvicorn takes as `timeout_graceful_shutdown`, the bridge cancels its pending task jobs, so they never start, and waits for its claimed ones to settle; exiting its jobs runtime then cancels the task runs still running. Until now uvicorn's shutdown gave the grace to the calls in flight only, and the exit of the jobs runtime cancelled every task run at once, while a pending one could start in a place a run freed meanwhile (`src/draive/claude/_bridge.py:111-116`, `197`, `300-358` and `tests/test_claude_tools.py:1001-1045` at 17f2f2f). Adds FR-77; the `_bridge.py` citations of FR-46 and [Unverified](#unverified) are re-pinned at 17f2f2f. Applied in TDS-001 as its D-136.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | main agent (0.127.1 follow-up fixes)                                         | 2026-12-18 |
+| D-89 | a `tools/call` of a task tool cancelled while its job is being stored (0.127.1 follow-up fixes)                                              | The request waits for the store: `Jobs.spawn` and the summary read run in a task of their own that the request waits for, so a cancellation of the request does not interrupt them midway; when `Jobs.spawn` stored a job, the server cancels it with `Jobs.cancel` and then propagates the cancellation. The task ID of that job never reached the client, so nobody could read or cancel it, and its tool would have run to its end (`src/draive/mcp/tasks/server.py:240-255`, `285-321` and `tests/test_mcp_tasks_server.py:1252-1296` at 17f2f2f). Adds FR-76.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | main agent (0.127.1 follow-up fixes)                                         | 2026-12-18 |
+| D-90 | a failed summary read after a stored task job (0.127.1 follow-up fixes)                                                                      | The server cancels with `Jobs.cancel` the job `Jobs.spawn` stored before the summary read failed, and still answers `-32603` with no task; a failing `Jobs.cancel` is logged with the server name, the job ID and the exception type, never a task ID or the exception's message. Until now that job ran its tool with no task ID delivered (`src/draive/mcp/tasks/server.py:285-321` and `tests/test_mcp_tasks_server.py:1205-1249` at 17f2f2f). Amends FR-55 and [Failure modes](#failure-modes).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | main agent (0.127.1 follow-up fixes)                                         | 2026-12-18 |
+| D-91 | task jobs of the Claude Code bridge at the run's exit (0.127.1 follow-up fixes)                                                              | Alongside uvicorn's shutdown and bounded by the same grace, the `grace` of the bridge (the agent's `stop_grace`) that uvicorn takes as `timeout_graceful_shutdown`, the bridge cancels the task jobs pending when it lists them, so those do not start (a task the listing misses can, until the exit of the jobs runtime cancels it, as FR-77 states), and waits for its claimed ones to settle; exiting its jobs runtime then cancels the task runs still running. Until now uvicorn's shutdown gave the grace to the calls in flight only, and the exit of the jobs runtime cancelled every task run at once, while a pending one could start in a place a run freed meanwhile (`src/draive/claude/_bridge.py:111-116`, `197`, `300-358` and `tests/test_claude_tools.py:1001-1045` at 17f2f2f). Adds FR-77; the `_bridge.py` citations of FR-46 and [Unverified](#unverified) are re-pinned at 17f2f2f. Applied in TDS-001 as its D-136.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | main agent (0.127.1 follow-up fixes)                                         | 2026-12-18 |
 
 ## Context and scope
 
@@ -607,9 +609,9 @@ What this design required of haiway, requested from its maintainers; this docume
 haiway (D-1). RQ-H-1 to RQ-H-3 of earlier versions were dropped by D-46 and D-47 and their IDs are
 not reused. RQ-H-4 is provided by haiway 0.73.0 (D-69); the item stays as the record of what was
 asked. [TDS-001](TDS-001-mcp-core.md#required-from-haiway) holds RQ-H-5, so this document's next
-item is RQ-H-6, required by D-74 and provided neither by haiway 0.73.1 nor by 0.74.0. Paths are
+item is RQ-H-6, required by D-74 and provided by none of haiway 0.73.1, 0.74.0 and 0.74.2. Paths are
 relative to the `haiway/` package (haiway 0.73.0 for RQ-H-4, 0.73.1 for RQ-H-6 unless a citation
-names 0.74.0).
+names 0.74.0 or 0.74.2).
 
 #### RQ-H-4 — Job tries within the application's observability
 
@@ -685,9 +687,9 @@ criteria (D-69).
 
 #### RQ-H-6 — Identifier of the running job
 
-**Status:** required by D-74; provided neither by haiway 0.73.1 nor by 0.74.0, and outstanding at
-6d88d83, the only change this catalog still waits on from haiway. FR-26 (acceptance 2) and FR-71
-wait on it for the job ID in their log records.
+**Status:** required by D-74; provided by none of haiway 0.73.1, 0.74.0 and 0.74.2, and outstanding
+at 6d88d83 and at 17f2f2f, the only change this catalog still waits on from haiway. FR-26
+(acceptance 2) and FR-71 wait on it for the job ID in their log records.
 
 **Behavior in haiway 0.73.1:** The identifier of the job a try runs is set, together with the
 runtime running it, in the private `JobsExecutor._current` of the try's context before the try
@@ -695,7 +697,9 @@ starts (`context/jobs/executor.py:79-81`, `541`). Its one public reader, `Jobs.c
 returns whether a cancellation was requested, not the identifier (`context/jobs/access.py:418-452`).
 A job body has no public way to read its own job ID. haiway 0.74.0 is the same: the identifier is
 set only in `JobsExecutor._current` (`context/jobs/executor.py:136`, `623` at 0.74.0), whose one
-reader is `Jobs.cancel_requested` (`context/jobs/access.py:428-463` at 0.74.0).
+reader is `Jobs.cancel_requested` (`context/jobs/access.py:428-463` at 0.74.0). haiway 0.74.2,
+checked on 2026-12-18 (round 16), is the same (`context/jobs/executor.py:136`, `630`;
+`context/jobs/access.py:428-463` at 0.74.2).
 
 **Required behavior:** haiway gives a job body a public accessor that returns, inside a try of a
 running job, the identifier of that job: the `UUID` held by `identifier` of the `Job` that
@@ -1038,7 +1042,7 @@ leaves no job and is logged by its exception type (`_tasks.py:33-36` at 17f2f2f)
     `CancelledError` and the store holds one job, whose status is `cancelled`.
 
 **Source:** D-89; `src/draive/mcp/tasks/server.py:240-255`, `285-321`,
-`src/draive/utils/_tasks.py:23-57` and `tests/test_mcp_tasks_server.py:1258-1301` at 17f2f2f; haiway
+`src/draive/utils/_tasks.py:23-57` and `tests/test_mcp_tasks_server.py:1252-1296` at 17f2f2f; haiway
 `context/jobs/access.py:394-400` at 0.74.2.
 
 **Depends on:** FR-3, FR-55
@@ -1548,10 +1552,12 @@ tells tool authors so (FR-51). Until the tool ends, its run holds a place of the
 1. Given a task tool that records each of 20 ticks of 10 ms, when its task is cancelled after the
     5th, then it records all 20 and `tasks/get` reports `cancelled`.
 1. Given a task tool polling `MCPServerTasks.cancel_requested()` every 10 ms, when its task is
-    cancelled, then it reads `True` at a poll after the cancellation is recorded, while it still
-    runs.
+    cancelled with `tasks/cancel`, then it reads `True` within 3 s of the `tasks/cancel` being
+    sent, while it still runs.
 
-**Source:** D-17; `access.py:376-452`.
+**Source:** D-17; `access.py:376-452`; `test_task_tool_reads_its_cancellation_while_it_runs`
+(`tests/test_mcp_tasks_server.py:1077-1102` at d5c48ac), whose 3 s bound replaced 100 ms
+(2026-12-18, round 16).
 
 ### FR-19 — Task TTL
 
@@ -1706,7 +1712,7 @@ reaches no task without its tag (D-10, D-19), and not the exception's message
     contains `cancel failed`.
 
 **Source:** TDS-001 FR-72, FR-147; `access.py:326-342`, `468-470`. D-90;
-`src/draive/mcp/tasks/server.py:257-265`, `285-321` and `tests/test_mcp_tasks_server.py:1211-1255`
+`src/draive/mcp/tasks/server.py:257-265`, `285-321` and `tests/test_mcp_tasks_server.py:1205-1249`
 at 17f2f2f; haiway `context/jobs/access.py:394-400` at 0.74.2.
 
 ### FR-25 — Task subscriptions from non-declaring clients
@@ -2348,8 +2354,9 @@ still running when the grace ends is cancelled by the exit of the run's jobs run
 its running jobs at once and waits for them without a bound (haiway `context/jobs/access.py:62-70`
 at 0.74.2; TDS-001 FR-161); a task tool that ignores that cancellation holds up the exit until it
 ends ([Failure modes](#failure-modes)). The jobs are listed once, when the shutdown starts: a task a
-call in flight creates after that listing is not cancelled by it and can start in a freed place,
-until the exit of the jobs runtime cancels it.
+call in flight creates after that listing, and a pending task the listing has not reached when the
+grace ends or the settling fails, is not cancelled by it and can start in a freed place, until the
+exit of the jobs runtime cancels it.
 
 **Acceptance:**
 
@@ -2666,7 +2673,7 @@ or wait synchronously.
 | Server crashes while the job runs                                                                                                               | Task `working` until the claim's deadline, then retried or failed (A-2).                                                                                                                                                                                                                                       | FR-22, FR-23               |
 | The host's jobs runtime exits while the job runs                                                                                                | The try is cancelled and given back uncounted, the task stays `working`, and another runtime runs the tool again from the start (`access.py:51-55`).                                                                                                                                                           | FR-23, FR-69               |
 | A task tool ignores cancellation when the host exits                                                                                            | The host's exit waits for it without a bound (`access.py:57-59`); draive claims no bound (D-54).                                                                                                                                                                                                               | FR-28                      |
-| The Claude Code bridge's run exits with task jobs pending or running                                                                            | Pending ones are cancelled and never start; running ones get the grace of the calls in flight, then the exit of the run's jobs runtime cancels those still running.                                                                                                                                            | FR-77                      |
+| The Claude Code bridge's run exits with task jobs pending or running                                                                            | Those pending when the settling lists them are cancelled and do not start, the others FR-77 names can start until the exit of the run's jobs runtime cancels them; running ones get the grace of the calls in flight, then the exit of the run's jobs runtime cancels those still running.                     | FR-77                      |
 | Job store unavailable, no jobs runtime bound, or argument rejected, when creating                                                               | `tools/call` answers `-32603`; no task is returned.                                                                                                                                                                                                                                                            | FR-55                      |
 | Summary read fails after the job was stored                                                                                                     | `-32603`; the stored job is cancelled with `Jobs.cancel`, and a pending one never runs; a failing cancel is logged with the job ID and leaves the job to run with no task ID delivered.                                                                                                                        | FR-55                      |
 | The `tools/call` is cancelled while the job is being stored or its summary read                                                                 | No answer; the spawn and the read run to their end, then the stored job is cancelled with `Jobs.cancel` before the cancellation propagates.                                                                                                                                                                    | FR-76                      |
@@ -3210,11 +3217,12 @@ stood when asked.
 ## Unverified
 
 - Round 16 (D-89 to D-91): the tests cited by FR-55, FR-76 and FR-77
-    (`tests/test_mcp_tasks_server.py:1211-1301`, `tests/test_claude_tools.py:1001-1045` at 17f2f2f)
-    were read, not run, for this document. No test covers a task created by a call in flight after
-    the bridge listed its task jobs (FR-77's rationale), the case of `Jobs.spawn` failing while the
-    request is cancelled (FR-76's rationale), or the log record's job ID of FR-55. The feasibility
-    of the options of OQ-22 was not checked.
+    (`tests/test_mcp_tasks_server.py:1205-1296`, `tests/test_claude_tools.py:1001-1045` at 17f2f2f)
+    and by FR-28 (`tests/test_mcp_tasks_server.py:1077-1102` at d5c48ac) were read, not run, for
+    this document. No test covers a task created by a call in flight after the bridge listed its
+    task jobs (FR-77's rationale), the case of `Jobs.spawn` failing while the request is cancelled
+    (FR-76's rationale), or the log record's job ID of FR-55. The feasibility of the options of
+    OQ-22 was not checked.
 - Round 15 (D-87, D-88): the interop findings behind D-87 (servers on the official TypeScript SDK,
     server-everything 2.4.1, rejecting 7 of 7 task reads and cancels; the conformance suite
     expecting `-32020`) are the main agent's report of 2026-12-18 and were not reproduced here. The
@@ -3394,7 +3402,7 @@ fixes of 2026-12-18.
 | [FR-25](#fr-25--task-subscriptions-from-non-declaring-clients)    | Task subscriptions from non-declaring clients       | [R-4](#references); D-48; TDS-001 FR-167.                                                                                                                                                                                      | 1          | TDS-001 FR-167                        |
 | [FR-26](#fr-26--server-logs)                                      | Server logs                                         | D-10; D-19; TDS-001 FR-72, FR-73. D-74.                                                                                                                                                                                        | 2          | RQ-H-6                                |
 | [FR-27](#fr-27--task-key)                                         | Task key                                            | D-10; D-57; [R-21](#references); `haiway/types/sensitive.py:17-22`, `53-56`.                                                                                                                                                   | 2          | TDS-001 FR-155                        |
-| [FR-28](#fr-28--cooperative-cancellation)                         | Cooperative cancellation                            | D-17; `access.py:376-452`.                                                                                                                                                                                                     | 2          | —                                     |
+| [FR-28](#fr-28--cooperative-cancellation)                         | Cooperative cancellation                            | D-17; `access.py:376-452`; `tests/test_mcp_tasks_server.py:1077-1102` at d5c48ac.                                                                                                                                              | 2          | —                                     |
 | [FR-29](#fr-29--principal-of-a-task)                              | Principal of a task                                 | D-15; D-51; TDS-001 D-74, FR-111, FR-147. D-75; `src/draive/mcp/http.py:407-410`, `414-421` at e006f4a. D-83; `src/draive/mcp/tasks/server.py:210-237` at 909456b.                                                             | 3          | TDS-001 FR-111, FR-162                |
 | [FR-30](#fr-30--client-declaration)                               | Client declaration                                  | D-4; D-49; D-55; TDS-001 FR-68, FR-86, FR-150, FR-173.                                                                                                                                                                         | 2          | TDS-001 FR-150, FR-173                |
 | [FR-31](#fr-31--completing-a-task-result)                         | Completing a task result                            | D-11; TDS-001 FR-86.                                                                                                                                                                                                           | 1          | TDS-001 FR-86, FR-165                 |
@@ -3421,7 +3429,7 @@ fixes of 2026-12-18.
 | [FR-52](#fr-52--public-exports)                                   | Public exports                                      | D-58; `AGENTS.md`, Project Layout, Contribution Checklist; TDS-001 FR-81.                                                                                                                                                      | 2          | —                                     |
 | [FR-53](#fr-53--same-name-servers-in-one-process)                 | Same-name servers in one process                    | D-47; TDS-001 FR-131, FR-161.                                                                                                                                                                                                  | 1          | FR-7, FR-68                           |
 | [FR-54](#fr-54--claims-limited-to-the-servers-job-name-withdrawn) | Claims limited to the server's job name (withdrawn) | —                                                                                                                                                                                                                              | —          | —                                     |
-| [FR-55](#fr-55--task-creation-failures)                           | Task creation failures                              | TDS-001 FR-72, FR-147; `access.py:326-342`, `468-470`. D-90; `src/draive/mcp/tasks/server.py:257-265`, `285-321` and `tests/test_mcp_tasks_server.py:1211-1255` at 17f2f2f; haiway `context/jobs/access.py:394-400` at 0.74.2. | 5          | —                                     |
+| [FR-55](#fr-55--task-creation-failures)                           | Task creation failures                              | TDS-001 FR-72, FR-147; `access.py:326-342`, `468-470`. D-90; `src/draive/mcp/tasks/server.py:257-265`, `285-321` and `tests/test_mcp_tasks_server.py:1205-1249` at 17f2f2f; haiway `context/jobs/access.py:394-400` at 0.74.2. | 5          | —                                     |
 | [FR-56](#fr-56--observability-of-task-runs)                       | Observability of task runs                          | D-46; D-65; TDS-001 FR-161; `context/observability.py:965-991`; `context/jobs/access.py:101-108`; `executor.py:683-703`; `starlette/context.py:214-218`, `283-337`. D-66; D-68; D-69.                                          | 2          | FR-11                                 |
 | [FR-57](#fr-57--explicit-tasks-extension-withdrawn)               | Explicit tasks extension (withdrawn)                | —                                                                                                                                                                                                                              | —          | —                                     |
 | [FR-58](#fr-58--lifespan-exit-with-tasks-withdrawn)               | Lifespan exit with tasks (withdrawn)                | —                                                                                                                                                                                                                              | —          | —                                     |
@@ -3442,7 +3450,7 @@ fixes of 2026-12-18.
 | [FR-73](#fr-73--result-of-start)                                  | Result of `start`                                   | D-52; D-81; D-82; TDS-001 FR-11, FR-17, FR-38, FR-59, FR-166, FR-171.                                                                                                                                                          | 8          | TDS-001 FR-38, FR-166, FR-171         |
 | [FR-74](#fr-74--task-requests-named-by-their-task)                | Task requests named by their task                   | D-87; [R-4](#references), Routing Headers; TDS-001 FR-37; `src/draive/mcp/tasks/client.py:340`, `392-399`, `src/draive/mcp/http.py:114-123`, `1121-1145` and `tests/test_mcp_transport.py:430-463` at 24bc06a.                 | 3          | TDS-001 FR-37                         |
 | [FR-75](#fr-75--task-requests-not-named-by-their-task)            | Task requests not named by their task               | D-87; D-88; [R-4](#references), Streamable HTTP: Routing Headers; TDS-001 FR-40, FR-138; `src/draive/mcp/http.py:114-123`, `694-705`, `816-824` and `tests/test_mcp_tasks_server.py:889-921` at 24bc06a.                       | 4          | TDS-001 FR-40, FR-138                 |
-| [FR-76](#fr-76--task-creation-of-a-cancelled-request)             | Task creation of a cancelled request                | D-89; `src/draive/mcp/tasks/server.py:240-255`, `285-321`, `src/draive/utils/_tasks.py:23-57` and `tests/test_mcp_tasks_server.py:1258-1301` at 17f2f2f; haiway `context/jobs/access.py:394-400` at 0.74.2.                    | 2          | FR-3, FR-55                           |
+| [FR-76](#fr-76--task-creation-of-a-cancelled-request)             | Task creation of a cancelled request                | D-89; `src/draive/mcp/tasks/server.py:240-255`, `285-321`, `src/draive/utils/_tasks.py:23-57` and `tests/test_mcp_tasks_server.py:1252-1296` at 17f2f2f; haiway `context/jobs/access.py:394-400` at 0.74.2.                    | 2          | FR-3, FR-55                           |
 | [FR-77](#fr-77--task-jobs-at-the-bridges-exit)                    | Task jobs at the bridge's exit                      | D-91; TDS-001 FR-117, FR-161; `src/draive/claude/_bridge.py:111-116`, `197`, `300-358` and `tests/test_claude_tools.py:1001-1045` at 17f2f2f; haiway `context/jobs/access.py:62-70`, `394-400` at 0.74.2.                      | 2          | FR-46, TDS-001 FR-117, TDS-001 FR-161 |
 | [NFR-1](#nfr-1--strict-typing-and-state-rules)                    | Strict typing and `State` rules                     | D-7; TDS-001 NFR-1, NFR-2.                                                                                                                                                                                                     | 1          | —                                     |
 | [NFR-2](#nfr-2--type-specific-helpers-on-the-class)               | Type-specific helpers on the class                  | D-7; TDS-001 NFR-7.                                                                                                                                                                                                            | 1          | —                                     |

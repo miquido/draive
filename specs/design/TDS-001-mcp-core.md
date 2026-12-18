@@ -3054,8 +3054,9 @@ and with `configure_logging` doing nothing, `Config` leaves the `uvicorn.*` logg
 `access_log=False` is passed as before (D-52) and the protocol subclass turns the access records off
 (D-119). Failures at startup are FR-129. The `Server` subclass's `shutdown` settles the run's task
 jobs in a task of its own alongside uvicorn's and returns only once that settling has ended, so the
-task runs get the grace of the calls in flight and a pending task never starts (D-136; TDS-003
-FR-77; `src/draive/claude/_bridge.py:111-116`, `197`, `300-358` at 17f2f2f).
+task runs get the grace of the calls in flight and a task pending when the settling lists it does
+not start (D-136; TDS-003 FR-77, which names the tasks the listing misses;
+`src/draive/claude/_bridge.py:111-116`, `197`, `300-358` at 17f2f2f).
 
 **Acceptance:**
 
