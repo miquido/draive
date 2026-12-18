@@ -21,6 +21,7 @@ from draive.claude._validation import (
     positive_number,
     unless_missing,
 )
+from draive.skills import Skill
 
 __all__ = (
     "ClaudeCodeAccountConnectors",
@@ -120,6 +121,19 @@ def _settings(
     _verified_sandbox(value)
 
     _unreserved_settings_environment(value)
+
+    return value
+
+
+def _http_servers(
+    value: Mapping[str, Mapping[str, BasicValue]],
+) -> Mapping[str, Mapping[str, BasicValue]]:
+    for name, server in value.items():
+        if "command" in server or server.get("type", "stdio") == "stdio":
+            raise ValueError(
+                f"MCP server '{name}' is not supported, only HTTP entries "
+                '({"type": "http", "url": ...}) are'
+            )
 
     return value
 
@@ -681,8 +695,9 @@ class ClaudeCodeConfig(Configuration):
         Whether the instructions ``append`` to the system prompt of Claude Code, which keeps
         its tool guidance, or ``replace`` it.
     mcp_servers
-        MCP servers by name, i.e. ``{"command": "npx", "args": [...]}`` or
-        ``{"type": "http", "url": ...}``, nothing else is loaded unless ``connectors`` are used.
+        MCP servers by name, i.e. ``{"type": "http", "url": ..., "headers": {...}}``, only HTTP
+        entries are supported - an entry with ``command``, without ``type`` or with ``type``
+        ``stdio`` is refused. Nothing else is loaded unless ``connectors`` are used.
     connectors
         Whether runs use the connectors of the claude.ai account, none by default.
     claude_md
@@ -691,6 +706,12 @@ class ClaudeCodeConfig(Configuration):
         Subagents by name, with ``description`` and ``prompt`` at least.
     plugin_directories
         Absolute directories of plugins to load, skills and commands are disabled without them.
+    skills
+        Skills served to Claude Code through the draive MCP server of the run, which starts
+        whenever a skill is configured, with or without draive tools. A configuration holding
+        skills can not be converted to JSON, so it can not be stored in a configuration
+        repository. Two skills of one name or a dynamic skill, as of an ``MCPSkillsClient``,
+        are not checked here: a run raises ``ValueError`` at its start then.
     settings
         Additional settings of Claude Code, merged over the isolating ones. The lists
         ``claudeMdExcludes``, ``allowedMcpServers`` and ``deniedMcpServers``, ``allow`` and
@@ -770,8 +791,8 @@ class ClaudeCodeConfig(Configuration):
     max_output_bytes: Annotated[int, Verifier(positive_integer)] = 67108864
     stream_deltas: bool = False
     system_prompt: Literal["append", "replace"] = "append"
-    mcp_servers: Mapping[str, Mapping[str, BasicValue]] = Default(
-        factory=dict[str, Mapping[str, BasicValue]]
+    mcp_servers: Annotated[Mapping[str, Mapping[str, BasicValue]], Verifier(_http_servers)] = (
+        Default(factory=dict[str, Mapping[str, BasicValue]])
     )
     connectors: ClaudeCodeConnectors = ClaudeCodeNoConnectors()
     claude_md: ClaudeCodeClaudeMd = ClaudeCodeNoClaudeMd()
@@ -779,6 +800,7 @@ class ClaudeCodeConfig(Configuration):
         factory=dict[str, Mapping[str, BasicValue]]
     )
     plugin_directories: Annotated[Sequence[str], Verifier(_absolute_directories)] = ()
+    skills: Sequence[Skill] = ()
     settings: Annotated[Mapping[str, BasicValue], Verifier(_settings)] = Default(
         factory=dict[str, BasicValue]
     )

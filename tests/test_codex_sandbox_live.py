@@ -27,7 +27,6 @@ from draive.codex import (
     CodexNoSandbox,
     CodexReadOnlySandbox,
     CodexSessions,
-    CodexStdioMCPServer,
     CodexTimedOut,
     CodexTrustedProject,
     CodexWorkspaceSandbox,
@@ -323,7 +322,6 @@ async def test_commands_do_not_see_the_secrets_of_the_app_server(
                 "remote": CodexHTTPMCPServer(
                     url="http://127.0.0.1:9/mcp", bearer_token="tok-secret"
                 ),
-                "local": CodexStdioMCPServer(command="true", secrets={"KEY": "key-secret"}),
             },
         )
         _ = [chunk async for chunk in codex_agent("env", config=config).call(input="show it")]
@@ -339,7 +337,6 @@ async def test_commands_do_not_see_the_secrets_of_the_app_server(
     assert Path(environment["TMPDIR"]).name == "shell-tmp"
     assert "DRAIVE_MCP_" not in output
     assert "tok-secret" not in output
-    assert "key-secret" not in output
 
 
 async def test_commands_get_a_private_writable_home(sandbox_root: Path) -> None:

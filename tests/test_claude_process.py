@@ -43,6 +43,7 @@ from draive.claude import (
     ClaudeCodeUnavailable,
     ClaudeCodeUnfinished,
 )
+from draive.claude import events as events_module
 from draive.claude import process as process_module
 from draive.claude.permissions import DENIED_WITHOUT_HANDLER
 from draive.claude.process import run_process
@@ -484,6 +485,66 @@ async def test_the_descriptions_of_load_errors_are_redacted(tmp_path: Path) -> N
     started = events[0]
     assert isinstance(started, ClaudeCodeStarted)
     assert [error.message for error in started.mcp_server_errors] == ["rejected *** for the server"]
+
+
+_SECRET_EVENTS = [
+    events_module.ClaudeCodeStarted(
+        session_id="s",
+        model=f"m {SECRET}",
+        tools=(f"t {SECRET}",),
+        mcp_servers=(events_module.ClaudeCodeMCPServer(name=SECRET, status="failed"),),
+        mcp_server_errors=(
+            events_module.ClaudeCodeLoadError(name="x", category="c", message=f"m {SECRET}"),
+        ),
+        plugin_errors=(events_module.ClaudeCodeLoadError(name="p", category="c", message=SECRET),),
+    ),
+    events_module.ClaudeCodeText(text=f"a {SECRET} b", parent="p"),
+    events_module.ClaudeCodeDelta(text=SECRET),
+    events_module.ClaudeCodeReasoning(text=SECRET),
+    events_module.ClaudeCodeReasoningDelta(text=SECRET),
+    events_module.ClaudeCodeToolUse(
+        identifier="t1",
+        tool="Bash",
+        arguments={"command": f"echo {SECRET}", SECRET: [1, 2.5, None, True, {"k": SECRET}]},
+    ),
+    events_module.ClaudeCodeToolResult(identifier="t1", content=SECRET, failed=True),
+    events_module.ClaudeCodeCompacted(trigger=SECRET, pre_tokens=10),
+    events_module.ClaudeCodeRetrying(attempt=1, error=SECRET, error_status=500),
+    events_module.ClaudeCodeRateLimit(status=SECRET, resets_at=5, utilization=0.5),
+    events_module.ClaudeCodeResult(
+        outcome=events_module.ClaudeCodeSuccess(text=SECRET, structured_output={"a": SECRET}),
+        session_id="s",
+        usage=(events_module.ClaudeCodeUsage(model="m", input_tokens=1, cost_usd=0.1),),
+    ),
+    events_module.ClaudeCodeResult(
+        outcome=events_module.ClaudeCodeFailure(reason=SECRET, api_error_status=401),
+        session_cost_usd=0.5,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "event", _SECRET_EVENTS, ids=[type(event).__name__ for event in _SECRET_EVENTS]
+)
+def test_every_value_of_every_event_is_redacted(event: Any) -> None:
+    redacted = process_module._redacted(event, ("", SECRET))
+
+    assert type(redacted) is type(event)
+    assert SECRET not in redacted.to_json()
+    # nothing but the secret changes
+    assert redacted.to_json() == event.to_json().replace(SECRET, "***")
+    assert process_module._redacted(redacted, (SECRET,)) is redacted
+
+
+def test_an_event_which_is_no_json_is_redacted_too() -> None:
+    # Python reads NaN and Infinity of a line, which JSON can not write back
+    event = events_module.ClaudeCodeToolUse(
+        identifier="t1", tool="Bash", arguments={"limit": float("inf"), "command": SECRET}
+    )
+
+    redacted = process_module._redacted(event, (SECRET,))
+
+    assert redacted == event.updating(arguments={"limit": float("inf"), "command": "***"})
 
 
 @pytest.mark.asyncio
@@ -935,7 +996,11 @@ async def test_the_files_of_the_launch_are_private(tmp_path: Path) -> None:
             sandbox=ClaudeCodeNoSandbox(),
             instructions="rules of very-secret",
             mcp_servers={
-                "docs": {"url": "https://docs", "headers": {"Authorization": "very-secret"}}
+                "docs": {
+                    "type": "http",
+                    "url": "https://docs",
+                    "headers": {"Authorization": "very-secret"},
+                }
             },
             workspace=workspace,
         )

@@ -15,7 +15,7 @@ export UV_PYTHON
 endif
 
 ifndef UV_VERSION
-	UV_VERSION := 0.13.15
+	UV_VERSION := 0.14.0
 endif
 
 .PHONY: uv_check venv sync update format lint test docs docs-server docs-format docs-lint release
@@ -87,17 +87,17 @@ lint:
 	@uv run --frozen ruff check $(SOURCES_PATH) $(TESTS_PATH)
 	@uv run --frozen pyright --project ./
 
-# Format Markdown docs and README
+# Format Markdown docs, specs and README
 docs-format:
 	@echo '# Formatting Markdown...'
-	@uv run --frozen mdformat --wrap 100 README.md docs
+	@uv run --frozen mdformat --wrap 100 README.md docs specs
 	@echo '...finished!'
 
-# Lint Markdown docs and README
+# Lint Markdown docs, specs and README
 docs-lint:
 	@echo '# Linting Markdown...'
-	@uv run --frozen pymarkdown --config .pymarkdown.json scan README.md docs
-	@uv run --frozen mdformat --wrap 100 --check README.md docs
+	@uv run --frozen pymarkdown --config .pymarkdown.json scan README.md docs specs
+	@uv run --frozen mdformat --wrap 100 --check README.md docs specs
 	@echo '...finished!'
 
 # Run tests suite.

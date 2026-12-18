@@ -1,60 +1,99 @@
 import json
-import re
-from asyncio import (
-    FIRST_EXCEPTION,
-    AbstractEventLoop,
-    Event,
-    Future,
-    Task,
-    create_task,
-    gather,
-    get_running_loop,
-    wait,
-)
+from asyncio import CancelledError, Task, TaskGroup, current_task, gather
 from base64 import b64decode, urlsafe_b64decode, urlsafe_b64encode
-from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from itertools import chain
+from collections import Counter
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Coroutine,
+    Generator,
+    Iterable,
+    Mapping,
+    Sequence,
+)
+from contextlib import asynccontextmanager, contextmanager
+from importlib.metadata import version
+from time import monotonic_ns
 from types import TracebackType
-from typing import Any, Final, Self, cast, final
-from urllib.parse import ParseResult, urlparse
+from typing import Any, Final, Self, final
+from urllib.parse import ParseResult, urlparse, urlsplit
 from uuid import uuid4
 
 from haiway import (
     BasicValue,
+    HTTPRequesting,
     Meta,
     MetaTags,
+    Missing,
     Paginated,
     Pagination,
     PaginationToken,
+    State,
     ValidationError,
-    as_dict,
-    as_list,
-    as_tuple,
     ctx,
 )
-from httpx2 import AsyncClient, Timeout
-from mcp import ClientSession, ListToolsResult, StdioServerParameters, stdio_client
-from mcp import Tool as MCPTool
-from mcp.client.sse import sse_client
-from mcp.client.streamable_http import streamable_http_client
-from mcp.types import AudioContent as MCPAudioContent
-from mcp.types import (
-    BlobResourceContents,
-    CallToolResult,
-    ListResourcesResult,
-    PaginatedRequestParams,
-    ReadResourceResult,
-    TextResourceContents,
-)
-from mcp.types import EmbeddedResource as MCPEmbeddedResource
-from mcp.types import ImageContent as MCPImageContent
-from mcp.types import Resource as MCPResource
-from mcp.types import ResourceLink as MCPResourceLink
-from mcp.types import TextContent as MCPTextContent
+from haiway.httpx import HTTPXClient
 
-from draive.models import ModelToolFunctionSpecification, ModelToolParametersSpecification
-from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
+from draive.mcp._schema import SchemaRejected, ToolSchemas
+from draive.mcp.extensions import (
+    MCPClientExtension,
+    MCPClientSession,
+    MCPExtensionClient,
+    MCPResultCompletion,
+    MCPSentRequest,
+    decoded,
+    expiry,
+    identified,
+    listing_deadline,
+    loggable,
+)
+from draive.mcp.http import MCPHTTPTransport, transport_owned
+from draive.mcp.peer import NO_HEADERS, MCPPeer
+from draive.mcp.types import (
+    INVALID_PARAMS,
+    MCP_DEFAULT_MESSAGE_LIMIT,
+    MCP_META_CLIENT_CAPABILITIES,
+    MCP_META_CLIENT_INFO,
+    MCP_META_PROTOCOL_VERSION,
+    MCP_META_SUBSCRIPTION_ID,
+    MCP_MRTR_RETRY_LIMIT,
+    MCP_PROTOCOL_VERSION,
+    MCP_RESOURCE_PAGE_CACHE_LIMIT,
+    MESSAGE_LIMIT_MINIMUM,
+    RESOURCE_NOT_FOUND,
+    UNSUPPORTED_PROTOCOL_VERSION,
+    MCPAudioContent,
+    MCPBlobResourceContents,
+    MCPCallToolResult,
+    MCPClientAuthentication,
+    MCPConnectionError,
+    MCPContentBlock,
+    MCPEmbeddedResource,
+    MCPException,
+    MCPImageContent,
+    MCPIncompatiblePeer,
+    MCPInputRequiredResult,
+    MCPInvalidMessage,
+    MCPListResourcesResult,
+    MCPListToolsResult,
+    MCPNotificationMessage,
+    MCPProtocolError,
+    MCPReadResourceResult,
+    MCPResource,
+    MCPResourceContents,
+    MCPResourceLink,
+    MCPResultMessage,
+    MCPServerDescription,
+    MCPServerNotification,
+    MCPSubscriptionFilter,
+    MCPTextContent,
+    MCPTextResourceContents,
+    MCPTool,
+)
+from draive.multimodal import ArtifactContent, MultimodalContent, MultimodalContentPart, TextContent
 from draive.resources import ResourceContent, ResourceReference, ResourcesRepository
 from draive.tools import CoroutineTool, Tool, ToolError, ToolsProvider
 
@@ -63,172 +102,106 @@ __all__ = (
     "MCPClients",
 )
 
-DEFAULT_PAGINATION_LIMIT = 32
-_LOCAL_PAGINATION_TOKEN_PREFIX = "mcp:"  # nosec B105
+_DRAIVE_VERSION: Final[str] = version("draive")
+# the methods whose params take an echoed requestState (FR-28)
+_INPUT_RESPONDING_METHODS: Final[frozenset[str]] = frozenset({"tools/call", "resources/read"})
+_ACKNOWLEDGED: Final[str] = "notifications/subscriptions/acknowledged"
+# the answers to resources/read meaning a missing resource, -32002 being retired (FR-143)
+_MISSING_RESOURCE: Final[frozenset[int]] = frozenset({RESOURCE_NOT_FOUND, INVALID_PARAMS})
+_DEFAULT_PAGINATION_LIMIT: Final[int] = 32
+# prefix of the pagination tokens the clients issue themselves, kept from client.py
+_PAGINATION_TOKEN_PREFIX: Final[str] = "mcp:"  # nosec: B105
+_AGGREGATE: Final[str] = "mcp_aggregate"
+_DEFAULT_MIME_TYPE: Final[str] = "application/octet-stream"
 
 
-def _encode_pagination_token(
-    data: Mapping[str, Any],
-) -> str:
-    encoded: str = urlsafe_b64encode(json.dumps(data).encode()).decode()
-    return f"{_LOCAL_PAGINATION_TOKEN_PREFIX}{encoded}"
+# --- client state (Data model, Client state) ---
 
 
-def _decode_pagination_token(
-    token: PaginationToken | None,
-) -> dict[str, Any] | None:
-    if not isinstance(token, str) or not token.startswith(_LOCAL_PAGINATION_TOKEN_PREFIX):
-        return None
+@final
+class _ToolListing:
+    """A complete tool listing, converted, reusable until ``expires`` (FR-17)."""
 
-    try:
-        encoded: str = token.removeprefix(_LOCAL_PAGINATION_TOKEN_PREFIX)
-        decoded: Any = json.loads(urlsafe_b64decode(encoded.encode()).decode())
-        if isinstance(decoded, dict):
-            return cast(dict[str, Any], decoded)
+    __slots__ = ("expires", "schemas", "tools")
 
-        else:
-            return None
-
-    except Exception:
-        return None
-
-
-def _decode_single_page_cursor(
-    token: PaginationToken | None,
-) -> tuple[str | None, int]:
-    cursor: str | None = token if isinstance(token, str) else None
-    offset: int = 0
-    decoded = _decode_pagination_token(token)
-    if decoded is None or decoded.get("kind") != "single":
-        return cursor, offset
-
-    token_value: Any = decoded.get("cursor")
-    if isinstance(token_value, str | None):
-        cursor = token_value
-
-    offset_value: Any = decoded.get("offset")
-    if isinstance(offset_value, int):
-        offset = max(offset_value, 0)
-
-    return cursor, offset
+    def __init__(
+        self,
+        *,
+        tools: Sequence[CoroutineTool[..., MultimodalContent]],
+        schemas: Mapping[str, ToolSchemas],
+        expires: int,
+    ) -> None:
+        self.tools: Sequence[CoroutineTool[..., MultimodalContent]] = tools
+        # the schemas each tool of ``tools`` calls with, by tool name
+        self.schemas: Mapping[str, ToolSchemas] = schemas
+        # the monotonic_ns instant the stalest page of the listing expires at
+        self.expires: int = expires
 
 
-def _decode_aggregate_state(
-    *,
-    token: PaginationToken | None,
-    server_ids: Sequence[str],
-) -> dict[str, dict[str, Any]]:
-    state: dict[str, dict[str, Any]] = {
-        server_id: {
-            "cursor": None,
-            "offset": 0,
-            "done": False,
-        }
-        for server_id in server_ids
-    }
-    decoded = _decode_pagination_token(token)
-    if decoded is None or decoded.get("kind") != "aggregate":
-        return state
+@final
+class _ResourcesPage(State):
+    """A ``resources/list`` result, reusable until ``expires``, a monotonic_ns (FR-17)."""
 
-    state_value: Any = decoded.get("state")
-    if not isinstance(state_value, Mapping):
-        return state
-    state_mapping: Mapping[str, Any] = cast(Mapping[str, Any], state_value)
+    result: MCPListResourcesResult
+    expires: int
 
-    for server_id in server_ids:
-        server_state: Any = state_mapping.get(server_id)
-        if not isinstance(server_state, Mapping):
-            continue
 
-        server_state_mapping: Mapping[str, Any] = cast(Mapping[str, Any], server_state)
+@final
+class _New(State):
+    """Constructed and never entered."""
 
-        cursor_value: Any = server_state_mapping.get("cursor")
-        if isinstance(cursor_value, str | None):
-            state[server_id]["cursor"] = cursor_value
 
-        # offset is absent in tokens produced before it was introduced
-        offset_value: Any = server_state_mapping.get("offset")
-        if isinstance(offset_value, int):
-            state[server_id]["offset"] = max(offset_value, 0)
+@final
+class _Opening(State):
+    """Entering: the transport opens and the server is discovered."""
 
-        done_value: Any = server_state_mapping.get("done")
-        if isinstance(done_value, bool):
-            state[server_id]["done"] = done_value
 
-    return state
+@final
+class _Open(State):
+    """Entered: requests are sent through the peer."""
+
+    description: MCPServerDescription
+    peer: MCPPeer
+    # the configured extensions the server declares, the only ones declared from now on
+    extensions: Mapping[str, MCPClientExtension]
+    # the HTTP client created on entering, closed on exit; None when it was injected
+    http_client: HTTPXClient | None
+    # the last complete tool listing of the entering, Missing before the first (FR-17, FR-166)
+    tools: _ToolListing | Missing
+    # the reusable resources/list results by the cursor requested, None for the first page
+    # (FR-17), in storing order; a result is kept only while it may be reused, and only the
+    # latest MCP_RESOURCE_PAGE_CACHE_LIMIT ones
+    resource_pages: Mapping[str | None, _ResourcesPage]
+
+
+@final
+class _Closing(State):
+    """Exiting: requests in flight fail, the transport closes."""
+
+
+@final
+class _Exited(State):
+    """Exited, or failed entering; never entered again (FR-172)."""
+
+
+type _ClientState = _New | _Opening | _Open | _Closing | _Exited
 
 
 @final
 class MCPClient:
-    @classmethod
-    def stdio(
-        cls,
-        identifier: str | None = None,
-        *,
-        command: str,
-        args: Sequence[str] | None = None,
-        env: Mapping[str, str] | None = None,
-        request_timeout: float | None = None,
-        features: Collection[type[ResourcesRepository] | type[ToolsProvider]] | None = None,
-        tags: MetaTags | None = None,
-    ) -> Self:
-        @asynccontextmanager
-        async def mcp_stdio_session() -> AsyncGenerator[ClientSession]:
-            async with stdio_client(
-                StdioServerParameters(
-                    command=command,
-                    args=as_list(args) if args is not None else [],
-                    env=as_dict(env),
-                )
-            ) as (read, write):
-                async with ClientSession(
-                    read,
-                    write,
-                    read_timeout_seconds=request_timeout,
-                ) as session:
-                    yield session
+    """A client of an MCP server over the Streamable HTTP transport, entered once.
 
-        return cls(
-            identifier or str(uuid4()),
-            session_manager=mcp_stdio_session(),
-            features=features if features is not None else (ResourcesRepository, ToolsProvider),
-            tags=tags if tags is not None else (),
-        )
+    Build it with ``streamable_http``. Entering opens the transport, discovers the server
+    (FR-13) and returns the requested features the server declares (FR-58); exiting fails
+    the requests in flight and releases the transport. A client is entered at most once
+    (FR-172).
 
-    @classmethod
-    def sse(
-        cls,
-        identifier: str | None = None,
-        *,
-        url: str,
-        headers: Mapping[str, Any] | None = None,
-        timeout: float = 5,
-        sse_read_timeout: float = 60 * 5,
-        request_timeout: float | None = None,
-        features: Collection[type[ResourcesRepository] | type[ToolsProvider]] | None = None,
-        tags: MetaTags | None = None,
-    ) -> Self:
-        @asynccontextmanager
-        async def mcp_sse_session() -> AsyncGenerator[ClientSession]:
-            async with sse_client(
-                url=url,
-                headers=as_dict(headers),
-                timeout=timeout,
-                sse_read_timeout=sse_read_timeout,
-            ) as (read, write):
-                async with ClientSession(
-                    read,
-                    write,
-                    read_timeout_seconds=request_timeout,
-                ) as session:
-                    yield session
-
-        return cls(
-            identifier or str(uuid4()),
-            session_manager=mcp_sse_session(),
-            features=features if features is not None else (ResourcesRepository, ToolsProvider),
-            tags=tags if tags is not None else (),
-        )
+    Examples
+    --------
+    >>> client = MCPClient.streamable_http("docs", url="https://docs.example.com/mcp")
+    >>> async with ctx.scope("app", disposables=(client,)):
+    ...     tools = await ToolsProvider.load()
+    """
 
     @classmethod
     def streamable_http(
@@ -236,187 +209,891 @@ class MCPClient:
         identifier: str | None = None,
         *,
         url: str,
-        headers: Mapping[str, Any] | None = None,
-        timeout: float = 30,
-        sse_read_timeout: float = 60 * 5,
-        terminate_on_close: bool = True,
-        request_timeout: float | None = None,
-        features: Collection[type[ResourcesRepository] | type[ToolsProvider]] | None = None,
-        tags: MetaTags | None = None,
+        headers: Mapping[str, str] = NO_HEADERS,
+        authentication: MCPClientAuthentication | None = None,
+        authentication_retry_limit: int = 1,
+        request_timeout: float = 60.0,
+        message_limit: int = MCP_DEFAULT_MESSAGE_LIMIT,
+        features: Collection[type[ResourcesRepository] | type[ToolsProvider]] = (
+            ResourcesRepository,
+            ToolsProvider,
+        ),
+        keep_alive_interval: float = 15.0,
+        extensions: Collection[type[MCPExtensionClient]] = (),
+        tags: MetaTags = (),
+        http_client: HTTPRequesting | None = None,
     ) -> Self:
-        """Prepare a client using the Streamable HTTP transport.
+        """Prepare a client of the MCP endpoint ``url`` (FR-37).
 
-        This is the current remote transport, `sse` is deprecated by the protocol.
+        Parameters
+        ----------
+        identifier
+            Routing name of the client (FR-62), the ``mcp_server`` of its metadata and logs;
+            a generated UUID when ``None``. It is not sent to the server.
+        url
+            The MCP endpoint, an absolute ``http`` or ``https`` URL (FR-130).
+        headers
+            Headers sent with every request; their values are never logged (FR-124).
+        authentication
+            Hook adding headers to every POST and deciding on rejections (FR-122, FR-123).
+        authentication_retry_limit
+            Resends of one request after rejections the hook asked to retry, at least 0.
+        request_timeout
+            Total timeout of a request in seconds, above 0 (FR-20).
+        message_limit
+            Largest response body or event accepted, in bytes, at least 1024 (FR-76).
+        features
+            The states returned on entering, of those the server declares (FR-58).
+        keep_alive_interval
+            Keep-alive interval of subscriptions in seconds, above 0; a subscription silent
+            for three of them ends (FR-141).
+        extensions
+            Client wrapper classes, such as ``MCPTasksClient``, whose extensions the client
+            declares (FR-173).
+        tags
+            Tags of the metadata of the returned features (FR-58).
+        http_client
+            HTTP client the requests go through, neither entered nor closed by the client;
+            when ``None`` the client creates one on entering and closes it on exit (FR-139).
+
+        Returns
+        -------
+        Self
+            The client, not entered.
+
+        Raises
+        ------
+        ValueError
+            When ``url`` is not an absolute ``http`` or ``https`` URL with a host (FR-130), a
+            setting is out of its range, or two ``extensions`` classes carry one extension
+            (FR-173).
+        ValidationError
+            When ``headers`` names a header the transport sets itself (FR-189).
         """
-
-        @asynccontextmanager
-        async def mcp_streamable_http_session() -> AsyncGenerator[ClientSession]:
-            async with AsyncClient(
-                # part of the recommended MCP client defaults
-                follow_redirects=True,
-                headers=as_dict(headers),
-                timeout=Timeout(timeout, read=sse_read_timeout),
-            ) as http_client:
-                async with streamable_http_client(
-                    url,
-                    http_client=http_client,
-                    terminate_on_close=terminate_on_close,
-                ) as (read, write):
-                    async with ClientSession(
-                        read,
-                        write,
-                        read_timeout_seconds=request_timeout,
-                    ) as session:
-                        yield session
-
         return cls(
-            identifier or str(uuid4()),
-            session_manager=mcp_streamable_http_session(),
-            features=features if features is not None else (ResourcesRepository, ToolsProvider),
-            tags=tags if tags is not None else (),
+            identifier,
+            url=url,
+            headers=headers,
+            authentication=authentication,
+            authentication_retry_limit=authentication_retry_limit,
+            request_timeout=request_timeout,
+            message_limit=message_limit,
+            features=features,
+            keep_alive_interval=keep_alive_interval,
+            extensions=extensions,
+            tags=tags,
+            http_client=http_client,
         )
 
     __slots__ = (
+        "_authentication",
+        "_authentication_retry_limit",
+        "_extensions",
         "_features",
-        "_session",
-        "_session_closing",
-        "_session_manager",
-        "_session_owner",
-        "identifier",
-        "tags",
+        "_headers",
+        "_http_client",
+        "_identifier",
+        "_keep_alive_interval",
+        "_message_limit",
+        "_request_timeout",
+        "_state",
+        "_tags",
+        "_url",
     )
 
     def __init__(
         self,
-        identifier: str,
+        identifier: str | None,
+        /,
         *,
-        session_manager: AbstractAsyncContextManager[ClientSession],
+        url: str,
+        headers: Mapping[str, str],
+        authentication: MCPClientAuthentication | None,
+        authentication_retry_limit: int,
+        request_timeout: float,
+        message_limit: int,
         features: Collection[type[ResourcesRepository] | type[ToolsProvider]],
+        keep_alive_interval: float,
+        extensions: Collection[type[MCPExtensionClient]],
         tags: MetaTags,
+        http_client: HTTPRequesting | None,
     ) -> None:
-        self.identifier: str = identifier
-        self._session_manager: AbstractAsyncContextManager[ClientSession] = session_manager
-        self._session: ClientSession
-        self._session_owner: Task[None]  # created on enter
-        self._session_closing: Event  # created on enter
-        self._features: Collection[type[ResourcesRepository] | type[ToolsProvider]] = features
-        self.tags: MetaTags = tags
+        """Prepare a client; ``streamable_http`` documents the parameters and errors."""
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            # the URL is not quoted: it may carry credentials
+            raise ValueError("The MCP endpoint must be an absolute http or https URL")
 
-    def _meta(
+        # written as negations to reject NaN as well
+        if not request_timeout > 0:
+            raise ValueError("The MCP request_timeout must be above 0")
+
+        if not keep_alive_interval > 0:
+            raise ValueError("The MCP keep_alive_interval must be above 0")
+
+        if message_limit < MESSAGE_LIMIT_MINIMUM:
+            raise ValueError(f"The MCP message_limit must be at least {MESSAGE_LIMIT_MINIMUM}")
+
+        if authentication_retry_limit < 0:
+            raise ValueError("The MCP authentication_retry_limit must be at least 0")
+
+        for name in headers:
+            if transport_owned(name):
+                # the name only: the value may be a credential
+                raise ValidationError(
+                    path=(".headers", f"[{name}]"),
+                    cause=ValueError(f"The MCP transport sets the header {name} itself"),
+                )
+
+        # one declaration per identifier: clientCapabilities.extensions is a map (FR-173)
+        configured: dict[str, MCPClientExtension] = {}
+        for wrapper in extensions:
+            extension: MCPClientExtension = wrapper.__MCP_CLIENT_EXTENSION__
+            if extension.identifier in configured:
+                raise ValueError(f"Two MCP client extensions declare {extension.identifier}")
+
+            configured[extension.identifier] = extension
+
+        self._identifier: str = identifier if identifier is not None else str(uuid4())
+        self._url: str = url
+        self._headers: Mapping[str, str] = headers
+        self._authentication: MCPClientAuthentication | None = authentication
+        self._authentication_retry_limit: int = authentication_retry_limit
+        self._request_timeout: float = request_timeout
+        self._message_limit: int = message_limit
+        self._features: Collection[type[ResourcesRepository] | type[ToolsProvider]] = tuple(
+            features
+        )
+        self._keep_alive_interval: float = keep_alive_interval
+        self._extensions: Mapping[str, MCPClientExtension] = configured
+        self._tags: MetaTags = tuple(tags)
+        self._http_client: HTTPRequesting | None = http_client
+        self._state: _ClientState = _New()
+
+    @property
+    def identifier(self) -> str:
+        """The routing name of the client (FR-62): the given identifier or a UUID."""
+        return self._identifier
+
+    @property
+    def description(self) -> MCPServerDescription:
+        """The ``server/discover`` result of the entering.
+
+        Raises
+        ------
+        MCPException
+            When the client is not entered.
+        """
+        match self._state:
+            case _Open(description=description):
+                return description
+
+            case _New() | _Opening() | _Closing() | _Exited():
+                raise MCPException("MCP client is not entered", server=self._identifier)
+
+    async def __aenter__(self) -> Sequence[ResourcesRepository | ToolsProvider]:
+        """Open the transport, discover the server and return the declared features.
+
+        Returns
+        -------
+        Sequence[ResourcesRepository | ToolsProvider]
+            The states of the requested ``features`` the server declares (FR-58).
+
+        Raises
+        ------
+        MCPException
+            When the client was entered before (FR-172); nothing is sent.
+        MCPConnectionError
+            When the transport fails.
+        MCPTimeout
+            When ``server/discover`` has no response within ``request_timeout``.
+        MCPIncompatiblePeer
+            For a legacy server, a server sharing no protocol version (FR-9, FR-89), or one
+            not declaring an extension with ``unsupported="reject"`` (FR-150).
+        MCPInvalidMessage
+            When ``server/discover`` returns no valid ``DiscoverResult`` (FR-13).
+        MCPProtocolError
+            For any other JSON-RPC error of ``server/discover``.
+        MCPHTTPError
+            For an HTTP status the client does not process (FR-89, FR-140).
+        MCPAuthenticationError
+            When the authentication hook does not get the request accepted (FR-123).
+        ValueError
+            When the authentication hook returns a header the client owns (FR-122).
+        """
+        match self._state:
+            case _New():
+                self._state = _Opening()
+
+            case _Opening() | _Open() | _Closing() | _Exited():
+                raise MCPException(
+                    "MCP client was entered before, it is entered only once",
+                    server=self._identifier,
+                )
+
+        http_client: HTTPXClient | None = None
+        try:
+            requesting: HTTPRequesting
+            if self._http_client is None:
+                created = HTTPXClient()
+                await created.__aenter__()
+                http_client = created
+                requesting = created.request
+
+            else:
+                requesting = self._http_client
+
+            peer = MCPPeer(
+                server=self._identifier,
+                transport=MCPHTTPTransport(
+                    server=self._identifier,
+                    url=self._url,
+                    headers=self._headers,
+                    authentication=self._authentication,
+                    authentication_retry_limit=self._authentication_retry_limit,
+                    message_limit=self._message_limit,
+                    requesting=requesting,
+                ),
+                request_timeout=self._request_timeout,
+                keep_alive_interval=self._keep_alive_interval,
+            )
+            # the first request declares every configured extension: the server's support is
+            # not known before its answer (FR-150)
+            description: MCPServerDescription = _described(
+                await _sent(
+                    peer,
+                    "server/discover",
+                    {},
+                    extensions=self._extensions,
+                    timeout=None,
+                    headers=NO_HEADERS,
+                    server=self._identifier,
+                ),
+                server=self._identifier,
+            )
+            opened = _Open(
+                description=description,
+                peer=peer,
+                extensions=self._negotiated(description),
+                http_client=http_client,
+                tools=Missing,
+                resource_pages={},
+            )
+
+        except BaseException:
+            self._state = _Exited()
+            if http_client is not None:
+                await _released(http_client, server=self._identifier)
+
+            raise
+
+        self._state = opened
+        meta: Meta = self._meta()
+        features: list[ResourcesRepository | ToolsProvider] = []
+        if (
+            ResourcesRepository in self._features
+            and description.capabilities.resources is not Missing
+        ):
+            features.append(
+                ResourcesRepository(
+                    list_fetching=self.resources_list,
+                    fetching=self.resource_fetch,
+                    uploading=self.resource_upload,
+                    deleting=self.resource_delete,
+                    meta=meta,
+                )
+            )
+
+        if ToolsProvider in self._features and description.capabilities.tools is not Missing:
+            features.append(
+                ToolsProvider(
+                    loading=self.tools_fetch,
+                    meta=meta,
+                )
+            )
+
+        return features
+
+    async def __aexit__(
         self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        """Fail the requests in flight and the open subscriptions, release the transport.
+
+        Requests in flight raise ``MCPConnectionError``; the HTTP client created on entering
+        is closed (FR-139). Teardown errors of the HTTP client are logged by type, never
+        raised.
+
+        Raises
+        ------
+        MCPException
+            When the client is not entered.
+        """
+        match self._state:
+            case _Open() as opened:
+                self._state = _Closing()
+
+            case _Closing() | _Exited():
+                return  # exited before
+
+            case _New() | _Opening():
+                raise MCPException("MCP client is not entered", server=self._identifier)
+
+        try:
+            await opened.peer.close()
+
+        finally:
+            if opened.http_client is not None:
+                await _released(opened.http_client, server=self._identifier)
+
+            self._state = _Exited()
+
+    async def request(
+        self,
+        method: str,
+        params: Mapping[str, BasicValue],
+        /,
         *,
-        include_tags: bool = True,
-        **values: BasicValue,
-    ) -> Meta:
-        base: dict[str, BasicValue] = {
-            "mcp_server": self.identifier,
-        }
-        if include_tags:
-            base["tags"] = tuple(self.tags)
+        timeout: float | None = None,
+    ) -> Mapping[str, BasicValue]:
+        """Send a request with request metadata and return its final result object.
 
-        if values:
-            base.update(values)
+        The request metadata (FR-6) is sent in ``_meta``, merged over a ``_meta`` mapping of
+        ``params``. A state-only input-required result of ``tools/call`` and
+        ``resources/read`` is retried with its ``requestState`` (FR-28), and a result type of
+        a declared extension is completed by that extension (FR-86).
 
-        return Meta.of(base)
+        Parameters
+        ----------
+        method
+            The method of the request.
+        params
+            The parameters of the request.
+        timeout
+            Total timeout of each request sent in seconds, ``None`` for ``request_timeout``.
+
+        Returns
+        -------
+        Mapping[str, BasicValue]
+            The result object of type ``"complete"``, as the server sent it.
+
+        Raises
+        ------
+        MCPException
+            When the client is not entered.
+        MCPConnectionError
+            When the transport fails, or the client exits with the request in flight.
+        MCPTimeout
+            When the request has no response within the timeout (FR-20).
+        MCPInvalidMessage
+            For an unrecognized ``resultType`` (FR-11), input requests (FR-29), or a request
+            still input-required after ``MCP_MRTR_RETRY_LIMIT`` retries (FR-28).
+        MCPIncompatiblePeer
+            When the server answers ``-32022`` (FR-9).
+        MCPProtocolError
+            For any other JSON-RPC error.
+        MCPHTTPError
+            For an HTTP status the client does not process.
+        MCPAuthenticationError
+            When the authentication hook does not get the request accepted (FR-123).
+        ValueError
+            When the authentication hook returns a header the client owns (FR-122).
+        """
+        return await self._requested(self._opened(), method, params, timeout)
+
+    async def _requested(
+        self,
+        opened: _Open,
+        method: str,
+        params: Mapping[str, BasicValue],
+        timeout: float | None,
+        /,
+        *,
+        headers: Mapping[str, str] = NO_HEADERS,
+    ) -> Mapping[str, BasicValue]:
+        # headers go with the request and its retries, not with the requests of completions
+        sent, result = await self._answered(
+            opened,
+            method,
+            params,
+            timeout=timeout,
+            headers=headers,
+        )
+        while True:
+            result_type: str = _result_type(result, server=self._identifier)
+            if result_type == "complete":
+                return result
+
+            completion: MCPResultCompletion | None = _completion(opened, result_type)
+            if completion is None:
+                # inactive extensions, input_required out of a completion included (FR-11)
+                raise MCPInvalidMessage(
+                    f"MCP server answered {method} with an unrecognized resultType",
+                    server=self._identifier,
+                )
+
+            # bound to this entering: once it exits, the completion's requests fail as the
+            # requests in flight do
+            result = await completion(
+                _Session(
+                    self._identifier,
+                    self._request_timeout,
+                    lambda method, params, timeout: self._requested(
+                        opened, method, params, timeout
+                    ),
+                    lambda method, params, timeout, headers: self._raw_requested(
+                        opened, method, params, timeout, headers=headers
+                    ),
+                    self._tool_headers,
+                ),
+                sent,
+                result,
+            )
+
+    @asynccontextmanager
+    async def listen(
+        self,
+        notifications: MCPSubscriptionFilter,
+        /,
+    ) -> AsyncGenerator[AsyncIterator[MCPServerNotification]]:
+        """Open a subscription for the duration of the context (FR-27).
+
+        Entering sends ``subscriptions/listen`` and waits for its acknowledgement; the
+        iterator yields the notifications tagged with the subscription and ends without
+        raising when the server ends the subscription (FR-142). Leaving the context closes
+        the subscription's stream (FR-21). Notifications of other subscriptions, untagged
+        ones and malformed ones are skipped.
+
+        Parameters
+        ----------
+        notifications
+            The notifications to subscribe to.
+
+        Returns
+        -------
+        AsyncGenerator[AsyncIterator[MCPServerNotification]]
+            The notifications in receiving order, the acknowledgement excluded.
+
+        Raises
+        ------
+        MCPException
+            When the client is not entered.
+        MCPInvalidMessage
+            When the subscription ends before it is acknowledged.
+        MCPConnectionError
+            When the stream fails, or from the iterator when it is silent for three
+            keep-alive intervals (FR-141) or the client exits.
+        MCPIncompatiblePeer
+            When the server answers ``-32022`` (FR-9).
+        MCPProtocolError
+            When the server answers with any other JSON-RPC error.
+        """
+        opened: _Open = self._opened()
+        async with opened.peer.listen(
+            {
+                "notifications": notifications.to_basic_object(),
+                "_meta": _request_meta(opened.extensions),
+            }
+        ) as messages:
+            subscription: str | int = await _acknowledged(messages, server=self._identifier)
+            yield _subscribed(messages, subscription, server=self._identifier)
+
+    async def tools_fetch(
+        self,
+        **extra: Any,
+    ) -> Sequence[Tool]:
+        """List the tools of the server and convert them (FR-19, FR-59).
+
+        The listing follows ``nextCursor`` until it is absent or repeats (FR-19), all of its
+        pages within one ``request_timeout``, and is reused while its ``ttlMs`` has not passed
+        (FR-17). A tool whose ``inputSchema`` can not be translated into tool parameters or
+        exceeds the schema limits (FR-59, FR-75), or whose ``x-mcp-header`` annotations are
+        invalid (FR-38), is left out with a warning naming it. Each tool sends its arguments as
+        the model produced them, the server validating them, and raises ``ToolError`` for a
+        result with ``isError`` (FR-60).
+
+        Parameters
+        ----------
+        **extra
+            Arguments of ``ToolsProvider.load``, unused.
+
+        Returns
+        -------
+        Sequence[Tool]
+            The tools of the server, named as the server names them.
+
+        Raises
+        ------
+        MCPException
+            When the client is not entered, or any failure of ``request``.
+        MCPTimeout
+            When the pages of the listing take longer than ``request_timeout`` together.
+        MCPInvalidMessage
+            When a ``tools/list`` result is invalid.
+        """
+        return await self.__mcp_tools__()
+
+    async def __mcp_tools__(self) -> Sequence[CoroutineTool[..., MultimodalContent]]:
+        """The tools of ``tools_fetch`` as built, which ``MCPClients`` renames (FR-63).
+
+        Private to ``draive.mcp``.
+        """
+        return (await self._tool_listing()).tools
+
+    async def _tool_listing(self) -> _ToolListing:
+        match self._opened().tools:
+            case _ToolListing() as listing if monotonic_ns() < listing.expires:
+                return listing
+
+            case _:
+                pass  # none yet, or stale
+
+        listing: _ToolListing = await self._tools_listed()
+        match self._state:
+            case _Open() as current:
+                self._state = current.updating(tools=listing)
+
+            case _New() | _Opening() | _Closing() | _Exited():
+                pass  # exited while listing, nothing to keep
+
+        return listing
+
+    async def _tool_headers(
+        self,
+        tool: str,
+        arguments: Mapping[str, BasicValue],
+        /,
+    ) -> Mapping[str, str]:
+        match (await self._tool_listing()).schemas.get(tool):
+            case None:
+                return NO_HEADERS  # not listed, nothing known of its headers
+
+            case schemas:
+                return schemas.headers(arguments)
+
+    async def _tools_listed(self) -> _ToolListing:
+        listed: list[MCPTool] = []
+        expiries: list[int] = []
+        cursor: str | None = None
+        requested: set[str | None] = {cursor}
+        async with listing_deadline(
+            "tools/list", limit=self._request_timeout, server=self._identifier
+        ):
+            while True:
+                page: MCPListToolsResult = decoded(
+                    MCPListToolsResult,
+                    await self._requested(
+                        self._opened(),
+                        "tools/list",
+                        {} if cursor is None else {"cursor": cursor},
+                        None,
+                    ),
+                    method="tools/list",
+                    server=self._identifier,
+                )
+                expiries.append(expiry(page.ttl_ms))
+                listed.extend(page.tools)
+                # a cursor requested before means the server cycles (FR-19)
+                if page.next_cursor is Missing or page.next_cursor in requested:
+                    break
+
+                cursor = page.next_cursor
+                requested.add(cursor)
+
+        meta: Meta = self._meta()
+        tools: list[CoroutineTool[..., MultimodalContent]] = []
+        schemas_by_name: dict[str, ToolSchemas] = {}
+        for tool in listed:
+            schemas: ToolSchemas
+            try:
+                schemas = ToolSchemas.of(tool)
+
+            # one tool the client can not use does not hide the others
+            except SchemaRejected as exc:
+                ctx.log_warning(
+                    "MCP client %s skipped the tool %s: %s",
+                    self._identifier,
+                    loggable(tool.name),
+                    loggable(str(exc)),
+                )
+                continue
+
+            tools.append(self._remote_tool(tool, schemas, meta=meta))
+            # a name listed twice is the server's error, the last one is looked up as a
+            # toolbox of ``tools`` keeps the last one
+            schemas_by_name[tool.name] = schemas
+
+        # a listing is as fresh as its stalest page (FR-17)
+        return _ToolListing(tools=tuple(tools), schemas=schemas_by_name, expires=min(expiries))
+
+    def _remote_tool(
+        self,
+        tool: MCPTool,
+        schemas: ToolSchemas,
+        /,
+        *,
+        meta: Meta,
+    ) -> CoroutineTool[..., MultimodalContent]:
+        name: str = tool.name
+
+        async def remote_call(**arguments: BasicValue) -> MultimodalContent:
+            return await self._tool_called(name, arguments, schemas)
+
+        # annotations are not trusted, they shape nothing (FR-59)
+        return CoroutineTool(
+            remote_call,
+            name=name,
+            description=None if tool.description is Missing else tool.description,
+            parameters=schemas.parameters,
+            handling="response",
+            meta=meta,
+        )
+
+    async def _tool_called(
+        self,
+        name: str,
+        arguments: Mapping[str, BasicValue],
+        schemas: ToolSchemas,
+        /,
+    ) -> MultimodalContent:
+        # sent as the model produced them, the server validates its own input (FR-59)
+        result: Mapping[str, BasicValue] = await self._requested(
+            self._opened(),
+            "tools/call",
+            {"name": name, "arguments": arguments},
+            None,
+            headers=schemas.headers(arguments),
+        )
+        return self._tool_output(name, result)
+
+    def __mcp_tool_output__(
+        self,
+        tool: str,
+        result: Mapping[str, BasicValue],
+        /,
+    ) -> MultimodalContent:
+        """Convert a ``tools/call`` result of ``tool`` as a remote tool call does (FR-166).
+
+        Private to ``draive.mcp``: the tasks extension converts task results with it. Nothing is
+        sent and ``structuredContent`` is not checked against an ``outputSchema``.
+
+        Raises
+        ------
+        MCPException
+            When the client is not entered.
+        ToolError
+            For a result with ``isError`` (FR-60).
+        MCPInvalidMessage
+            For an invalid result.
+        """
+        self._opened()  # raises when the client is not entered
+        return self._tool_output(tool, result)
+
+    def _tool_output(
+        self,
+        tool: str,
+        result: Mapping[str, BasicValue],
+        /,
+    ) -> MultimodalContent:
+        called: MCPCallToolResult = decoded(
+            MCPCallToolResult,
+            result,
+            method="tools/call",
+            server=self._identifier,
+        )
+        if called.is_error:
+            # the content of an error result is meant for the model (FR-60)
+            raise ToolError(
+                f"Remote tool {tool} failed: {_error_text(called.content)}",
+                meta=self._meta(),
+            )
+
+        match called.structured_content:
+            case {**artifact}:
+                # the artifact alone, named by the tool as the server lists it (FR-145)
+                return MultimodalContent.of(ArtifactContent.of(artifact, category=tool))
+
+            case structured if structured is Missing:
+                pass  # converted from the content blocks below
+
+            case _:
+                raise MCPInvalidMessage(
+                    f"MCP tool {tool} returned structured content that is no object",
+                    server=self._identifier,
+                )
+
+        try:
+            return MultimodalContent.of(
+                *(
+                    _content_part(block, scoped=self._with_uri_identifier)
+                    for block in called.content
+                )
+            )
+
+        # not chained: the exception may quote the received data; a JSON blob nested too
+        # deep for the parser raises RecursionError
+        except ValueError, ValidationError, RecursionError:
+            raise MCPInvalidMessage(
+                f"MCP tool {tool} returned invalid content",
+                server=self._identifier,
+            ) from None
 
     async def resources_list(
         self,
         pagination: Pagination | None,
         **extra: Any,
     ) -> Paginated[ResourceReference]:
-        assert hasattr(  # nosec: B101
-            self,
-            "_session",
-        ), "MCPClient has to be initialized through async context entering"
+        """List the resources of the server as references scoped by the identifier (FR-62).
 
-        pagination = (
+        A page of ``pagination.limit`` references may span pages of the server; the token
+        returned continues where the page ended, also within a page of the server. The pages
+        of one call take at most ``request_timeout`` together. A ``resources/list`` result is
+        reused while its ``ttlMs`` has not passed (FR-17), the latest
+        ``MCP_RESOURCE_PAGE_CACHE_LIMIT`` results at most.
+
+        Parameters
+        ----------
+        pagination
+            The page to list, the first 32 references when ``None``.
+        **extra
+            Arguments of the resource protocols, unused.
+
+        Returns
+        -------
+        Paginated[ResourceReference]
+            The references, with the token of the next page or ``None`` at the end.
+
+        Raises
+        ------
+        MCPException
+            When the client is not entered, or any failure of ``request``.
+        MCPTimeout
+            When the pages of the listing take longer than ``request_timeout`` together.
+        MCPInvalidMessage
+            When a ``resources/list`` result is invalid.
+        """
+        requested: Pagination = (
             pagination
             if pagination is not None
-            else Pagination.of(
-                token=None,
-                limit=DEFAULT_PAGINATION_LIMIT,
-            )
+            else Pagination.of(token=None, limit=_DEFAULT_PAGINATION_LIMIT)
         )
-        if pagination.limit <= 0:
-            return Paginated[ResourceReference](
-                (),
-                pagination=pagination.with_token(None),
-            )
+        if requested.limit <= 0:
+            return Paginated[ResourceReference]((), pagination=requested.with_token(None))
 
-        starting_cursor, page_offset = _decode_single_page_cursor(pagination.token)
-        remaining: int = pagination.limit
+        position: _PagePosition = _page_position(requested.token)
+        cursor: str | None = position.cursor
+        offset: int = position.offset
+        remaining: int = requested.limit
         references: list[ResourceReference] = []
-        cursor: str | None = starting_cursor
-        offset: int = page_offset
         next_token: str | None = None
-        visited_cursors: set[str | None] = {cursor}
-        while remaining > 0:
-            request_params: PaginatedRequestParams | None
-            if cursor is not None:
-                request_params = PaginatedRequestParams(cursor=cursor)
+        visited: set[str | None] = {cursor}
+        async with listing_deadline(
+            "resources/list",
+            limit=self._request_timeout,
+            server=self._identifier,
+        ):
+            while remaining > 0:
+                page: MCPListResourcesResult = await self._resources_page(cursor)
+                next_cursor: str | None = None if page.next_cursor is Missing else page.next_cursor
+                if offset >= len(page.resources):
+                    # a position past the page, as when the server shortened it, walks on
+                    offset -= len(page.resources)
+                    if next_cursor is None or next_cursor in visited:
+                        next_token = None
+                        break
 
-            else:
-                request_params = None
+                    cursor = next_cursor
+                    visited.add(cursor)
+                    continue
 
-            result: ListResourcesResult = await self._session.list_resources(
-                params=request_params,
-            )
-            current_resources = result.resources
+                available: Sequence[MCPResource] = page.resources[offset:]
+                consumed: int = min(len(available), remaining)
+                references.extend(
+                    self._resource_reference(resource) for resource in available[:consumed]
+                )
+                remaining -= consumed
+                if consumed < len(available):
+                    next_token = _page_token(_PagePosition(cursor=cursor, offset=offset + consumed))
+                    break
 
-            if offset >= len(current_resources):
-                # Keep walking pages when stale/local offset points past current data.
-                offset -= len(current_resources)
-                if result.next_cursor is None or result.next_cursor in visited_cursors:
+                # a cursor seen before means the server cycles (FR-19)
+                if next_cursor is None or next_cursor in visited:
                     next_token = None
                     break
 
-                cursor = result.next_cursor
-                visited_cursors.add(cursor)
-                continue
-
-            available = current_resources[offset:]
-            consumed: int = min(len(available), remaining)
-            references.extend(
-                self._resource_reference(resource) for resource in available[:consumed]
-            )
-            remaining -= consumed
-            if consumed < len(available):
-                next_token = _encode_pagination_token(
-                    {
-                        "kind": "single",
-                        "cursor": cursor,
-                        "offset": offset + consumed,
-                    }
-                )
-                break
-
-            if result.next_cursor is None or result.next_cursor in visited_cursors:
-                next_token = None
-                break
-
-            cursor = result.next_cursor
-            visited_cursors.add(cursor)
-            offset = 0
-            next_token = cursor
+                cursor = next_cursor
+                visited.add(cursor)
+                offset = 0
+                next_token = cursor
 
         return Paginated[ResourceReference](
             tuple(references),
-            pagination=pagination.with_token(next_token),
+            pagination=requested.with_token(next_token),
         )
+
+    async def _resources_page(
+        self,
+        cursor: str | None,
+        /,
+    ) -> MCPListResourcesResult:
+        match self._opened().resource_pages.get(cursor):
+            case _ResourcesPage(result=result, expires=expires) if monotonic_ns() < expires:
+                return result
+
+            case _:
+                pass  # none, or stale
+
+        page: MCPListResourcesResult = decoded(
+            MCPListResourcesResult,
+            await self._requested(
+                self._opened(),
+                "resources/list",
+                {} if cursor is None else {"cursor": cursor},
+                None,
+            ),
+            method="resources/list",
+            server=self._identifier,
+        )
+        expires: int = expiry(page.ttl_ms)
+        match self._state:
+            case _Open() as current:
+                now: int = monotonic_ns()
+                # stale results are dropped, so only results in use are kept
+                pages: list[tuple[str | None, _ResourcesPage]] = [
+                    (key, kept)
+                    for key, kept in current.resource_pages.items()
+                    if now < kept.expires and key != cursor
+                ]
+                if now < expires:
+                    pages.append((cursor, _ResourcesPage(result=page, expires=expires)))
+
+                # the cursors are the server's: only the latest stored results are kept
+                self._state = current.updating(
+                    resource_pages=dict(pages[-MCP_RESOURCE_PAGE_CACHE_LIMIT:])
+                )
+
+            case _New() | _Opening() | _Closing() | _Exited():
+                pass  # exited while listing, nothing to keep
+
+        return page
 
     def _resource_reference(
         self,
         resource: MCPResource,
+        /,
     ) -> ResourceReference:
         return ResourceReference(
-            # uri is a plain str since mcp 2.0
             uri=self._with_uri_identifier(resource.uri),
-            mime_type=resource.mime_type
-            if resource.mime_type is not None
-            else "application/octet-stream",
-            meta=self._meta(
-                name=resource.name,
-                description=resource.description,
+            mime_type=_DEFAULT_MIME_TYPE if resource.mime_type is Missing else resource.mime_type,
+            meta=self._meta().merged_with(
+                {
+                    "name": resource.name,
+                    "description": None
+                    if resource.description is Missing
+                    else resource.description,
+                }
             ),
         )
 
@@ -425,33 +1102,95 @@ class MCPClient:
         uri: str,
         **extra: Any,
     ) -> Collection[ResourceReference] | ResourceContent | None:
-        assert hasattr(  # nosec: B101
-            self,
-            "_session",
-        ), "MCPClient has to be initialized through async context entering"
+        """Read a resource of the server, ``None`` when it is missing (FR-62, FR-143).
 
-        result: ReadResourceResult = await self._session.read_resource(
-            uri=self._without_uri_identifier(uri)
+        Parameters
+        ----------
+        uri
+            The URI as listed, scoped by the identifier; it is restored for the server.
+        **extra
+            Arguments of the resource protocols, unused.
+
+        Returns
+        -------
+        Collection[ResourceReference] | ResourceContent | None
+            The content of a resource read as one content, references scoped by the
+            identifier for several, ``None`` when the server answers ``-32002`` or
+            ``-32602``.
+
+        Raises
+        ------
+        MCPException
+            When the client is not entered, or any failure of ``request``.
+        MCPInvalidMessage
+            When the result is invalid.
+        """
+        result: Mapping[str, BasicValue]
+        try:
+            result = await self._requested(
+                self._opened(),
+                "resources/read",
+                {"uri": self._without_uri_identifier(uri)},
+                None,
+            )
+
+        except MCPProtocolError as exc:
+            if exc.code in _MISSING_RESOURCE:
+                return None
+
+            raise
+
+        read: MCPReadResourceResult = decoded(
+            MCPReadResourceResult,
+            result,
+            method="resources/read",
+            server=self._identifier,
         )
+        match read.contents:
+            case [contents]:
+                return self._resource_content(contents)
 
-        match result.contents:
-            case [resource]:
-                # if there is only a single element return it directly
-                return self._convert_resource_content(resource)
-
-            case [*resources]:
-                # otherwise convert to references ignoring content
+            case several:
+                # the identifier resolves each reference back to this client
                 return [
                     ResourceReference(
-                        # the identifier is required to resolve the reference back to this client
-                        uri=self._with_uri_identifier(resource.uri),
-                        mime_type=resource.mime_type
-                        if resource.mime_type is not None
-                        else "application/octet-stream",
+                        uri=self._with_uri_identifier(contents.uri),
+                        mime_type=_DEFAULT_MIME_TYPE
+                        if contents.mime_type is Missing
+                        else contents.mime_type,
                         meta=self._meta(),
                     )
-                    for resource in resources
+                    for contents in several
                 ]
+
+    def _resource_content(
+        self,
+        contents: MCPResourceContents,
+        /,
+    ) -> ResourceContent:
+        try:
+            match contents:
+                case MCPTextResourceContents(text=text, mime_type=mime_type):
+                    # the text is decoded, the content holds it encoded
+                    return ResourceContent.of(
+                        text.encode(),
+                        mime_type="text/plain" if mime_type is Missing else mime_type,
+                        meta=self._meta(),
+                    )
+
+                case MCPBlobResourceContents(blob=blob, mime_type=mime_type):
+                    return ResourceContent.of(
+                        blob,
+                        mime_type=_DEFAULT_MIME_TYPE if mime_type is Missing else mime_type,
+                        meta=self._meta(),
+                    )
+
+        # not chained: the exception may quote the received data
+        except ValueError:
+            raise MCPInvalidMessage(
+                "MCP server answered resources/read with invalid contents",
+                server=self._identifier,
+            ) from None
 
     async def resource_upload(
         self,
@@ -459,6 +1198,13 @@ class MCPClient:
         content: ResourceContent,
         **extra: Any,
     ) -> Meta:
+        """Not supported by MCP servers.
+
+        Raises
+        ------
+        NotImplementedError
+            Always; nothing is sent.
+        """
         raise NotImplementedError("Resource uploading is not supported by MCP servers")
 
     async def resource_delete(
@@ -466,117 +1212,155 @@ class MCPClient:
         uri: str,
         **extra: Any,
     ) -> None:
+        """Not supported by MCP servers.
+
+        Raises
+        ------
+        NotImplementedError
+            Always; nothing is sent.
+        """
         raise NotImplementedError("Resource deleting is not supported by MCP servers")
 
-    async def tools_fetch(
+    def __mcp_carries__(
         self,
-        **extra: Any,
-    ) -> Sequence[Tool]:
-        assert hasattr(  # nosec: B101
-            self,
-            "_session",
-        ), "MCPClient has to be initialized through async context entering"
+        wrapper: type[MCPExtensionClient],
+        /,
+    ) -> bool:
+        """Check whether the client was built with the extension of ``wrapper`` (FR-173).
 
-        mcp_tools: list[MCPTool] = []
-        cursor: str | None = None
-        visited_cursors: set[str | None] = {cursor}
+        Private to ``draive.mcp``: the wrapper classes check their client with it.
+        """
+        extension: MCPClientExtension = wrapper.__MCP_CLIENT_EXTENSION__
+        return self._extensions.get(extension.identifier) is extension
+
+    def __mcp_session__(self) -> MCPClientSession:
+        """The client as client extension code sees it, with the raw-result request (FR-171).
+
+        Private to ``draive.mcp``: the wrapper classes send their requests through it.
+        """
+        # resolves the entering on every request: a wrapper is built before its client enters
+        return _Session(
+            self._identifier,
+            self._request_timeout,
+            lambda method, params, timeout: self._requested(
+                self._opened(), method, params, timeout
+            ),
+            lambda method, params, timeout, headers: self._raw_requested(
+                self._opened(), method, params, timeout, headers=headers
+            ),
+            self._tool_headers,
+        )
+
+    async def _raw_requested(
+        self,
+        opened: _Open,
+        method: str,
+        params: Mapping[str, BasicValue],
+        timeout: float | None,
+        /,
+        *,
+        headers: Mapping[str, str],
+    ) -> Mapping[str, BasicValue]:
+        _, result = await self._answered(
+            opened,
+            method,
+            params,
+            timeout=timeout,
+            headers=headers,
+        )
+        return result
+
+    async def _answered(
+        self,
+        opened: _Open,
+        method: str,
+        params: Mapping[str, BasicValue],
+        /,
+        *,
+        timeout: float | None,
+        headers: Mapping[str, str],
+    ) -> tuple[MCPSentRequest, Mapping[str, BasicValue]]:
+        # sends the request until its result is not input-required (FR-28, FR-29); returns
+        # the request as last sent, without _meta, and its result
+        sent: Mapping[str, BasicValue] = params
+        retries: int = 0
         while True:
-            request_params: PaginatedRequestParams | None
-            if cursor is not None:
-                request_params = PaginatedRequestParams(cursor=cursor)
-
-            else:
-                request_params = None
-
-            result: ListToolsResult = await self._session.list_tools(params=request_params)
-            mcp_tools.extend(result.tools)
-            # a cursor seen before means the server cycles, listing can't advance any further
-            if result.next_cursor is None or result.next_cursor in visited_cursors:
-                break
-
-            cursor = result.next_cursor
-            visited_cursors.add(cursor)
-
-        tools: list[Tool] = []
-        for mcp_tool in mcp_tools:
-            try:
-                tools.append(
-                    _convert_tool(
-                        mcp_tool,
-                        tool_call=self._tool_call,
-                        source=self.identifier,
-                        tags=self.tags,
-                    )
+            result: Mapping[str, BasicValue] = await _sent(
+                opened.peer,
+                method,
+                sent,
+                extensions=opened.extensions,
+                timeout=timeout,
+                headers=headers,
+                server=self._identifier,
+            )
+            if _result_type(result, server=self._identifier) != "input_required":
+                return (
+                    MCPSentRequest(
+                        method=method,
+                        params={key: value for key, value in sent.items() if key != "_meta"},
+                    ),
+                    result,
                 )
 
-            except _UnsupportedSchema as exc:
-                # a single tool with an unsupported schema should not hide the others
-                ctx.log_warning(
-                    f"Skipping MCP tool {mcp_tool.name} of {self.identifier},"
-                    f" its input schema is not supported: {exc}"
+            request_state: str = _request_state(result, server=self._identifier)
+            if method not in _INPUT_RESPONDING_METHODS:
+                raise MCPInvalidMessage(
+                    f"MCP server answered {method} as input-required",
+                    server=self._identifier,
                 )
 
-        return tuple(tools)
-
-    async def _tool_call(
-        self,
-        name: str,
-        arguments: Mapping[str, BasicValue],
-    ) -> MultimodalContent:
-        result: CallToolResult = await self._session.call_tool(
-            name=name,
-            arguments=as_dict(arguments),
-        )
-
-        if result.is_error:
-            # tool errors are reported within the result to let the model correct its call,
-            # content is converted defensively to not hide the failure behind a conversion error
-            error_content: MultimodalContent = MultimodalContent.of(
-                *await gather(*(_convert_error_content(part) for part in result.content))
-            )
-            # by protocol the error result is content meant for the model
-            raise ToolError(
-                f"Remote tool {name} failed: {error_content.to_str()}",
-                meta=self._meta(),
-            )
-
-        return MultimodalContent.of(
-            *await gather(
-                *(
-                    _convert_content(part, scope_uri=self._with_uri_identifier)
-                    for part in result.content
+            if retries == MCP_MRTR_RETRY_LIMIT:
+                raise MCPInvalidMessage(
+                    f"MCP server answered {method} as input-required"
+                    f" after {MCP_MRTR_RETRY_LIMIT} retries",
+                    server=self._identifier,
                 )
-            )
-        )
+
+            retries += 1
+            sent = {**sent, "requestState": request_state}
+
+    def _meta(self) -> Meta:
+        return Meta.of({"mcp_server": self._identifier, "tags": tuple(self._tags)})
 
     def _with_uri_identifier(
         self,
         uri: str,
         /,
     ) -> str:
+        # scopes a URI the server sent (FR-62)
         if not uri:
             return uri
 
-        parsed: ParseResult = urlparse(uri)
+        parsed: ParseResult
+        try:
+            parsed = urlparse(uri)
+
+        # not chained: the exception quotes the URI
+        except ValueError:
+            raise MCPInvalidMessage(
+                "MCP server sent a resource URI which does not parse",
+                server=self._identifier,
+            ) from None
         if parsed.netloc:
             return _assemble_uri(
                 parsed,
                 scheme=parsed.scheme,
-                netloc=f"{_encode_identifier(self.identifier)}.{parsed.netloc}",
+                netloc=f"{_encode_identifier(self._identifier)}.{parsed.netloc}",
                 path=parsed.path,
             )
 
-        # Ensure path starts with /
+        # the path starts with / once there is an authority
         path: str = parsed.path
         if not path.startswith("/"):
             path = "/" + path
 
         return _assemble_uri(
             parsed,
-            # default to mcp scheme if empty
+            # the mcp scheme stands in for none
             scheme=parsed.scheme or "mcp",
-            # use identifier as domain/netloc
-            netloc=_encode_identifier(self.identifier),
+            # the identifier is the authority
+            netloc=_encode_identifier(self._identifier),
             path=path,
         )
 
@@ -592,7 +1376,7 @@ class MCPClient:
         if not parsed.netloc:
             return uri
 
-        identifier: str = _encode_identifier(self.identifier)
+        identifier: str = _encode_identifier(self._identifier)
         if parsed.netloc == identifier:
             # an empty authority is kept as `scheme:///path`, the local `mcp` scheme is dropped
             return _assemble_uri(
@@ -612,109 +1396,443 @@ class MCPClient:
 
         return uri
 
-    def _convert_resource_content(
+    def _opened(self) -> _Open:
+        match self._state:
+            case _Open() as opened:
+                return opened
+
+            case _Closing():
+                raise MCPConnectionError("MCP client is closing", server=self._identifier)
+
+            case _New() | _Opening() | _Exited():
+                raise MCPException("MCP client is not entered", server=self._identifier)
+
+    def _negotiated(
         self,
-        resource: TextResourceContents | BlobResourceContents,
+        description: MCPServerDescription,
         /,
-    ) -> ResourceContent:
-        match resource:
-            case TextResourceContents() as text_resource:
-                # `text` carries the already decoded content, it has to be encoded back
-                return ResourceContent.of(
-                    text_resource.text.encode(),
-                    mime_type=text_resource.mime_type or "text/plain",
-                    meta=self._meta(),
-                )
+    ) -> Mapping[str, MCPClientExtension]:
+        declared: Mapping[str, Mapping[str, BasicValue]] | Missing = (
+            description.capabilities.extensions
+        )
+        active: dict[str, MCPClientExtension] = {}
+        for identifier, extension in self._extensions.items():
+            if declared is not Missing and identifier in declared:
+                active[identifier] = extension
+                continue
 
-            case BlobResourceContents() as blob_resource:
-                return ResourceContent(
-                    data=blob_resource.blob,
-                    mime_type=blob_resource.mime_type or "application/octet-stream",
-                    meta=self._meta(),
-                )
+            match extension.unsupported:
+                case "reject":
+                    raise MCPIncompatiblePeer(
+                        f"MCP server does not support the extension {identifier}",
+                        supported=description.supported_versions,
+                        server=self._identifier,
+                    )
 
-    async def __aenter__(self) -> Sequence[ResourcesRepository | ToolsProvider]:
-        # the transports are built out of anyio task groups, which are task affine -
-        # entering and exiting one from different tasks raises, and context teardown
-        # does not generally run within the task which performed the setup.
-        # a dedicated task owns the whole lifetime of the session instead.
-        loop: AbstractEventLoop = get_running_loop()
-        prepared: Future[ClientSession] = loop.create_future()
-        self._session_closing = Event()
+                case "core":
+                    pass  # inactive: not declared, its result types unrecognized (FR-150)
 
-        async def session_owner() -> None:
-            try:
-                async with self._session_manager as session:
-                    prepared.set_result(session)
-                    await self._session_closing.wait()
+        return active
 
-            except BaseException as exc:
-                if prepared.done():
-                    raise  # surfaces when awaiting the task on exit
 
-                prepared.set_exception(exc)
+type _Requesting = Callable[
+    [str, Mapping[str, BasicValue], float | None],
+    Awaitable[Mapping[str, BasicValue]],
+]
+type _RawRequesting = Callable[
+    [str, Mapping[str, BasicValue], float | None, Mapping[str, str]],
+    Awaitable[Mapping[str, BasicValue]],
+]
+type _ToolHeaders = Callable[[str, Mapping[str, BasicValue]], Awaitable[Mapping[str, str]]]
 
-        self._session_owner = loop.create_task(session_owner())
-        try:
-            self._session = await prepared
 
-        except BaseException:
-            # interrupted or failed before the session was ready, do not leave the owner behind
-            self._session_closing.set()
-            if not self._session_owner.done():
-                self._session_owner.cancel()
-                # wait for the teardown without replacing the original failure
-                await wait({self._session_owner})
+@final
+class _Session:
+    """The ``MCPClientSession`` given to completions and wrapper classes."""
 
-            raise
+    __slots__ = (
+        "_identifier",
+        "_raw_requesting",
+        "_request_timeout",
+        "_requesting",
+        "_tool_headers",
+    )
 
-        try:
-            await self._session.initialize()
-
-        except BaseException:
-            await self._close_session()
-            raise
-
-        features: list[ResourcesRepository | ToolsProvider] = []
-        if ResourcesRepository in self._features:
-            features.append(
-                ResourcesRepository(
-                    list_fetching=self.resources_list,
-                    fetching=self.resource_fetch,
-                    uploading=self.resource_upload,
-                    deleting=self.resource_delete,
-                    meta=self._meta(),
-                )
-            )
-
-        if ToolsProvider in self._features:
-            features.append(
-                ToolsProvider(
-                    loading=self.tools_fetch,
-                    meta=self._meta(),
-                )
-            )
-
-        return features
-
-    async def _close_session(self) -> None:
-        self._session_closing.set()
-        try:
-            # the owner task performs the actual transport teardown
-            await self._session_owner
-
-        finally:
-            del self._session
-
-    async def __aexit__(
+    def __init__(
         self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        identifier: str,
+        request_timeout: float,
+        requesting: _Requesting,
+        raw_requesting: _RawRequesting,
+        tool_headers: _ToolHeaders,
+        /,
     ) -> None:
-        # the transport is closed regularly instead of being thrown into - it only
-        # has to release the connection, while the cause propagates through the scope
-        await self._close_session()
+        self._identifier: str = identifier
+        self._request_timeout: float = request_timeout
+        self._requesting: _Requesting = requesting
+        self._raw_requesting: _RawRequesting = raw_requesting
+        self._tool_headers: _ToolHeaders = tool_headers
+
+    @property
+    def identifier(self) -> str:
+        return self._identifier
+
+    @property
+    def request_timeout(self) -> float:
+        return self._request_timeout
+
+    async def request(
+        self,
+        method: str,
+        params: Mapping[str, BasicValue],
+        /,
+        *,
+        timeout: float | None = None,
+    ) -> Mapping[str, BasicValue]:
+        return await self._requesting(method, params, timeout)
+
+    async def raw_request(
+        self,
+        method: str,
+        params: Mapping[str, BasicValue],
+        /,
+        *,
+        timeout: float | None = None,
+        headers: Mapping[str, str] = NO_HEADERS,
+    ) -> Mapping[str, BasicValue]:
+        return await self._raw_requesting(method, params, timeout, headers)
+
+    async def tool_headers(
+        self,
+        tool: str,
+        arguments: Mapping[str, BasicValue],
+        /,
+    ) -> Mapping[str, str]:
+        return await self._tool_headers(tool, arguments)
+
+
+async def _sent(
+    peer: MCPPeer,
+    method: str,
+    params: Mapping[str, BasicValue],
+    /,
+    *,
+    extensions: Mapping[str, MCPClientExtension],
+    timeout: float | None,
+    headers: Mapping[str, str],
+    server: str,
+) -> Mapping[str, BasicValue]:
+    meta: BasicValue = params.get("_meta")
+    with _compatible(server=server):
+        return await peer.request(
+            method,
+            {
+                **params,
+                "_meta": {
+                    **(meta if isinstance(meta, Mapping) else {}),
+                    **_request_meta(extensions),
+                },
+            },
+            timeout=timeout,
+            headers=headers,
+        )
+
+
+def _request_meta(
+    extensions: Mapping[str, MCPClientExtension],
+    /,
+) -> Mapping[str, BasicValue]:
+    # only extensions are ever declared (FR-78), and only the active ones (FR-68, FR-150)
+    return {
+        MCP_META_PROTOCOL_VERSION: MCP_PROTOCOL_VERSION,
+        MCP_META_CLIENT_CAPABILITIES: {
+            "extensions": {
+                identifier: extension.settings for identifier, extension in extensions.items()
+            }
+        }
+        if extensions
+        else {},
+        MCP_META_CLIENT_INFO: {"name": "draive", "version": _DRAIVE_VERSION},
+    }
+
+
+@contextmanager
+def _compatible(
+    *,
+    server: str,
+) -> Generator[None]:
+    try:
+        yield
+
+    except MCPProtocolError as exc:
+        if exc.code != UNSUPPORTED_PROTOCOL_VERSION:
+            raise
+
+        # the server shares no version with the client, which speaks only one (FR-9)
+        supported: Sequence[str] = ()
+        match exc.data:
+            case {"supported": [*versions]}:
+                named: Sequence[str] = tuple(
+                    version for version in versions if isinstance(version, str)
+                )
+                if len(named) == len(versions):
+                    supported = named
+
+            case _:
+                pass  # unknown
+
+        raise MCPIncompatiblePeer(
+            "MCP server does not support the protocol version of the client",
+            supported=supported,
+            server=server,
+        ) from exc
+
+
+def _described(
+    result: Mapping[str, BasicValue],
+    /,
+    *,
+    server: str,
+) -> MCPServerDescription:
+    if _result_type(result, server=server) != "complete":
+        raise MCPInvalidMessage(
+            "MCP server answered server/discover with an unexpected resultType",
+            server=server,
+        )
+
+    try:
+        return MCPServerDescription.from_result(result)
+
+    # not chained: the exception may quote the received data
+    except ValueError:
+        raise MCPInvalidMessage(
+            "MCP server answered server/discover with an invalid result",
+            server=server,
+        ) from None
+
+
+def _result_type(
+    result: Mapping[str, BasicValue],
+    /,
+    *,
+    server: str,
+) -> str:
+    try:
+        return MCPResultMessage.result_type(result)
+
+    except ValueError as exc:
+        raise MCPInvalidMessage(
+            "MCP server sent a result with a malformed resultType",
+            server=server,
+        ) from exc
+
+
+def _request_state(
+    result: Mapping[str, BasicValue],
+    /,
+    *,
+    server: str,
+) -> str:
+    try:
+        input_required: MCPInputRequiredResult = MCPInputRequiredResult.from_mapping(
+            result,
+            ignore_extra=True,
+        )
+
+    # not chained: the exception may quote the received data
+    except TypeError, ValueError, ValidationError:
+        raise MCPInvalidMessage(
+            "MCP server sent an invalid input-required result",
+            server=server,
+        ) from None
+
+    # the client declares no input kinds, so it can answer no input request (FR-29)
+    if input_required.input_requests is not Missing or input_required.request_state is Missing:
+        raise MCPInvalidMessage(
+            "MCP server requested input the client did not declare",
+            server=server,
+        )
+
+    return input_required.request_state
+
+
+def _completion(
+    opened: _Open,
+    result_type: str,
+    /,
+) -> MCPResultCompletion | None:
+    for extension in opened.extensions.values():
+        completion: MCPResultCompletion | None = extension.result_types.get(result_type)
+        if completion is not None:
+            return completion
+
+    return None
+
+
+async def _acknowledged(
+    messages: AsyncIterator[MCPNotificationMessage],
+    /,
+    *,
+    server: str,
+) -> str | int:
+    # the tag of the acknowledgement is the subscription ID; messages before it are skipped
+    with _compatible(server=server):
+        async for message in messages:
+            if message.method != _ACKNOWLEDGED:
+                continue
+
+            subscription: str | int | None = _subscription(message)
+            if subscription is not None:
+                return subscription  # leaving the loop keeps the messages open
+
+    raise MCPInvalidMessage(
+        "MCP server ended a subscription before acknowledging it",
+        server=server,
+    )
+
+
+async def _subscribed(
+    messages: AsyncIterator[MCPNotificationMessage],
+    subscription: str | int,
+    /,
+    *,
+    server: str,
+) -> AsyncGenerator[MCPServerNotification]:
+    with _compatible(server=server):
+        async for message in messages:
+            if _subscription(message) != subscription:
+                continue  # not of this subscription (FR-27)
+
+            notification: MCPServerNotification
+            try:
+                notification = message.server_notification()
+
+            except ValueError:
+                ctx.log_warning(
+                    "MCP client %s skipped a malformed %s notification",
+                    server,
+                    message.method,  # one of the known methods, never server text
+                )
+                continue
+
+            yield notification
+
+
+def _subscription(
+    message: MCPNotificationMessage,
+    /,
+) -> str | int | None:
+    match message.params:
+        case {"_meta": {**meta}}:
+            match meta.get(MCP_META_SUBSCRIPTION_ID):
+                case bool():
+                    return None  # a bool is an int to python, not to json
+
+                case str() | int() as subscription:
+                    return subscription
+
+                case _:
+                    return None
+
+        case _:
+            return None
+
+
+async def _released(
+    http_client: HTTPXClient,
+    /,
+    *,
+    server: str,
+) -> None:
+    try:
+        await http_client.__aexit__(None, None, None)
+
+    except Exception as exc:
+        # teardown errors are logged by type only, never raised
+        ctx.log_warning(
+            "MCP client %s failed to close its HTTP client: %s",
+            server,
+            type(exc).__name__,
+        )
+
+
+def _content_part(
+    block: MCPContentBlock,
+    /,
+    *,
+    scoped: Callable[[str], str],
+) -> MultimodalContentPart:
+    match block:
+        case MCPTextContent(text=text):
+            return TextContent(text=text)
+
+        case MCPImageContent(data=data, mime_type=mime_type):
+            return ResourceContent.of(data, mime_type=mime_type)
+
+        case MCPAudioContent(data=data, mime_type=mime_type):
+            return ResourceContent.of(data, mime_type=mime_type)
+
+        case MCPEmbeddedResource(resource=contents):
+            match contents:
+                case MCPTextResourceContents(text=text):
+                    return TextContent(text=text)
+
+                case MCPBlobResourceContents():
+                    return _blob_part(contents)
+
+        case MCPResourceLink():
+            return ResourceReference.of(
+                scoped(block.uri),
+                name=block.name,
+                description=None if block.description is Missing else block.description,
+                mime_type=None if block.mime_type is Missing else block.mime_type,
+            )
+
+
+def _blob_part(
+    blob: MCPBlobResourceContents,
+    /,
+) -> MultimodalContentPart:
+    match blob.mime_type:
+        case "text/plain":
+            return TextContent(text=b64decode(blob.blob, validate=True).decode())
+
+        case "application/json":
+            match json.loads(b64decode(blob.blob, validate=True)):
+                case {**artifact}:
+                    return ArtifactContent.of(artifact, category="json")
+
+                case _:
+                    raise ValueError("The JSON blob holds no object")
+
+        case str() as mime_type:
+            return ResourceContent.of(blob.blob, mime_type=mime_type)
+
+        case _:  # Missing, given the default type (FR-61)
+            return ResourceContent.of(blob.blob, mime_type=_DEFAULT_MIME_TYPE)
+
+
+def _error_text(
+    content: Sequence[MCPContentBlock],
+    /,
+) -> str:
+    # a block that does not convert does not hide the failure, it is named by its type
+    parts: list[MultimodalContentPart] = []
+    for block in content:
+        try:
+            parts.append(_content_part(block, scoped=_unscoped))
+
+        except ValueError, ValidationError, RecursionError:
+            parts.append(TextContent(text=f"<{block.type}/>"))
+
+    return MultimodalContent.of(*parts).to_str()
+
+
+def _unscoped(
+    uri: str,
+    /,
+) -> str:
+    return uri  # links of error results are kept as the server sent them
 
 
 def _encode_identifier(
@@ -750,588 +1868,235 @@ def _assemble_uri(
     return uri
 
 
-async def _convert_content(  # noqa: C901, PLR0911
-    content: MCPTextContent
-    | MCPImageContent
-    | MCPAudioContent
-    | MCPResourceLink
-    | MCPEmbeddedResource,
-    /,
-    *,
-    scope_uri: Callable[[str], str] | None = None,
-) -> MultimodalContent:
-    match content:
-        case MCPTextContent() as text:
-            return MultimodalContent.of(text.text)
+@final
+class _PagePosition(State):
+    """Where a listing continues: the cursor of a server page and the offset within it."""
 
-        case MCPImageContent() as image:
-            return MultimodalContent.of(
-                ResourceContent.of(
-                    b64decode(image.data),
-                    mime_type=image.mime_type,
-                )
-            )
-
-        case MCPAudioContent() as audio:
-            return MultimodalContent.of(
-                ResourceContent.of(
-                    b64decode(audio.data),
-                    mime_type=audio.mime_type,
-                )
-            )
-
-        case MCPEmbeddedResource() as resource:
-            match resource.resource:
-                case TextResourceContents() as text:
-                    return MultimodalContent.of(TextContent(text=text.text))
-
-                case BlobResourceContents() as blob:
-                    match blob.mime_type:
-                        case None:
-                            raise NotImplementedError(
-                                "Unsupported embedded resource - missing mime!"
-                            )
-
-                        case "text/plain":
-                            return MultimodalContent.of(
-                                TextContent(text=b64decode(blob.blob).decode())
-                            )
-
-                        case "application/json":
-                            return MultimodalContent.of(
-                                ArtifactContent.of(
-                                    json.loads(b64decode(blob.blob)),
-                                    category="json",
-                                )
-                            )
-
-                        case other:
-                            # try to match supported media or raise an exception
-                            return MultimodalContent.of(
-                                ResourceContent.of(
-                                    b64decode(blob.blob),
-                                    mime_type=other,
-                                )
-                            )
-
-        case MCPResourceLink() as link:
-            return MultimodalContent.of(
-                ResourceReference.of(
-                    scope_uri(link.uri) if scope_uri is not None else link.uri,
-                    name=link.name,
-                    description=link.description,
-                    mime_type=link.mime_type,
-                )
-            )
-
-
-async def _convert_error_content(
-    content: MCPTextContent
-    | MCPImageContent
-    | MCPAudioContent
-    | MCPResourceLink
-    | MCPEmbeddedResource,
-    /,
-) -> MultimodalContent:
-    """Convert error result content without ever raising.
-
-    Unsupported parts are replaced with a placeholder to not shadow the actual failure.
-    """
-
-    try:
-        return await _convert_content(content)
-
-    except Exception as exc:
-        ctx.log_warning(
-            f"Unsupported MCP tool error content ({content.type})",
-            exception=exc,
-        )
-        return MultimodalContent.of(f"<{content.type}/>")
-
-
-class _UnsupportedSchema(Exception):
-    """An MCP tool schema which can not be translated without changing its meaning."""
-
-
-def _tool_parameters(
-    name: str,
-    input_schema: Mapping[str, Any],
-    /,
-) -> ModelToolParametersSpecification:
-    # server schemas carry keywords the specification does not declare (`default`,
-    # `minimum`...), decoding skips them while validating the rest, arguments stay closed
-    try:
-        parameters: ModelToolParametersSpecification | None = (
-            ModelToolFunctionSpecification.from_mapping(
-                {
-                    "name": name,
-                    "parameters": {
-                        **_counted_tuples(_SchemaTranslation(input_schema).translated_arguments()),
-                        "additionalProperties": False,
-                    },
-                },
-                ignore_extra=True,
-            ).parameters
-        )
-
-    except ValidationError as exc:
-        raise _UnsupportedSchema(str(exc)) from exc
-
-    if parameters is None:
-        raise _UnsupportedSchema("arguments are missing")
-
-    return parameters
-
-
-_DEFINITIONS: Final[Mapping[str, str]] = {
-    "$defs": "#/$defs/",
-    "definitions": "#/definitions/",
-}
-# annotations without an equivalent in the specification, dropped wherever they appear
-_DROPPED_KEYWORDS: Final[frozenset[str]] = frozenset(
-    ("$comment", "$defs", "$id", "$schema", "definitions", "title")
-)
-_STRUCTURAL_KEYWORDS: Final[frozenset[str]] = frozenset(
-    ("additionalProperties", "enum", "items", "prefixItems", "properties", "required", "type")
-)
-_ANCHOR_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][-A-Za-z0-9._]*$")
-
-
-def _counted_tuples(
-    value: Any,
-    /,
-) -> Any:
-    # applied to the composed schema, after references were inlined and their siblings merged -
-    # a count derived before would conflict with the bounds stated next to a reference
-    match value:
-        case dict():
-            return _counted_tuple(
-                {key: _counted_tuples(item) for key, item in cast(dict[str, Any], value).items()}
-            )
-
-        case list():
-            return [_counted_tuples(item) for item in cast(list[Any], value)]
-
-        case _:
-            return value
-
-
-def _counted_tuple(
-    translated: dict[str, Any],
-    /,
-) -> dict[str, Any]:
-    # a closed tuple of the specification states its length, a schema may leave it out - every
-    # position is required then, a tool takes all of its arguments
-    items: Any = translated.get("prefixItems")
-    if translated.get("items") is not False or not isinstance(items, list):
-        return translated
-
-    length: int = len(cast(list[Any], items))
-    # a closed tuple holds no more than its positions, whatever the schema allows
-    maximum: Any = translated.get("maxItems")
-    translated["maxItems"] = min(maximum, length) if isinstance(maximum, int) else length
-    minimum: Any = translated.get("minItems")
-    if isinstance(minimum, int) and minimum > translated["maxItems"]:
-        # no array satisfies the schema, a tool which can not be called is refused
-        raise _UnsupportedSchema(f"a closed tuple of {length} positions requires {minimum} items")
-
-    # every position is required unless the schema states a smaller count
-    translated["minItems"] = minimum if isinstance(minimum, int) else translated["maxItems"]
-    return translated
+    cursor: str | None
+    offset: int
 
 
 @final
-class _SchemaTranslation:
-    """Translate a JSON schema into the form of a type specification, or refuse it.
+class _AggregatePosition(State):
+    """Where an aggregated listing continues: the sources not listed to their end."""
 
-    References to `$defs` and `definitions` are inlined, a recursive definition is anchored
-    where it is inlined first and referenced as `#Name` afterwards, as a recursive State is.
-    A reference with sibling keywords and every `allOf` branch are combined into a single
-    schema, `oneOf` becomes `anyOf` and `const` a single value `enum`. Objects get an
-    explicit `additionalProperties`, closed when they declare properties. Arguments declared
-    by root `anyOf` branches become root properties. Anything which can not be translated
-    without changing what the schema accepts raises `_UnsupportedSchema`, keywords without
-    an equivalent which only constrain values further (`minimum`, `pattern`...) are left
-    for decoding to skip.
-    """
+    pending: Mapping[str, _PagePosition]
 
-    __slots__ = (
-        "_active",
-        "_anchored",
-        "_definitions",
-        "_recursive",
-        "_root",
-    )
 
-    def __init__(
-        self,
-        root: Mapping[str, Any],
-    ) -> None:
-        self._root: Mapping[str, Any] = root
-        self._definitions: dict[str, Mapping[str, Any]] = {}
-        for keyword, prefix in _DEFINITIONS.items():
-            definitions: Any = root.get(keyword)
-            if definitions is None:
-                continue
+def _page_token(
+    position: _PagePosition | _AggregatePosition,
+    /,
+) -> str:
+    return _PAGINATION_TOKEN_PREFIX + urlsafe_b64encode(position.to_json().encode()).decode()
 
-            if not isinstance(definitions, Mapping):
-                raise _UnsupportedSchema(f"{keyword} is not a mapping")
 
-            self._definitions[prefix] = cast(Mapping[str, Any], definitions)
-
-        self._active: list[str] = []
-        self._recursive: set[str] = set()
-        self._anchored: set[str] = set()
-
-    def translated_arguments(self) -> Mapping[str, Any]:
-        node: dict[str, Any] = self.translated(self._root, path="$")
-        if node.pop("type", "object") != "object":
-            raise _UnsupportedSchema("$ is not an object")
-
-        properties: dict[str, list[Any]] = {
-            key: [value] for key, value in node.pop("properties", {}).items()
-        }
-        required: list[str] = list(node.pop("required", ()))
-        match node.pop("anyOf", None):
-            case None:
-                pass
-
-            case branches:
-                shared: set[str] | None = None
-                for index, branch in enumerate(branches):
-                    branch_path: str = f"$.anyOf[{index}]"
-                    if branch.get("type", "object") != "object" or "anyOf" in branch:
-                        raise _UnsupportedSchema(f"{branch_path} is not a plain object")
-
-                    for key, value in branch.get("properties", {}).items():
-                        declared: list[Any] = properties.setdefault(key, [])
-                        if value not in declared:
-                            declared.append(value)
-
-                    branch_required: set[str] = set(branch.get("required", ()))
-                    shared = branch_required if shared is None else shared & branch_required
-
-                required.extend(sorted(shared or ()))
-
-        if not properties and node.get("additionalProperties", False) is not False:
-            # arguments of any name can not be declared, closing them would drop all
-            if self._root.get("additionalProperties", False) is not False:
-                raise _UnsupportedSchema("$ declares open arguments only")
-
-        arguments: dict[str, Any] = {
-            **{key: value for key, value in node.items() if key == "description"},
-            "type": "object",
-            "properties": {
-                key: declared[0] if len(declared) == 1 else {"anyOf": declared}
-                for key, declared in properties.items()
-            },
-        }
-        if required:
-            arguments["required"] = list(dict.fromkeys(required))
-
-        _verify_references(arguments)
-        return arguments
-
-    def translated(  # noqa: C901, PLR0912
-        self,
-        schema: Any,
-        /,
-        *,
-        path: str,
-    ) -> dict[str, Any]:
-        if not isinstance(schema, Mapping):
-            raise _UnsupportedSchema(f"{path} is not a schema")
-
-        node: dict[str, Any] = {
-            key: value
-            for key, value in cast(Mapping[str, Any], schema).items()
-            if key not in _DROPPED_KEYWORDS
-        }
-        reference: Any = node.pop("$ref", None)
-        branches: Any = node.pop("allOf", None)
-
-        if "oneOf" in node:
-            if "anyOf" in node:
-                raise _UnsupportedSchema(f"{path} declares both anyOf and oneOf")
-
-            node["anyOf"] = node.pop("oneOf")
-
-        if "const" in node:
-            constant: Any = node.pop("const")
-            enum: Any = node.get("enum")
-            if enum is not None and (not _is_sequence(enum) or constant not in enum):
-                raise _UnsupportedSchema(f"{path} declares const outside of its enum")
-
-            node["enum"] = [constant]
-
-        if "properties" in node:
-            node.setdefault("type", "object")  # properties constrain objects only
-
-        node = self._translated_keywords(node, path=path)
-
-        if reference is not None:
-            if not isinstance(reference, str):
-                raise _UnsupportedSchema(f"{path}.$ref is not a string")
-
-            node = _combined(self._resolved(reference, path=path), node, path=path)
-
-        if branches is not None:
-            if not _is_sequence(branches) or not branches:
-                raise _UnsupportedSchema(f"{path}.allOf is not a sequence of schemas")
-
-            for index, branch in enumerate(cast(Sequence[Any], branches)):
-                node = _combined(
-                    self.translated(branch, path=f"{path}.allOf[{index}]"),
-                    node,
-                    path=path,
-                )
-
-        if "$ref" in node and node.keys() - {"$ref", "description"}:
-            raise _UnsupportedSchema(f"{path} constrains a recursive reference")
-
-        # alternatives alongside other structure require both, which a specification can not
-        # express - the root is the exception as its alternatives become arguments
-        if path != "$" and "anyOf" in node and node.keys() & _STRUCTURAL_KEYWORDS:
-            raise _UnsupportedSchema(f"{path} constrains its alternatives")
-
-        if node.get("type") == "object":
-            if "properties" in node:
-                # declared properties close the object, as the arguments are closed
-                node["additionalProperties"] = False
-
-            else:
-                # an object without properties is open unless it declares its values
-                node.setdefault("additionalProperties", True)
-
-        return node
-
-    def _translated_keywords(  # noqa: C901
-        self,
-        node: Mapping[str, Any],
-        /,
-        *,
-        path: str,
-    ) -> dict[str, Any]:
-        translated: dict[str, Any] = {}
-        for keyword, value in node.items():
-            match keyword:
-                case "properties":
-                    if not isinstance(value, Mapping):
-                        raise _UnsupportedSchema(f"{path}.properties is not a mapping")
-
-                    translated[keyword] = {
-                        key: self.translated(element, path=f"{path}.{key}")
-                        for key, element in cast(Mapping[str, Any], value).items()
-                    }
-
-                case "required":
-                    if not _is_sequence(value) or not all(
-                        isinstance(element, str) for element in cast(Sequence[Any], value)
-                    ):
-                        raise _UnsupportedSchema(f"{path}.required is not a sequence of names")
-
-                    translated[keyword] = list(cast(Sequence[str], value))
-
-                case "items" | "additionalProperties" if isinstance(value, bool):
-                    translated[keyword] = value
-
-                case "items" | "additionalProperties":
-                    translated[keyword] = self.translated(value, path=f"{path}.{keyword}")
-
-                case "anyOf" | "prefixItems":
-                    if not _is_sequence(value) or not value:
-                        raise _UnsupportedSchema(f"{path}.{keyword} is not a sequence of schemas")
-
-                    translated[keyword] = [
-                        self.translated(element, path=f"{path}.{keyword}[{index}]")
-                        for index, element in enumerate(cast(Sequence[Any], value))
-                    ]
-
-                case "enum":
-                    if not _is_sequence(value):
-                        raise _UnsupportedSchema(f"{path}.enum is not a sequence")
-
-                    translated[keyword] = list(cast(Sequence[Any], value))
-
-                case _:
-                    translated[keyword] = value
-
-        return translated
-
-    def _resolved(
-        self,
-        reference: str,
-        /,
-        *,
-        path: str,
-    ) -> dict[str, Any]:
-        for prefix, definitions in self._definitions.items():
-            if not reference.startswith(prefix):
-                continue
-
-            name: str = reference.removeprefix(prefix)
-            if "/" in name or name not in definitions:
-                break
-
-            # names of both dialects can repeat, anchors have to stay distinct
-            anchor: str = name if prefix == _DEFINITIONS["$defs"] else f"definitions.{name}"
-            if anchor in self._active:
-                if not _ANCHOR_PATTERN.match(anchor):
-                    raise _UnsupportedSchema(f"{path} recursive definition can not be anchored")
-
-                self._recursive.add(anchor)
-                return {"$ref": f"#{anchor}"}
-
-            if anchor in self._anchored:
-                return {"$ref": f"#{anchor}"}
-
-            self._active.append(anchor)
+def _page_position(
+    token: PaginationToken | None,
+    /,
+) -> _PagePosition:
+    match token:
+        case str() if token.startswith(_PAGINATION_TOKEN_PREFIX):
             try:
-                resolved: dict[str, Any] = self.translated(
-                    definitions[name],
-                    path=f"{path}.$ref",
+                position: _PagePosition = _PagePosition.from_json(
+                    urlsafe_b64decode(token.removeprefix(_PAGINATION_TOKEN_PREFIX)).decode()
                 )
 
-            finally:
-                self._active.pop()
+            except ValueError, ValidationError:
+                # not a token of the client, a cursor of the server
+                return _PagePosition(cursor=token, offset=0)
 
-            if anchor in self._recursive:
-                self._anchored.add(anchor)
-                return {**resolved, "$anchor": anchor}
+            return _PagePosition(cursor=position.cursor, offset=max(position.offset, 0))
 
-            return resolved
+        case str():  # a cursor of the server
+            return _PagePosition(cursor=token, offset=0)
 
-        raise _UnsupportedSchema(f"{path} references {reference!r} which is not a definition")
+        case _:  # the first page, or a token no server issues
+            return _PagePosition(cursor=None, offset=0)
 
 
-def _combined(
-    first: Mapping[str, Any],
-    second: Mapping[str, Any],
+def _aggregate_position(
+    token: PaginationToken | None,
     /,
     *,
-    path: str,
-) -> dict[str, Any]:
-    # both schemas apply - properties and requirements of both are kept, a keyword declared
-    # differently by them can not be expressed, descriptions of the second take precedence
-    combined: dict[str, Any] = dict(first)
-    for keyword, value in second.items():
-        current: Any = combined.get(keyword)
-        if keyword not in combined or current == value or keyword == "description":
-            combined[keyword] = value
+    sources: Collection[str],
+) -> dict[str, _PagePosition]:
+    start: dict[str, _PagePosition] = {
+        source: _PagePosition(cursor=None, offset=0) for source in sources
+    }
+    match token:
+        case str() if token.startswith(_PAGINATION_TOKEN_PREFIX):
+            try:
+                position: _AggregatePosition = _AggregatePosition.from_json(
+                    urlsafe_b64decode(token.removeprefix(_PAGINATION_TOKEN_PREFIX)).decode()
+                )
 
-        elif keyword == "properties":
-            properties: dict[str, Any] = dict(current)
-            for key, element in value.items():
-                if key in properties and properties[key] != element:
-                    raise _UnsupportedSchema(f"{path}.{key} is declared differently")
+            except ValueError, ValidationError:
+                return start  # not a token of the clients, listed from the start
 
-                properties[key] = element
-
-            combined[keyword] = properties
-
-        elif keyword == "required":
-            combined[keyword] = list(dict.fromkeys((*current, *value)))
-
-        elif keyword == "additionalProperties" and False in (current, value):
-            combined[keyword] = False
-
-        else:
-            raise _UnsupportedSchema(f"{path}.{keyword} is declared differently")
-
-    return combined
-
-
-def _verify_references(
-    arguments: Mapping[str, Any],
-    /,
-) -> None:
-    anchors: set[str] = set()
-    references: set[str] = set()
-
-    def collect(value: Any) -> None:
-        if isinstance(value, Mapping):
-            for key, element in cast(Mapping[str, Any], value).items():
-                if key == "$anchor":
-                    anchors.add(element)
-
-                elif key == "$ref":
-                    references.add(element)
-
-                else:
-                    collect(element)
-
-        elif _is_sequence(value):
-            for element in cast(Sequence[Any], value):
-                collect(element)
-
-    collect(arguments)
-    if dangling := {reference for reference in references if reference[1:] not in anchors}:
-        raise _UnsupportedSchema(f"references {sorted(dangling)} lost their definitions")
-
-
-def _is_sequence(
-    value: Any,
-    /,
-) -> bool:
-    return isinstance(value, Sequence) and not isinstance(value, str | bytes)
-
-
-def _convert_tool(
-    mcp_tool: MCPTool,
-    /,
-    *,
-    tool_call: Callable[[str, Mapping[str, BasicValue]], Coroutine[None, None, MultimodalContent]],
-    source: str,
-    tags: MetaTags,
-) -> Tool:
-    name: str = mcp_tool.name
-
-    async def remote_call(**arguments: Any) -> MultimodalContent:
-        return await tool_call(
-            name,
-            arguments,
-        )
-
-    return CoroutineTool(
-        name=name,
-        description=mcp_tool.description,
-        parameters=_tool_parameters(name, mcp_tool.input_schema),
-        function=remote_call,
-        handling="response",
-        meta=Meta.of(
-            {
-                "mcp_server": source,
-                "tags": as_tuple(tags),
+            return {
+                source: _PagePosition(cursor=pending.cursor, offset=max(pending.offset, 0))
+                for source, pending in position.pending.items()
+                if source in sources
             }
-        ),
-    )
+
+        case _:
+            return start
+
+
+@final
+class _Unaggregated(State):
+    """Not entered, or exited."""
+
+
+@final
+class _Aggregated(State):
+    """Entered: the clients of each feature."""
+
+    resources: Mapping[str, MCPClient]
+    tools: Sequence[MCPClient]
 
 
 @final
 class MCPClients:
-    __slots__ = (
-        "_clients",
-        "_prompts",
-        "_resources",
-        "_tools",
-    )
+    """Several MCP clients entered together, their features aggregated.
+
+    Entering enters every client concurrently and returns one ``ResourcesRepository`` and
+    one ``ToolsProvider`` over the clients declaring them, with meta
+    ``{"mcp_server": "mcp_aggregate"}``. Resource URIs route to the client which listed
+    them (FR-62); tools listed by more than one client are prefixed by its identifier
+    (FR-63).
+
+    Parameters
+    ----------
+    client
+        The first client.
+    *clients
+        The other clients.
+
+    Raises
+    ------
+    ValueError
+        When two clients share an identifier.
+
+    Examples
+    --------
+    >>> clients = MCPClients(
+    ...     MCPClient.streamable_http("docs", url="https://docs.example.com/mcp"),
+    ...     MCPClient.streamable_http("search", url="https://search.example.com/mcp"),
+    ... )
+    >>> async with ctx.scope("app", disposables=(clients,)):
+    ...     tools = await ToolsProvider.load()
+    """
+
+    __slots__ = ("_clients", "_state")
 
     def __init__(
         self,
         client: MCPClient,
         *clients: MCPClient,
     ) -> None:
-        all_clients: Sequence[MCPClient] = [client, *clients]
-        identifiers: set[str] = set()
-        for candidate in all_clients:
-            if candidate.identifier in identifiers:
-                raise ValueError(f"Duplicate MCP client identifier: {candidate.identifier}")
+        self._clients: Mapping[str, MCPClient] = identified(
+            (client, *clients),
+            identifier=lambda candidate: candidate.identifier,
+        )
+        self._state: _Unaggregated | _Aggregated = _Unaggregated()
 
-            identifiers.add(candidate.identifier)
+    async def __aenter__(self) -> Sequence[ResourcesRepository | ToolsProvider]:
+        """Enter every client concurrently and return the aggregated features.
 
-        self._clients: Mapping[str, MCPClient] = {c.identifier: c for c in all_clients}
-        self._resources: Mapping[str, ResourcesRepository]
-        self._tools: Mapping[str, ToolsProvider]
+        When one client fails to enter, the others stop entering, those entered exit and
+        the failure propagates.
+
+        Returns
+        -------
+        Sequence[ResourcesRepository | ToolsProvider]
+            The features any client returned, aggregated.
+
+        Raises
+        ------
+        MCPException
+            Any failure of ``MCPClient.__aenter__``.
+        """
+        resources: dict[str, MCPClient] = {}
+        tools: list[MCPClient] = []
+        for client, features in await self._entered_clients():
+            for feature in features:
+                match feature:
+                    case ResourcesRepository():
+                        resources[client.identifier] = client
+
+                    case ToolsProvider():
+                        tools.append(client)
+
+        self._state = _Aggregated(resources=resources, tools=tools)
+        meta: Meta = Meta.of({"mcp_server": _AGGREGATE})
+        aggregated: list[ResourcesRepository | ToolsProvider] = []
+        if resources:
+            aggregated.append(
+                ResourcesRepository(
+                    list_fetching=self.resources_list,
+                    fetching=self.resource_fetch,
+                    uploading=self.resource_upload,
+                    deleting=self.resource_delete,
+                    meta=meta,
+                )
+            )
+
+        if tools:
+            aggregated.append(ToolsProvider(loading=self.tools_fetch, meta=meta))
+
+        return aggregated
+
+    async def _entered_clients(
+        self,
+    ) -> Sequence[tuple[MCPClient, Sequence[ResourcesRepository | ToolsProvider]]]:
+        clients: Sequence[MCPClient] = tuple(self._clients.values())
+        entering: list[Task[Sequence[ResourcesRepository | ToolsProvider]]] = []
+        try:
+            await _concurrently((client.__aenter__() for client in clients), tasks=entering)
+
+        except BaseException:
+            # failure or cancellation - the other enterings were cancelled and ended; the
+            # clients which entered exit, a client failing to enter released itself
+            await gather(
+                *(
+                    client.__aexit__(None, None, None)
+                    for client, task in zip(clients, entering, strict=True)
+                    if not task.cancelled() and task.exception() is None
+                ),
+                return_exceptions=True,
+            )
+            raise
+
+        return tuple(zip(clients, (task.result() for task in entering), strict=True))
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        """Exit every client, also when some fail to.
+
+        Raises
+        ------
+        BaseException
+            The failure of the one client failing to exit, or a ``BaseExceptionGroup`` of
+            the failures of several.
+        """
+        self._state = _Unaggregated()
+        results: Sequence[BaseException | None] = await gather(
+            *(client.__aexit__(exc_type, exc_val, exc_tb) for client in self._clients.values()),
+            return_exceptions=True,
+        )
+        failures: Sequence[BaseException] = [
+            result for result in results if isinstance(result, BaseException)
+        ]
+        if len(failures) == 1:
+            raise failures[0]
+
+        if failures:
+            raise BaseExceptionGroup("Failed to close MCP clients", failures)
 
     async def resources_list(
         self,
@@ -1340,136 +2105,70 @@ class MCPClients:
         pagination: Pagination | None,
         **extra: Any,
     ) -> Paginated[ResourceReference]:
-        pagination = (
+        """List the resources of one client, or of all of them.
+
+        Parameters
+        ----------
+        mcp_server
+            Identifier of the client to list, ``None`` for all of them.
+        pagination
+            The page to list, the first 32 references when ``None``.
+        **extra
+            Arguments passed to ``MCPClient.resources_list``.
+
+        Returns
+        -------
+        Paginated[ResourceReference]
+            The references, with the token of the next page or ``None`` at the end; an
+            empty page for an unknown client.
+
+        Raises
+        ------
+        MCPException
+            When the clients are not entered, or any failure of a client.
+        """
+        requested: Pagination = (
             pagination
             if pagination is not None
-            else Pagination.of(
-                token=None,
-                limit=DEFAULT_PAGINATION_LIMIT,
-            )
+            else Pagination.of(token=None, limit=_DEFAULT_PAGINATION_LIMIT)
         )
+        sources: Mapping[str, MCPClient] = self._aggregated().resources
         if mcp_server is None:
-            return await self._resources_list_aggregate(
-                pagination=pagination,
-                **extra,
-            )
+            return await _aggregated_listing(sources, requested, **extra)
 
-        elif resources := self._resources.get(mcp_server):
-            return await resources.fetch_list(
-                pagination=pagination,
-                **extra,
-            )
+        source: MCPClient | None = sources.get(mcp_server)
+        if source is None:
+            return Paginated[ResourceReference]((), pagination=requested.with_token(None))
 
-        else:
-            return Paginated[ResourceReference](
-                (),
-                pagination=pagination.with_token(None),
-            )
-
-    async def _resources_list_aggregate(
-        self,
-        *,
-        pagination: Pagination,
-        **extra: Any,
-    ) -> Paginated[ResourceReference]:
-        server_ids: tuple[str, ...] = tuple(self._resources.keys())
-        aggregate_state: dict[str, dict[str, Any]] = _decode_aggregate_state(
-            token=pagination.token,
-            server_ids=server_ids,
-        )
-        references: list[ResourceReference] = []
-        remaining: int = pagination.limit
-        while remaining > 0:
-            pending_ids: list[str] = [
-                server_id
-                for server_id in server_ids
-                if not bool(aggregate_state[server_id]["done"])
-            ]
-            if not pending_ids:
-                break
-
-            pages = await gather(
-                *[
-                    self._resources[server_id].fetch_list(
-                        pagination=Pagination.of(
-                            token=cast(str | None, aggregate_state[server_id]["cursor"]),
-                            # already delivered items are requested again to be skipped below
-                            limit=cast(int, aggregate_state[server_id]["offset"]) + remaining,
-                        ),
-                        **extra,
-                    )
-                    for server_id in pending_ids
-                ]
-            )
-
-            progress_made: bool = False
-            for server_id, page in zip(pending_ids, pages, strict=True):
-                if remaining <= 0:
-                    # remaining pages are discarded without advancing their cursors
-                    break
-
-                state: dict[str, Any] = aggregate_state[server_id]
-                current_cursor: str | None = cast(str | None, state["cursor"])
-                offset: int = cast(int, state["offset"])
-                available: Sequence[ResourceReference] = tuple(page.items)[offset:]
-                consumed: int = min(len(available), remaining)
-                if consumed > 0:
-                    references.extend(available[:consumed])
-                    remaining -= consumed
-                    progress_made = True
-
-                if consumed < len(available):
-                    # keep the overflow reachable through the same cursor with a larger offset
-                    state["offset"] = offset + consumed
-                    continue
-
-                page_token: PaginationToken | None = page.pagination.token
-                # the state is serialized into the token, only plain strings can be carried over
-                next_cursor: str | None = str(page_token) if page_token is not None else None
-                state["offset"] = 0
-                if next_cursor is None or next_cursor == current_cursor:
-                    # a repeated cursor means the source can't advance any further
-                    state["cursor"] = None
-                    state["done"] = True
-
-                else:
-                    state["cursor"] = next_cursor
-                    state["done"] = False
-                    progress_made = True
-
-            if not progress_made:
-                break
-
-        next_token: str | None = None
-        if any(not bool(state["done"]) for state in aggregate_state.values()):
-            next_token = _encode_pagination_token(
-                {
-                    "kind": "aggregate",
-                    "state": aggregate_state,
-                }
-            )
-
-        return Paginated[ResourceReference](
-            tuple(references[: pagination.limit]),
-            pagination=pagination.with_token(next_token),
-        )
+        return await source.resources_list(requested, **extra)
 
     async def resource_fetch(
         self,
         uri: str,
         **extra: Any,
     ) -> Collection[ResourceReference] | ResourceContent | None:
-        resources: ResourcesRepository | None = (
-            self._resources.get(client_identifier)
-            if (client_identifier := self._client_identifier_for_uri(uri)) is not None
-            else None
-        )
-        if resources is not None:
-            return await resources.fetching(uri)
+        """Read a resource from the client which listed it (FR-62).
 
-        else:
-            ctx.log_warning(f"Requested resource ({uri}) from unknown source")
+        Returns
+        -------
+        Collection[ResourceReference] | ResourceContent | None
+            As ``MCPClient.resource_fetch``; ``None`` when no client with resources
+            listed the URI.
+
+        Raises
+        ------
+        MCPException
+            When the clients are not entered, or any failure of the client.
+        """
+        identifier: str | None = self._client_identifier_for_uri(uri)
+        source: MCPClient | None = (
+            None if identifier is None else self._aggregated().resources.get(identifier)
+        )
+        if source is None:
+            ctx.log_warning("Requested resource (%s) from unknown source", loggable(uri))
             return None
+
+        return await source.resource_fetch(uri, **extra)
 
     async def resource_upload(
         self,
@@ -1477,6 +2176,13 @@ class MCPClients:
         content: ResourceContent,
         **extra: Any,
     ) -> Meta:
+        """Not supported by MCP servers.
+
+        Raises
+        ------
+        NotImplementedError
+            Always; nothing is sent.
+        """
         raise NotImplementedError("Resource uploading is not supported by MCP servers")
 
     async def resource_delete(
@@ -1484,14 +2190,88 @@ class MCPClients:
         uri: str,
         **extra: Any,
     ) -> None:
+        """Not supported by MCP servers.
+
+        Raises
+        ------
+        NotImplementedError
+            Always; nothing is sent.
+        """
         raise NotImplementedError("Resource deleting is not supported by MCP servers")
+
+    async def tools_fetch(
+        self,
+        *,
+        mcp_server: str | None = None,
+        **extra: Any,
+    ) -> Sequence[Tool]:
+        """List the tools of one client, or of all of them (FR-63).
+
+        The tools of all clients keep their names, except names listed by more than one
+        client, which become ``<identifier>_<name>``; a renamed tool still calls its server
+        with the name the server lists.
+
+        Parameters
+        ----------
+        mcp_server
+            Identifier of the client to list, ``None`` for all of them.
+        **extra
+            Arguments passed to ``MCPClient.tools_fetch``.
+
+        Returns
+        -------
+        Sequence[Tool]
+            The tools; none for an unknown client.
+
+        Raises
+        ------
+        MCPException
+            When the clients are not entered, or any failure of a client.
+        ValueError
+            When two tools share a name after the renaming, naming them.
+        """
+        clients: Sequence[MCPClient] = self._aggregated().tools
+        if mcp_server is not None:
+            for client in clients:
+                if client.identifier == mcp_server:
+                    return await client.tools_fetch(**extra)
+
+            return ()
+
+        listings: Sequence[Sequence[CoroutineTool[..., MultimodalContent]]] = await _concurrently(
+            client.__mcp_tools__() for client in clients
+        )
+        listed_by: Counter[str] = Counter(
+            name for listing in listings for name in {tool.name for tool in listing}
+        )
+        tools: Sequence[Tool] = tuple(
+            tool.updating(name=f"{client.identifier}_{tool.name}")
+            if listed_by[tool.name] > 1
+            else tool
+            for client, listing in zip(clients, listings, strict=True)
+            for tool in listing
+        )
+        # a renamed tool can meet a name another client keeps
+        if clashing := sorted(
+            name for name, count in Counter(tool.name for tool in tools).items() if count > 1
+        ):
+            raise ValueError(f"MCP tools share their names: {', '.join(clashing)}")
+
+        return tools
+
+    def _aggregated(self) -> _Aggregated:
+        match self._state:
+            case _Aggregated() as aggregated:
+                return aggregated
+
+            case _Unaggregated():
+                raise MCPException("MCP clients are not entered", server=_AGGREGATE)
 
     def _client_identifier_for_uri(
         self,
         uri: str,
         /,
     ) -> str | None:
-        """Find server associated with URI."""
         if not uri:
             return None
 
@@ -1503,7 +2283,7 @@ class MCPClients:
             if _encode_identifier(identifier) == parsed.netloc:
                 return identifier
 
-        # a server may scope its resources under a dotted prefix, i.e. `mcp://server.item`
+        # the authority of the server follows a dot, as in `mcp://source.host/item`
         encoded_identifier: str = parsed.netloc.split(".", 1)[0]
         for identifier in self._clients:
             if _encode_identifier(identifier) == encoded_identifier:
@@ -1511,127 +2291,92 @@ class MCPClients:
 
         return None
 
-    async def tools_fetch(
-        self,
-        *,
-        mcp_server: str | None = None,
-        **extra: Any,
-    ) -> Sequence[Tool]:
-        if mcp_server is None:
-            aggregated: tuple[Tool, ...] = tuple(
-                chain.from_iterable(
-                    await gather(*[client.load(**extra) for client in self._tools.values()])
-                )
+
+async def _aggregated_listing(
+    sources: Mapping[str, MCPClient],
+    pagination: Pagination,
+    /,
+    **extra: Any,
+) -> Paginated[ResourceReference]:
+    # each source is listed from its position, items it delivered beyond the page stay
+    # reachable through the same cursor with a larger offset
+    pending: dict[str, _PagePosition] = _aggregate_position(pagination.token, sources=sources)
+    references: list[ResourceReference] = []
+    remaining: int = pagination.limit
+    while remaining > 0 and pending:
+        listed: Sequence[tuple[str, _PagePosition]] = tuple(pending.items())
+        pages: Sequence[Paginated[ResourceReference]] = await _concurrently(
+            sources[source].resources_list(
+                # the items delivered before are listed again to be skipped below
+                Pagination.of(token=position.cursor, limit=position.offset + remaining),
+                **extra,
             )
-            seen_names: set[str] = set()
-            for tool in aggregated:
-                if tool.name in seen_names:
-                    # toolboxes keep the last duplicate, select a server to avoid ambiguity
-                    ctx.log_warning(
-                        f"MCP tool '{tool.name}' is provided by multiple servers,"
-                        " only the last one will be available"
-                    )
-
-                seen_names.add(tool.name)
-
-            return aggregated
-
-        elif tools := self._tools.get(mcp_server):
-            return await tools.load(**extra)
-
-        else:
-            return ()
-
-    async def _enter_clients(self) -> Sequence[Sequence[ResourcesRepository | ToolsProvider]]:
-        clients: Sequence[MCPClient] = tuple(self._clients.values())
-        entering: Sequence[Task[Sequence[ResourcesRepository | ToolsProvider]]] = tuple(
-            create_task(client.__aenter__()) for client in clients
+            for source, position in listed
         )
-        try:
-            await wait(entering, return_when=FIRST_EXCEPTION)
-            # `wait` does not raise, a failed entry has to be surfaced explicitly
-            for task in entering:
-                if task.done() and not task.cancelled() and (failure := task.exception()):
-                    raise failure
+        progressed: bool = False
+        for (source, position), page in zip(listed, pages, strict=True):
+            if remaining <= 0:
+                break  # the other pages are discarded, their positions kept
 
-        except BaseException:
-            # failure or cancellation - stop pending entries and release the ones which entered,
-            # `__aexit__` is not called after a failed enter
-            for task in entering:
-                task.cancel()
+            available: Sequence[ResourceReference] = tuple(page.items)[position.offset :]
+            consumed: int = min(len(available), remaining)
+            if consumed > 0:
+                references.extend(available[:consumed])
+                remaining -= consumed
+                progressed = True
 
-            await wait(entering)
-            await gather(
-                *[
-                    client.__aexit__(None, None, None)
-                    for client, task in zip(clients, entering, strict=True)
-                    if not task.cancelled() and task.exception() is None
-                ],
-                return_exceptions=True,
-            )
-            raise
-
-        return [task.result() for task in entering]
-
-    async def __aenter__(self) -> Sequence[ResourcesRepository | ToolsProvider]:
-        features: Sequence[
-            Sequence[ResourcesRepository | ToolsProvider]
-        ] = await self._enter_clients()
-
-        self._resources = {}
-        self._prompts = {}
-        self._tools = {}
-
-        for states in features:
-            for state in states:
-                if isinstance(state, ResourcesRepository):
-                    self._resources[cast(str, state.meta["mcp_server"])] = state
-
-                if isinstance(state, ToolsProvider):
-                    self._tools[cast(str, state.meta["mcp_server"])] = state
-
-        inherited_features: list[ResourcesRepository | ToolsProvider] = []
-        if self._resources:
-            inherited_features.append(
-                ResourcesRepository(
-                    list_fetching=self.resources_list,
-                    fetching=self.resource_fetch,
-                    uploading=self.resource_upload,
-                    deleting=self.resource_delete,
-                    meta=Meta.of({"mcp_server": "mcp_aggregate"}),
+            if consumed < len(available):
+                pending[source] = _PagePosition(
+                    cursor=position.cursor,
+                    offset=position.offset + consumed,
                 )
-            )
+                continue
 
-        if self._tools:
-            inherited_features.append(
-                ToolsProvider(
-                    loading=self.tools_fetch,
-                    meta=Meta.of({"mcp_server": "mcp_aggregate"}),
-                )
-            )
+            # the position is serialized into the token, only plain strings carry over
+            token: PaginationToken | None = page.pagination.token
+            next_cursor: str | None = None if token is None else str(token)
+            if next_cursor is None or next_cursor == position.cursor:
+                del pending[source]  # listed to its end, or not advancing any further
 
-        return inherited_features
+            else:
+                pending[source] = _PagePosition(cursor=next_cursor, offset=0)
+                progressed = True
 
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        # every client has to be released, even if some of them fail to close
-        results: Sequence[BaseException | None] = await gather(
-            *[
-                client.__aexit__(
-                    exc_type,
-                    exc_val,
-                    exc_tb,
-                )
-                for client in self._clients.values()
-            ],
-            return_exceptions=True,
-        )
-        if failures := [result for result in results if isinstance(result, BaseException)]:
-            if len(failures) == 1:
-                raise failures[0]
+        if not progressed:
+            break
 
-            raise BaseExceptionGroup("Failed to close MCP clients", failures)
+    return Paginated[ResourceReference](
+        tuple(references[: pagination.limit]),
+        pagination=pagination.with_token(
+            _page_token(_AggregatePosition(pending=pending)) if pending else None
+        ),
+    )
+
+
+async def _concurrently[Result](
+    coroutines: Iterable[Coroutine[Any, Any, Result]],
+    /,
+    *,
+    tasks: list[Task[Result]] | None = None,
+) -> Sequence[Result]:
+    # structured fan-out: the first failure cancels the others and propagates, as `gather`
+    # raised it, only once every one ended; `tasks` receives the tasks in coroutine order
+    started: list[Task[Result]] = [] if tasks is None else tasks
+    failure: Exception | None = None
+    try:
+        async with TaskGroup() as group:
+            started.extend(group.create_task(coroutine) for coroutine in coroutines)
+
+    except ExceptionGroup as failed:
+        failure = failed.exceptions[0]  # the first one to fail
+
+    if failure is not None:
+        current: Task[Any] | None = current_task()
+        if current is not None and current.cancelling():
+            # the caller was cancelled while the others were being cancelled: the
+            # cancellation wins, as it would have without the failure
+            raise CancelledError() from failure
+
+        raise failure  # out of the handler, keeping its own context
+
+    return tuple(task.result() for task in started)

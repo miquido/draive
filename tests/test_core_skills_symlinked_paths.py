@@ -23,6 +23,7 @@ async def test_skill_from_directory_accepts_path_below_a_symlinked_directory(
 
     async with ctx.scope("test"):
         skill = await Skill.from_directory(link / "my-skill")
+        instructions = await skill.instructions()
 
     assert skill.name == "my-skill"
-    assert skill.instructions == "body"
+    assert instructions == "body"

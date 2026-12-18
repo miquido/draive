@@ -156,7 +156,10 @@ async def test_plugins_are_not_required_to_be_confirmed_when_there_are_none(
     [
         ("settings-not-applied", {}),
         ("settings-absent", {}),
-        ("mcp-not-applied", {"mcp_servers": {"docs": {"command": "docs"}}}),
+        (
+            "mcp-not-applied",
+            {"mcp_servers": {"docs": {"type": "http", "url": "https://docs.example"}}},
+        ),
         ("agents-missing", {"subagents": {"helper": {"description": "d", "prompt": "p"}}}),
     ],
 )
@@ -198,7 +201,7 @@ async def test_servers_and_subagents_are_not_required_to_be_confirmed_when_none_
 
 @pytest.mark.asyncio
 async def test_the_initialization_carries_what_has_no_other_form(tmp_path: Path) -> None:
-    servers = {"docs": {"command": "docs", "args": ["--fast"]}}
+    servers = {"docs": {"type": "http", "url": "https://docs.example"}}
     agents = {"helper": {"description": "helps", "prompt": "help"}}
     launch = launch_for(
         write_fake_claude(tmp_path),

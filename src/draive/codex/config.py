@@ -13,14 +13,12 @@ __all__ = (
     "CodexExternalSandbox",
     "CodexHTTPMCPServer",
     "CodexIsolatedProject",
-    "CodexMCPServer",
     "CodexNativeOptions",
     "CodexNoSandbox",
     "CodexProjectContext",
     "CodexProjectInstructions",
     "CodexReadOnlySandbox",
     "CodexSandboxing",
-    "CodexStdioMCPServer",
     "CodexTrustedProject",
     "CodexWorkspaceSandbox",
 )
@@ -65,15 +63,6 @@ def _http_url(value: str) -> str:
     return value
 
 
-def _secret_names(value: Mapping[str, str]) -> Mapping[str, str]:
-    for name, secret in value.items():
-        if fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", name) is None:
-            raise ValueError("MCP server secret names must be valid environment variable names")
-        if not secret:
-            raise ValueError("MCP server secrets must not be empty")
-    return value
-
-
 def _headers(value: Mapping[str, str]) -> Mapping[str, str]:
     if any(name.strip().lower() == "authorization" for name in value):
         raise ValueError("MCP server authorization belongs in bearer_token")
@@ -86,7 +75,7 @@ def _tool_names(value: Sequence[str] | None) -> Sequence[str] | None:
     return value
 
 
-def _mcp_servers(value: Mapping[str, CodexMCPServer]) -> Mapping[str, CodexMCPServer]:
+def _mcp_servers(value: Mapping[str, CodexHTTPMCPServer]) -> Mapping[str, CodexHTTPMCPServer]:
     for name in value:
         if fullmatch(r"[a-zA-Z0-9_-]+", name) is None:
             raise ValueError("MCP server names must contain only letters, digits, _ and -")
@@ -390,86 +379,6 @@ type CodexProjectContext = CodexIsolatedProject | CodexProjectInstructions | Cod
 
 
 @final
-class CodexStdioMCPServer(State, serializable=True):
-    """MCP server launched by Codex as a local process speaking over standard streams.
-
-    Attributes
-    ----------
-    command
-        Nonempty executable to launch.
-    arguments
-        Command arguments.
-    environment
-        Environment variables for the server, written to the private staged configuration - pass
-        secrets through ``secrets`` instead.
-    secrets
-        Secret environment variables for the server by name, excluded from representations but
-        not from ``to_mapping`` and ``to_json``, as Haiway marks them sensitive for rendering only.
-        They
-        reach Codex as environment variables of the app-server process and the server inherits
-        them through the ``env_vars`` allow list of its table, they are never written to the
-        staged configuration. Codex cannot rename variables, so the server receives each of them as
-        ``DRAIVE_MCP_<index>_<name>``, where the index is the position of the server in
-        ``CodexConfig.mcp_servers``.
-    directory
-        Absolute working directory of the server, the Codex default when unset.
-    startup_timeout
-        Seconds Codex waits for the server to start, the Codex default (10) when unset.
-    tool_timeout
-        Seconds Codex waits for a tool call, the Codex default (60) when unset.
-    enabled_tools
-        Allow list of exposed tool names, all tools when unset.
-    disabled_tools
-        Deny list applied after the allow list.
-
-    Raises
-    ------
-    ValidationError
-        When the command is empty, a secret name is not a valid environment variable name or a
-        secret is empty, the directory is not absolute, a timeout is not finite and positive or a
-        tool name is empty.
-    """
-
-    command: Annotated[str, Verifier(nonempty)]
-    arguments: Sequence[str] = ()
-    environment: Mapping[str, str] = Default(factory=dict[str, str])
-    secrets: Annotated[Mapping[str, str], Sensitive(), Verifier(_secret_names)] = Default(
-        factory=dict[str, str]
-    )
-    directory: Annotated[str | None, Verifier(unless_none(_absolute_directory))] = None
-    startup_timeout: Annotated[float | None, Verifier(unless_none(positive_number))] = None
-    tool_timeout: Annotated[float | None, Verifier(unless_none(positive_number))] = None
-    enabled_tools: Annotated[Sequence[str] | None, Verifier(unless_none(_tool_names))] = None
-    disabled_tools: Annotated[Sequence[str] | None, Verifier(unless_none(_tool_names))] = None
-    type: Literal["stdio"] = "stdio"
-
-    def options(self, *, secret_variables: Sequence[str] = ()) -> Mapping[str, BasicValue]:
-        """Build the native table of the server.
-
-        Parameters
-        ----------
-        secret_variables
-            Names of the app-server environment variables holding the secrets, allowed to
-            reach the server.
-
-        Returns
-        -------
-        Mapping[str, BasicValue]
-            Codex ``mcp_servers`` entry of the server, without the secrets themselves.
-        """
-        options: dict[str, BasicValue] = {"command": self.command}
-        if self.arguments:
-            options["args"] = list(self.arguments)
-        if self.environment:
-            options["env"] = dict(self.environment)
-        if secret_variables:
-            options["env_vars"] = list(secret_variables)
-        if self.directory is not None:
-            options["cwd"] = self.directory
-        return _with_limits(options, self)
-
-
-@final
 class CodexHTTPMCPServer(State, serializable=True):
     """MCP server Codex connects to over streamable HTTP.
 
@@ -530,12 +439,8 @@ class CodexHTTPMCPServer(State, serializable=True):
         return _with_limits(options, self)
 
 
-type CodexMCPServer = CodexStdioMCPServer | CodexHTTPMCPServer
-"""MCP servers accepted by ``CodexConfig.mcp_servers``."""
-
-
 def _mcp_servers_table(
-    servers: Mapping[str, CodexMCPServer],
+    servers: Mapping[str, CodexHTTPMCPServer],
 ) -> tuple[Mapping[str, BasicValue], Mapping[str, str]]:
     # the only place assigning variables to secrets: the table refers to the variables, the
     # environment of the app-server carries their values
@@ -550,19 +455,11 @@ def _mcp_servers_table(
 
             case CodexHTTPMCPServer():
                 table[name] = server.options()
-
-            case CodexStdioMCPServer():
-                variables = {
-                    _secret_variable(index, secret): value
-                    for secret, value in server.secrets.items()
-                }
-                table[name] = server.options(secret_variables=tuple(variables))
-                secrets.update(variables)
     return table, secrets
 
 
 def _with_limits(
-    options: dict[str, BasicValue], server: CodexStdioMCPServer | CodexHTTPMCPServer
+    options: dict[str, BasicValue], server: CodexHTTPMCPServer
 ) -> Mapping[str, BasicValue]:
     if server.startup_timeout is not None:
         options["startup_timeout_sec"] = server.startup_timeout
@@ -711,8 +608,8 @@ class CodexConfig(Configuration):
     project: CodexProjectContext = CodexIsolatedProject()
     shell: bool = False
     web_search: Literal["disabled", "cached", "indexed", "live"] = "disabled"
-    mcp_servers: Annotated[Mapping[str, CodexMCPServer], Verifier(_mcp_servers)] = Default(
-        factory=dict[str, CodexMCPServer]
+    mcp_servers: Annotated[Mapping[str, CodexHTTPMCPServer], Verifier(_mcp_servers)] = Default(
+        factory=dict[str, CodexHTTPMCPServer]
     )
     settings: Annotated[Mapping[str, BasicValue], Verifier(_settings)] = Default(
         factory=dict[str, BasicValue]

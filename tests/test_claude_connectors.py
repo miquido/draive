@@ -176,7 +176,7 @@ def test_allowed_connectors_are_matched_by_urls_and_the_configured_servers_are_k
         ),
         mcp_servers={
             "docs": {"type": "http", "url": "https://docs.example"},
-            "local": {"command": "local-server"},
+            "local": {"type": "http", "url": "https://local.example"},
         },
     )
 
@@ -194,7 +194,7 @@ def test_the_tools_server_is_allowed_next_to_the_allowed_connectors() -> None:
         connectors=ClaudeCodeAccountConnectors(
             allowed=ClaudeCodeConnectorsAt(urls=("https://mcp.slack.com/*",))
         ),
-        mcp_servers={"docs": {"command": "docs"}},
+        mcp_servers={"docs": {"type": "http", "url": "https://docs.example"}},
     )
     tools_server = {"type": "http", "url": "http://127.0.0.1:1/mcp"}
 
@@ -252,7 +252,9 @@ def test_configured_filters_are_left_as_they_are_without_connectors_filters() ->
 
 
 def test_filters_are_not_sent_without_connectors() -> None:
-    settings = _settings(ClaudeCodeConfig(mcp_servers={"docs": {"command": "docs"}}))
+    settings = _settings(
+        ClaudeCodeConfig(mcp_servers={"docs": {"type": "http", "url": "https://docs.example"}})
+    )
 
     assert "deniedMcpServers" not in settings
     assert "allowedMcpServers" not in settings
@@ -291,7 +293,7 @@ def test_servers_which_an_allowlist_can_not_name_are_refused_with_allowed_connec
         connectors=ClaudeCodeAccountConnectors(
             allowed=ClaudeCodeConnectorsAt(urls=("https://mcp.slack.com/*",))
         ),
-        mcp_servers={name: {"command": "x"}},
+        mcp_servers={name: {"type": "http", "url": "https://x.example"}},
     )
 
     with pytest.raises(ClaudeCodeUnavailable, match="can not be allowed"):
@@ -311,11 +313,11 @@ def test_any_server_name_is_fine_without_an_allowlist() -> None:
     ClaudeCodeLaunch.verify_allowed_servers(
         ClaudeCodeConfig(
             connectors=ClaudeCodeAccountConnectors(),
-            mcp_servers={"my server": {"command": "x"}},
+            mcp_servers={"my server": {"type": "http", "url": "https://x.example"}},
         )
     )
     ClaudeCodeLaunch.verify_allowed_servers(
-        ClaudeCodeConfig(mcp_servers={"my server": {"command": "x"}})
+        ClaudeCodeConfig(mcp_servers={"my server": {"type": "http", "url": "https://x.example"}})
     )
 
 

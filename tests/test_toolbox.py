@@ -1,21 +1,29 @@
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
-from typing import Any
+from enum import StrEnum
+from functools import wraps
+from typing import Annotated, Any, Literal, Protocol
 
 import pytest
 from haiway import Meta
 
 from draive import (
+    ArtifactContent,
     ModelToolRequest,
     ModelToolResponse,
     ModelTools,
     Multimodal,
     MultimodalContent,
     MultimodalContentPart,
+    MultimodalTag,
     ProcessingEvent,
+    ResourceContent,
+    ResourceReference,
+    State,
     TextContent,
     Toolbox,
+    ToolOutputChunk,
     ToolsProvider,
     ctx,
     tool,
@@ -545,3 +553,258 @@ async def test_handle_generator_tool_reports_invalid_arguments_to_the_model() ->
     assert isinstance(response, ModelToolResponse)
     assert response.status == "error"
     assert "Invalid arguments of tool `amplify`" in response.content.to_str()
+
+
+type _Number = int
+type _Content = Multimodal
+type _Nested = Sequence[_Nested | str]
+
+
+class _Described(Protocol):
+    def describe(self) -> str: ...
+
+
+class _Kind(StrEnum):
+    TEXT = "text"
+
+
+async def _int() -> int:
+    raise NotImplementedError
+
+
+async def _none() -> None:
+    raise NotImplementedError
+
+
+async def _dict() -> dict[str, Any]:
+    raise NotImplementedError
+
+
+async def _list() -> list[str]:
+    raise NotImplementedError
+
+
+async def _parts() -> Sequence[TextContent]:
+    raise NotImplementedError
+
+
+async def _optional_int() -> int | None:
+    raise NotImplementedError
+
+
+async def _int_literal() -> Literal[1]:
+    raise NotImplementedError
+
+
+async def _annotated_int() -> Annotated[int, "number"]:
+    raise NotImplementedError
+
+
+async def _int_alias() -> _Number:
+    raise NotImplementedError
+
+
+async def _int_string():
+    raise NotImplementedError
+
+
+# string annotations as `from __future__ import annotations` leaves them
+_int_string.__annotations__ = {"return": "int"}
+
+
+@wraps(_int)
+def _wrapped_int() -> Coroutine[None, None, int]:
+    return _int()
+
+
+async def _str() -> str:
+    raise NotImplementedError
+
+
+async def _content() -> MultimodalContent:
+    raise NotImplementedError
+
+
+async def _tag() -> MultimodalTag:
+    raise NotImplementedError
+
+
+async def _text() -> TextContent:
+    raise NotImplementedError
+
+
+async def _reference() -> ResourceReference:
+    raise NotImplementedError
+
+
+async def _resource() -> ResourceContent:
+    raise NotImplementedError
+
+
+async def _artifact() -> ArtifactContent:
+    raise NotImplementedError
+
+
+async def _str_subclass() -> _Kind:
+    raise NotImplementedError
+
+
+async def _forward_reference() -> _Later:
+    raise NotImplementedError
+
+
+async def _text_string():
+    raise NotImplementedError
+
+
+_text_string.__annotations__ = {"return": "TextContent"}
+
+
+async def _multimodal() -> Multimodal:
+    raise NotImplementedError
+
+
+async def _multimodal_alias() -> _Content:
+    raise NotImplementedError
+
+
+async def _str_literal() -> Literal["done"]:
+    raise NotImplementedError
+
+
+async def _annotated_str() -> Annotated[str, "text"]:
+    raise NotImplementedError
+
+
+async def _optional_str() -> str | None:
+    raise NotImplementedError
+
+
+async def _text_or_int() -> TextContent | int:
+    raise NotImplementedError
+
+
+async def _str_sequence() -> Sequence[str]:
+    raise NotImplementedError
+
+
+async def _any_sequence() -> Sequence[Any]:
+    raise NotImplementedError
+
+
+async def _nested() -> _Nested:
+    raise NotImplementedError
+
+
+async def _state() -> State:
+    raise NotImplementedError
+
+
+async def _protocol() -> _Described:
+    raise NotImplementedError
+
+
+async def _any() -> Any:
+    raise NotImplementedError
+
+
+async def _object() -> object:
+    raise NotImplementedError
+
+
+async def _generic[Result: Multimodal](result: Result) -> Result:
+    return result
+
+
+async def _unannotated():
+    raise NotImplementedError
+
+
+@wraps(_str)
+def _wrapped_str() -> Coroutine[None, None, str]:
+    return _str()
+
+
+def _declaring_coroutine() -> Coroutine[None, None, str]:
+    return _str()
+
+
+_declaring_coroutine.__wrapped__ = _str  # pyright: ignore[reportFunctionMemberAccess]
+
+
+async def _stream() -> AsyncGenerator[ToolOutputChunk]:
+    yield TextContent.of("chunk")
+
+
+class _Later(StrEnum):
+    TEXT = "text"
+
+
+@pytest.mark.parametrize(
+    ("function", "declared"),
+    [
+        (_int, "`int`"),
+        (_none, "`NoneType`"),
+        (_dict, "`dict[str, typing.Any]`"),
+        (_list, "`list[str]`"),
+        (_parts, "`collections.abc.Sequence[draive.multimodal.text.TextContent]`"),
+        (_optional_int, "`int | None`"),
+        (_int_literal, "`Literal[1]`"),
+        (_annotated_int, "`Annotated[int, 'number']`"),
+        (_int_alias, "`_Number`"),
+        (_int_string, "`int`"),
+        (_wrapped_int, "`int`"),
+    ],
+)
+def test_tool_rejects_result_never_being_content(
+    function: Callable[..., Coroutine[None, None, Any]],
+    declared: str,
+) -> None:
+    with pytest.raises(TypeError) as exc_info:
+        tool(name="checked")(function)
+
+    assert str(exc_info.value) == (
+        f"Unsupported result of tool `checked`, {declared} is never multimodal content,"
+        " tools have to return one of MultimodalContent, MultimodalTag, TextContent,"
+        " ResourceReference, ResourceContent, ArtifactContent, str"
+        " - convert other values i.e. to a string"
+    )
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        _str,
+        _content,
+        _tag,
+        _text,
+        _reference,
+        _resource,
+        _artifact,
+        _str_subclass,
+        _forward_reference,
+        _text_string,
+        _multimodal,
+        _multimodal_alias,
+        _str_literal,
+        _annotated_str,
+        _optional_str,
+        _text_or_int,
+        _str_sequence,
+        _any_sequence,
+        _nested,
+        _state,
+        _protocol,
+        _any,
+        _object,
+        _generic,
+        _unannotated,
+        _wrapped_str,
+        _declaring_coroutine,
+        _stream,
+    ],
+)
+def test_tool_accepts_result_which_can_be_content(
+    function: Callable[..., Any],
+) -> None:
+    assert tool(function).name == function.__name__

@@ -130,8 +130,9 @@ config, tools: Toolbox | Iterable[Tool] = Toolbox.empty, meta)`.
   are warned about, organization-enforced ones logged as info.
 - draive tools: `tools=` of `claude_code_agent` serves a draive `Toolbox` to the run as the MCP server
   `draive` (tools `mcp__draive__<name>`, allowed automatically, run in the agent process with its
-  `ctx` state) through a per-run private Unix socket and a stdlib relay started by Claude Code. Needs
-  the `mcp` extra, only `response` handling, names up to 115 characters of `[A-Za-z0-9_-]` - refused
+  `ctx` state) over HTTP on a loopback port with a per-run bearer token, by an `MCPServer` of the run
+  (Claude Code 2.1.292 or newer; it serves `ClaudeCodeConfig.skills` too, which have no effect yet with
+  Claude Code 2.1.348, and tasks, which 2.1.349 runs synchronously). Needs the `mcp` extra, only `response` handling, names up to 115 characters of `[A-Za-z0-9_-]` - refused
   at agent creation otherwise (`ValueError`). `draive` is a reserved `mcp_servers` key. Distinct from
   `ClaudeCodeConfig.tools` (built-in tools).
 - Memory: only Claude Code sessions - `sessions=ClaudeCodeSessions(state_directory=)` resumes the
@@ -161,28 +162,46 @@ config, tools: Toolbox | Iterable[Tool] = Toolbox.empty, meta)`.
 
 ## MCP - `draive.mcp`
 
+HTTP only (Streamable HTTP, protocol `2026-07-28`), no MCP SDK; stdio servers are unsupported. Needs
+the `mcp` extra (`haiway[httpx]`, `haiway[starlette]`, `starlette`, `uvicorn`).
+
 ```python
 from draive import ToolsProvider, ctx
-from draive.mcp import MCPClient, MCPClients, MCPServer
+from draive.mcp import MCPClient, MCPClients
 
 async with ctx.scope("app", disposables=(MCPClients(      # one disposable aggregating many servers
-    MCPClient.stdio(command="npx", args=["-y", "@modelcontextprotocol/server-filesystem", "/data"]),
-    MCPClient.streamable_http(url="https://example.com/mcp", headers={"Authorization": "Bearer ..."}),
+    MCPClient.streamable_http("docs", url="https://example.com/mcp", headers={"X-Team": "platform"}),
+    MCPClient.streamable_http("search", url="https://search.example.com/mcp"),
 ),)):
     toolbox = await ToolsProvider.toolbox(suggesting=True)    # all MCP tools; pass as tools=toolbox
 ```
 
-- `MCPClient.stdio(identifier=None, *, command, args, env, features, tags)`, `.streamable_http(url=,
-  headers=, timeout=30, ...)` (preferred remote transport), `.sse(url=, ...)` (deprecated). Entering
-  installs `ToolsProvider` and `ResourcesRepository`; one client is a disposable on its own.
+- `MCPClient.streamable_http(identifier=None, *, url=, headers=, authentication=, request_timeout=60.0,
+  message_limit=16 MiB, features=, extensions=, tags=, ...)` is the only constructor. A client is
+  entered once; entering installs `ToolsProvider` and `ResourcesRepository`. Redirects are not
+  followed. `authentication=MCPClientAuthentication(authorizing=, rejected=)` adds headers to every
+  request and decides whether a 401/403 is retried.
 - Server tool schemas are translated into `ModelToolParametersSpecification` (`$defs` inlined,
   `allOf` combined, `oneOf`/root alternatives merged, value constraints such as `minimum` dropped -
   the server still enforces them). A tool whose schema cannot be translated faithfully is skipped
   with a warning, the rest of the server's tools still load.
 - Serve your own: `MCPServer(name=, version=, instructions=, resources=, tools=Toolbox | [Tool],
-  disposables=())`; `await server.run_stdio()`, or mount `server.prepare_streamable_http_asgi(
-  path="/mcp", stateless=False)` (ASGI app; `prepare_asgi()` is the deprecated SSE variant). Its
-  `disposables` are entered in the server lifespan, so tools reach their `State` through `ctx`.
+  skills=, tasks=, authorization=MCPServerAuthorization(authorizing=, principal=), allowed_origins=,
+  message_limit=, observability=)`. Mount `server.endpoint` with an exact `Route("/mcp", ...)` (a
+  `Mount` answers `POST` with a 307 the client does not follow) in `haiway.starlette.application(
+  ServerContext(disposables=(server,)), ...)`: the host must list the server among its disposables,
+  one server per host, and tools reach its other disposables and the principal through `ctx`. Or
+  `server.asgi(disposables=, jobs_store=)` for an application of its own. Requests run in the scopes
+  `draive.mcp.endpoint` (only with `observability`) and `draive.mcp.request`, to which host presets
+  of those names apply. The authorization is checked before the body is read; lower `message_limit`
+  for untrusted clients.
+- Extensions are wrapper classes: `MCPClient.streamable_http(..., extensions=(MCPSkillsClient,
+  MCPTasksClient))`, then `MCPSkillsClient(client)`, `MCPTasksClient(client)`. `MCPServer(skills=)`
+  serves skills, `MCPServer(tasks=MCPServerTasks(key=...))` runs `@tool(execution="task")` tools as
+  background jobs on the host's jobs runtime; every MCP server needs its own jobs store, task IDs
+  are bearer tokens (see `docs/guides/MCPTasks.md`).
+- The stdio and SSE client constructors and the server's stdio runner and ASGI preparers of the
+  SDK-based API are gone: see the migration section of `docs/cookbooks/BasicMCP.md`.
 
 ## Embeddings, vector index, similarity, splitting
 

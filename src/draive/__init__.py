@@ -305,9 +305,12 @@ from draive.resources import (
 from draive.skills import (
     Skill,
     SkillException,
+    SkillLoading,
     SkillLoadingFailed,
     SkillResource,
     SkillResourceMissing,
+    SkillUnavailable,
+    SkillVerificationFailed,
 )
 from draive.splitters import split_text
 from draive.steps import (
@@ -338,6 +341,7 @@ from draive.tools import (
     Toolbox,
     ToolError,
     ToolException,
+    ToolExecution,
     ToolOutputChunk,
     ToolsLoading,
     ToolsProvider,
@@ -574,9 +578,12 @@ __all__: tuple[str, ...] = (
     "Sensitive",
     "Skill",
     "SkillException",
+    "SkillLoading",
     "SkillLoadingFailed",
     "SkillResource",
     "SkillResourceMissing",
+    "SkillUnavailable",
+    "SkillVerificationFailed",
     "Specification",
     "State",
     "Step",
@@ -615,6 +622,7 @@ __all__: tuple[str, ...] = (
     "ToolArgumentsException",
     "ToolError",
     "ToolException",
+    "ToolExecution",
     "ToolOutputChunk",
     "Toolbox",
     "ToolsLoading",

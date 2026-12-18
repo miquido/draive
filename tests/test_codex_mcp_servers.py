@@ -11,44 +11,11 @@ from draive.codex import (
     CodexConfig,
     CodexEnded,
     CodexHTTPMCPServer,
-    CodexStdioMCPServer,
     codex_agent,
 )
 from draive.utils import ProcessingEvent
 from tests._codex_agent_cli import write_fake_agent_codex
 from tests.test_codex_runtime_lifecycle import _config, _events, _run  # pyright: ignore[reportPrivateUsage]
-
-
-def test_stdio_server_maps_to_native_keys() -> None:
-    config = CodexConfig(
-        mcp_servers={
-            "files": CodexStdioMCPServer(
-                command="python",
-                arguments=("-m", "server"),
-                environment={"MODE": "x"},
-                directory="/tmp",
-                startup_timeout=5,
-                tool_timeout=1.5,
-                enabled_tools=("a",),
-                disabled_tools=("b",),
-            ),
-            "plain": CodexStdioMCPServer(command="tool"),
-        }
-    )
-    assert config.options()["mcp_servers"] == {
-        "files": {
-            "command": "python",
-            "args": ["-m", "server"],
-            "env": {"MODE": "x"},
-            "cwd": "/tmp",
-            "startup_timeout_sec": 5,
-            "tool_timeout_sec": 1.5,
-            "enabled_tools": ["a"],
-            "disabled_tools": ["b"],
-        },
-        "plain": {"command": "tool"},
-    }
-    assert config.native_options().secrets == {}
 
 
 def test_http_server_references_token_variable_per_server() -> None:
@@ -73,47 +40,6 @@ def test_http_server_references_token_variable_per_server() -> None:
     }
 
 
-def test_stdio_secrets_are_allowed_variables_of_the_server_without_their_values() -> None:
-    config = CodexConfig(
-        mcp_servers={
-            "remote": CodexHTTPMCPServer(url="https://x.example/mcp", bearer_token="tok-1"),
-            "local": CodexStdioMCPServer(
-                command="srv", environment={"MODE": "x"}, secrets={"API_KEY": "key-1", "B": "b-1"}
-            ),
-            "plain": CodexStdioMCPServer(command="srv"),
-        }
-    )
-    native = config.native_options()
-    assert native.settings["mcp_servers"] == {
-        "remote": {"url": "https://x.example/mcp", "bearer_token_env_var": "DRAIVE_MCP_0_TOKEN"},
-        "local": {
-            "command": "srv",
-            "env": {"MODE": "x"},
-            "env_vars": ["DRAIVE_MCP_1_API_KEY", "DRAIVE_MCP_1_B"],
-        },
-        "plain": {"command": "srv"},
-    }
-    assert native.secrets == {
-        "DRAIVE_MCP_0_TOKEN": "tok-1",
-        "DRAIVE_MCP_1_API_KEY": "key-1",
-        "DRAIVE_MCP_1_B": "b-1",
-    }
-    assert config.options() == native.settings
-    assert not any(value in str(native.settings) for value in native.secrets.values())
-
-
-def test_stdio_secrets_are_not_in_representations() -> None:
-    server = CodexStdioMCPServer(command="srv", secrets={"API_KEY": "very-secret-key"})
-    assert "very-secret-key" not in repr(server)
-    assert "very-secret-key" not in str(CodexConfig(mcp_servers={"x": server}))
-
-
-@pytest.mark.parametrize("secrets", [{"": "x"}, {"A-B": "x"}, {"1A": "x"}, {"A B": "x"}, {"A": ""}])
-def test_invalid_stdio_secrets_are_rejected(secrets: dict[str, str]) -> None:
-    with pytest.raises(ValidationError):
-        CodexStdioMCPServer(command="srv", secrets=secrets)
-
-
 @pytest.mark.parametrize(
     "name", ["Authorization", "authorization", "AUTHORIZATION", " Authorization"]
 )
@@ -131,7 +57,7 @@ def test_bearer_token_is_not_in_representations() -> None:
 @pytest.mark.parametrize("name", ["", "a b", "a.b", "a/b", "ä", "a\n"])
 def test_invalid_server_names_are_rejected(name: str) -> None:
     with pytest.raises(ValidationError):
-        CodexConfig(mcp_servers={name: CodexStdioMCPServer(command="x")})
+        CodexConfig(mcp_servers={name: CodexHTTPMCPServer(url="https://x.example")})
 
 
 @pytest.mark.parametrize(
@@ -146,18 +72,14 @@ def test_invalid_urls_are_rejected(url: str) -> None:
 @pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
 def test_timeouts_must_be_finite_and_positive(value: float) -> None:
     with pytest.raises(ValidationError):
-        CodexStdioMCPServer(command="x", startup_timeout=value)
+        CodexHTTPMCPServer(url="https://x.example", startup_timeout=value)
     with pytest.raises(ValidationError):
         CodexHTTPMCPServer(url="https://x.example", tool_timeout=value)
 
 
 def test_other_invalid_server_values_are_rejected() -> None:
     with pytest.raises(ValidationError):
-        CodexStdioMCPServer(command=" ")
-    with pytest.raises(ValidationError):
-        CodexStdioMCPServer(command="x", directory="relative")
-    with pytest.raises(ValidationError):
-        CodexStdioMCPServer(command="x", enabled_tools=(" ",))
+        CodexHTTPMCPServer(url="https://x.example", enabled_tools=(" ",))
     with pytest.raises(ValidationError):
         CodexHTTPMCPServer(url="https://x.example", bearer_token=" ")
 
@@ -180,31 +102,17 @@ async def test_staged_config_and_environment_carry_servers_without_the_token(
     config = _config(tmp_path).updating(
         mcp_servers={
             "remote": CodexHTTPMCPServer(url="https://x.example/mcp", bearer_token="tok-secret"),
-            "local": CodexStdioMCPServer(command="srv", arguments=("--flag",)),
+            "local": CodexHTTPMCPServer(url="http://localhost:8080/mcp"),
         }
     )
     await _run(tmp_path, config)
     entry = _events(tmp_path)[0]
     assert tomllib.loads(entry["config"])["mcp_servers"] == {
         "remote": {"url": "https://x.example/mcp", "bearer_token_env_var": "DRAIVE_MCP_0_TOKEN"},
-        "local": {"command": "srv", "args": ["--flag"]},
+        "local": {"url": "http://localhost:8080/mcp"},
     }
     assert "tok-secret" not in entry["config"]
     assert entry["mcp_environment"] == {"DRAIVE_MCP_0_TOKEN": "tok-secret"}
-
-
-@pytest.mark.asyncio
-async def test_stdio_secrets_reach_the_app_server_environment_only(tmp_path: Path) -> None:
-    config = _config(tmp_path).updating(
-        mcp_servers={"local": CodexStdioMCPServer(command="srv", secrets={"API_KEY": "key-secret"})}
-    )
-    await _run(tmp_path, config)
-    entry = _events(tmp_path)[0]
-    assert tomllib.loads(entry["config"])["mcp_servers"] == {
-        "local": {"command": "srv", "env_vars": ["DRAIVE_MCP_0_API_KEY"]}
-    }
-    assert "key-secret" not in entry["config"]
-    assert entry["mcp_environment"] == {"DRAIVE_MCP_0_API_KEY": "key-secret"}
 
 
 @pytest.mark.asyncio
@@ -228,9 +136,9 @@ async def test_failed_server_events_do_not_carry_secrets(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_stdio_secret_is_redacted_from_error_output(tmp_path: Path) -> None:
+async def test_server_token_is_redacted_from_error_output(tmp_path: Path) -> None:
     config = _config(tmp_path, "mcp_leak").updating(
-        mcp_servers={"r": CodexStdioMCPServer(command="srv", secrets={"K": "key-secret"})}
+        mcp_servers={"r": CodexHTTPMCPServer(url="https://x.example", bearer_token="key-secret")}
     )
     async with ctx.scope(
         "test",

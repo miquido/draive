@@ -1,6 +1,10 @@
 import pytest
 
-from draive.mcp.client import MCPClient, MCPClients  # pyright: ignore[reportPrivateUsage]
+from draive.mcp.client import MCPClient, MCPClients
+
+
+def _client(identifier: str) -> MCPClient:
+    return MCPClient.streamable_http(identifier, url="http://127.0.0.1:1/mcp")
 
 
 @pytest.mark.parametrize(
@@ -24,7 +28,7 @@ def test_listed_resource_uri_is_restored_for_the_server(
     server_uri: str,
     listed_uri: str,
 ) -> None:
-    client = MCPClient.stdio(identifier, command="true")
+    client = _client(identifier)
 
     assert client._with_uri_identifier(server_uri) == listed_uri  # pyright: ignore[reportPrivateUsage]
     assert client._without_uri_identifier(listed_uri) == server_uri  # pyright: ignore[reportPrivateUsage]
@@ -48,7 +52,7 @@ def test_resource_uri_is_routed_to_the_matching_client(
     uri: str,
     expected: str | None,
 ) -> None:
-    clients = MCPClients(*(MCPClient.stdio(i, command="true") for i in identifiers))  # pyright: ignore[reportArgumentType]
+    clients = MCPClients(*(_client(identifier) for identifier in identifiers))  # pyright: ignore[reportArgumentType]
 
     assert clients._client_identifier_for_uri(uri) == expected  # pyright: ignore[reportPrivateUsage]
 
@@ -64,10 +68,17 @@ def test_listed_resource_uri_routes_back_to_the_client_which_listed_it(
     server_uri: str,
     origin: str,
 ) -> None:
-    producers = {i: MCPClient.stdio(i, command="true") for i in ("my", "my.server")}
+    producers = {identifier: _client(identifier) for identifier in ("my", "my.server")}
     clients = MCPClients(*producers.values())  # pyright: ignore[reportArgumentType]
 
     listed: str = producers[origin]._with_uri_identifier(server_uri)  # pyright: ignore[reportPrivateUsage]
 
     assert clients._client_identifier_for_uri(listed) == origin  # pyright: ignore[reportPrivateUsage]
     assert producers[origin]._without_uri_identifier(listed) == server_uri  # pyright: ignore[reportPrivateUsage]
+
+
+def test_the_identifier_is_given_or_generated() -> None:
+    assert _client("docs").identifier == "docs"
+    generated: str = MCPClient.streamable_http(url="http://127.0.0.1:1/mcp").identifier
+    assert len(generated) == 36
+    assert generated.count("-") == 4

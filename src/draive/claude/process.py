@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Final, NamedTuple, final
 from uuid import uuid4
 
-from haiway import BasicValue, Missing, State, Subprocess, ctx
+from haiway import BasicObject, BasicValue, Missing, State, Subprocess, ctx
 
 from draive.claude._settings import json_value
 from draive.claude._storage import unavailable_on_os_error
@@ -1092,25 +1092,52 @@ def _redacted(
     secrets: Sequence[str],
     /,
 ) -> ClaudeCodeEvent:
-    # the descriptions of the load errors are display text of Claude Code, which can echo the
-    # configuration it failed to load
-    if not isinstance(event, ClaudeCodeStarted) or not secrets:
+    # Claude Code can echo what it was configured with in whatever text it reports - the
+    # descriptions of load errors, the answers of the model, the results of tools - so every
+    # value of an event is redacted, the keys of mappings included
+    if not secrets:
         return event
 
-    def hidden(text: str) -> str:
-        for secret in secrets:
+    shown: BasicObject = event.to_basic_object()  # what from_mapping reads back
+    match _hidden(shown, secrets):
+        case Mapping() as hidden if hidden != shown:
+            return type(event).from_mapping(hidden)
+
+        case _:
+            return event
+
+
+def _hidden(
+    value: BasicValue,
+    secrets: Sequence[str],
+    /,
+) -> BasicValue:
+    match value:
+        case str():
+            return _hidden_text(value, secrets)
+
+        case Mapping():
+            return {
+                _hidden_text(key, secrets): _hidden(item, secrets) for key, item in value.items()
+            }
+
+        case Sequence():
+            return tuple(_hidden(item, secrets) for item in value)
+
+        case _:
+            return value
+
+
+def _hidden_text(
+    text: str,
+    secrets: Sequence[str],
+    /,
+) -> str:
+    for secret in secrets:
+        if secret:  # an empty one would be found everywhere
             text = text.replace(secret, "***")
 
-        return text
-
-    return event.updating(
-        mcp_server_errors=tuple(
-            error.updating(message=hidden(error.message)) for error in event.mcp_server_errors
-        ),
-        plugin_errors=tuple(
-            error.updating(message=hidden(error.message)) for error in event.plugin_errors
-        ),
-    )
+    return text
 
 
 async def _end_output_after_exit(

@@ -180,7 +180,7 @@ def _parent_path() -> Path:
 
 
 def private_parent() -> Path:
-    """Directory of the user holding the roots, short temporary and tool directories of the runs.
+    """Directory of the user holding the roots, launch and short temporary directories of the runs.
 
     It is short - socket paths and the temporary directory of the sandbox are limited in
     length - and the sandbox of a run denies reading it except for the directories of the run,

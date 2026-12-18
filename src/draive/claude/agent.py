@@ -70,6 +70,7 @@ from draive.multimodal import (
     TemplatesRepository,
     TextContent,
 )
+from draive.skills import Skill
 from draive.tools import Tool, Toolbox
 from draive.utils import ProcessingEvent
 
@@ -203,7 +204,9 @@ def claude_code_agent(
         preparation, did not finish within the timeout.
     ValueError
         When the message or the working directory is not supported, or a tool can not be exposed
-        to Claude Code - its handling is not ``response`` or its name is not accepted.
+        to Claude Code - its handling is not ``response`` or its name is not accepted. A run
+        also raises it at its start when ``ClaudeCodeConfig.skills`` holds two skills of one
+        name or a dynamic skill.
     """
     toolbox: Toolbox = Toolbox.of(tools)
     if toolbox.tools:
@@ -448,7 +451,7 @@ async def _prepare(
                 credential = value
 
     tools_server: Mapping[str, BasicValue] | None = await budget.within(
-        stack.enter_async_context(_serving(toolbox, config.stop_grace))
+        stack.enter_async_context(_serving(toolbox, config.skills, config.stop_grace))
     )
     if "project" in config.setting_sources and await budget.within(workspace.reaches_user_agents()):
         ctx.log_warning(
@@ -547,14 +550,15 @@ class _Budget:
 @asynccontextmanager
 async def _serving(
     toolbox: Toolbox,
+    skills: Sequence[Skill],
     grace: float,
     /,
 ) -> AsyncGenerator[Mapping[str, BasicValue] | None]:
-    if not toolbox.tools:
+    if not toolbox.tools and not skills:
         yield None
         return
 
-    async with ClaudeCodeToolsBridge.serve(toolbox, grace=grace) as bridge:
+    async with ClaudeCodeToolsBridge.serve(toolbox, skills=skills, grace=grace) as bridge:
         yield bridge.mcp_server
 
 
@@ -982,7 +986,8 @@ def _report_started(
     ):
         raise ClaudeCodeUnavailable(
             "the draive tools server of the run did not connect, the agent would run without"
-            " its tools"
+            " its tools - they need Claude Code 2.1.292 or newer, which the run launches with"
+            " MCP_SDK_GENERATION=v2 and MCP_PROTOCOL_NEGOTIATION=auto"
         )
 
     if started.failed_mcp_servers:

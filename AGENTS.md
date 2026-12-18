@@ -3,7 +3,7 @@ Draive is a python framework helping to build high-quality Gen-AI applications. 
 ## Development Toolchain
 
 - Python: 3.15 or newer (`.python-version`, `requires-python`) - ruff and pyright target 3.15, CI tests 3.15. Pin the interpreter with `UV_PYTHON` (environment or `.env`) if needed, every uv command and make target honors it
-- uv: pinned to 0.13.15 (`[tool.uv] required-version`, `UV_VERSION` in `Makefile`)
+- uv: pinned to 0.14.0 (`[tool.uv] required-version`, `UV_VERSION` in `Makefile`)
 - Virtualenv: managed by uv at `./.venv`; `uv sync` installs every dependency group and integration extra it needs. Run tools through make targets or `uv run`, no activation required
 - Formatting: Ruff formatter (`make format`), no other formatter
 - Linters/Type-checkers: Ruff, Bandit, Pyright (strict). Run via `make lint`
@@ -32,7 +32,7 @@ Top-level code lives under `src/draive/`, with key packages:
 - Provider adapters (feature-specific modules per provider):
   - `draive/openai/`, `draive/anthropic/`, `draive/mistral/`, `draive/gemini/`, `draive/vllm/`, `draive/ollama/`, `draive/systemone/`, `draive/bedrock/`, `draive/cohere/`
 - Integrations (opt-in extras):
-  - `draive/httpx/`, `draive/aws/`, `draive/qdrant/`, `draive/surreal/`, `draive/mcp/`, `draive/claude/` (Claude Code agent, no extra), `draive/postgres/`, `draive/opentelemetry/`, `draive/rabbitmq/`, `draive/starlette/`, `draive/fastapi/`
+  - `draive/httpx/`, `draive/aws/`, `draive/qdrant/`, `draive/surreal/`, `draive/mcp/` (MCP over HTTP only: client, server, skills and tasks extensions; no MCP SDK), `draive/claude/` (Claude Code agent, no extra), `draive/postgres/`, `draive/opentelemetry/`, `draive/rabbitmq/`, `draive/starlette/`, `draive/fastapi/`
 
 Public exports are centralized in `src/draive/__init__.py`.
 
@@ -56,7 +56,7 @@ Public exports are centralized in `src/draive/__init__.py`.
 ### Concurrency & Async
 
 - All I/O is async; keep boundaries async
-- Use context task helpers (`ctx.spawn`, `ctx.spawn_background`) for concurrent/detached work where appropriate
+- Use `ctx.spawn` for concurrent work and haiway `Jobs` for durable or detached work
 - Rely on Haiway/asyncio coroutine patterns; avoid custom threading
 - Never block the event loop with synchronous long-running operations
 
@@ -95,6 +95,7 @@ Public exports are centralized in `src/draive/__init__.py`.
 - If behavior/API changes, update relevant docs in `docs/` and examples
 - Skip module docstrings
 - Include usage snippets that exercise async scopes and state wiring through `ctx`
+- Design specifications live in `specs/` (catalog rules in `specs/README.md`, technical designs in `specs/design/`); they are linted by `make docs-lint`
 
 ### Docs (MkDocs)
 

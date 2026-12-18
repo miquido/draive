@@ -19,12 +19,12 @@ async def test_call_returns_result():
         executions: int = 0
 
         @tool
-        async def compute(value: int) -> int:
+        async def compute(value: int) -> str:
             nonlocal executions
             executions += 1
-            return value
+            return str(value)
 
-        assert await compute(value=42) == 42
+        assert await compute(value=42) == "42"
         assert executions == 1
 
 
@@ -34,7 +34,7 @@ async def test_call_fails_on_error():
         executions: int = 0
 
         @tool
-        async def compute(value: int) -> int:
+        async def compute(value: int) -> str:
             nonlocal executions
             executions += 1
             raise FakeException()
@@ -65,7 +65,7 @@ async def test_toolbox_call_returns_multimodal_parts():
         executions: int = 0
 
         @tool
-        async def compute(value: int) -> int:
+        async def compute(value: int) -> MultimodalContent:
             nonlocal executions
             executions += 1
             return MultimodalContent.of("Value:", str(value))
@@ -81,15 +81,15 @@ async def test_retries_with_auto_retry():
 
         @tool
         @retry
-        async def compute(value: int) -> int:
+        async def compute(value: int) -> str:
             nonlocal executions
             executions += 1
             if executions == 1:
                 raise FakeException()
             else:
-                return value
+                return str(value)
 
-        assert await compute(value=42) == 42
+        assert await compute(value=42) == "42"
         assert executions == 2
 
 
@@ -106,10 +106,10 @@ async def test_returns_cached_with_cache():
             return next(fake_random())
 
         @tool
-        async def compute(value: int) -> int:
-            return await cached(value)
+        async def compute(value: int) -> str:
+            return str(await cached(value))
 
-        expected: int = await compute(value=42)
+        expected: str = await compute(value=42)
         assert await compute(value=42) == expected
 
 

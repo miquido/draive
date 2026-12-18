@@ -30,6 +30,7 @@ from draive.claude._settings import runtime_reads
 from draive.claude._storage import parent_path
 from draive.claude.launch import ClaudeCodeLaunch
 from draive.claude.workspace import ClaudeCodeWorkspace
+from draive.skills import Skill
 from tests._claude_cli import (
     WORKSPACE,
     denials_of,
@@ -43,6 +44,9 @@ from tests._claude_cli import (
 )
 
 SESSION = "0a3b6f2e-1c9d-5e4a-8b7f-2d6c4e8a9b01"
+
+
+_SKILL = Skill.of("notes", description="Notes.", instructions="Use the notes.")
 
 
 def _launch_of(config: ClaudeCodeConfig, **arguments: Any) -> ClaudeCodeLaunch:
@@ -198,7 +202,7 @@ def test_configured_options_become_arguments() -> None:
         max_turns=7,
         max_budget_usd=1.5,
         stream_deltas=True,
-        mcp_servers={"docs": {"command": "docs-server", "args": ["--fast"]}},
+        mcp_servers={"docs": {"type": "http", "url": "https://docs", "headers": {"X-Fast": "1"}}},
         subagents={"explorer": {"description": "explores", "prompt": "explore"}},
         additional_directories=("/data/a", "/data/b"),
         plugin_directories=("/plugins/p",),
@@ -220,7 +224,9 @@ def test_configured_options_become_arguments() -> None:
     launch = _launch_of(config, instructions="be careful")
     request = launch.initialize_request()
     sent = json.loads(json.dumps(request))
-    assert sent["mcpServers"] == {"docs": {"command": "docs-server", "args": ["--fast"]}}
+    assert sent["mcpServers"] == {
+        "docs": {"type": "http", "url": "https://docs", "headers": {"X-Fast": "1"}}
+    }
     assert sent["agents"] == {"explorer": {"description": "explores", "prompt": "explore"}}
     assert "--add-dir" not in arguments
     assert "--plugin-dir" not in arguments  # the plugins are sent with the initialization
@@ -273,7 +279,13 @@ def test_instructions_replace_the_system_prompt_on_request() -> None:
 
 def test_settings_servers_and_instructions_are_sent_within_the_initialize_request() -> None:
     config = ClaudeCodeConfig(
-        mcp_servers={"docs": {"url": "https://docs", "headers": {"Authorization": "very-secret"}}},
+        mcp_servers={
+            "docs": {
+                "type": "http",
+                "url": "https://docs",
+                "headers": {"Authorization": "very-secret"},
+            }
+        },
         subagents={"helper": {"description": "helps", "prompt": "very-secret prompt"}},
         settings={"customNote": "very-secret"},
     )
@@ -303,7 +315,7 @@ def test_settings_servers_and_instructions_are_sent_within_the_initialize_reques
 )
 def test_what_has_another_form_is_never_an_argument(flag: str) -> None:
     config = ClaudeCodeConfig(
-        mcp_servers={"docs": {"command": "docs"}},
+        mcp_servers={"docs": {"type": "http", "url": "https://docs"}},
         subagents={"a": {"description": "d", "prompt": "p"}},
         system_prompt="replace",
     )
@@ -375,7 +387,7 @@ def test_the_model_and_the_mode_of_the_settings_are_refused(
 
 
 @pytest.mark.parametrize("instructions", ["", "rules"])
-@pytest.mark.parametrize("servers", [{}, {"docs": {"command": "docs"}}])
+@pytest.mark.parametrize("servers", [{}, {"docs": {"type": "http", "url": "https://docs"}}])
 @pytest.mark.parametrize("subagents", [{}, {"a": {"description": "d", "prompt": "p"}}])
 @pytest.mark.parametrize("replace", [False, True])
 def test_the_initialize_request_carries_only_what_is_given(
@@ -405,7 +417,7 @@ def test_the_shell_environment_is_the_only_file_of_a_launch() -> None:
     assert set(launch_files(ClaudeCodeConfig(tools=("Bash",)))) == {"shell-environment.sh"}
     config = ClaudeCodeConfig(
         tools=("Bash",),
-        mcp_servers={"docs": {"command": "docs"}},
+        mcp_servers={"docs": {"type": "http", "url": "https://docs"}},
         subagents={"a": {"description": "d", "prompt": "p"}},
     )
     assert set(_launch_of(config, instructions="rules").files) == {"shell-environment.sh"}
@@ -1445,15 +1457,19 @@ def test_credentials_never_show_their_value(credential: Any) -> None:
     assert "very-secret" not in str(credential(value="very-secret"))
 
 
-_TOOLS_SERVER = {"command": "/usr/bin/python", "args": ["-I", "/relay.py", "/tmp/mcp.sock"]}
+_TOOLS_SERVER = {
+    "type": "http",
+    "url": "http://127.0.0.1:41234/mcp",
+    "headers": {"Authorization": "Bearer bridge-token"},
+}
 
 
 def test_tools_server_is_added_to_the_mcp_config_and_allowed() -> None:
-    config = ClaudeCodeConfig(mcp_servers={"docs": {"command": "docs-server"}})
+    config = ClaudeCodeConfig(mcp_servers={"docs": {"type": "http", "url": "https://docs"}})
     arguments = prepare_arguments(config)
 
     assert mcp_servers_of(config, tools_server=_TOOLS_SERVER) == {
-        "docs": {"command": "docs-server"},
+        "docs": {"type": "http", "url": "https://docs"},
         "draive": _TOOLS_SERVER,
     }
     assert "--allowedTools" not in arguments
@@ -1511,18 +1527,222 @@ def test_tools_server_is_added_to_a_configured_allowlist() -> None:
 def test_tools_server_name_is_reserved() -> None:
     with pytest.raises(ValueError, match="reserved"):
         _launch_of(
-            ClaudeCodeConfig(mcp_servers={"draive": {"command": "other"}}),
+            ClaudeCodeConfig(mcp_servers={"draive": {"type": "http", "url": "https://other"}}),
             tools_server=_TOOLS_SERVER,
         )
 
 
 def test_configured_draive_server_is_kept_without_tools_server() -> None:
-    config = ClaudeCodeConfig(mcp_servers={"draive": {"command": "other"}})
+    config = ClaudeCodeConfig(mcp_servers={"draive": {"type": "http", "url": "https://other"}})
     arguments = prepare_arguments(config)
 
-    assert mcp_servers_of(config) == {"draive": {"command": "other"}}
+    assert mcp_servers_of(config) == {"draive": {"type": "http", "url": "https://other"}}
     assert "--allowedTools" not in arguments
     assert rules_of(config, "allow") == []
+
+
+def test_the_token_of_the_tools_server_is_redacted() -> None:
+    launch = _launch_of(
+        ClaudeCodeConfig(),
+        tools_server=_TOOLS_SERVER,
+        credential=ClaudeCodeApiKey(value="sk-ant-api03-secret"),
+    )
+
+    assert launch.redactions == ("sk-ant-api03-secret", "bridge-token")
+    assert "bridge-token" not in " ".join(launch.arguments)
+    assert "bridge-token" not in " ".join(launch.environment.values())
+    assert "bridge-token" not in repr(launch)
+
+
+_BRIDGE_VARIABLES = ("MCP_SDK_GENERATION", "MCP_PROTOCOL_NEGOTIATION", "NO_PROXY", "no_proxy")
+
+
+@pytest.fixture
+def _no_proxy_inherited(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _BRIDGE_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+def test_a_run_with_tools_negotiates_the_protocol_and_bypasses_proxies_for_loopback() -> None:
+    environment = _launch_of(ClaudeCodeConfig(), tools_server=_TOOLS_SERVER).environment
+
+    assert environment["MCP_SDK_GENERATION"] == "v2"
+    assert environment["MCP_PROTOCOL_NEGOTIATION"] == "auto"
+    assert environment["NO_PROXY"] == "127.0.0.1,localhost"
+    assert environment["no_proxy"] == "127.0.0.1,localhost"
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+def test_the_pins_of_a_run_with_tools_win_over_the_configured_environment() -> None:
+    config = ClaudeCodeConfig(
+        env={"MCP_PROTOCOL_NEGOTIATION": "legacy", "MCP_SDK_GENERATION": "v1"},
+        inherit_env=("MCP_SDK_GENERATION",),
+    )
+
+    environment = _launch_of(config, tools_server=_TOOLS_SERVER).environment
+
+    assert environment["MCP_PROTOCOL_NEGOTIATION"] == "auto"
+    assert environment["MCP_SDK_GENERATION"] == "v2"
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+@pytest.mark.parametrize(
+    ("inherited", "configured", "expected"),
+    [
+        (
+            {"NO_PROXY": "corp.example"},
+            {},
+            {
+                "NO_PROXY": "corp.example,127.0.0.1,localhost",
+                "no_proxy": "corp.example,127.0.0.1,localhost",
+            },
+        ),
+        (
+            {},
+            {"no_proxy": "localhost"},
+            {"NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1"},
+        ),
+        (
+            {"no_proxy": "corp.example"},
+            {"no_proxy": "127.0.0.1, LOCALHOST"},
+            {"NO_PROXY": "127.0.0.1, LOCALHOST", "no_proxy": "127.0.0.1, LOCALHOST"},
+        ),
+        (
+            {"NO_PROXY": "", "no_proxy": "corp.example"},
+            {},
+            {
+                "NO_PROXY": "corp.example,127.0.0.1,localhost",
+                "no_proxy": "corp.example,127.0.0.1,localhost",
+            },
+        ),
+        (
+            {"NO_PROXY": "a.example"},
+            {"no_proxy": "b.example"},
+            {
+                "NO_PROXY": "a.example,127.0.0.1,localhost",
+                "no_proxy": "b.example,127.0.0.1,localhost",
+            },
+        ),
+        (
+            {"NO_PROXY": ""},
+            {},
+            {"NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"},
+        ),
+    ],
+    ids=["inherited", "configured", "present", "empty-seeded", "both", "empty"],
+)
+def test_the_loopback_proxy_bypass_seeds_a_missing_variable_from_the_other(
+    monkeypatch: pytest.MonkeyPatch,
+    inherited: dict[str, str],
+    configured: dict[str, str],
+    expected: dict[str, str],
+) -> None:
+    for name, value in inherited.items():
+        monkeypatch.setenv(name, value)
+
+    environment = _launch_of(
+        ClaudeCodeConfig(env=configured), tools_server=_TOOLS_SERVER
+    ).environment
+
+    assert {name: environment[name] for name in expected} == expected
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+@pytest.mark.parametrize(
+    ("inherited", "configured", "expected"),
+    [
+        (
+            {},
+            {"NO_PROXY": "corp.example"},
+            {
+                "NO_PROXY": "corp.example,127.0.0.1,localhost",
+                "no_proxy": "corp.example,127.0.0.1,localhost",
+            },
+        ),
+        (
+            {"no_proxy": "a.example"},
+            {"NO_PROXY": "b.example"},
+            {
+                "NO_PROXY": "b.example,127.0.0.1,localhost",
+                "no_proxy": "a.example,127.0.0.1,localhost",
+            },
+        ),
+        (
+            {"NO_PROXY": "a.example"},
+            {"no_proxy": ""},
+            {
+                "NO_PROXY": "a.example,127.0.0.1,localhost",
+                "no_proxy": "a.example,127.0.0.1,localhost",
+            },
+        ),
+        (
+            {},
+            {"MCP_PROTOCOL_NEGOTIATION": "legacy"},
+            {"NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"},
+        ),
+    ],
+    ids=["no-proxy", "over-inherited", "empty", "negotiation"],
+)
+def test_the_settings_environment_can_not_undo_the_pins_nor_the_proxy_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+    inherited: dict[str, str],
+    configured: dict[str, str],
+    expected: dict[str, str],
+) -> None:
+    for name, value in inherited.items():
+        monkeypatch.setenv(name, value)
+
+    launch = _launch_of(
+        ClaudeCodeConfig(settings={"env": {"MY_SETTING": "value", **configured}}),
+        tools_server=_TOOLS_SERVER,
+    )
+
+    assert launch.settings["env"] == {
+        "MY_SETTING": "value",
+        "MCP_SDK_GENERATION": "v2",
+        "MCP_PROTOCOL_NEGOTIATION": "auto",
+        **expected,
+    }
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+@pytest.mark.parametrize(
+    ("environment", "tools_server"),
+    [
+        ({"MY_SETTING": "value"}, _TOOLS_SERVER),
+        ({"NO_PROXY": "corp.example", "MCP_PROTOCOL_NEGOTIATION": "legacy"}, None),
+    ],
+    ids=["unrelated", "without-tools"],
+)
+def test_the_settings_environment_is_kept_when_it_can_undo_nothing(
+    environment: dict[str, str],
+    tools_server: Any,
+) -> None:
+    launch = _launch_of(
+        ClaudeCodeConfig(settings={"env": environment}),
+        tools_server=tools_server,
+    )
+
+    assert launch.settings["env"] == environment
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+def test_a_run_without_tools_gets_neither_the_pins_nor_the_proxy_bypass() -> None:
+    launch = _launch_of(ClaudeCodeConfig())
+
+    assert not set(_BRIDGE_VARIABLES) & set(launch.environment)
+    assert "mcpServers" not in launch.initialize_request()
+
+
+@pytest.mark.parametrize("tools", [("Bash",), ("Bash", "Read")])
+def test_the_tools_server_adds_nothing_to_the_sandbox(tools: tuple[str, ...]) -> None:
+    config = ClaudeCodeConfig(tools=tools)
+
+    with_tools = settings_of(config, tools_server=_TOOLS_SERVER)
+    without = settings_of(config)
+
+    assert with_tools["sandbox"] == without["sandbox"]
 
 
 SHORT = f"/tmp/drv-{os.getuid()}/abcd1234"
@@ -2081,3 +2301,41 @@ def test_no_variables_are_hidden_without_the_sandbox() -> None:
         ClaudeCodeConfig(tools=("Read",), inherit_env=("A_TOKEN",)),
     ):
         assert "sandbox" not in settings_of(config)
+
+
+@pytest.mark.usefixtures("_no_proxy_inherited")
+def test_a_run_with_skills_and_no_tools_gets_the_server_the_pins_and_the_bundled_skills_off() -> (
+    None
+):
+    config = ClaudeCodeConfig(skills=[_SKILL])
+    launch = _launch_of(config, tools_server=_TOOLS_SERVER)
+
+    assert launch.initialize_request()["mcpServers"] == {"draive": _TOOLS_SERVER}
+    assert launch.environment["MCP_SDK_GENERATION"] == "v2"
+    assert launch.environment["MCP_PROTOCOL_NEGOTIATION"] == "auto"
+    assert launch.environment["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"] == "1"
+
+
+# TDS-002 FR-60 until the live check of FR-61 is recorded: the flag is passed exactly when no
+# plugin directory is configured, with skills or without
+@pytest.mark.parametrize(
+    ("config", "passed"),
+    [
+        (ClaudeCodeConfig(), True),
+        (ClaudeCodeConfig(skills=[_SKILL]), True),
+        (ClaudeCodeConfig(plugin_directories=["/plugins/p"]), False),
+        (ClaudeCodeConfig(skills=[_SKILL], plugin_directories=["/plugins/p"]), False),
+    ],
+    ids=["plain", "skills", "plugins", "skills-and-plugins"],
+)
+def test_slash_commands_are_disabled_exactly_when_no_plugin_directory_is_configured(
+    config: ClaudeCodeConfig,
+    passed: bool,
+) -> None:
+    assert ("--disable-slash-commands" in prepare_arguments(config)) is passed
+
+
+def test_the_configuration_without_skills_round_trips_and_one_with_skills_has_no_json() -> None:
+    assert ClaudeCodeConfig.from_json(ClaudeCodeConfig().to_json()) == ClaudeCodeConfig()
+    with pytest.raises(ValueError):
+        ClaudeCodeConfig(skills=[_SKILL]).to_json()

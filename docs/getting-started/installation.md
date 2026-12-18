@@ -61,7 +61,9 @@ uv sync --all-groups --all-extras --frozen
     while custom models are defined with `Surreal.define_table`.
 - `draive[rabbitmq]` for message-queue integrations.
 - `draive[starlette]`, `draive[fastapi]` for serving draive applications over HTTP.
-- `draive[httpx]`, `draive[mcp]`, `draive[opentelemetry]` for HTTP utilities, MCP, and tracing.
+- `draive[httpx]`, `draive[mcp]`, `draive[opentelemetry]` for HTTP utilities, MCP, and tracing. The
+    `mcp` extra installs `haiway[httpx]`, `haiway[starlette]`, `starlette` and `uvicorn`, not the
+    MCP SDK: `draive.mcp` speaks MCP over HTTP only.
 
 ## Verify your environment
 
