@@ -1,65 +1,84 @@
 # TDS-002 — MCP skills
 
 - Status: implemented
-- Version: 0.14 (round 14: the grounding moved to 6d88d83, which requires haiway 0.74.0, with no
-    change of requirement or decision; the status set to `implemented` at the final code commit
-    61d6e42 and the grounding stated against it, with no change of requirement; round 13: the user's
-    decisions of 2026-12-16 on parse cost and on OQ-26 applied as D-77 and D-78: frontmatter nested
-    deeper than 8 nodes refused while parsing, its closing line searched within a window the byte
-    cap bounds, and `read_skill` parsing `SKILL.md` once, in
-    [Frontmatter values](#frontmatter-values), FR-10, FR-27 and FR-35, superseding D-75's depth; a
-    server's own description holding a control character other than whitespace refused at
-    construction in FR-15 and the [`MCPServer`](#mcpserver-tds-001-change) interface, whose
-    `ValueError` cases also name D-73's file URIs, closing OQ-26; the double parse of a remote
-    `instructions()` recorded as C-10 and the order of the size check against the brief as C-11;
-    failure modes, coverage, [Unverified](#unverified) and traceability updated; citations of this
-    round pinned at 7351572 as D-79; round 12: the user's decisions of 2026-12-16 after the security
-    re-check applied as D-70, D-71 and D-74, with the SubtaskManager's D-72, D-73 and D-75: a
-    frontmatter byte cap of 65,536 bytes in [Frontmatter values](#frontmatter-values), FR-10 and
-    FR-27, the skill URI rule widened to spaces, separators and bidirectional controls in FR-15 and
-    FR-52, descriptions with non-whitespace control characters refused in FR-52, invalid directory
-    children skipped as FR-70 (FR-31, FR-64, FR-69 amended), a server's frontmatter nested too
-    deeply failing its entering in FR-10, and FR-61 re-run when draive moves to a newer Claude Code;
-    FR-40 extended to FR-70; a server's own descriptions with control characters asked as OQ-26;
-    citations of this round pinned at fae116f as D-76; round 11: the user's answers of 2026-12-16 to
-    OQ-21 to OQ-25 applied as D-64 to D-68, closing every open question: FR-10, FR-23, FR-27, FR-41,
-    FR-52, FR-58 to FR-61, FR-64, FR-65, [Frontmatter values](#frontmatter-values) and the
-    [`MCPSkillsClient`](#mcpskillsclient) interface amended; the citations of this round pinned at
-    2cb0a1a as D-69; round 10: the live check of FR-61 run on Claude Code 2.1.348 and failed,
-    recorded as D-58 with A-4, A-5 and FR-60 to FR-61 updated and the shipping of
-    `ClaudeCodeConfig.skills` asked as OQ-21; the SubtaskManager's decisions of 2026-12-16 applied
-    as D-59 to D-62 in FR-15, FR-17 and FR-59; the review's open points asked as OQ-22 to OQ-25;
-    citations of this round pinned at a682ef1 as D-63; round 9: the citations of D-56 re-pinned at
-    the landed MCP swap e006f4a and the haiway grounding stated at 0.73.1 as D-57; round 8: the
-    user's decision of 2026-12-15 on Q-10 applied as D-56: the body of `SKILL.md` is returned with
-    every line break turned into `\n`, for `Skill.of` too, in FR-49 and FR-50; round 7: plan step
-    0.4 of 2026-12-14: the citations re-grounded at 4fa0d24 as D-52, the stale rows RQ-7 and RQ-9
-    and the `--disable-slash-commands` rule corrected as D-53, FR-31 clarified with the dynamic case
-    moved to FR-69 as D-54, and the live probe of Claude Code 2.1.346 recorded as D-55; round 6:
-    every haiway citation re-grounded at haiway 0.73.0 as D-51; round 5: the decisions of 2026-12-14
-    applied as D-37 to D-50 and matched to TDS-001 v0.12; round 4: review triage D-28 to D-36)
-- Date: 2026-12-17
+- Version: 0.15 (round 15: the main agent's behavior-preserving MCP refactoring round of 2026-12-18
+    (7ba18d54 to f9882999) as D-80 and D-81: the skills tools refuse a server name naming no client
+    with `Unknown MCP server: <server>`, the text of TDS-003 FR-47, instead of naming the known
+    servers (FR-36); FR-24 states that a listing's lifetime counts each page's `ttlMs` from that
+    page's receipt, as the code does and a new test checks; the rationale of FR-23 names the seam's
+    `overall_deadline` and `paged`; FR-36's URI against the unknown-server text recorded as C-12;
+    citations of this round pinned at f9882999; the grounding moved to f9882999; round 14: the
+    grounding moved to 6d88d83, which requires haiway 0.74.0, with no change of requirement or
+    decision; the status set to `implemented` at the final code commit 61d6e42 and the grounding
+    stated against it, with no change of requirement; round 13: the user's decisions of 2026-12-16
+    on parse cost and on OQ-26 applied as D-77 and D-78: frontmatter nested deeper than 8 nodes
+    refused while parsing, its closing line searched within a window the byte cap bounds, and
+    `read_skill` parsing `SKILL.md` once, in [Frontmatter values](#frontmatter-values), FR-10, FR-27
+    and FR-35, superseding D-75's depth; a server's own description holding a control character
+    other than whitespace refused at construction in FR-15 and the
+    [`MCPServer`](#mcpserver-tds-001-change) interface, whose `ValueError` cases also name D-73's
+    file URIs, closing OQ-26; the double parse of a remote `instructions()` recorded as C-10 and the
+    order of the size check against the brief as C-11; failure modes, coverage,
+    [Unverified](#unverified) and traceability updated; citations of this round pinned at 7351572 as
+    D-79; round 12: the user's decisions of 2026-12-16 after the security re-check applied as D-70,
+    D-71 and D-74, with the SubtaskManager's D-72, D-73 and D-75: a frontmatter byte cap of 65,536
+    bytes in [Frontmatter values](#frontmatter-values), FR-10 and FR-27, the skill URI rule widened
+    to spaces, separators and bidirectional controls in FR-15 and FR-52, descriptions with
+    non-whitespace control characters refused in FR-52, invalid directory children skipped as FR-70
+    (FR-31, FR-64, FR-69 amended), a server's frontmatter nested too deeply failing its entering in
+    FR-10, and FR-61 re-run when draive moves to a newer Claude Code; FR-40 extended to FR-70; a
+    server's own descriptions with control characters asked as OQ-26; citations of this round pinned
+    at fae116f as D-76; round 11: the user's answers of 2026-12-16 to OQ-21 to OQ-25 applied as D-64
+    to D-68, closing every open question: FR-10, FR-23, FR-27, FR-41, FR-52, FR-58 to FR-61, FR-64,
+    FR-65, [Frontmatter values](#frontmatter-values) and the [`MCPSkillsClient`](#mcpskillsclient)
+    interface amended; the citations of this round pinned at 2cb0a1a as D-69; round 10: the live
+    check of FR-61 run on Claude Code 2.1.348 and failed, recorded as D-58 with A-4, A-5 and FR-60
+    to FR-61 updated and the shipping of `ClaudeCodeConfig.skills` asked as OQ-21; the
+    SubtaskManager's decisions of 2026-12-16 applied as D-59 to D-62 in FR-15, FR-17 and FR-59; the
+    review's open points asked as OQ-22 to OQ-25; citations of this round pinned at a682ef1 as D-63;
+    round 9: the citations of D-56 re-pinned at the landed MCP swap e006f4a and the haiway grounding
+    stated at 0.73.1 as D-57; round 8: the user's decision of 2026-12-15 on Q-10 applied as D-56:
+    the body of `SKILL.md` is returned with every line break turned into `\n`, for `Skill.of` too,
+    in FR-49 and FR-50; round 7: plan step 0.4 of 2026-12-14: the citations re-grounded at 4fa0d24
+    as D-52, the stale rows RQ-7 and RQ-9 and the `--disable-slash-commands` rule corrected as D-53,
+    FR-31 clarified with the dynamic case moved to FR-69 as D-54, and the live probe of Claude Code
+    2.1.346 recorded as D-55; round 6: every haiway citation re-grounded at haiway 0.73.0 as D-51;
+    round 5: the decisions of 2026-12-14 applied as D-37 to D-50 and matched to TDS-001 v0.12; round
+    4: review triage D-28 to D-36)
+- Date: 2026-12-18
 - Author: not given by the brief
-- Grounded at: 6d88d83 (branch `feature/mcp-rewrite`, clean), the final code commit of the MCP
-    rewrite: the last commit changing `src/` or `tests/`, followed only by commits changing `specs/`
-    and `CHANGELOG.md`. 6d88d83 updates haiway from 0.73.1 to 0.74.0 and the other dependencies:
-    against 61d6e42, the implementation's final commit, it changes `pyproject.toml`, `uv.lock`,
-    `docs/guides/Postgres.md` and one line of `tests/test_mcp_tasks_job.py`, which no citation
-    names, and no line of `src/`, so every citation that holds at 61d6e42 also holds at 6d88d83. The
-    haiway files this document cites (`attributes/state.py`, `context/disposables.py`,
-    `helpers/configuration.py`) are the same in haiway 0.73.1 and 0.74.0, which `.venv` holds since
-    6d88d83 (`diff -rq` of the two installs). Citations of draive name the commit they were read at,
-    with `git show <commit>:<path>`, and hold at that commit, each an ancestor of 61d6e42 on the
-    same branch: 7351572 (a descendant of fae116f implementing D-77 and D-78, D-79); fae116f (a
-    descendant of 2cb0a1a implementing D-70 to D-75, D-76); 2cb0a1a (the phase-4 skills code after
-    its review, D-69); a682ef1 (D-63); e006f4a (the landed MCP swap, an ancestor of a682ef1; haiway
-    0.73.1 and uvicorn 0.56.0 as installed in `.venv`). They were not re-read at 61d6e42: files they
-    cite changed since, among them `src/draive/skills/types.py` (fc8dd39, which normalizes a skill
-    body only after its frontmatter passed the cap) and `src/draive/mcp/skills/client.py` (a222775),
-    so their line numbers can differ there (`git diff --stat <commit> 61d6e42`). Citations that name
-    no commit are read at 4fa0d24 (main at 6dcecab with the specification commits), an ancestor of
-    all of them on the same branch, and describe the system before the MCP rewrite (D-57); citations
-    that name 6d88d83 are read there; commits after 6d88d83 change only this catalog's documents and
+- Grounded at: f9882999 (branch `refactor/mcp`, clean before this round's edits of `specs/`), the
+    last commit of the refactoring round D-81 records; the citations that name f9882999 are read
+    there. f9882999 descends from 7ba18d54 on `main` (release 0.127.1), a descendant of 121b5618,
+    the squash of `feature/mcp-rewrite`; the round's commits change `src/draive/mcp/client.py`,
+    `extensions.py`, `server.py`, `skills/client.py`, `skills/server.py`, `skills/types.py`,
+    `tasks/client.py`, `tasks/server.py`, `tests/test_mcp_client_extensions.py`,
+    `tests/test_mcp_server_capabilities.py`, `tests/test_mcp_server_handlers.py`,
+    `tests/test_mcp_skills_client.py` and `tests/test_mcp_skills_tools.py`
+    (`git diff --stat 7ba18d54 f9882999`), and 7ba18d54 changes `tests/test_mcp_skills_client.py`
+    and `tests/test_mcp_skills_server.py` against 6d88d83 but no file of `src/draive/mcp/skills/`
+    (`git diff --stat 6d88d83 7ba18d54`), so a citation of one of those files at an earlier commit
+    holds at that commit only. Round 14 was grounded at 6d88d83 (branch `feature/mcp-rewrite`,
+    clean), the final code commit of the MCP rewrite: the last commit changing `src/` or `tests/` on
+    that branch, followed only by commits changing `specs/` and `CHANGELOG.md`. 6d88d83 updates
+    haiway from 0.73.1 to 0.74.0 and the other dependencies: against 61d6e42, the implementation's
+    final commit, it changes `pyproject.toml`, `uv.lock`, `docs/guides/Postgres.md` and one line of
+    `tests/test_mcp_tasks_job.py`, which no citation names, and no line of `src/`, so every citation
+    that holds at 61d6e42 also holds at 6d88d83. The haiway files this document cites
+    (`attributes/state.py`, `context/disposables.py`, `helpers/configuration.py`) are the same in
+    haiway 0.73.1 and 0.74.0, which `.venv` holds since 6d88d83 (`diff -rq` of the two installs).
+    Citations of draive name the commit they were read at, with `git show <commit>:<path>`, and hold
+    at that commit, each an ancestor of 61d6e42 on the same branch: 7351572 (a descendant of fae116f
+    implementing D-77 and D-78, D-79); fae116f (a descendant of 2cb0a1a implementing D-70 to D-75,
+    D-76); 2cb0a1a (the phase-4 skills code after its review, D-69); a682ef1 (D-63); e006f4a (the
+    landed MCP swap, an ancestor of a682ef1; haiway 0.73.1 and uvicorn 0.56.0 as installed in
+    `.venv`). They were not re-read at 61d6e42: files they cite changed since, among them
+    `src/draive/skills/types.py` (fc8dd39, which normalizes a skill body only after its frontmatter
+    passed the cap) and `src/draive/mcp/skills/client.py` (a222775), so their line numbers can
+    differ there (`git diff --stat <commit> 61d6e42`). Citations that name no commit are read at
+    4fa0d24 (main at 6dcecab with the specification commits), an ancestor of all of them on the same
+    branch, and describe the system before the MCP rewrite (D-57); citations that name 6d88d83 are
+    read there; commits between 6d88d83 and 4fc4d39 change only this catalog's documents and
     `CHANGELOG.md`. 7bc4353, which D-46 and D-52 name, is "Add MCP rewrite design specs" as
     committed before the branch was rebased, on main's 328ce70; it is on no branch now. Its rebased
     counterpart b2675c3 carries the same patch on main's dbd60c1, but the trees of the two differ in
@@ -203,6 +222,8 @@ context.
 | D-77 | parse cost (asked 2026-12-16 by the SubtaskManager after the security re-check of fae116f)                                                           | "Depth limit + one parse". (a) Frontmatter nested deeper than 8 nodes has no JSON value and is refused while it is parsed, wherever frontmatter becomes JSON values ([Frontmatter values](#frontmatter-values)): every node counts, scalars included, the root mapping is depth 1, and Agent Skills frontmatter needs 3 (a string of the `metadata` map); on the client a frontmatter verification failure (FR-27, refreshed per FR-45), for a server's own skill a `ValueError` failing the entering (FR-10, FR-17). One owner: `_FRONTMATTER_DEPTH`, enforced in `_UnaliasedLoader.compose_node` (`src/draive/skills/types.py:956-992` at 7351572). Supersedes D-75's "nested deeper than the YAML parser recurses"; `RecursionError` is no longer reachable on these paths. (b) `read_skill` reuses the parse that verified `SKILL.md`, one parse per call (FR-35; `src/draive/mcp/skills/client.py:673-705`, `1099-1126` at 7351572); a remote `Skill.instructions()` still parses twice, the loader's `with_values` and then `from_file` (`src/draive/skills/types.py:604-608` at 7351572), since removing that would change the public `SkillLoading` interface: a known residual (C-10). (c) On the path where frontmatter becomes JSON values the closing `---` line is searched within `2 * _FRONTMATTER_LIMIT + 7` characters after the opening line, without splitting the file into lines; `ParsedSkillFile.from_file` searches the whole content as before; line breaks are normalized as before (`src/draive/skills/types.py:866-906`, `911-949` at 7351572). | user, 2026-12-16; applied by SubtaskManager                                  | 2026-12-16 |
 | D-78 | [OQ-26](#oq-26--control-characters-in-a-servers-own-descriptions)                                                                                    | "Refuse at construction": `MCPServer(skills=...)` raises `ValueError` for a skill whose description holds a C0, DEL or C1 character that `str.isspace()` does not treat as whitespace, the rule of D-72 (b) (FR-15). One owner, `is_skill_description` (`src/draive/mcp/skills/types.py:245-255` at 7351572), used by the server's construction check (`src/draive/mcp/skills/server.py:75-76` at 7351572) and by the client's entry check (`types.py:209` at 7351572, FR-52).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | user, 2026-12-16                                                             | 2026-12-16 |
 | D-79 | citations of round 13 (brief of 2026-12-16)                                                                                                          | The citations added in round 13 name 7351572 and are read with `git show 7351572:<path>`; earlier citations keep their commits. 7351572 descends from fae116f through e3debf3 (every PyYAML failure of a frontmatter translated into `ValueError`), 7e93b3f (a frontmatter integer too long for a decimal string refused) and c28fad2 (uv pinned), which this round does not record. No statement about the system changed beyond D-77 and D-78.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | main agent (brief), 2026-12-16                                               | 2026-12-16 |
+| D-80 | unknown server named by a skills tool (MCP refactoring round, brief of 2026-12-18: "MCP refactoring round, behavior-preserving")                     | `read_skill` and `read_skill_resource` given a `server` that names none of their clients raise `ToolError` `Unknown MCP server: <server>`, the text TDS-003 FR-47 fixes for the tasks tools, with `<server>` escaped and cut as the client's log lines are (line ends and other unprintable characters escaped as in a Python literal, at most 128 characters, then `...`), and send nothing; they no longer list the known servers. One router, `routed` of the private seam (TDS-001 D-137), serves both extensions (1dcae1e3; `src/draive/mcp/extensions.py:409-430`, `src/draive/mcp/skills/client.py:1049`, `1078` and `tests/test_mcp_skills_tools.py:355-372` at f9882999). Until now the text was `` Unknown skill server `<server>`, the servers are: <identifiers joined by `, `> ``, the name unescaped (`src/draive/mcp/skills/client.py:1080-1091` at 7ba18d54). The one observable change of the round. Amends FR-36.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | main agent (MCP refactoring round)                                           | 2026-12-18 |
+| D-81 | citations of round 15 (MCP refactoring round, brief of 2026-12-18)                                                                                   | The citations added in round 15 name f9882999 and are read there; earlier citations keep their commits. The round changes no behavior beyond D-80: the paging of `skills/list` and `resources/directory/read` (FR-23, FR-24, FR-64), its deadline, cursor-cycle stop and per-page expiry included, is the seam's `paged`, which the core's `tools/list` shares (2b1cb265; `src/draive/mcp/extensions.py:465-495`, `src/draive/mcp/skills/client.py:341-355`, `545-551` at f9882999), bounded by `overall_deadline`, the former `listing_deadline` of D-66 (fc452302; TDS-001 D-137); the root of a skill entry, its `uri` without the final `SKILL.md`, is the property `root` of `MCPSkillManifest` and `MCPDynamicSkillManifest`, which the entry check and the client read (f9882999; `src/draive/mcp/skills/types.py:74-77`, `88-91`, `233`, `src/draive/mcp/skills/client.py:92`, `572`, `783`, `827` at f9882999); the server's results take their cache fields from `RESULT_CACHE` (0697397c; `src/draive/mcp/skills/server.py:237`, `252`, `272` at f9882999). FR-24's statement now says that each page's `ttlMs` counts from that page's receipt, which the client did before the round (`src/draive/mcp/skills/client.py:360`, `377` at 7ba18d54) and the new test `test_listing_lifetime_counts_each_page_from_its_receipt` checks (`tests/test_mcp_skills_client.py:548-566` at f9882999).                                                                                                                                                                     | main agent (MCP refactoring round)                                           | 2026-12-18 |
 
 ## Context and scope
 
@@ -464,6 +485,7 @@ FR-58), a change to `draive.claude` outside TDS-001's tables.
 | C-9  | D-22 hashes on the event loop, against "Never block the event loop with synchronous long-running operations" (`AGENTS.md`, Concurrency & Async).                                                                                                                                                                                                                                                                                                                                 | Recorded as a deliberate exception (D-22, NFR-2).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | C-10 | D-77 answers the parse cost with "one parse", while a remote `Skill.instructions()` parses `SKILL.md` twice: its loader verifies the file with `ParsedSkillFile.with_values` (FR-27) and `instructions()` parses it again with `ParsedSkillFile.from_file` (FR-49; `src/draive/skills/types.py:604-608` at 7351572); handing the verifying parse to `instructions()` would change the public `SkillLoading` interface.                                                           | Recorded as a known residual of D-77 (b): about 0.4 s per parse of the worst frontmatter accepted, so about 0.8 s on the event loop per call ([Unverified](#unverified)); `read_skill` parses once (FR-35).                                                                                                                                                                                                                                                                                                                                                                                                  |
 | C-11 | The brief of round 13 says that the cap of D-70 is checked before any full-file work; at 7351572 `ParsedSkillFile.with_values` decodes the whole file as UTF-8 and normalizes the line breaks of the whole body before it checks the frontmatter's size (`src/draive/skills/types.py:894-899`, `945-948` at 7351572). Only the search for the closing line is bounded by the cap, and a file without a closing line within that window is refused before its body is normalized. | [Frontmatter values](#frontmatter-values), FR-10 and FR-27 state the code's behavior: the window, no YAML parse past the cap, no split into lines. Resolved by the SubtaskManager after 7351572: the body is normalized only after the frontmatter passed the size check and was parsed (`ParsedSkillFile.with_values`, test `test_frontmatter_over_the_limit_is_refused_before_its_body_is_normalized` in `tests/test_mcp_skills_server.py`); decoding the whole file as UTF-8 stays before the check, as it validates the content and is linear (0.025 s for a file of 16 MiB, [Unverified](#unverified)). |
+| C-12 | FR-36's statement asks for a message naming the server and the URI for every invalid argument; the unknown-server text of D-80 names the server and no URI, as the text before it did (`src/draive/mcp/skills/client.py:1080-1091` at 7ba18d54).                                                                                                                                                                                                                                 | Not resolved: round 15 is behavior-preserving and records the text as found (D-80); FR-36's acceptance checks the server only. Narrowing FR-36 for an unknown server, or adding the URI to the text, is a decision not taken.                                                                                                                                                                                                                                                                                                                                                                                |
 
 ## Components and responsibilities
 
@@ -619,12 +641,12 @@ every member they keep. The optional `cursor` of a request and `nextCursor` of a
 `str | Missing = Missing`, and the cache fields of results are typed as TDS-001 types them. A
 listing is decoded entry by entry, so one invalid entry is skipped alone (FR-52).
 
-| draive type               | Schema interface                     | Fields and restriction                                                                                                                           |
-| ------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `MCPSkillFile`            | `SkillResource`                      | `uri: str`, `digest: str` (`sha256:` + 64 lower-case hex), `size: int` (≥ 0).                                                                    |
-| `MCPSkillManifest`        | `Skill` with `resources` an array    | `uri: str`, `frontmatter: Mapping[str, BasicValue]`, `resources: Sequence[MCPSkillFile]`.                                                        |
-| `MCPDynamicSkillManifest` | `Skill` with `resources` `"dynamic"` | `uri: str`, `frontmatter: Mapping[str, BasicValue]`, `resources: Literal["dynamic"]` (the tag).                                                  |
-| `MCPSkillEntry`           | `Skill`                              | `MCPSkillManifest \| MCPDynamicSkillManifest`, discriminated by `resources` (an array or the tag `"dynamic"`); anything else is invalid (FR-52). |
+| draive type               | Schema interface                     | Fields and restriction                                                                                                                                                                                         |
+| ------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MCPSkillFile`            | `SkillResource`                      | `uri: str`, `digest: str` (`sha256:` + 64 lower-case hex), `size: int` (≥ 0).                                                                                                                                  |
+| `MCPSkillManifest`        | `Skill` with `resources` an array    | `uri: str`, `frontmatter: Mapping[str, BasicValue]`, `resources: Sequence[MCPSkillFile]`; the derived property `root: str` is `uri` without its final `SKILL.md`, the slash ending the root kept (D-81).       |
+| `MCPDynamicSkillManifest` | `Skill` with `resources` `"dynamic"` | `uri: str`, `frontmatter: Mapping[str, BasicValue]`, `resources: Literal["dynamic"]` (the tag); the derived property `root: str` is `uri` without its final `SKILL.md`, the slash ending the root kept (D-81). |
+| `MCPSkillEntry`           | `Skill`                              | `MCPSkillManifest \| MCPDynamicSkillManifest`, discriminated by `resources` (an array or the tag `"dynamic"`); anything else is invalid (FR-52).                                                               |
 
 `frontmatter` holds `name` and `description` as strings in both variants (FR-52). `_meta` of an
 entry is ignored. The extension identifier `"io.modelcontextprotocol/skills"` is a private constant
@@ -1226,8 +1248,11 @@ listing (FR-24).
 check does not stop a server issuing a fresh cursor on every page, which otherwise keeps the
 listing, and every skills tool waiting on it, running without end (OQ-23). The deadline bounds time,
 not memory, as in the core (TDS-001 D-103). The core's private deadline helper (`_listing_deadline`,
-`src/draive/mcp/client.py:1718-1738` at 2cb0a1a) moves into the private extension seam so that both
-use one (D-66). Skills are built without reading files (FR-25).
+`src/draive/mcp/client.py:1718-1738` at 2cb0a1a) moved into the private extension seam so that both
+use one (D-66); since D-81 the seam's `paged` reads the pages of both listings and the core's
+`tools/list` within that helper, now named `overall_deadline`
+(`src/draive/mcp/extensions.py:384-406`, `465-495` at f9882999). Skills are built without reading
+files (FR-25).
 
 **Acceptance:**
 
@@ -1249,8 +1274,9 @@ use one (D-66). Skills are built without reading files (FR-25).
 **Statement:** For as long as it lives, `MCPSkillsClient` MUST answer `skills` from a previous
 complete listing, and `skill(uri)` from a previous `skills/get` result for that URI or the entry of
 a previous complete listing, without a request exactly while fewer than `ttlMs` milliseconds have
-passed since that result was received (the smallest `ttlMs` of a listing's pages; `0` or absent
-never reused), and send the request otherwise.
+passed since that result was received (for a listing, while every page's `ttlMs` milliseconds have
+not passed since that page was received; a page with `ttlMs` `0` or absent never reused), and send
+the request otherwise.
 
 **Rationale:** The client caches by `ttlMs` (D-3, TDS-001 FR-17); `skills/list` entries are complete
 so a `skills/get` is not needed for a listed skill ([R-2](#references)). The client connects once
@@ -1262,8 +1288,13 @@ so a `skills/get` is not needed for a listed skill ([R-2](#references)). The cli
     then the server receives one `skills/list`.
 1. Given that listing, when `skill(uri)` of a listed URI is awaited, then no `skills/get` is sent.
 1. Given `ttlMs` `0`, then every call sends its request.
+1. Given a listing whose first page has `ttlMs` `2000` and whose second page, with `ttlMs` `60000`,
+    arrives 1 s after the first, when `skills()` is awaited again 2.5 s after the first page was
+    received, then the server receives a second `skills/list`
+    (`test_listing_lifetime_counts_each_page_from_its_receipt`).
 
-**Source:** D-3; D-39; TDS-001 FR-17, FR-172; [R-2](#references), Listing.
+**Source:** D-3; D-39; D-81; TDS-001 FR-17, FR-172; [R-2](#references), Listing;
+`tests/test_mcp_skills_client.py:548-566` at f9882999.
 
 **Depends on:** TDS-001 FR-172
 
@@ -1571,8 +1602,13 @@ the model as the exception type only (`src/draive/tools/toolbox.py:704-714`).
 1. Given `read_skill_resource` of a file failing verification, then the model receives a tool
     response containing the URI and `verification failed`.
 1. Given `read_skill(server="nope", uri=u)`, then the response names the unknown server.
+1. Given one client `a` and a `server` of `z`, a line feed and `forged`, when `read_skill` or
+    `read_skill_resource` is called, then it raises `ToolError` with the text
+    `Unknown MCP server: z\nforged`, a backslash and `n` in place of the line feed, and sends
+    nothing (D-80).
 
-**Source:** D-3; `src/draive/tools/toolbox.py:704-714`, `743-749`.
+**Source:** D-3; D-80; `src/draive/tools/toolbox.py:704-714`, `743-749`;
+`tests/test_mcp_skills_tools.py:355-372` at f9882999.
 
 ### FR-37 — Lazy skill model
 
@@ -3344,8 +3380,9 @@ to the SubtaskManager's decisions of 2026-12-16, and D-64 to D-68 to the user's 
 2026-12-16 to OQ-21 to OQ-25, D-70, D-71 and D-74 to the user's answers of 2026-12-16 after the
 security re-check, D-72, D-73 and D-75 to the SubtaskManager's decisions of 2026-12-16 within or
 derived from them, D-76 to the main agent's brief of 2026-12-16, D-77 and D-78 to the user's answers
-of 2026-12-16 on parse cost and to OQ-26, D-77 applied by the SubtaskManager, and D-79 to the main
-agent's brief of 2026-12-16.
+of 2026-12-16 on parse cost and to OQ-26, D-77 applied by the SubtaskManager, D-79 to the main
+agent's brief of 2026-12-16, and D-80 and D-81 to the main agent's MCP refactoring round of
+2026-12-18.
 
 | ID                                                           | Title                                       | Source                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Acceptance criteria | Depends on                                    |
 | ------------------------------------------------------------ | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- | --------------------------------------------- |
@@ -3370,7 +3407,7 @@ agent's brief of 2026-12-16.
 | [FR-21](#fr-21--use-only-after-the-servers-declaration)      | Use only after the server's declaration     | [R-2](#references), Capabilities; TDS-001 Interfaces, `MCPClient.description`.                                                                                                                                                                                                                                                                                                                                                                                                                                        | 3                   | FR-22                                         |
 | [FR-22](#fr-22--unknown-revision)                            | Unknown `revision`                          | [R-1](#references), versioning.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | 1                   | —                                             |
 | [FR-23](#fr-23--listing-remote-skills)                       | Listing remote skills                       | [R-2](#references), Listing; TDS-001 FR-19, D-103; D-66.                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 4                   | FR-21, FR-24, FR-52, TDS-001 FR-19            |
-| [FR-24](#fr-24--caching-skills-results)                      | Caching skills results                      | D-3; D-39; TDS-001 FR-17, FR-172; [R-2](#references), Listing.                                                                                                                                                                                                                                                                                                                                                                                                                                                        | 3                   | TDS-001 FR-172                                |
+| [FR-24](#fr-24--caching-skills-results)                      | Caching skills results                      | D-3; D-39; D-81; TDS-001 FR-17, FR-172; [R-2](#references), Listing; `tests/test_mcp_skills_client.py:548-566` at f9882999.                                                                                                                                                                                                                                                                                                                                                                                           | 4                   | TDS-001 FR-172                                |
 | [FR-25](#fr-25--no-retrieval-ahead-of-need)                  | No retrieval ahead of need                  | [R-3](#references), Integrity and verification.                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | 1                   | —                                             |
 | [FR-26](#fr-26--digest-and-size-verification)                | Digest and size verification                | [R-3](#references), Integrity and verification; [R-5](#references); D-13.                                                                                                                                                                                                                                                                                                                                                                                                                                             | 3                   | FR-46                                         |
 | [FR-27](#fr-27--frontmatter-verification)                    | Frontmatter verification                    | [R-3](#references), Integrity and verification; D-29; D-30; D-65; D-70; D-77; `src/draive/skills/types.py:889-893` and `src/draive/mcp/skills/client.py:778-791` at fae116f; `src/draive/skills/types.py:866-906`, `911-949`, `956-992`, `src/draive/mcp/skills/client.py:685-705`, `813-832`, `tests/test_mcp_skills_client.py:1063-1087` and `tests/test_skills_lazy.py:470-482` at 7351572.                                                                                                                        | 10                  | FR-26, FR-45                                  |
@@ -3382,7 +3419,7 @@ agent's brief of 2026-12-16.
 | [FR-33](#fr-33--untrusted-skill-content)                     | Untrusted skill content                     | D-10; [R-5](#references), Security.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | 1                   | —                                             |
 | [FR-34](#fr-34--failures-of-remote-skills)                   | Failures of remote skills                   | D-5; [R-2](#references), errors table; TDS-001 Exceptions.                                                                                                                                                                                                                                                                                                                                                                                                                                                            | 2                   | —                                             |
 | [FR-35](#fr-35--catalog-tool)                                | Catalog tool                                | D-10; D-21; D-77; `src/draive/mcp/skills/client.py:673-705`, `1099-1126` and `tests/test_mcp_skills_tools.py:206-225` at 7351572; [R-3](#references), Hosts: End-to-End Integration; the `ValueError` cases are derived from FR-30 (a server argument names one client, so identifiers are unique) and from D-21's wording "load up to defined skills limit, above the limit [...] provide tool search tool" (search is added above the limit, not in place of the catalog, so the catalog lists at least one skill). | 5                   | FR-23, FR-27, FR-30, FR-43, FR-56             |
-| [FR-36](#fr-36--model-visible-skill-failures)                | Model-visible skill failures                | D-3; `src/draive/tools/toolbox.py:704-714`, `743-749`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                | 2                   | —                                             |
+| [FR-36](#fr-36--model-visible-skill-failures)                | Model-visible skill failures                | D-3; D-80; `src/draive/tools/toolbox.py:704-714`, `743-749`; `tests/test_mcp_skills_tools.py:355-372` at f9882999.                                                                                                                                                                                                                                                                                                                                                                                                    | 3                   | —                                             |
 | [FR-37](#fr-37--lazy-skill-model)                            | Lazy skill model                            | D-9; `src/draive/skills/types.py:310-340` (path rules kept).                                                                                                                                                                                                                                                                                                                                                                                                                                                          | 3                   | —                                             |
 | [FR-38](#fr-38--agentfrom_skill-with-lazy-instructions)      | `Agent.from_skill` with lazy instructions   | D-9; D-16; `src/draive/agents/agent.py:222-231`, `357-439`.                                                                                                                                                                                                                                                                                                                                                                                                                                                           | 3                   | —                                             |
 | [FR-39](#fr-39--observability)                               | Observability                               | `AGENTS.md`, Logging & Observability; TDS-001 FR-72, FR-73.                                                                                                                                                                                                                                                                                                                                                                                                                                                           | 1                   | —                                             |
