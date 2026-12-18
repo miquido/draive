@@ -14,8 +14,8 @@ from draive.mcp.extensions import (
     decoded,
     expiry,
     identified,
-    listing_deadline,
     loggable,
+    overall_deadline,
 )
 from draive.mcp.skills.types import (
     MCP_SKILLS_EXTENSION,
@@ -342,7 +342,7 @@ class MCPSkillsClient:
         cursor: str | None = None
         requested: set[str | None] = {cursor}
         # one deadline over every page, as for the core listings (TDS-001 FR-19)
-        async with listing_deadline(
+        async with overall_deadline(
             "skills/list",
             limit=self._client.__mcp_session__().request_timeout,
             server=self._client.identifier,
@@ -548,7 +548,7 @@ class MCPSkillsClient:
         requested: set[str | None] = {cursor}
         try:
             # one deadline over every page, as for the core listings (TDS-001 FR-19)
-            async with listing_deadline(
+            async with overall_deadline(
                 "resources/directory/read",
                 limit=self._client.__mcp_session__().request_timeout,
                 server=self._client.identifier,

@@ -12,8 +12,8 @@ from draive.mcp.extensions import (
     MCPSentRequest,
     decoded,
     identified,
-    listing_deadline,
     loggable,
+    overall_deadline,
 )
 from draive.mcp.tasks.types import (
     MCP_TASKS_EXTENSION,
@@ -283,7 +283,7 @@ class MCPTasksClient:
 
         server: str = self._client.identifier
         # one deadline over every read and sleep; the task is left running (TDS-003 FR-37)
-        async with listing_deadline("tasks/get", limit=timeout, server=server):
+        async with overall_deadline("tasks/get", limit=timeout, server=server):
             while True:
                 # a failed read ends the wait as it is (TDS-003 FR-38)
                 match await self.get(task_id):

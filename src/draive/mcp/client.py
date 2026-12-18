@@ -47,8 +47,8 @@ from draive.mcp.extensions import (
     decoded,
     expiry,
     identified,
-    listing_deadline,
     loggable,
+    overall_deadline,
 )
 from draive.mcp.http import MCPHTTPTransport, transport_owned
 from draive.mcp.peer import NO_HEADERS, MCPPeer
@@ -778,7 +778,7 @@ class MCPClient:
         expiries: list[int] = []
         cursor: str | None = None
         requested: set[str | None] = {cursor}
-        async with listing_deadline(
+        async with overall_deadline(
             "tools/list", limit=self._request_timeout, server=self._identifier
         ):
             while True:
@@ -989,7 +989,7 @@ class MCPClient:
         references: list[ResourceReference] = []
         next_token: str | None = None
         visited: set[str | None] = {cursor}
-        async with listing_deadline(
+        async with overall_deadline(
             "resources/list",
             limit=self._request_timeout,
             server=self._identifier,

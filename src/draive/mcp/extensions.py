@@ -377,17 +377,18 @@ def expiry(
 
 
 @asynccontextmanager
-async def listing_deadline(
+async def overall_deadline(
     method: str,
     /,
     *,
     limit: float,
     server: str,
 ) -> AsyncGenerator[None]:
-    """Bound every page of one listing by one deadline of ``limit`` seconds, raising
-    ``MCPTimeout`` with ``method`` when it passes (FR-19, D-103)."""
-    # one deadline over every page of a listing, as a server can issue a fresh cursor forever;
-    # each page keeps its own request timeout, which never ends later than this one
+    """Bound a sequence of requests by one deadline of ``limit`` seconds, raising
+    ``MCPTimeout`` with ``method`` when it passes: every page of one listing (FR-19, D-103),
+    every read and sleep of a task wait (TDS-003 FR-37)."""
+    # one deadline over the whole sequence, as a server can issue a fresh cursor or keep a task
+    # working forever; each request keeps its own timeout, which never ends later than this one
     deadline: Timeout = timeout(limit)
     try:
         async with deadline:
