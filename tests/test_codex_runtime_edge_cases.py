@@ -691,24 +691,31 @@ async def test_session_directory_preparation_past_the_deadline_ends_before_the_l
 
 
 @pytest.mark.asyncio
-async def test_session_lock_directory_preparation_obeys_deadline(
+async def test_session_lock_directory_preparation_past_the_deadline_ends_before_it_is_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # the run releases its session once the timeout is reported, no worker may write after it
     original_mkdir = Path.mkdir
+    working: list[Path] = []
 
     def stalled(
         self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
     ) -> None:
-        time.sleep(0.5)
-        original_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+        working.append(self)
+        try:
+            time.sleep(0.2)
+            original_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+        finally:
+            working.remove(self)
 
     monkeypatch.setattr(Path, "mkdir", stalled)
-    loop = asyncio.get_running_loop()
-    started = loop.time()
     with pytest.raises(TimeoutError):
         async with session_lock(tmp_path / "state", str(uuid4()), deadline=Deadline.after(0.05)):
             pytest.fail("Lock acquired after a stalled directory preparation")
-    assert loop.time() - started < 0.3
+    assert working == []
+    created = sorted(tmp_path.rglob("*"))
+    await asyncio.sleep(1)  # longer than a worker creating every level takes
+    assert sorted(tmp_path.rglob("*")) == created
 
 
 @pytest.mark.asyncio
@@ -718,14 +725,14 @@ async def test_expired_deadline_before_lock_open_opens_nothing(
     opened: list[str] = []
     original_open = os.open
 
-    async def slow_mkdir(directory: Path, *, deadline: Deadline, private: bool = True) -> None:
+    async def slow_mkdir(directory: Path, *, deadline: Deadline) -> None:
         await asyncio.sleep(0.05)  # finishes after the deadline without noticing it
 
     def counting_open(path: str | Path, flags: int, mode: int = 0o777) -> int:
         opened.append(str(path))
         return original_open(path, flags, mode)
 
-    monkeypatch.setattr("draive.codex.sessions.bounded_mkdir", slow_mkdir)
+    monkeypatch.setattr("draive.codex.sessions.bounded_private_directory", slow_mkdir)
     monkeypatch.setattr(os, "open", counting_open)
     with pytest.raises(TimeoutError):
         async with session_lock(tmp_path, str(uuid4()), deadline=Deadline.after(0.01)):

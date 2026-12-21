@@ -118,7 +118,8 @@
     fails with `CodexProtocolError` (`Codex final message is not valid JSON`, `Invalid Codex model
     catalog`) instead of escaping as `RecursionError`.
 - A Codex run of a session whose time runs out, or which is cancelled, while it prepares the
-    directories of the run waits for that file work before it releases its session, and still
+    directories of the session or of the run waits for that file work before it releases its
+    session, and still
     fails with `CodexTimedOut`; the timeout is now reported once that work ended. Before, the
     abandoned work could create directories in the session after the lock was released. Staging
     the configuration is still given up at the deadline.
