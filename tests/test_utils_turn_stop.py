@@ -200,6 +200,24 @@ async def test_nothing_is_recorded_or_interrupted_once_the_turn_ended() -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_interrupt_slower_than_the_grace_shares_it_with_the_wait() -> None:
+    steps: list[str] = []
+
+    async def stalled() -> None:  # a flush which the process does not take
+        steps.append("interrupt")
+        await asyncio.sleep(5)
+        steps.append("interrupt written")
+
+    async with _stopping(steps, grace=0.3, interrupt=lambda: stalled) as stop:
+        started = _now()
+        stop.stop()
+        await stop.stopped()
+        assert _now() - started < 1  # one grace for the interrupt and the wait together
+
+    assert steps == ["stop expired=False", "snapshot", "interrupt", "release"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error", [OSError, ValueError, TimeoutError])
 async def test_an_interrupt_which_could_not_be_written_is_followed_by_the_release(
     error: type[Exception],

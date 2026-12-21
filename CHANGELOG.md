@@ -88,6 +88,11 @@
 - Directories a Codex run creates for its session, the missing parents of
     `CodexSessions.state_directory` included, are created readable by their owner only, as Claude
     Code sessions are; before, missing parents got the default permissions.
+- Stopping a Claude Code run gives writing the interrupt of the turn and waiting for its result one
+    `stop_grace` together, as Codex runs do; before, the interrupt had its own flush of at least one
+    second first. When Claude Code does not take its input within the grace the interrupt is not
+    written and the process is stopped, so that session may not be resumable. The worst case of a
+    stop is about 10 × `stop_grace`.
 - A Claude Code run whose stop fails - recording the child processes of the process or
     interrupting the turn - logs the type of the error instead of dropping it; the run still ends
     as it did and the process is stopped as before.
