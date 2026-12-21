@@ -28,11 +28,13 @@
 - Ollama and Bedrock read their config when the response stream is first consumed, as the other
     adapters do (it was when the call was made).
 - `DecisionModel.decide` and `DecisionGeneration.decide` raise `ValueError` instead of
-    `AssertionError` for empty questions or questions with repeated identifiers, also under `python
-    -O`, which used to skip the check.
-- `ConversationCompleting` implementations receive a `max_iterations` keyword argument (`int |
-    None`, `None` for no limit) and have to honor it; an implementation still shaped as before,
-    taking `**extra`, receives it there and enforces no limit.
+    `AssertionError` for empty questions or questions with repeated identifiers, also under
+    `python -O`, which used to skip the check.
+- `ConversationCompleting` implementations receive a `max_iterations` keyword argument
+    (`int | None`, `None` for no limit) and have to honor it; an implementation still shaped as
+    before, taking `**extra`, receives it there and enforces no limit.
+- A `max_iterations` passed among the extra arguments of `Conversation.completion`, which used to
+    reach the provider, is now the limit of model and tool rounds.
 - The telemetry attribute recording the message template of `Conversation.completion` is
     `input.template` (was `message.template`), as in every other facade.
 - A generative agent step run without an `AgentThread` in the context raises `AgentException` (was
@@ -68,9 +70,7 @@
     limits and confidence.
 - `Conversation.completion(max_iterations=...)` makes the limit of model and tool rounds
     configurable: 32 by default, `None` removes it, a value below 1 raises `ValueError` when the
-    stream starts. The limit message names the configured number. A `max_iterations` passed among
-    the extra arguments of `Conversation.completion`, which used to reach the provider, is now this
-    limit.
+    stream starts. The limit message names the configured number.
 - `TemplatesRepository.resolved` and `TemplatesRepository.resolved_str` resolve a `Template` and
     record its identifier under the given telemetry attribute; any other content is returned as
     it is, without rendering braces in plain text.
@@ -92,10 +92,10 @@
     vector indexes do.
 - Gemini live no longer sends `history_config` in the session setup, which `gemini-live-1` rejects.
     The initial history is sent as before, and both `gemini-live-1` and `gemini-4-live` recall it.
-- Claude Code and Codex runs redact secrets which overlap or contain one another as one merged
-    span, in their events and in the kept stderr tail, also when a secret arrives split across
-    reads. Before, a shorter secret replaced first could break a longer one and leave part of it
-    in the output.
+- Claude Code events and the kept stderr tail of Claude Code and Codex runs redact secrets which
+    overlap or contain one another as one merged span, the tail also when a secret arrives split
+    across reads. Before, a shorter secret replaced first could break a longer one and leave part
+    of it in the output.
 
 ## 0.127.3
 
