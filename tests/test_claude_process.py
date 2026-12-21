@@ -1566,6 +1566,168 @@ async def test_an_output_over_its_limit_interrupts_the_turn_before_releasing_the
 
 
 @pytest.mark.asyncio
+async def test_an_unanswered_interrupt_releases_the_process_after_the_grace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    steps = _record_stops(monkeypatch, tmp_path)
+    # the process reads no input, the interrupt is never answered
+    launch = _permission_launch(tmp_path, scenario="hang", grace=1.0)
+    stream = run_process(launch)
+    try:
+        async for event in stream:
+            if isinstance(event, ClaudeCodeText):
+                break
+
+    finally:
+        started = time.monotonic()
+        await stream.aclose()
+
+    # the whole grace after the interrupt, then the input is closed for another one
+    assert time.monotonic() - started >= 1.8
+    # released by the stop after the grace, then the hold is left
+    assert [step for step, _ in steps] == ["snapshot", "interrupt", "release", "release"]
+
+
+@pytest.mark.asyncio
+async def test_a_stop_begun_by_the_deadline_is_not_begun_again_by_closing_the_stream(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    steps = _record_stops(monkeypatch, tmp_path)
+    launch = _permission_launch(tmp_path, scenario="interruptible", timeout=0.5, grace=5.0)
+
+    started = time.monotonic()
+    async with aclosing(run_process(launch)) as stream:
+        async for event in stream:
+            if isinstance(event, ClaudeCodeText):
+                # the deadline interrupts the turn while the consumer pauses, the result of the
+                # interrupt waits unread
+                assert await _eventually(lambda: len(_received(tmp_path)) == 2)
+                break
+
+    # the result read by the cleanup ends the grace, the process is not released by the stop
+    assert time.monotonic() - started < 4
+    assert steps == [
+        ("snapshot", ["user"]),
+        ("interrupt", ["user"]),
+        ("release", ["user", "control_request"]),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_again_during_the_stop_lets_it_complete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    steps = _record_stops(monkeypatch, tmp_path)
+    reading = asyncio.Event()
+    launch = _permission_launch(tmp_path, scenario="hang", grace=1.0)
+
+    async def consume() -> None:
+        async for event in run_process(launch):
+            if isinstance(event, ClaudeCodeText):
+                reading.set()
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(reading.wait(), timeout=10)
+    started = time.monotonic()
+    task.cancel()
+    await asyncio.sleep(0.3)  # the turn is interrupted, its grace runs
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert time.monotonic() - started >= 1.8  # the grace and the close, neither cut short
+    assert [step for step, _ in steps] == ["snapshot", "interrupt", "release", "release"]
+    (child,) = _children(tmp_path)
+    assert await _eventually(lambda: not alive(child))
+
+
+@pytest.mark.asyncio
+async def test_a_failing_interrupt_releases_the_process_at_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def failing(self: Any) -> None:
+        raise RuntimeError("interrupt failed")
+
+    monkeypatch.setattr(vars(process_module)["_Input"], "interrupt", failing)
+    launch = launch_for(write_fake_claude(tmp_path), tmp_path, "hang", timeout=0.5, grace=1.5)
+
+    started = time.monotonic()
+    with pytest.raises(ClaudeCodeTimedOut):
+        await _events(launch)
+
+    # released at the deadline: the input closed and terminated after one grace, not two
+    assert time.monotonic() - started < 3.0
+    (child,) = _children(tmp_path)
+    assert await _eventually(lambda: not alive(child))
+
+
+@pytest.mark.asyncio
+async def test_a_failing_snapshot_releases_the_process_without_an_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    steps = _record_stops(monkeypatch, tmp_path)
+
+    async def failing(self: Any) -> None:
+        raise RuntimeError("snapshot failed")
+
+    monkeypatch.setattr(_RecordedProcess, "snapshot", failing)
+    launch = _permission_launch(tmp_path, scenario="hang", timeout=0.5, grace=1.5)
+
+    started = time.monotonic()
+    with pytest.raises(ClaudeCodeTimedOut):
+        await _events(launch)
+
+    assert time.monotonic() - started < 3.0  # released at the deadline
+    assert [step for step, _ in steps] == ["release", "release"]
+    (child,) = _children(tmp_path)
+    assert await _eventually(lambda: not alive(child))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["close", "deadline"])
+async def test_a_process_left_without_a_parent_by_the_interrupt_is_killed_after_the_stop(
+    tmp_path: Path,
+    stop: str,
+) -> None:
+    launch = _permission_launch(
+        tmp_path, scenario="command", timeout=1.0 if stop == "deadline" else 30.0
+    )
+    try:
+        if stop == "deadline":
+            with pytest.raises(ClaudeCodeTimedOut):
+                await _events(launch)
+
+        else:
+            async with aclosing(run_process(launch)) as stream:
+                async for event in stream:
+                    if isinstance(event, ClaudeCodeText):
+                        break
+
+        assert [line["type"] for line in _received(tmp_path)] == ["user", "control_request"]
+        (orphan,) = _children(tmp_path)
+        assert await _eventually(lambda: not alive(orphan))
+
+    finally:
+        for child in _children(tmp_path):  # the orphan has no group of the run to be killed with
+            if alive(child):
+                os.kill(child, signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+async def test_the_input_ends_with_the_result_while_the_consumer_holds_it(tmp_path: Path) -> None:
+    async with aclosing(run_process(_permission_launch(tmp_path, scenario="echo"))) as stream:
+        async for event in stream:
+            if isinstance(event, ClaudeCodeResult):
+                # released with the result, not when the consumer resumes
+                assert await _eventually((tmp_path / "eof.txt").exists)
+
+
+@pytest.mark.asyncio
 async def test_a_run_whose_process_was_not_stopped_fails_after_its_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
