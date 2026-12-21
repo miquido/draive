@@ -56,6 +56,21 @@ async with ctx.scope(
         print(chunk)
 ```
 
+## Limit Tool Rounds
+
+Each model call that requests tools starts another round. `max_iterations` caps the rounds (32 by
+default, `None` removes the limit); a conversation that keeps requesting tools past it fails with a
+`ConversationException`. A value below 1 raises `ValueError` once the stream is consumed.
+
+```python
+stream = Conversation.completion(
+    instructions="You are a helpful assistant.",
+    message="Hi! What time is it now?",
+    tools=Toolbox.of([utc_datetime]),
+    max_iterations=4,
+)
+```
+
 ## When To Use This API
 
 Use `Conversation` when you need:

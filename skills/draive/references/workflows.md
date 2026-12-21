@@ -178,13 +178,14 @@ async with ctx.scope("chat", *model_state):
         message="Hi",                          # Multimodal | Template
         tools=[a_tool],                        # Toolbox | Iterable[Tool]
         memory=ConversationMemory.volatile(),  # or Sequence[ConversationTurn] (read-only history)
+        max_iterations=32,                     # tool rounds limit, None disables it
     )
     async for chunk in stream: ...             # content parts, reasoning chunks, ConversationEvent
 ```
 
 - Output chunk is `MultimodalContentPart | ModelReasoningChunk | ConversationEvent` (tool
-  requests/responses/events arrive as `ConversationEvent`). The tool loop is capped at 32 rounds
-  (not configurable) -> `ConversationException`.
+  requests/responses/events arrive as `ConversationEvent`). The tool loop is capped by `max_iterations`
+  (32 by default, `None` disables it, `< 1` raises `ValueError`) -> `ConversationException`.
 - `ConversationMemory(fetching=, recalling=, remembering=)`: `fetch(pagination)` pages of
   `ConversationUserTurn`/`ConversationAssistantTurn`, `recall(pagination=None) -> ModelContext`,
   `remember(*turns)` (a user + assistant turn is stored per completion). `.disabled` is the
