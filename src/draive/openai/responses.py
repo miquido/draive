@@ -53,7 +53,6 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
-    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -69,6 +68,7 @@ from draive.models import (
     model_rate_limit,
     record_model_invocation,
     record_usage_metrics,
+    request_building,
 )
 from draive.models.metrics import zero_quota
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
@@ -107,15 +107,13 @@ class OpenAIResponses(OpenAIAPI):
                 truncation=config.truncation,
             )
 
-            # prepare the request outside of the request handling, an unsupported
-            # capability is reported as itself and other errors of building it are
-            # input errors instead of output failures
+            # prepare the request outside of the request handling
             text_config: ResponseTextConfigParam | Omit
             input_context: list[ResponseInputItemParam]
             request_tool_choice: ToolChoiceFunctionParam | ToolChoiceOptions
             request_tools: Sequence[ToolParam]
             request_reasoning: Reasoning | Omit
-            try:
+            with request_building(provider="openai", model=config.model):
                 text_config = _text_output(
                     output,
                     verbosity=config.verbosity,
@@ -133,16 +131,6 @@ class OpenAIResponses(OpenAIAPI):
                     patterns=_follows_patterns(config.model),
                 )
                 request_reasoning = _reasoning(config)
-
-            except NotImplementedError:
-                raise  # an unsupported capability is not an invalid input
-
-            except Exception as exc:
-                raise ModelInputInvalid(
-                    provider="openai",
-                    model=config.model,
-                    reason=str(exc),
-                ) from exc
 
             terminated: bool = False
             try:

@@ -151,7 +151,6 @@ def api_failure(
     error: APIError,
     /,
     *,
-    provider: str,
     model: str,
 ) -> ModelException:
     """Translate a Gemini SDK error into a typed model failure.
@@ -160,8 +159,6 @@ def api_failure(
     ----------
     error
         SDK error raised by the request.
-    provider
-        Provider identifier used for the request.
     model
         Provider model identifier used for the request.
 
@@ -180,7 +177,7 @@ def api_failure(
         or "quota" in details.lower()
     ):
         return model_rate_limit(
-            provider=provider,
+            provider="gemini",
             model=model,
             retry_after=None,
             quota_limit=quota_limit(error),
@@ -193,14 +190,14 @@ def api_failure(
     ):
         # temporary capacity failures are retryable, same as rate limits
         return model_rate_limit(
-            provider=provider,
+            provider="gemini",
             model=model,
             retry_after=None,
             error_code="unavailable",
         )
 
     return ModelOutputFailed(
-        provider=provider,
+        provider="gemini",
         model=model,
         reason=details,
     )

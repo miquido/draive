@@ -40,6 +40,7 @@ from draive.models import (
     ModelTools,
     ModelToolSpecification,
     ModelToolsSelection,
+    request_building,
 )
 from draive.models.metrics import (
     model_rate_limit,
@@ -93,11 +94,9 @@ class BedrockConverse(BedrockAPI):
                 top_p=config.top_p,
             )
 
-            # prepare the request outside of the request handling, an unsupported
-            # capability is reported as itself and other errors of building it are
-            # input errors instead of output failures
+            # prepare the request outside of the request handling
             request_parameters: dict[str, Any]
-            try:
+            with request_building(provider="bedrock", model=config.model):
                 request_parameters = _request_parameters(
                     instructions=instructions,
                     messages=_request_messages(
@@ -107,16 +106,6 @@ class BedrockConverse(BedrockAPI):
                     tools=tools,
                     config=config,
                 )
-
-            except NotImplementedError:
-                raise  # an unsupported capability is not an invalid input
-
-            except Exception as exc:
-                raise ModelInputInvalid(
-                    provider="bedrock",
-                    model=config.model,
-                    reason=str(exc),
-                ) from exc
 
             # the sdk delivers an event stream object, iterated through its own iterator
             stream: Any
@@ -321,12 +310,10 @@ def _accumulated_tool_request(
     *,
     model: str,
 ) -> ModelToolRequest:
-    # a tool without arguments delivers no fragment at all
-    accumulated: str = "".join(accumulator["arguments"]).strip()
     return ModelToolRequest.decoded(
         accumulator["id"],
         tool=accumulator["tool"],
-        arguments=accumulated,
+        arguments="".join(accumulator["arguments"]),
         provider="bedrock",
         model=model,
     )

@@ -38,7 +38,6 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
-    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -54,6 +53,7 @@ from draive.models import (
     model_rate_limit,
     record_model_invocation,
     record_usage_metrics,
+    request_building,
 )
 from draive.models.metrics import RATE_LIMIT_STATUS, zero_quota
 from draive.multimodal import (
@@ -94,12 +94,10 @@ class MistralCompletions(MistralAPI):
                 reasoning_effort=config.reasoning_effort,
             )
 
-            # prepare the request outside of the request handling, an unsupported
-            # capability is reported as itself and other errors of building it are
-            # input errors instead of output failures
+            # prepare the request outside of the request handling
             tool_choice: ChatCompletionStreamRequestToolChoiceTypedDict
             tools_list: list[ChatCompletionStreamRequestToolTypedDict]
-            try:
+            with request_building(provider="mistral", model=config.model):
                 tool_choice, tools_list = _tools_as_tool_config(
                     tools.specification,
                     tool_selection=tools.selection,
@@ -109,16 +107,6 @@ class MistralCompletions(MistralAPI):
                     instructions=instructions,
                 )
                 request_response_format = _response_format(output)
-
-            except NotImplementedError:
-                raise  # an unsupported capability is not an invalid input
-
-            except Exception as exc:
-                raise ModelInputInvalid(
-                    provider="mistral",
-                    model=config.model,
-                    reason=str(exc),
-                ) from exc
 
             usage: UsageInfo = UsageInfo()
             usage_recorded = False

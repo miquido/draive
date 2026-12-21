@@ -34,7 +34,6 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
-    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -50,6 +49,7 @@ from draive.models import (
     model_rate_limit,
     record_model_invocation,
     record_usage_metrics,
+    request_building,
 )
 from draive.models.metrics import zero_quota
 from draive.multimodal import (
@@ -93,12 +93,10 @@ class VLLMMessages(VLLMAPI):
                 parallel_tool_calls=config.parallel_tool_calls,
             )
 
-            # prepare the request outside of the request handling, an unsupported
-            # capability is reported as itself and other errors of building it are
-            # input errors instead of output failures
+            # prepare the request outside of the request handling
             tool_choice: ChatCompletionToolChoiceOptionParam | Omit
             tools_list: Iterable[ChatCompletionToolParam] | Omit
-            try:
+            with request_building(provider=self._provider, model=config.model):
                 tool_choice, tools_list = _tools_as_tool_config(
                     tools.specification,
                     tool_selection=tools.selection,
@@ -111,16 +109,6 @@ class VLLMMessages(VLLMAPI):
                     )
                 )
                 request_response_format = _response_format(output)
-
-            except NotImplementedError:
-                raise  # an unsupported capability is not an invalid input
-
-            except Exception as exc:
-                raise ModelInputInvalid(
-                    provider=self._provider,
-                    model=config.model,
-                    reason=str(exc) or type(exc).__name__,
-                ) from exc
 
             # Start streaming request
             stream: AsyncStream[ChatCompletionChunk]

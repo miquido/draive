@@ -61,6 +61,6 @@ def test_unstructured_or_unrecognized_details_do_not_establish_zero_quota(payloa
 )
 async def test_api_failure_translates_sdk_errors(error: APIError, expected: type) -> None:
     async with ctx.scope("test"):
-        failure = api_failure(error, provider="gemini", model="test")
+        failure = api_failure(error, model="test")
 
     assert isinstance(failure, expected)

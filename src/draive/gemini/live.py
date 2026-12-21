@@ -197,7 +197,6 @@ class GeminiLive(GeminiAPI):
                     except APIError as exc:
                         raise api_failure(
                             exc,
-                            provider="gemini",
                             model=config.model,
                         ) from exc
 

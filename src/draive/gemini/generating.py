@@ -37,7 +37,6 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
-    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -47,6 +46,7 @@ from draive.models import (
     ModelTools,
     record_model_invocation,
     record_usage_metrics,
+    request_building,
 )
 
 __all__ = ("GeminiGenerating",)
@@ -67,7 +67,7 @@ _SAFETY_FINISH_REASONS: Final[frozenset[FinishReason]] = frozenset(
 
 
 class GeminiGenerating(GeminiAPI):
-    async def completion(  # noqa: C901, PLR0912, PLR0915
+    async def completion(  # noqa: C901, PLR0912
         self,
         *,
         instructions: ModelInstructions,
@@ -93,12 +93,10 @@ class GeminiGenerating(GeminiAPI):
                 thinking_level=config.thinking_level,
             )
 
-            # prepare the request outside of the request handling, an unsupported
-            # capability is reported as itself and other errors of building it are
-            # input errors instead of output failures
+            # prepare the request outside of the request handling
             request_config: GenerateContentConfigDict
             request_content: list[dict[str, Any]]
-            try:
+            with request_building(provider="gemini", model=config.model):
                 request_config = _request_config(
                     instructions=instructions,
                     tools=tools,
@@ -107,16 +105,6 @@ class GeminiGenerating(GeminiAPI):
                 )
                 # eagerly materialize to convert context errors to ModelInputInvalid here
                 request_content = list(_request_content(context))
-
-            except NotImplementedError:
-                raise  # an unsupported capability is not an invalid input
-
-            except Exception as exc:
-                raise ModelInputInvalid(
-                    provider="gemini",
-                    model=config.model,
-                    reason=str(exc),
-                ) from exc
 
             usage_meta: GenerateContentResponseUsageMetadata | None = None
             # the client declares a plain iterator while always producing an async
@@ -212,7 +200,6 @@ class GeminiGenerating(GeminiAPI):
             except APIError as exc:
                 raise api_failure(
                     exc,
-                    provider="gemini",
                     model=config.model,
                 ) from exc
 

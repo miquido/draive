@@ -15,6 +15,7 @@ from draive.models.types import (
     DecisionRating,
     DecisionSelection,
     ModelException,
+    ModelInputInvalid,
     ModelOutputFailed,
     ModelOutputSelection,
     ModelQuotaLimit,
@@ -36,6 +37,7 @@ __all__ = (
     "record_guardrails_invocation",
     "record_model_invocation",
     "record_usage_metrics",
+    "request_building",
     "zero_quota",
 )
 
@@ -542,6 +544,46 @@ def provider_failure(
             provider=provider,
             model=model,
             reason=f"{operation} request failed - {type(exc).__name__}: {exc}",
+        ) from exc
+
+
+@contextmanager
+def request_building(
+    *,
+    provider: str,
+    model: str,
+) -> Generator[None]:
+    """Translate errors raised while building a provider request into an input error.
+
+    Wraps the preparation of a completion request, which runs before any provider call.
+    An unsupported capability is not an invalid input, ``NotImplementedError`` is passed
+    through untouched.
+
+    Parameters
+    ----------
+    provider : str
+        Provider identifier used for the request.
+    model : str
+        Provider model identifier used for the request.
+
+    Raises
+    ------
+    NotImplementedError
+        When the request uses a capability that is not supported.
+    ModelInputInvalid
+        When building the request fails with any other exception.
+    """
+    try:
+        yield
+
+    except NotImplementedError:
+        raise
+
+    except Exception as exc:
+        raise ModelInputInvalid(
+            provider=provider,
+            model=model,
+            reason=str(exc) or type(exc).__name__,
         ) from exc
 
 

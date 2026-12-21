@@ -12,7 +12,6 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
-    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -25,6 +24,7 @@ from draive.models import (
     ModelTools,
     ModelToolSpecification,
     ModelToolsSelection,
+    request_building,
 )
 from draive.models.metrics import provider_rate_limit, record_model_invocation, record_usage_metrics
 from draive.multimodal import MultimodalContent, TextContent
@@ -64,13 +64,12 @@ class OllamaChat(OllamaAPI):
                 thinking=config.thinking,
             )
 
-            # prepare the request outside of the request handling, an unsupported
-            # capability is reported as itself and other errors of building it are
-            # input errors instead of output failures
+            # prepare the request outside of the request handling
             messages: list[Message]
             request_format: Literal["json"] | dict[str, Any] | None
             request_tools: list[Tool] | None
-            try:
+            request_options: Options
+            with request_building(provider="ollama", model=config.model):
                 # eagerly materialize to convert context errors to ModelInputInvalid here
                 messages = list(
                     _context_messages(
@@ -83,16 +82,14 @@ class OllamaChat(OllamaAPI):
                     tools.specification,
                     tool_selection=tools.selection,
                 )
-
-            except NotImplementedError:
-                raise  # an unsupported capability is not an invalid input
-
-            except Exception as exc:
-                raise ModelInputInvalid(
-                    provider="ollama",
-                    model=config.model,
-                    reason=str(exc) or type(exc).__name__,
-                ) from exc
+                request_options = Options(
+                    temperature=unwrap_missing(config.temperature),
+                    num_predict=unwrap_missing(config.max_output_tokens),
+                    top_k=unwrap_missing(config.top_k),
+                    top_p=unwrap_missing(config.top_p),
+                    seed=unwrap_missing(config.seed),
+                    stop=unwrap_missing(config.stop_sequences),
+                )
 
             input_tokens: int | None = None
             output_tokens: int | None = None
@@ -107,14 +104,7 @@ class OllamaChat(OllamaAPI):
                         messages=messages,
                         format=request_format,
                         tools=request_tools,
-                        options=Options(
-                            temperature=unwrap_missing(config.temperature),
-                            num_predict=unwrap_missing(config.max_output_tokens),
-                            top_k=unwrap_missing(config.top_k),
-                            top_p=unwrap_missing(config.top_p),
-                            seed=unwrap_missing(config.seed),
-                            stop=unwrap_missing(config.stop_sequences),
-                        ),
+                        options=request_options,
                         think=unwrap_missing(config.thinking),
                         stream=True,
                     ),

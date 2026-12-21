@@ -2,6 +2,10 @@
 
 ## 0.128.0
 
+### Added
+
+- `ModelToolRequest.decoded` decodes the tool arguments received from a provider into a request.
+
 ### Changed
 
 - **Breaking:** `ModelOutputLimit.max_output_tokens` is `int | None`: `None` when the call had no
@@ -19,10 +23,16 @@
     OpenAI realtime now send the explicit empty schema for a tool without arguments.
 - **Breaking:** Ollama and Bedrock read their config when the response stream is first consumed, as
     the other adapters do (it was when the call was made).
-- Tool arguments are decoded the same way in every adapter: blank arguments are `{}` everywhere,
-    and OpenAI Responses now rejects arguments that are not a JSON object with `ModelOutputInvalid`.
-- Gemini generating maps `RESOURCE_EXHAUSTED` and `UNAVAILABLE` errors without a 429 or 503 code
-    to `ModelRateLimit`, as Gemini live does.
+- Tool arguments are decoded the same way in every adapter: argument errors carry the same
+    reasons, and blank or whitespace-only arguments, as well as JSON `null`, are `{}` everywhere.
+- An error while building a request, other than an unsupported capability, is `ModelInputInvalid`
+    in every completion adapter. Previously some reached the caller raw (Gemini request config,
+    Anthropic tools) or as `ModelOutputFailed` (Anthropic system, thinking and output config,
+    Ollama response format and tools).
+- Gemini generating, like Gemini live, maps errors whose message contains `RESOURCE_EXHAUSTED` or
+    `quota` to a rate limit (`ModelQuotaLimit` when the reported quota is zero, `ModelRateLimit`
+    otherwise), and errors with `UNAVAILABLE` in the message or status 503 to a retryable
+    `ModelRateLimit`.
 
 ## 0.127.3
 

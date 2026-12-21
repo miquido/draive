@@ -45,7 +45,6 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
-    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -62,6 +61,7 @@ from draive.models import (
     model_rate_limit,
     record_model_invocation,
     record_usage_metrics,
+    request_building,
 )
 from draive.models.metrics import zero_quota
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
@@ -95,16 +95,14 @@ class AnthropicMessages(AnthropicAPI):
                 instructions_cache=config.instructions_cache,
             )
 
-            # prepare the request outside of the request handling, an unsupported
-            # capability is reported as itself and other errors of building it are
-            # input errors instead of output failures
+            # prepare the request outside of the request handling
             messages: list[MessageParam]
             tools_list: Iterable[ToolParam] | Omit
             tool_choice: ToolChoiceParam | Omit
             request_system: str | list[TextBlockParam] | Omit
             request_thinking: ThinkingConfigParam | Omit
             request_output_config: OutputConfigParam | Omit
-            try:
+            with request_building(provider=self._provider, model=config.model):
                 # eagerly materialize to convert context errors to ModelInputInvalid here
                 messages = list(_context_messages(context))
                 tool_choice, tools_list = _tools_as_tool_params(
@@ -120,16 +118,6 @@ class AnthropicMessages(AnthropicAPI):
                     output,
                     effort=config.effort,
                 )
-
-            except NotImplementedError:
-                raise  # an unsupported capability is not an invalid input
-
-            except Exception as exc:
-                raise ModelInputInvalid(
-                    provider=self._provider,
-                    model=config.model,
-                    reason=str(exc),
-                ) from exc
 
             try:
                 tool_accumulator: _ToolAccumulator | None = None
@@ -252,15 +240,10 @@ class AnthropicMessages(AnthropicAPI):
                                 if tool_accumulator is None:
                                     continue
 
-                                # a tool without arguments still delivers a single, empty
-                                # json fragment - decoding it would fail on empty input
-                                accumulated_arguments: str = "".join(
-                                    tool_accumulator["arguments"]
-                                ).strip()
                                 yield ModelToolRequest.decoded(
                                     tool_accumulator["id"],
                                     tool=tool_accumulator["tool"],
-                                    arguments=accumulated_arguments,
+                                    arguments="".join(tool_accumulator["arguments"]),
                                     provider=self._provider,
                                     model=config.model,
                                 )
