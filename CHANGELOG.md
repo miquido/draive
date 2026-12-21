@@ -22,6 +22,11 @@
 - A Codex structured-output answer or model catalog nested deeper than the JSON parser can follow
     fails with `CodexProtocolError` (`Codex final message is not valid JSON`, `Invalid Codex model
     catalog`) instead of escaping as `RecursionError`.
+- A Codex run whose time runs out, or which is cancelled, while it prepares its directories or
+    stages its configuration waits for the file work in progress before it removes its temporary
+    directory or releases its session, and still fails with `CodexTimedOut`. Before, the abandoned
+    work could recreate the removed temporary directory, or write into the session directory after
+    the lock was released; the timeout is now reported once that work ended.
 
 ## 0.127.3
 

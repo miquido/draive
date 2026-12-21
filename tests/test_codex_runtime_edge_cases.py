@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import tempfile
 import time
 import tomllib
 from collections.abc import AsyncGenerator, Mapping
@@ -570,20 +571,105 @@ async def test_handler_local_timeout_is_not_invocation_timeout(
 
 
 @pytest.mark.asyncio
-async def test_directory_preparation_obeys_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("ended", ["deadline", "cancelled"])
+async def test_directory_preparation_left_unfinished_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ended: str
 ) -> None:
+    # the run removes its temporary root once it gave up, a worker still preparing the
+    # directories within it must not recreate any of it afterwards
+    system = tmp_path / "system"
+    system.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(system))
     original_mkdir = Path.mkdir
 
     def stalled(
         self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
     ) -> None:
         if "draive-codex-" in str(self):  # inside the workspace, not its creation
-            time.sleep(0.6)
+            time.sleep(0.1)
+        original_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    async def run(timeout: float) -> None:
+        _ = [
+            chunk
+            async for chunk in codex_agent(
+                "stalled", config=_config(tmp_path).updating(timeout=timeout)
+            ).call(input="hello")
+        ]
+
+    monkeypatch.setattr(Path, "mkdir", stalled)
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
+        ),
+    ):
+        if ended == "deadline":
+            with pytest.raises(CodexTimedOut):
+                await run(0.05)
+
+        else:
+            running = asyncio.create_task(run(30))
+            await asyncio.sleep(0.05)
+            running.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+
+    await asyncio.sleep(1.5)  # longer than a worker creating every directory takes
+    assert list(system.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_configuration_staged_past_the_deadline_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    system = tmp_path / "system"
+    system.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(system))
+    original_mkdir = Path.mkdir
+
+    def stalled(
+        self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+    ) -> None:
+        if parents and self.name == "codex":  # the staging of the configuration only
+            time.sleep(1.5)
         original_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
 
     monkeypatch.setattr(Path, "mkdir", stalled)
-    started = time.monotonic()
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
+        ),
+    ):
+        with pytest.raises(CodexTimedOut, match="configuration"):
+            _ = [
+                chunk
+                async for chunk in codex_agent(
+                    "stalled", config=_config(tmp_path).updating(timeout=1.0)
+                ).call(input="hello")
+            ]
+    await asyncio.sleep(2)  # longer than the stalled worker takes
+    assert list(system.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_session_directory_preparation_past_the_deadline_ends_before_the_lock_is_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the next run of the session prepares the same directories once it holds the lock, a
+    # worker of this one must not write into them anymore
+    state = tmp_path / "state"
+    original_mkdir = Path.mkdir
+
+    def stalled(
+        self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+    ) -> None:
+        if self.parent.parent.name == "runs":  # the directories of the run, not its root
+            time.sleep(0.4)
+        original_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", stalled)
     async with ctx.scope(
         "test",
         disposables=(
@@ -594,10 +680,15 @@ async def test_directory_preparation_obeys_deadline(
             _ = [
                 chunk
                 async for chunk in codex_agent(
-                    "stalled", config=_config(tmp_path).updating(timeout=0.1)
-                ).call(input="hello")
+                    "stalled",
+                    sessions=CodexSessions(state_directory=str(state)),
+                    config=_config(tmp_path).updating(timeout=0.3),
+                ).call(thread=uuid4(), input="hello")
             ]
-    assert time.monotonic() - started < 0.5
+    (root,) = (state / "runs").iterdir()
+    returned = sorted(path.name for path in root.iterdir())
+    await asyncio.sleep(3)  # longer than a worker creating every directory takes
+    assert sorted(path.name for path in root.iterdir()) == returned
 
 
 @pytest.mark.asyncio

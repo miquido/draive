@@ -110,6 +110,7 @@ from draive.utils import ProcessingEvent
 from draive.utils._deadline import Deadline
 from draive.utils._redaction import redacted
 from draive.utils._sessions import SessionStamp
+from draive.utils._tasks import unwound
 
 _INVALID_PARAMS: Final[int] = -32600
 
@@ -1127,14 +1128,21 @@ class _Prepared(NamedTuple):
 async def _prepare(
     request: CodexRequest, root: Path, mapping: Path | None, deadline: Deadline
 ) -> _Prepared:
+    preparing: asyncio.Task[Directories] = asyncio.create_task(
+        asyncio.to_thread(Directories.prepare, root, request.config.directory)
+    )
     try:
         directories = await within(
-            asyncio.to_thread(Directories.prepare, root, request.config.directory),
+            asyncio.shield(preparing),
             deadline=deadline,
             what="Codex timed out preparing its workspace",
         )
     except OSError:
         raise CodexUnavailable("Unable to prepare Codex workspace") from None
+    finally:
+        # waited for past the deadline and when cancelled too - a worker still creating within
+        # the root would write into it once the run removed it or released its session
+        await unwound(preparing)
     session: _Session | None = None
     if mapping is not None and request.session is not None:
         tools_hash, instructions_hash = _tools_hash(request), _instructions_hash(request)
