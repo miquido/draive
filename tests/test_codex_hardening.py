@@ -7,10 +7,8 @@ import pytest
 
 from draive.codex import CodexNativeOptions, CodexSessions
 from draive.codex._commit import Commit
-from draive.codex.runtime import (
-    _redacted,  # pyright: ignore[reportPrivateUsage]
-    _without_secrets,  # pyright: ignore[reportPrivateUsage]
-)
+from draive.codex.runtime import _without_secrets  # pyright: ignore[reportPrivateUsage]
+from draive.utils._redaction import redacted
 
 
 @pytest.mark.parametrize(
@@ -26,7 +24,7 @@ from draive.codex.runtime import (
 def test_overlapping_secrets_are_redacted_completely(
     text: str, secrets: tuple[str, ...], expected: str
 ) -> None:
-    assert _redacted(text, secrets) == expected
+    assert redacted(text, secrets, mask="***") == expected
 
 
 def test_managed_exclusion_replaces_a_pattern_differing_in_case_in_filters() -> None:
