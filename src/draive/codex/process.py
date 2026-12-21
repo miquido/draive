@@ -105,6 +105,10 @@ class CodexConnection:
     def timed_out(self) -> bool:
         return self._timed_out
 
+    @property
+    def secrets(self) -> Sequence[str]:
+        return self._hold.stderr.secrets
+
     def hide(self, secret: str) -> None:
         # a credential which appears while the process runs, a refreshed token, is redacted from
         # its error output too, the ones known upfront are given at construction

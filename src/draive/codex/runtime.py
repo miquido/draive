@@ -596,9 +596,11 @@ async def _start_turn(
 
 
 class _Output:
-    def __init__(self, turn: Turn, *, structured: bool, secrets: Sequence[str]) -> None:
+    def __init__(
+        self, turn: Turn, *, structured: bool, secrets: Callable[[], Sequence[str]]
+    ) -> None:
         self.turn = turn
-        self._secrets = tuple(secret for secret in secrets if secret)
+        self._secrets = secrets  # read when used, a refreshed token is hidden while the turn runs
         self.model = turn.model  # changes when the model is rerouted, the usage follows it
         self.structured = structured
         self.streamed: dict[str, str] = {}
@@ -879,7 +881,7 @@ class _Output:
         for key, native in (("error", status.error), ("failure_reason", status.failure_reason)):
             if native is not None:
                 # the texts come from the server and can echo what it was given
-                meta[key] = redacted(native, self._secrets, mask="***")
+                meta[key] = redacted(native, self._secrets(), mask="***")
         ctx.log_warning(f"Codex MCP server {status.name} failed to start")
         return (ProcessingEvent.of("codex.mcp_server", meta=meta),)
 
@@ -1208,7 +1210,7 @@ async def _converse(
         output = _Output(
             turn,
             structured=request.config.output_schema is not None,
-            secrets=(*_secrets(request), *prepared.secrets.values()),
+            secrets=lambda: connection.secrets,
         )
         if session is not None:
             await _storage(

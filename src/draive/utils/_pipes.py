@@ -237,7 +237,7 @@ class Lines:
 class StderrTail:
     """The last bytes of an error output with known secrets redacted."""
 
-    __slots__ = ("_limit", "_secrets", "_tail")
+    __slots__ = ("_limit", "_secrets", "_tail", "_trimmed")
 
     def __init__(
         self,
@@ -252,6 +252,12 @@ class StderrTail:
             secret.encode("utf-8", "surrogateescape") for secret in secrets if secret
         ]
         self._tail: bytearray = bytearray()
+        self._trimmed: bool = False  # the beginning of the output was dropped
+
+    @property
+    def secrets(self) -> Sequence[str]:
+        """The secrets redacted, the ones hidden while the process runs included."""
+        return tuple(secret.decode("utf-8", "surrogateescape") for secret in self._secrets)
 
     def hide(
         self,
@@ -275,6 +281,7 @@ class StderrTail:
             retained: int = self._retained()
             if len(tail) > retained:
                 del tail[: len(tail) - retained]
+                self._trimmed = True
 
     def _retained(self) -> int:
         # an occurrence of a secret which is not kept whole ends before the last bytes shown
@@ -296,6 +303,18 @@ class StderrTail:
 
         if longest:
             spans.append((len(tail) - longest, len(tail)))
+
+        # a secret hidden once its beginning was dropped already, its end is not shown either
+        if self._trimmed:
+            leading: int = 0
+            for secret in self._secrets:
+                for size in range(min(len(secret) - 1, len(tail)), leading, -1):
+                    if tail.startswith(secret[-size:]):
+                        leading = size
+                        break
+
+            if leading:
+                spans.append((0, leading))
 
         # cut on the bytes as read, a secret cut at the beginning is shown by its mask only
         shown: int = max(len(tail) - self._limit, 0)

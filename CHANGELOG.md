@@ -29,6 +29,8 @@
     the lock was released; the timeout is now reported once that work ended.
 - A Claude Code output line nested deeper than the JSON parser can follow is skipped as malformed,
     as other lines which are not messages are, instead of ending the run with `RecursionError`.
+- A ChatGPT access token refreshed during a Codex run is redacted from the `codex.mcp_server` event
+    of a server which failed to start afterwards, as the token the run started with is.
 
 ## 0.127.3
 

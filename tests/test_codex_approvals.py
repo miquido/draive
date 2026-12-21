@@ -19,6 +19,7 @@ from draive.codex.types import (
     CodexFileChangeApproval,
     CodexNetworkApproval,
 )
+from draive.utils import ProcessingEvent
 from tests._codex_agent_cli import write_fake_agent_codex
 
 COMMAND: tuple[str, dict[str, Any]] = (
@@ -339,6 +340,30 @@ async def test_token_refresh_round_trip(tmp_path: Path, plan: str | None) -> Non
     expected = {"accessToken": "fresh", "chatgptAccountId": "account-2"}
     assert [reply["result"] for reply in _replies(tmp_path)] == [
         {**expected, **({"chatgptPlanType": plan} if plan else {})}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_refreshed_token_is_redacted_from_failed_server_events(tmp_path: Path) -> None:
+    async def refreshing(reason: str, previous: str | None, /) -> CodexChatGPTToken:
+        return CodexChatGPTToken(access_token="fresh-secret", account_id="account-2")
+
+    credential = CodexChatGPTToken(
+        access_token="stale", account_id="account-1", refreshing=refreshing
+    )
+    async with ctx.scope(
+        "test",
+        disposables=(Codex(binary=write_fake_agent_codex(tmp_path), credential=credential),),
+    ):
+        chunks = [
+            chunk
+            async for chunk in codex_agent(
+                "refresh", config=_config(tmp_path, "refresh_echo")
+            ).call(input="hi")
+        ]
+    failed = [c for c in chunks if isinstance(c, ProcessingEvent) and c.event == "codex.mcp_server"]
+    assert [dict(event.meta) for event in failed] == [
+        {"name": "r", "status": "failed", "error": "refused ***", "failure_reason": "bad ***"}
     ]
 
 

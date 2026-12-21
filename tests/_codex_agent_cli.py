@@ -189,9 +189,14 @@ for line in sys.stdin:
         if scenario == "approvals":
             for i, (name, params) in enumerate(json.loads(os.environ["APPROVALS"])):
                 request(name, {**base, **params}, 300+i)
-        if scenario == "refresh":
-            request("account/chatgptAuthTokens/refresh",
-                    {"reason": "unauthorized", "previousAccountId": "account-1"}, 400)
+        if scenario in ("refresh", "refresh_echo"):
+            reply = request("account/chatgptAuthTokens/refresh",
+                            {"reason": "unauthorized", "previousAccountId": "account-1"}, 400)
+            if scenario == "refresh_echo":  # a server echoes the token it was given
+                token = reply["result"]["accessToken"]
+                notify("mcpServer/startupStatus/updated",
+                       {"name": "r", "status": "failed", "threadId": None,
+                        "error": "refused " + token, "failureReason": "bad " + token})
         if scenario == "notices":
             notify("warning", {"threadId": None, "message": "Be careful"})
             notify("configWarning", {"summary": "Bad config", "details": "see docs",
