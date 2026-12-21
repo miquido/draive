@@ -8,6 +8,9 @@
     more of it (was half a second), as Claude Code runs do, before a command which inherited the
     output and holds it open no longer holds the run back; the end of its error output is waited
     for as long.
+- Directories a Codex run creates for its session, the missing parents of
+    `CodexSessions.state_directory` included, are created readable by their owner only, as Claude
+    Code sessions are; before, missing parents got the default permissions.
 - `CodexConfig` and `CodexHTTPMCPServer` refuse a time which is not finite and positive with
     `Value has to be a finite positive number`, and `max_output_bytes` below one with `Value has to
     be at least 1`, as `ClaudeCodeConfig` does.
@@ -22,12 +25,11 @@
 - A Codex structured-output answer or model catalog nested deeper than the JSON parser can follow
     fails with `CodexProtocolError` (`Codex final message is not valid JSON`, `Invalid Codex model
     catalog`) instead of escaping as `RecursionError`.
-- A Codex run whose time runs out, or which is cancelled, while it prepares its directories waits
-    for that file work before it removes its temporary directory or releases its session, and
-    still fails with `CodexTimedOut`; the timeout is now reported once that work ended. Before, the
-    abandoned work could recreate the removed temporary directory, or create directories in the
-    session after the lock was released. Staging the configuration is still given up at the
-    deadline, and its abandoned write no longer recreates a removed temporary directory.
+- A Codex run of a session whose time runs out, or which is cancelled, while it prepares the
+    directories of the run waits for that file work before it releases its session, and still
+    fails with `CodexTimedOut`; the timeout is now reported once that work ended. Before, the
+    abandoned work could create directories in the session after the lock was released. Staging
+    the configuration is still given up at the deadline.
 - A Claude Code output line nested deeper than the JSON parser can follow is skipped as malformed,
     as other lines which are not messages are, instead of ending the run with `RecursionError`.
 - A ChatGPT access token refreshed during a Codex run is redacted from the `codex.mcp_server` event

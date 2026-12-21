@@ -10,7 +10,7 @@ from typing import Any, Final, NamedTuple, final
 from haiway import BasicValue, Subprocess, SubprocessException, SubprocessMarker
 
 from draive.codex._callbacks import within
-from draive.codex._commit import Commit
+from draive.codex._commit import Commit, discard_outcome
 from draive.codex._directories import Directories
 from draive.codex._json import strict_loads_object
 from draive.codex._wire import TurnWatch, parsed
@@ -368,7 +368,11 @@ async def _stage(directory: str, files: Mapping[str, str], *, deadline: Deadline
         # not land in it anymore - once abandoned the worker replaces nothing, what it already
         # replaced is removed here, still within the session lock
         try:
-            if not commit.abandon():  # replacing right now, which is quick
+            if commit.abandon():
+                # it fails once the run removed its directory
+                writing.add_done_callback(discard_outcome)
+
+            else:  # replacing right now, which is quick
                 with suppress(Exception):
                     await completed(writing)
         finally:

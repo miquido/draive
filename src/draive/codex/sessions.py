@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 from haiway import State, Verifier, ctx
 
-from draive.codex._commit import Commit
+from draive.codex._commit import Commit, discard_outcome
 from draive.codex._wire import SessionThread, parsed
 from draive.codex.exceptions import (
     CodexSessionBusy,
@@ -417,16 +417,11 @@ async def save_session(
         if commit.abandon():
             # the worker can no longer replace the record, which belongs to the next
             # holder of the session lock once this one is released
-            writing.add_done_callback(_discard_result)
+            writing.add_done_callback(discard_outcome)
             raise TimeoutError("Codex session deadline expired while saving the thread mapping")
         with suppress(Exception):  # replacing right now, the result is read below
             await completed(writing)
     writing.result()
-
-
-def _discard_result(task: asyncio.Task[None]) -> None:
-    if not task.cancelled():
-        task.exception()
 
 
 def _save_session(
