@@ -3,14 +3,14 @@ from typing import Any
 import pytest
 from haiway import State, ctx
 
-from draive.bedrock.config import BedrockInputGuardraisConfig, BedrockOutputGuardraisConfig
+from draive.bedrock.config import BedrockInputGuardrailsConfig, BedrockOutputGuardrailsConfig
 from draive.bedrock.guardrails import BedrockGuardrails
 from draive.guardrails import GuardrailsFailure, GuardrailsModerationException
 from draive.multimodal import ArtifactContent, MultimodalContent
 from draive.resources import ResourceContent
 
-_INPUT_CONFIG = BedrockInputGuardraisConfig(guardrail_identifier="gid", guardrail_version="1")
-_OUTPUT_CONFIG = BedrockOutputGuardraisConfig(guardrail_identifier="gid", guardrail_version="1")
+_INPUT_CONFIG = BedrockInputGuardrailsConfig(guardrail_identifier="gid", guardrail_version="1")
+_OUTPUT_CONFIG = BedrockOutputGuardrailsConfig(guardrail_identifier="gid", guardrail_version="1")
 
 
 class _FakeClient:

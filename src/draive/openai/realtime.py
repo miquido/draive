@@ -916,7 +916,7 @@ def _prepare_session_config(
                     "type": "function",
                     "name": tool.name,
                     "description": tool.description or Missing,
-                    "parameters": tool.parameters or Missing,
+                    "parameters": tool.parameters,
                 },
                 typed=RealtimeFunctionToolParam,
             )

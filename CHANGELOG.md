@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.128.0
+
+### Changed
+
+- **Breaking:** `ModelOutputLimit.max_output_tokens` is `int | None`: `None` when the call had no
+    configured limit (it was `0`), and the message then omits the token count.
+- **Breaking:** `BedrockInputGuardraisConfig` and `BedrockOutputGuardraisConfig` are renamed
+    `BedrockInputGuardrailsConfig` and `BedrockOutputGuardrailsConfig`.
+- **Breaking:** `BedrockChatConfig.guardrail`, a `BedrockGuardrail(identifier=, version=)`, replaces
+    `guardrail_identifier` and `guardrail_version`, so a half-set guardrail is no longer possible
+    (it was skipped silently).
+- **Breaking:** an output selection a provider does not support raises `NotImplementedError` from
+    Anthropic, Ollama and Bedrock, as the other adapters do (it was `ModelOutputFailed` or
+    `ModelInputInvalid`).
+- **Breaking:** `ModelToolFunctionSpecification.parameters` is always present and defaults to the
+    empty object schema, `None` is no longer accepted. Every adapter sends it as is; Gemini live and
+    OpenAI realtime now send the explicit empty schema for a tool without arguments.
+- **Breaking:** Ollama and Bedrock read their config when the response stream is first consumed, as
+    the other adapters do (it was when the call was made).
+- Tool arguments are decoded the same way in every adapter: blank arguments are `{}` everywhere,
+    and OpenAI Responses now rejects arguments that are not a JSON object with `ModelOutputInvalid`.
+- Gemini generating maps `RESOURCE_EXHAUSTED` and `UNAVAILABLE` errors without a 429 or 503 code
+    to `ModelRateLimit`, as Gemini live does.
+
 ## 0.127.3
 
 ### Changed

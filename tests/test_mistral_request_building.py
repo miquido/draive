@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any
 
@@ -17,18 +18,13 @@ from draive.models import ModelTools, ModelToolSpecification
 from draive.multimodal import ArtifactContent, TextContent
 from draive.resources import ResourceContent, ResourceReference
 
-_TOOL = ModelToolSpecification(name="echo", description=None, parameters=None, meta={})
+_TOOL = ModelToolSpecification(name="echo", description=None, meta={})
 
 
-def test_tool_without_parameters_gets_an_empty_object_schema() -> None:
+def test_tool_description_defaults_to_an_empty_string() -> None:
     choice, tools = _tools_as_tool_config([_TOOL], tool_selection="auto")
 
     assert choice == "auto"
-    assert tools[0]["function"]["parameters"] == {
-        "type": "object",
-        "properties": {},
-        "additionalProperties": False,
-    }
     assert tools[0]["function"]["description"] == ""
 
 
@@ -136,7 +132,8 @@ def test_image_mime_type_follows_the_extension_defaulting_to_png(
 
 def _assert_materialized(value: Any) -> None:
     # a lazy iterable is consumed by the first serialization, a retried request would be empty
-    if isinstance(value, dict):
+    # a tool schema is an immutable mapping
+    if isinstance(value, Mapping):
         for item in value.values():  # pyright: ignore[reportUnknownVariableType]
             _assert_materialized(item)
 

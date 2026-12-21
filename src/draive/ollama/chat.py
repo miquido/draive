@@ -147,7 +147,7 @@ class OllamaChat(OllamaAPI):
                         raise ModelOutputLimit(
                             provider="ollama",
                             model=config.model,
-                            max_output_tokens=unwrap_missing(config.max_output_tokens) or 0,
+                            max_output_tokens=unwrap_missing(config.max_output_tokens),
                         )
 
             except ModelException as exc:
@@ -317,15 +317,7 @@ def _tool_specification_as_tool(
         function=Tool.Function.model_construct(
             name=tool.name,
             description=tool.description,
-            parameters=cast(
-                Any,
-                tool.parameters
-                or {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": False,
-                },
-            ),
+            parameters=cast(Any, tool.parameters),
         ),
     )
 

@@ -250,7 +250,7 @@ class MistralCompletions(MistralAPI):
                             raise ModelOutputLimit(
                                 provider="mistral",
                                 model=config.model,
-                                max_output_tokens=0
+                                max_output_tokens=None
                                 if config.max_output_tokens is Missing
                                 else config.max_output_tokens,
                             )
@@ -561,18 +561,12 @@ def _content_chunk_as_content_element(
 def _tool_specification_as_tool(
     tool: ModelToolSpecification,
 ) -> ToolTypedDict:
-    # Mistral requires a valid JSON schema object for parameters; provide a minimal placeholder
     return {
         "type": "function",
         "function": {
             "name": tool.name,
             "description": tool.description or "",
-            "parameters": cast(dict[str, Any], tool.parameters)
-            or {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": False,
-            },
+            "parameters": cast(dict[str, Any], tool.parameters),
         },
     }
 

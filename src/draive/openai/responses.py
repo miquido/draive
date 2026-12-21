@@ -332,7 +332,7 @@ class OpenAIResponses(OpenAIAPI):
                                         raise ModelOutputLimit(
                                             provider="openai",
                                             model=config.model,
-                                            max_output_tokens=0
+                                            max_output_tokens=None
                                             if config.max_output_tokens is Missing
                                             else config.max_output_tokens,
                                         )
@@ -507,15 +507,7 @@ def _tool_as_tool_param(
     *,
     patterns: bool,
 ) -> ToolParam:
-    parameters: Mapping[str, Any] = (
-        tool.parameters
-        if tool.parameters is not None
-        else {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        }
-    )
+    parameters: Mapping[str, Any] = tool.parameters
     strict: bool = tool.meta.get_bool(
         "strict_parameters",
         default=False,

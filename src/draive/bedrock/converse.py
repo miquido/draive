@@ -357,7 +357,7 @@ def _verify_stop_reason(
         raise ModelOutputLimit(
             provider="bedrock",
             model=model,
-            max_output_tokens=0 if max_output_tokens is Missing else max_output_tokens,
+            max_output_tokens=None if max_output_tokens is Missing else max_output_tokens,
         )
 
     if stop_reason in _FAILURE_STOP_REASONS:
@@ -445,10 +445,10 @@ def _request_parameters(
     if config.stop_sequences is not Missing and config.stop_sequences:
         parameters["inferenceConfig"]["stopSequences"] = config.stop_sequences
 
-    if config.guardrail_identifier is not Missing and config.guardrail_version is not Missing:
+    if config.guardrail is not Missing:
         parameters["guardrailConfig"] = {
-            "guardrailIdentifier": config.guardrail_identifier,
-            "guardrailVersion": config.guardrail_version,
+            "guardrailIdentifier": config.guardrail.identifier,
+            "guardrailVersion": config.guardrail.version,
             # the guardrail has to see the whole response to intervene on it
             "streamProcessingMode": "sync",
         }
@@ -712,21 +712,9 @@ def _json_document(value: Any) -> Any:
 
 
 def _convert_tool(tool: ModelToolSpecification) -> ChatTool:
-    input_schema: Any
-    if parameters := tool.parameters:
-        input_schema = _json_document(parameters)
-
-    else:
-        # Bedrock requires inputSchema document, provide an empty object schema when None
-        input_schema = {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        }
-
     converted: ChatTool = {
         "name": tool.name,
-        "inputSchema": {"json": input_schema},
+        "inputSchema": {"json": _json_document(tool.parameters)},
     }
 
     # Bedrock rejects an empty description, include it only when available

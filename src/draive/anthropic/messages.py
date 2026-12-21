@@ -292,7 +292,7 @@ class AnthropicMessages(AnthropicAPI):
                                         raise ModelOutputLimit(
                                             provider=self._provider,
                                             model=config.model,
-                                            max_output_tokens=0
+                                            max_output_tokens=None
                                             if config.max_output_tokens is Missing
                                             else config.max_output_tokens,
                                         )
@@ -702,23 +702,11 @@ def _tools_as_tool_params(
 
     tool_params: list[ToolParam] = []
     for tool in specification:
-        input_schema: dict[str, Any]
-        if parameters := tool.parameters:
-            input_schema = cast(dict[str, Any], parameters)
-
-        else:
-            # Anthropic requires input_schema; provide an empty object schema when None
-            input_schema = {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": False,
-            }
-
         tool_params.append(
             {
                 "name": tool.name,
                 "description": tool.description or "",
-                "input_schema": input_schema,
+                "input_schema": cast(dict[str, Any], tool.parameters),
             }
         )
 

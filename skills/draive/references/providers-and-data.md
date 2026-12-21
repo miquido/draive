@@ -32,7 +32,7 @@ async with ctx.scope("app", OpenAIResponsesConfig(model="gpt-5.5"), disposables=
 | `Ollama()` | `OLLAMA_SERVER_URL` or `OLLAMA_HOST` | `GenerativeModel`, `TextEmbedding`, `DecisionModel` (needs a pulled decision model, text only) | `OllamaChatConfig`, `OllamaEmbeddingConfig`, `OllamaDecisionConfig` |
 | `SystemOne(server_url=, images=)` | `SYSTEMONE_SERVER_URL` (default TypeSafe), `SYSTEMONE_API_KEY` or `TYPESAFE_API_KEY` | `DecisionModel` | `SystemOneConfig` |
 | `VLLM(base_url=)` | `VLLM_BASE_URL` (else `OPENAI_BASE_URL`, one is required), `VLLM_API_KEY` | `GenerativeModel`, `TextEmbedding` | `VLLMChatConfig`, `VLLMEmbeddingConfig` |
-| `Bedrock(aws_region=)` | `AWS_BEDROCK_REGION` | `GenerativeModel`, `GuardrailsModeration` | `BedrockChatConfig`, `BedrockInputGuardraisConfig`, `BedrockOutputGuardraisConfig` |
+| `Bedrock(aws_region=)` | `AWS_BEDROCK_REGION` | `GenerativeModel`, `GuardrailsModeration` | `BedrockChatConfig`, `BedrockGuardrail`, `BedrockInputGuardrailsConfig`, `BedrockOutputGuardrailsConfig` |
 | `Cohere()`, `Cohere("bedrock", aws_region=)` | `COHERE_API_KEY`, `COHERE_SERVER_URL` | `TextEmbedding`, `ImageEmbedding` (no chat) | `CohereTextEmbeddingConfig`, `CohereImageEmbeddingConfig` |
 
 - `SystemOne` speaks the System One decision API (`/v1/systemone`) of TypeSafe Jev, Ollama,
@@ -51,8 +51,8 @@ async with ctx.scope("app", OpenAIResponsesConfig(model="gpt-5.5"), disposables=
   limit ends a turn without an answer); `GeminiConfig.temperature=1.0` and every Gemini safety
   category is **off** unless `safety=GeminiSafetyConfig(...)`; Mistral reasoning models need
   `prompt_mode="reasoning"` or `reasoning_effort=...`; Ollama ones `thinking=...`; Bedrock takes an
-  inline `guardrail_identifier`/`guardrail_version` on `BedrockChatConfig` and sends `temperature`
-  only when set.
+  inline `guardrail=BedrockGuardrail(identifier=, version=)` on `BedrockChatConfig` and sends
+  `temperature` only when set.
 
 ### OpenAI strict structured output
 

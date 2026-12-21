@@ -218,7 +218,7 @@ class VLLMMessages(VLLMAPI):
                             max_output_tokens=(
                                 config.max_output_tokens
                                 if config.max_output_tokens is not Missing
-                                else 0
+                                else None
                             ),
                         )
 
@@ -513,12 +513,7 @@ def _tools_as_tool_config(
             function=FunctionDefinition(
                 name=tool.name,
                 description=tool.description or "",
-                parameters=cast(FunctionParameters, tool.parameters)
-                or {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": False,
-                },
+                parameters=cast(FunctionParameters, tool.parameters),
             ),
         )
         for tool in tools

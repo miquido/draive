@@ -194,7 +194,7 @@ class GeminiGenerating(GeminiAPI):
                         raise ModelOutputLimit(
                             provider="gemini",
                             model=config.model,
-                            max_output_tokens=0
+                            max_output_tokens=None
                             if config.max_output_tokens is Missing
                             else config.max_output_tokens,
                         )
@@ -397,10 +397,7 @@ def _request_config(  # noqa: C901, PLR0912
                     FunctionDeclarationDict(
                         name=tool.name,
                         description=tool.description,
-                        # tools without parameters still get an empty object schema
-                        parameters_json_schema=tool.parameters
-                        if tool.parameters is not None
-                        else {"type": "object", "properties": {}},
+                        parameters_json_schema=tool.parameters,
                     )
                     for tool in tools.specification
                 ]

@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 from haiway import Missing, ctx
 
-from draive.bedrock.config import BedrockChatConfig
+from draive.bedrock.config import BedrockChatConfig, BedrockGuardrail
 from draive.bedrock.converse import BedrockConverse, _request_parameters
 from draive.models import (
     ModelInputInvalid,
@@ -244,8 +244,7 @@ def test_an_inline_guardrail_reaches_the_request() -> None:
         tools=ModelTools.none,
         config=BedrockChatConfig(
             model="bedrock-test",
-            guardrail_identifier="guard-1",
-            guardrail_version="2",
+            guardrail=BedrockGuardrail(identifier="guard-1", version="2"),
         ),
     )
 
