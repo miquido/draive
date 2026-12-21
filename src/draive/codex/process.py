@@ -23,6 +23,7 @@ from draive.codex.types import (
     CodexUnavailable,
 )
 from draive.utils._deadline import Deadline
+from draive.utils._environment import INHERITED_VARIABLES
 from draive.utils._files import write_atomic
 from draive.utils._pipes import OutputOverLimit, discarding
 from draive.utils._processes import (
@@ -260,25 +261,7 @@ def _remove_config(directory: str, names: Sequence[str]) -> None:
         (Path(directory) / name).unlink(missing_ok=True)
 
 
-_INHERITED: Final[tuple[str, ...]] = (
-    "PATH",
-    "LANG",
-    "LANGUAGE",
-    "LC_ALL",
-    "LC_CTYPE",
-    # network reachability: proxies and trusted certificate authorities
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "CODEX_CA_CERTIFICATE",
-)
+_INHERITED: Final[tuple[str, ...]] = (*INHERITED_VARIABLES, "LANGUAGE", "CODEX_CA_CERTIFICATE")
 
 
 def _environment(environment: Mapping[str, str], directories: Directories) -> dict[str, str]:
