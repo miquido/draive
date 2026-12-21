@@ -485,6 +485,12 @@ async def test_bundled_catalog_error_output_does_not_block_the_process(tmp_path:
 
 
 @pytest.mark.asyncio
+async def test_bundled_catalog_nested_too_deep_is_invalid(tmp_path: Path) -> None:
+    with pytest.raises(CodexProtocolError, match=r"^Invalid Codex model catalog$"):
+        await _catalog(tmp_path, "deep", timeout=10.0, limit=8_000_000)
+
+
+@pytest.mark.asyncio
 async def test_bundled_catalog_which_can_not_be_started_is_unavailable(tmp_path: Path) -> None:
     with pytest.raises(CodexUnavailable, match=r"^Unable to start Codex process$"):
         await bundled_catalog(

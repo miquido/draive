@@ -9,6 +9,9 @@ from pathlib import Path
 if sys.argv[1:3] == ["debug", "models"]:
     if os.environ.get("CATALOG") == "fail":
         sys.exit(1)
+    if os.environ.get("CATALOG") == "deep":  # deeper than the C stack of the parser
+        print('{"models":' + "[" * 2000000 + "]" * 2000000 + "}", flush=True)
+        sys.exit(0)
     if os.environ.get("CATALOG") == "noisy":
         sys.stderr.write("e" * 1000000)  # more than a pipe holds
         sys.stderr.flush()
@@ -253,7 +256,10 @@ for line in sys.stdin:
             empty = {"type": "reasoning", "id": "silent", "summary": [], "content": []}
             notify("item/completed", {**base, "item": empty})
         if scenario == "structured":
-            item = {"type": "agentMessage", "id": "s", "text": os.environ["ANSWER"],
+            answer = os.environ["ANSWER"]
+            if answer == "DEEP":  # deeper than the C stack of the parser
+                answer = '{"a":' + "[" * 2000000 + "]" * 2000000 + "}"
+            item = {"type": "agentMessage", "id": "s", "text": answer,
                     "phase": "final_answer", "memoryCitation": None}
             notify("item/completed", {**base, "item": item})
         if scenario == "approval":

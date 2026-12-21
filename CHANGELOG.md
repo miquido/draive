@@ -19,6 +19,9 @@
     `codex.failed` event, as the Claude Code agent does, and a failure while releasing it is added
     as a note to the original error instead of replacing it. The default runner already released
     on failure; this matters for `CodexRunning` implementations that release on `aclose()`.
+- A Codex structured-output answer or model catalog nested deeper than the JSON parser can follow
+    fails with `CodexProtocolError` (`Codex final message is not valid JSON`, `Invalid Codex model
+    catalog`) instead of escaping as `RecursionError`.
 
 ## 0.127.3
 

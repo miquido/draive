@@ -393,6 +393,15 @@ async def test_structured_output_rejects_non_finite_numbers(tmp_path: Path, answ
 
 
 @pytest.mark.asyncio
+async def test_structured_output_nested_too_deep_is_not_valid_json(tmp_path: Path) -> None:
+    config = _config(tmp_path, "structured", ANSWER="DEEP").updating(
+        output_schema={"type": "object"}
+    )
+    with pytest.raises(CodexProtocolError, match="not valid JSON"):
+        await _run(tmp_path, config)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["failed", "interrupted"])
 async def test_unsuccessful_turn_yields_no_result(tmp_path: Path, scenario: str) -> None:
     chunks: list[Any] = []

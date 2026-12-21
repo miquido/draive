@@ -6,7 +6,6 @@ from asyncio import FIRST_COMPLETED, wait
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from ipaddress import IPv6Address
 from logging import Logger
-from math import isfinite
 from typing import Any, Final, Literal, cast, final
 from uuid import UUID
 
@@ -69,6 +68,7 @@ from draive.mcp.types import (
     WireResult,
     wire_message,
 )
+from draive.utils._json import strict_loads
 
 __all__ = (
     "MCPEndpoint",
@@ -727,8 +727,7 @@ def _message(
     try:
         value: BasicValue = _parsed(body)
 
-    # a nesting too deep for the parser, whose bound is the C stack left, raises RecursionError
-    except ValueError, RecursionError:
+    except ValueError:
         return _unaddressed(400, PARSE_ERROR, "Parse error")
 
     if isinstance(value, tuple):  # a batch, removed from MCP (FR-4)
@@ -846,32 +845,7 @@ def _parsed(
 ) -> BasicValue:
     # objects and arrays immutable, as haiway's validation makes them, at the parser's cost:
     # the values a message carries are taken as parsed, never validated again
-    return json.loads(
-        data,
-        parse_constant=_no_constant,
-        parse_float=_finite_float,
-        object_hook=Map,
-        array_hook=tuple,
-    )
-
-
-def _no_constant(
-    constant: str,
-    /,
-) -> Any:
-    raise ValueError(f"{constant} is no JSON value")
-
-
-def _finite_float(
-    literal: str,
-    /,
-) -> float:
-    # a number literal too large for a float parses to infinity, which no JSON encodes
-    value: float = float(literal)
-    if not isfinite(value):
-        raise ValueError("Number out of range")
-
-    return value
+    return strict_loads(data, object_hook=Map, array_hook=tuple)
 
 
 def _headers_match(
@@ -1522,7 +1496,7 @@ def _decoded(
         return wire_message(_parsed(data))
 
     # not chained: the exception may quote the received data
-    except ValueError, RecursionError:
+    except ValueError:
         raise MCPInvalidMessage("MCP server sent a malformed message", server=server) from None
 
 

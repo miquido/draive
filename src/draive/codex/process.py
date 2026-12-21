@@ -178,7 +178,7 @@ class CodexConnection:
     def _parsed(self, line: bytes) -> Mapping[str, Any] | _Malformed:
         try:
             message = strict_loads_object(line)
-        except ValueError, UnicodeError, RecursionError:  # too deeply nested
+        except ValueError, UnicodeError:
             return _Malformed("Invalid Codex message")
         if message is None:
             return _Malformed("Codex message is not an object")
