@@ -383,7 +383,7 @@ class TemplatesRepository(State):
         *,
         attribute: str,
         **extra: Any,
-    ) -> MultimodalContent: ...
+    ) -> Multimodal: ...
 
     @overload
     async def resolved(
@@ -393,7 +393,7 @@ class TemplatesRepository(State):
         *,
         attribute: str,
         **extra: Any,
-    ) -> MultimodalContent: ...
+    ) -> Multimodal: ...
 
     @statemethod
     async def resolved(
@@ -403,7 +403,7 @@ class TemplatesRepository(State):
         *,
         attribute: str,
         **extra: Any,
-    ) -> MultimodalContent:
+    ) -> Multimodal:
         """Resolve a template or pass multimodal content through unrendered.
 
         Parameters
@@ -419,8 +419,8 @@ class TemplatesRepository(State):
 
         Returns
         -------
-        resolved : MultimodalContent
-            Resolved template content or the given content as multimodal content.
+        resolved : Multimodal
+            Resolved template content or the given content unchanged.
 
         Raises
         ------
@@ -433,7 +433,7 @@ class TemplatesRepository(State):
             ctx.record_info(attributes={attribute: content.identifier})
             return await self.resolve(content, **extra)
 
-        return MultimodalContent.of(content)
+        return content
 
     @overload
     @classmethod

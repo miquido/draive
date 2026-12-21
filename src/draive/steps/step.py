@@ -525,9 +525,11 @@ class Step:
 
                 yield state.appending_context(
                     ModelInput.of(
-                        await TemplatesRepository.resolved(
-                            resolved_input,
-                            attribute="input.template",
+                        MultimodalContent.of(
+                            await TemplatesRepository.resolved(
+                                resolved_input,
+                                attribute="input.template",
+                            )
                         ),
                         meta=meta,
                     ),
@@ -582,9 +584,11 @@ class Step:
                     resolved_output = await output()
                     ctx.log_debug("...output provided!")
 
-                output_content: MultimodalContent = await TemplatesRepository.resolved(
-                    resolved_output,
-                    attribute="output.template",
+                output_content: MultimodalContent = MultimodalContent.of(
+                    await TemplatesRepository.resolved(
+                        resolved_output,
+                        attribute="output.template",
+                    )
                 )
                 if emitting:
                     for part in output_content.parts:
@@ -859,9 +863,11 @@ class Step:
                 if input is not None:
                     state = state.appending_context(
                         ModelInput.of(
-                            await TemplatesRepository.resolved(
-                                input,
-                                attribute="input.template",
+                            MultimodalContent.of(
+                                await TemplatesRepository.resolved(
+                                    input,
+                                    attribute="input.template",
+                                )
                             )
                         )
                     )
@@ -1034,9 +1040,11 @@ class Step:
                 if input is not None:
                     state = state.appending_context(
                         ModelInput.of(
-                            await TemplatesRepository.resolved(
-                                input,
-                                attribute="input.template",
+                            MultimodalContent.of(
+                                await TemplatesRepository.resolved(
+                                    input,
+                                    attribute="input.template",
+                                )
                             )
                         )
                     )

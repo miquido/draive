@@ -154,7 +154,7 @@ async def test_resolved_keeps_plain_content_unrendered() -> None:
 
     result = await repository.resolved("keep {braces} {%name%}", attribute="input.template")
 
-    assert result == MultimodalContent.of("keep {braces} {%name%}")
+    assert result == "keep {braces} {%name%}"
 
 
 @pytest.mark.asyncio
