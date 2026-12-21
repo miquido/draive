@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from datetime import datetime
 from itertools import chain
-from typing import Any, NoReturn, cast, final
+from typing import Any, Final, NoReturn, cast, final
 from uuid import UUID
 
 from haiway import Paginated, Pagination, ctx
@@ -14,6 +14,8 @@ from draive.surreal.state import Surreal
 from draive.surreal.types import SurrealObject
 
 __all__ = ("SurrealConversationMemory",)
+
+_TOKEN_PREFIX: Final[str] = "conversation_memory:cursor:"
 
 
 @final
@@ -283,7 +285,7 @@ async def _fetch_turns(
     page_rows: Sequence[SurrealObject] = rows[: pagination.limit]
     next_token: str | None = None
     if len(rows) > pagination.limit and page_rows:
-        next_token = f"conversation_memory:cursor:{cast(str, page_rows[-1]['identifier'])}"
+        next_token = f"{_TOKEN_PREFIX}{cast(str, page_rows[-1]['identifier'])}"
 
     turns: Sequence[ConversationTurn] = tuple(
         decoded_turn(cast(str, row["payload"])) for row in reversed(page_rows)
@@ -305,10 +307,8 @@ def _memory_pagination_token(
         case UUID() as identifier:
             return str(identifier)
 
-        case str() as token if (
-            cursor := token.removeprefix("conversation_memory:cursor:")
-        ) and cursor != token:
-            return cursor
+        case str() as token if token.startswith(_TOKEN_PREFIX) and len(token) > len(_TOKEN_PREFIX):
+            return token.removeprefix(_TOKEN_PREFIX)
 
         case _:
             raise ValueError("Invalid SurrealDB conversation memory pagination token")

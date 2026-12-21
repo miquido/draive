@@ -8,7 +8,7 @@
     non-positive `mmr_multiplier`, an `attribute` that is neither a path nor a function, and a
     `score_threshold` given without a `query`.
 - **Breaking:** `SurrealConversationMemory` rejects the legacy offset pagination tokens, `"0"`
-    included, with `ValueError`; only the tokens it returns itself are accepted.
+    included, with `ValueError`.
 - S3, SQS and CloudWatch translate AWS errors the same way: access denial is reported before a
     missing resource when both match, and every message ends with
     `[provider=aws_<service> operation=<operation> resource=<resource>]`. S3 messages gain that

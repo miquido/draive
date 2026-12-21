@@ -1,3 +1,4 @@
+from collections.abc import Callable, Mapping
 from typing import Any, overload
 
 from haiway import State, statemethod
@@ -22,6 +23,36 @@ async def _no_moderation(
     **extra: Any,
 ) -> None:
     pass
+
+
+def _blocked[Verdict: GuardrailsModerationException](
+    verdict: type[Verdict],
+    /,
+    *,
+    label: str,
+    content: MultimodalContent,
+) -> Callable[[GuardrailsException], Verdict]:
+    def blocked(exc: GuardrailsException) -> Verdict:
+        violations: Mapping[str, float]
+        replacement: MultimodalContent | None
+        match exc:
+            case GuardrailsModerationException():
+                violations = exc.violations
+                replacement = exc.replacement
+
+            case _:  # any other guardrails exception is a single violation
+                violations = {str(exc): 1.0}
+                replacement = None
+
+        return verdict(
+            f"{label} moderation guardrails triggered: {exc}",
+            content=content,
+            violations=violations,
+            replacement=replacement,
+            meta=exc.meta,
+        )
+
+    return blocked
 
 
 class GuardrailsModeration(State):
@@ -68,30 +99,13 @@ class GuardrailsModeration(State):
         """
         content = MultimodalContent.of(content)
 
-        def blocked(exc: GuardrailsException) -> GuardrailsInputModerationException:
-            if isinstance(exc, GuardrailsModerationException):
-                return GuardrailsInputModerationException(
-                    f"Input moderation guardrails triggered: {exc}",
-                    content=content,
-                    violations=exc.violations,
-                    replacement=exc.replacement,
-                    meta=exc.meta,
-                )
-
-            return GuardrailsInputModerationException(
-                f"Input moderation guardrails triggered: {exc}",
-                content=content,
-                violations={str(exc): 1.0},
-                meta=exc.meta,
-            )
-
         await translated(
             self._input_checking(
                 content,
                 **extra,
             ),
             verdict=GuardrailsInputModerationException,
-            blocked=blocked,
+            blocked=_blocked(GuardrailsInputModerationException, label="Input", content=content),
             failure="Input moderation guardrails failed",
         )
 
@@ -138,30 +152,13 @@ class GuardrailsModeration(State):
         """
         content = MultimodalContent.of(content)
 
-        def blocked(exc: GuardrailsException) -> GuardrailsOutputModerationException:
-            if isinstance(exc, GuardrailsModerationException):
-                return GuardrailsOutputModerationException(
-                    f"Output moderation guardrails triggered: {exc}",
-                    content=content,
-                    violations=exc.violations,
-                    replacement=exc.replacement,
-                    meta=exc.meta,
-                )
-
-            return GuardrailsOutputModerationException(
-                f"Output moderation guardrails triggered: {exc}",
-                content=content,
-                violations={str(exc): 1.0},
-                meta=exc.meta,
-            )
-
         await translated(
             self._output_checking(
                 content,
                 **extra,
             ),
             verdict=GuardrailsOutputModerationException,
-            blocked=blocked,
+            blocked=_blocked(GuardrailsOutputModerationException, label="Output", content=content),
             failure="Output moderation guardrails failed",
         )
 
