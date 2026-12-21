@@ -19,7 +19,6 @@ from haiway import Meta, ctx
 from draive.gemini.api import GeminiAPI
 from draive.gemini.config import GeminiDecisionConfig
 from draive.gemini.utils import (
-    RATE_LIMIT_STATUS_CODE,
     UNAVAILABLE_STATUS_CODE,
     quota_limit_details,
 )
@@ -48,6 +47,7 @@ from draive.models._decision_questions import (
     selection_answer,
     selection_questions,
 )
+from draive.models.metrics import RATE_LIMIT_STATUS
 from draive.multimodal import ArtifactContent, Multimodal, MultimodalContent, TextContent
 from draive.resources import ResourceContent, ResourceReference
 
@@ -216,7 +216,7 @@ def _status_failure(
     *,
     model: str,
 ) -> Exception:
-    if error.status_code == RATE_LIMIT_STATUS_CODE:
+    if error.status_code == RATE_LIMIT_STATUS:
         return model_rate_limit(
             provider="gemini",
             model=model,

@@ -7,10 +7,9 @@ from haiway import BasicValue, Missing
 
 from draive.gemini.config import GeminiConfig
 from draive.models import ModelException, ModelOutputFailed, model_rate_limit
-from draive.models.metrics import RATE_LIMIT_STATUS as RATE_LIMIT_STATUS_CODE
+from draive.models.metrics import RATE_LIMIT_STATUS
 
 __all__ = (
-    "RATE_LIMIT_STATUS_CODE",
     "UNAVAILABLE_STATUS_CODE",
     "api_failure",
     "combined_input_tokens",
@@ -172,7 +171,7 @@ def api_failure(
     # is also recognized from the reason carried within the error message
     details: str = str(error)
     if (
-        error.code == RATE_LIMIT_STATUS_CODE
+        error.code == RATE_LIMIT_STATUS
         or "RESOURCE_EXHAUSTED" in details
         or "quota" in details.lower()
     ):
