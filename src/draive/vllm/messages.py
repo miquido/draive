@@ -92,16 +92,16 @@ class VLLMMessages(VLLMAPI):
                 parallel_tool_calls=config.parallel_tool_calls,
             )
 
+            # prepare the request outside of the request handling, an unsupported
+            # capability is reported as itself and other errors of building it are
+            # input errors instead of output failures
             tool_choice: ChatCompletionToolChoiceOptionParam | Omit
             tools_list: Iterable[ChatCompletionToolParam] | Omit
-            tool_choice, tools_list = _tools_as_tool_config(
-                tools.specification,
-                tool_selection=tools.selection,
-            )
-
-            # prepare the request outside of the request handling, errors
-            # of building it are input errors instead of output failures
             try:
+                tool_choice, tools_list = _tools_as_tool_config(
+                    tools.specification,
+                    tool_selection=tools.selection,
+                )
                 request_messages = list(
                     _context_messages(
                         instructions=instructions,

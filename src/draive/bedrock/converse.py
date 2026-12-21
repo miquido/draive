@@ -71,7 +71,7 @@ _IMAGE_MIME_TYPES: Final[Mapping[str, str]] = {
 
 
 class BedrockConverse(BedrockAPI):
-    def completion(
+    async def completion(  # noqa: C901, PLR0912
         self,
         *,
         instructions: ModelInstructions,
@@ -81,26 +81,8 @@ class BedrockConverse(BedrockAPI):
         config: BedrockChatConfig | None = None,
         **extra: Any,
     ) -> ModelOutputStream:
-        return self._completion_stream(
-            instructions=instructions,
-            context=context,
-            tools=tools,
-            output=output,
-            config=config or ctx.state(BedrockChatConfig),
-            **extra,
-        )
-
-    async def _completion_stream(  # noqa: C901, PLR0912
-        self,
-        *,
-        instructions: ModelInstructions,
-        tools: ModelTools,
-        context: ModelContext,
-        output: ModelOutputSelection,
-        config: BedrockChatConfig,
-        **extra: Any,
-    ) -> ModelOutputStream:
         async with ctx.scope("model.invocation"):
+            config = config or ctx.state(BedrockChatConfig)
             record_model_invocation(
                 provider="bedrock",
                 model=config.model,
@@ -112,12 +94,23 @@ class BedrockConverse(BedrockAPI):
                 top_p=config.top_p,
             )
 
-            messages: list[ChatMessage]
+            # prepare the request outside of the request handling, an unsupported
+            # capability is reported as itself and other errors of building it are
+            # input errors instead of output failures
+            request_parameters: dict[str, Any]
             try:
-                messages = _request_messages(
-                    context,
-                    output=output,
+                request_parameters = _request_parameters(
+                    instructions=instructions,
+                    messages=_request_messages(
+                        context,
+                        output=output,
+                    ),
+                    tools=tools,
+                    config=config,
                 )
+
+            except NotImplementedError:
+                raise  # an unsupported capability is not an invalid input
 
             except Exception as exc:
                 raise ModelInputInvalid(
@@ -129,14 +122,7 @@ class BedrockConverse(BedrockAPI):
             # the sdk delivers an event stream object, iterated through its own iterator
             stream: Any
             try:
-                stream = await self._converse_stream(
-                    _request_parameters(
-                        instructions=instructions,
-                        messages=messages,
-                        tools=tools,
-                        config=config,
-                    )
-                )
+                stream = await self._converse_stream(request_parameters)
 
             except Exception as exc:
                 raise _request_failure(

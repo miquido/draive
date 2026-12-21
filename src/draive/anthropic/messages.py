@@ -96,10 +96,34 @@ class AnthropicMessages(AnthropicAPI):
                 instructions_cache=config.instructions_cache,
             )
 
+            # prepare the request outside of the request handling, an unsupported
+            # capability is reported as itself and other errors of building it are
+            # input errors instead of output failures
             messages: list[MessageParam]
+            tools_list: Iterable[ToolParam] | Omit
+            tool_choice: ToolChoiceParam | Omit
+            request_system: str | list[TextBlockParam] | Omit
+            request_thinking: ThinkingConfigParam | Omit
+            request_output_config: OutputConfigParam | Omit
             try:
                 # eagerly materialize to convert context errors to ModelInputInvalid here
                 messages = list(_context_messages(context))
+                tool_choice, tools_list = _tools_as_tool_params(
+                    selection=tools.selection,
+                    specification=tools.specification,
+                )
+                request_system = _system(
+                    instructions,
+                    cache_ttl=config.instructions_cache,
+                )
+                request_thinking = _thinking_config(config.thinking)
+                request_output_config = _output_config(
+                    output,
+                    effort=config.effort,
+                )
+
+            except NotImplementedError:
+                raise  # an unsupported capability is not an invalid input
 
             except Exception as exc:
                 raise ModelInputInvalid(
@@ -107,13 +131,6 @@ class AnthropicMessages(AnthropicAPI):
                     model=config.model,
                     reason=str(exc),
                 ) from exc
-
-            tools_list: Iterable[ToolParam] | Omit
-            tool_choice: ToolChoiceParam | Omit
-            tool_choice, tools_list = _tools_as_tool_params(
-                selection=tools.selection,
-                specification=tools.specification,
-            )
 
             try:
                 tool_accumulator: _ToolAccumulator | None = None
@@ -126,19 +143,13 @@ class AnthropicMessages(AnthropicAPI):
                 reasoning_block: str | None = None
                 async with self._client.messages.stream(
                     model=config.model,
-                    system=_system(
-                        instructions,
-                        cache_ttl=config.instructions_cache,
-                    ),
+                    system=request_system,
                     messages=messages,
                     max_tokens=config.max_output_tokens,
-                    thinking=_thinking_config(config.thinking),
+                    thinking=request_thinking,
                     tools=tools_list,
                     tool_choice=tool_choice,
-                    output_config=_output_config(
-                        output,
-                        effort=config.effort,
-                    ),
+                    output_config=request_output_config,
                     stop_sequences=omit
                     if cast(Any, config.stop_sequences) is Missing
                     else cast(Any, config.stop_sequences),

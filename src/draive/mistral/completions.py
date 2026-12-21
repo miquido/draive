@@ -96,16 +96,16 @@ class MistralCompletions(MistralAPI):
                 reasoning_effort=config.reasoning_effort,
             )
 
+            # prepare the request outside of the request handling, an unsupported
+            # capability is reported as itself and other errors of building it are
+            # input errors instead of output failures
             tool_choice: ChatCompletionStreamRequestToolChoiceTypedDict
             tools_list: list[ChatCompletionStreamRequestToolTypedDict]
-            tool_choice, tools_list = _tools_as_tool_config(
-                tools.specification,
-                tool_selection=tools.selection,
-            )
-
-            # prepare the request outside of the request handling, errors
-            # of building it are input errors instead of output failures
             try:
+                tool_choice, tools_list = _tools_as_tool_config(
+                    tools.specification,
+                    tool_selection=tools.selection,
+                )
                 request_messages = _build_messages(
                     context=context,
                     instructions=instructions,

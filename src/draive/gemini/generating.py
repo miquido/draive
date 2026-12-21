@@ -96,19 +96,23 @@ class GeminiGenerating(GeminiAPI):
                 thinking_level=config.thinking_level,
             )
 
-            # built before the request to let an unsupported configuration surface
-            # as itself instead of being reported as a failed generation
-            request_config: GenerateContentConfigDict = _request_config(
-                instructions=instructions,
-                tools=tools,
-                output=output,
-                config=config,
-            )
-
+            # prepare the request outside of the request handling, an unsupported
+            # capability is reported as itself and other errors of building it are
+            # input errors instead of output failures
+            request_config: GenerateContentConfigDict
             request_content: list[dict[str, Any]]
             try:
+                request_config = _request_config(
+                    instructions=instructions,
+                    tools=tools,
+                    output=output,
+                    config=config,
+                )
                 # eagerly materialize to convert context errors to ModelInputInvalid here
                 request_content = list(_request_content(context))
+
+            except NotImplementedError:
+                raise  # an unsupported capability is not an invalid input
 
             except Exception as exc:
                 raise ModelInputInvalid(

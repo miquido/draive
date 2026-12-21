@@ -106,22 +106,35 @@ class OpenAIResponses(OpenAIAPI):
                 truncation=config.truncation,
             )
 
-            # an unsupported request is prepared before the call so that it is reported
-            # as itself instead of being reported as a failed generation
-            text_config: ResponseTextConfigParam | Omit = _text_output(
-                output,
-                verbosity=config.verbosity,
-                patterns=_follows_patterns(config.model),
-            )
-
+            # prepare the request outside of the request handling, an unsupported
+            # capability is reported as itself and other errors of building it are
+            # input errors instead of output failures
+            text_config: ResponseTextConfigParam | Omit
             input_context: list[ResponseInputItemParam]
+            request_tool_choice: ToolChoiceFunctionParam | ToolChoiceOptions
+            request_tools: Sequence[ToolParam]
+            request_reasoning: Reasoning | Omit
             try:
+                text_config = _text_output(
+                    output,
+                    verbosity=config.verbosity,
+                    patterns=_follows_patterns(config.model),
+                )
                 input_context = list(
                     _context_to_params(
                         context,
                         vision_details=config.vision_details,
                     )
                 )
+                request_tool_choice = _tool_choice(tools)
+                request_tools = _tools_as_tool_params(
+                    tools.specification,
+                    patterns=_follows_patterns(config.model),
+                )
+                request_reasoning = _reasoning(config)
+
+            except NotImplementedError:
+                raise  # an unsupported capability is not an invalid input
 
             except Exception as exc:
                 raise ModelInputInvalid(
@@ -136,14 +149,11 @@ class OpenAIResponses(OpenAIAPI):
                     model=config.model,
                     instructions=instructions or omit,
                     input=input_context,
-                    tool_choice=_tool_choice(tools),
-                    tools=_tools_as_tool_params(
-                        tools.specification,
-                        patterns=_follows_patterns(config.model),
-                    ),
+                    tool_choice=request_tool_choice,
+                    tools=request_tools,
                     parallel_tool_calls=True if tools else omit,
                     text=text_config,
-                    reasoning=_reasoning(config),
+                    reasoning=request_reasoning,
                     max_output_tokens=omit
                     if config.max_output_tokens is Missing
                     else config.max_output_tokens,

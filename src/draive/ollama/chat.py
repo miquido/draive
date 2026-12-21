@@ -38,7 +38,7 @@ __all__ = ("OllamaChat",)
 
 
 class OllamaChat(OllamaAPI):
-    def completion(
+    async def completion(  # noqa: C901, PLR0912
         self,
         *,
         instructions: ModelInstructions,
@@ -48,26 +48,8 @@ class OllamaChat(OllamaAPI):
         config: OllamaChatConfig | None = None,
         **extra: Any,
     ) -> ModelOutputStream:
-        return self._completion_stream(
-            instructions=instructions,
-            tools=tools,
-            context=context,
-            output=output,
-            config=config or ctx.state(OllamaChatConfig),
-            **extra,
-        )
-
-    async def _completion_stream(  # noqa: C901, PLR0912
-        self,
-        *,
-        instructions: ModelInstructions,
-        tools: ModelTools,
-        context: ModelContext,
-        output: ModelOutputSelection,
-        config: OllamaChatConfig,
-        **extra: Any,
-    ) -> ModelOutputStream:
         async with ctx.scope("model.invocation"):
+            config = config or ctx.state(OllamaChatConfig)
             record_model_invocation(
                 provider="ollama",
                 model=config.model,
@@ -82,7 +64,12 @@ class OllamaChat(OllamaAPI):
                 thinking=config.thinking,
             )
 
+            # prepare the request outside of the request handling, an unsupported
+            # capability is reported as itself and other errors of building it are
+            # input errors instead of output failures
             messages: list[Message]
+            request_format: Literal["json"] | dict[str, Any] | None
+            request_tools: list[Tool] | None
             try:
                 # eagerly materialize to convert context errors to ModelInputInvalid here
                 messages = list(
@@ -91,6 +78,14 @@ class OllamaChat(OllamaAPI):
                         context=context,
                     )
                 )
+                request_format = _response_format(output)
+                request_tools = _tools_as_tool_config(
+                    tools.specification,
+                    tool_selection=tools.selection,
+                )
+
+            except NotImplementedError:
+                raise  # an unsupported capability is not an invalid input
 
             except Exception as exc:
                 raise ModelInputInvalid(
@@ -110,11 +105,8 @@ class OllamaChat(OllamaAPI):
                     await self._client.chat(  # pyright: ignore[reportUnknownMemberType]
                         model=config.model,
                         messages=messages,
-                        format=_response_format(output),
-                        tools=_tools_as_tool_config(
-                            tools.specification,
-                            tool_selection=tools.selection,
-                        ),
+                        format=request_format,
+                        tools=request_tools,
                         options=Options(
                             temperature=unwrap_missing(config.temperature),
                             num_predict=unwrap_missing(config.max_output_tokens),
