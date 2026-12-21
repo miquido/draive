@@ -5,6 +5,8 @@ import types
 import pytest
 from haiway import Missing
 
+from draive.aws.types import AWSAccessDenied, AWSError
+
 
 def _load_cloudwatch_module(monkeypatch: pytest.MonkeyPatch):
     fake_boto = types.SimpleNamespace(
@@ -93,7 +95,7 @@ def test_translate_cloudwatch_error_includes_code(
         resource="default",
     )
 
-    assert isinstance(exc, cloudwatch.AWSError)
+    assert isinstance(exc, AWSError)
     assert exc.code == "MalformedDetail"
 
 
@@ -114,4 +116,4 @@ def test_translate_cloudwatch_error_access_denied(
         resource="default",
     )
 
-    assert isinstance(exc, cloudwatch.AWSAccessDenied)
+    assert isinstance(exc, AWSAccessDenied)

@@ -75,6 +75,13 @@ class PostgresVectorIndex:
         VectorIndex
             A VectorIndex implementation persisting entries in Postgres.
 
+        Raises
+        ------
+        ValueError
+            When ``mmr_multiplier`` is not positive. The returned index raises it too
+            for an attribute that is not a path or a function, for unsupported content
+            and for a ``score_threshold`` without a ``query``.
+
         Notes
         ------
         Example schema:
@@ -95,7 +102,8 @@ class PostgresVectorIndex:
 
         ```
         """
-        assert mmr_multiplier > 0  # nosec: B101
+        if mmr_multiplier <= 0:
+            raise ValueError("mmr_multiplier has to be greater than zero")
 
         async def index[Model: State, Value: ResourceContent | TextContent | str](
             model: type[Model],
@@ -105,26 +113,28 @@ class PostgresVectorIndex:
             values: Collection[Model],
             **extra: Any,
         ) -> None:
-            assert isinstance(  # nosec: B101
-                attribute, AttributePath | Callable
-            ), f"Prepare parameter path by using {model.__name__}._.path.to.property"
+            if not isinstance(attribute, AttributePath | Callable):
+                raise ValueError(
+                    f"Prepare parameter path by using {model.__name__}._.path.to.property"
+                )
+
             value_selector: Callable[[Model], Value] = cast(Callable[[Model], Value], attribute)
 
             selected_values: list[str | bytes] = []
             for value in values:
                 selected: Value = value_selector(value)
-                if isinstance(selected, str):
-                    selected_values.append(selected)
+                match selected:
+                    case str():
+                        selected_values.append(selected)
 
-                elif isinstance(selected, TextContent):
-                    selected_values.append(selected.text)
+                    case TextContent():
+                        selected_values.append(selected.text)
 
-                else:
-                    assert isinstance(selected, ResourceContent)  # nosec: B101
-                    if not selected.mime_type.startswith("image"):
-                        raise ValueError(f"{selected.mime_type} embedding is not supported")
+                    case ResourceContent():
+                        if not selected.mime_type.startswith("image"):
+                            raise ValueError(f"{selected.mime_type} embedding is not supported")
 
-                    selected_values.append(selected.to_bytes())
+                        selected_values.append(selected.to_bytes())
 
             embedded_values: Sequence[Embedded[Model]]
             if all(isinstance(value, str) for value in selected_values):
@@ -202,7 +212,9 @@ class PostgresVectorIndex:
             rerank: bool = False,
             **extra: Any,
         ) -> Sequence[Model]:
-            assert query is not None or (query is None and score_threshold is None)  # nosec: B101
+            if query is None and score_threshold is not None:
+                raise ValueError("score_threshold requires a query")
+
             where_clause: str
             arguments: Sequence[Sequence[PostgresValue] | PostgresValue]
             if query is None:
@@ -231,31 +243,26 @@ class PostgresVectorIndex:
                 return tuple(model.from_json(cast(str, result["payload"])) for result in results)
 
             query_vector: Sequence[float]
-            if isinstance(query, str):
-                embedded_query: Embedded[str] = await TextEmbedding.embed(query)
-                query_vector = embedded_query.vector
+            match query:
+                case str():
+                    query_vector = (await TextEmbedding.embed(query, **extra)).vector
 
-            elif isinstance(query, TextContent):
-                embedded_query: Embedded[str] = await TextEmbedding.embed(query.text)
-                query_vector = embedded_query.vector
+                case TextContent():
+                    query_vector = (await TextEmbedding.embed(query.text, **extra)).vector
 
-            elif isinstance(query, ResourceContent):
-                if query.mime_type.startswith("image"):
-                    embedded_image: Embedded[bytes] = await ImageEmbedding.embed(query.to_bytes())
-                    query_vector = embedded_image.vector
+                case ResourceContent() if query.mime_type.startswith("image"):
+                    query_vector = (await ImageEmbedding.embed(query.to_bytes(), **extra)).vector
 
-                elif query.mime_type.startswith("text"):
-                    embedded_query: Embedded[str] = await TextEmbedding.embed(
-                        b64decode(query.data).decode()
-                    )
-                    query_vector = embedded_query.vector
+                case ResourceContent() if query.mime_type.startswith("text"):
+                    query_vector = (
+                        await TextEmbedding.embed(b64decode(query.data).decode(), **extra)
+                    ).vector
 
-                else:
+                case ResourceContent():
                     raise ValueError(f"{query.mime_type} embedding is not supported")
 
-            else:
-                assert isinstance(query, Sequence)  # nosec: B101
-                query_vector = query  # vector
+                case vector:
+                    query_vector = vector
 
             # bound in the pgvector text form - `query_vector` itself stays numeric
             # for the MMR reranking below

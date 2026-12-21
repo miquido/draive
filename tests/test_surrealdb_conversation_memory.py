@@ -111,3 +111,23 @@ async def test_surrealdb_conversation_memory_fetch_uses_cursor_lookup_without_mu
                 "limit": 3,
             },
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token", ["0", "5"])
+async def test_surrealdb_conversation_memory_rejects_offset_tokens(token: str) -> None:
+    async def fake_execute(
+        statement: str,
+        /,
+        **variables: Any,
+    ) -> Sequence[SurrealObject]:
+        raise AssertionError(f"Unexpected query: {statement!r}")
+
+    async with ctx.scope("test", surreal_session(fake_execute)):
+        memory = SurrealConversationMemory.prepare(thread="thread-1")
+
+        with pytest.raises(
+            ValueError,
+            match="Invalid SurrealDB conversation memory pagination token",
+        ):
+            await memory.fetch(Pagination.of(limit=2, token=token))

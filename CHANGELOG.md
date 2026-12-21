@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.128.0
+
+### Changed
+
+- **Breaking:** `PostgresVectorIndex` raises `ValueError` instead of `AssertionError` for a
+    non-positive `mmr_multiplier`, an `attribute` that is neither a path nor a function, and a
+    `score_threshold` given without a `query`.
+- **Breaking:** `SurrealConversationMemory` rejects the legacy offset pagination tokens, `"0"`
+    included, with `ValueError`.
+- **Breaking:** `SurrealSessionContext.__aexit__` and `SurrealTransactionContext.__aexit__`
+    return `bool | None` and take their arguments positional-only, as
+    `contextlib.AbstractAsyncContextManager` does; implementations returning `None` still conform.
+- `Surreal.transaction()` hands the failure of its scope exit, such as a task spawned within the
+    transaction which fails, to the transaction exit, which rolls back instead of committing; a
+    failed commit reaches the session exit instead of a later failure replacing it.
+- S3, SQS and CloudWatch translate AWS errors the same way: access denial is reported before a
+    missing resource when both match, and every message ends with
+    `[provider=aws_<service> operation=<operation> resource=<resource>]`. S3 messages gain that
+    suffix, SQS messages name the queue as `resource=` instead of `queue=`.
+
+### Fixed
+
+- `GuardrailsSafety.sanitize` passes a `GuardrailsFailure` of the sanitizer through instead of
+    reporting it as a blocked content `GuardrailsSafetyException`.
+- `PostgresConversationMemory` no longer returns a pagination token, and so an empty next page,
+    when the last page holds exactly `limit` turns.
+- `PostgresVectorIndex` search forwards its extra arguments to the query embedding, as the other
+    vector indexes do.
+
 ## 0.127.3
 
 ### Changed

@@ -14,8 +14,9 @@ from uuid import uuid4
 from botocore.exceptions import ClientError
 from haiway import BasicValue, Meta, Paginated, Pagination, asynchronous
 
+from draive.aws._errors import client_error_code, translated_client_error
 from draive.aws.api import AWSAPI
-from draive.aws.types import AWSAccessDenied, AWSError, AWSInvalidArgument, AWSResourceNotFound
+from draive.aws.types import AWSError, AWSInvalidArgument
 from draive.resources import ResourceContent, ResourceReference
 
 __all__ = ("AWSS3Mixin",)
@@ -199,6 +200,7 @@ class AWSS3Mixin(AWSAPI):
                 error=exc,
                 bucket=bucket,
                 key=name,
+                operation="download_fileobj",
             ) from exc
 
         return output.getvalue()
@@ -271,6 +273,7 @@ class AWSS3Mixin(AWSAPI):
                         error=exc,
                         bucket=bucket,
                         key=name,
+                        operation="download_fileobj",
                     ) from exc
 
                 raise
@@ -300,6 +303,7 @@ class AWSS3Mixin(AWSAPI):
                 error=exc,
                 bucket=bucket,
                 key=name,
+                operation="head_object",
             ) from exc
 
         else:
@@ -436,6 +440,7 @@ class AWSS3Mixin(AWSAPI):
                 error=exc,
                 bucket=bucket,
                 key=prefix,
+                operation="list_objects_v2",
             ) from exc
 
     @asynchronous
@@ -499,6 +504,7 @@ class AWSS3Mixin(AWSAPI):
                 error=exc,
                 bucket=bucket,
                 key=prefix,
+                operation="list_objects_v2",
             ) from exc
 
     @asynchronous
@@ -524,6 +530,7 @@ class AWSS3Mixin(AWSAPI):
                 error=exc,
                 bucket="",
                 key="",
+                operation="list_buckets",
             ) from exc
 
     @asynchronous
@@ -553,6 +560,7 @@ class AWSS3Mixin(AWSAPI):
                 error=exc,
                 bucket=bucket,
                 key=name,
+                operation="put_object",
             ) from exc
 
 
@@ -712,47 +720,17 @@ def _translate_client_error(
     error: ClientError,
     bucket: str,
     key: str,
-) -> Exception:
-    error_info: Mapping[str, Any] = getattr(error, "response", {}).get("Error", {})
-    response_metadata: Mapping[str, Any] = getattr(error, "response", {}).get(
-        "ResponseMetadata",
-        {},
-    )
+    operation: str,
+) -> AWSError:
+    # a missing bucket is reported for the bucket, not for the key within it
+    if client_error_code(error).lower() == "nosuchbucket":
+        key = ""
 
-    code: str = str(error_info.get("Code") or "").strip()
-    message: str = str(error_info.get("Message") or str(error)).strip()
-    status_code = response_metadata.get("HTTPStatusCode")
-    uri: str = _s3_uri(bucket, key)
-
-    normalized_code: str = code.lower()
-    if normalized_code == "nosuchbucket":
-        return AWSResourceNotFound(
-            uri=f"s3://{bucket}",
-            code=code or None,
-            message=message,
-        )
-
-    if normalized_code in {"nosuchkey", "notfound", "404"} or status_code == 404:  # noqa: PLR2004
-        return AWSResourceNotFound(
-            uri=uri,
-            code=code or None,
-            message=message,
-        )
-
-    if normalized_code in {
-        "accessdenied",
-        "accessdeniedexception",
-        "invalidaccesskeyid",
-        "signaturedoesnotmatch",
-    } or status_code in {401, 403}:
-        return AWSAccessDenied(
-            uri=uri,
-            code=code or None,
-            message=message,
-        )
-
-    return AWSError(
-        uri=uri,
-        code=code or None,
-        message=message,
+    return translated_client_error(
+        error,
+        service="s3",
+        operation=operation,
+        resource=f"{bucket}/{key}" if key else bucket,
+        uri=_s3_uri(bucket, key),
+        not_found={"nosuchbucket", "nosuchkey", "notfound", "404"},
     )

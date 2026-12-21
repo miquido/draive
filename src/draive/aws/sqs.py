@@ -18,8 +18,9 @@ from haiway import (
     ctx,
 )
 
+from draive.aws._errors import contextual_message, translated_client_error
 from draive.aws.api import AWSAPI
-from draive.aws.types import AWSAccessDenied, AWSError, AWSResourceNotFound
+from draive.aws.types import AWSError
 
 __all__ = ("AWSSQSMixin",)
 
@@ -264,10 +265,11 @@ class AWSSQSMixin(AWSAPI):
             raise AWSError(
                 uri=f"sqs://{queue}",
                 code="InvalidQueueUrl",
-                message=_format_error_message(
-                    message="SQS returned an invalid QueueUrl payload",
-                    queue=queue,
+                message=contextual_message(
+                    "SQS returned an invalid QueueUrl payload",
+                    service="sqs",
                     operation=operation,
+                    resource=queue,
                 ),
             )
 
@@ -298,65 +300,17 @@ def _translate_sqs_client_error(
     error: ClientError,
     queue: str,
     operation: str,
-) -> Exception:
-    error_info: Mapping[str, Any] = getattr(error, "response", {}).get("Error", {})
-    response_metadata: Mapping[str, Any] = getattr(error, "response", {}).get(
-        "ResponseMetadata",
-        {},
-    )
-
-    code: str = str(error_info.get("Code") or "").strip()
-    message: str = str(error_info.get("Message") or str(error)).strip()
-    status_code = response_metadata.get("HTTPStatusCode")
-    uri: str = f"sqs://{queue}"
-
-    contextual_message: str = _format_error_message(
-        message=message,
-        queue=queue,
+) -> AWSError:
+    return translated_client_error(
+        error,
+        service="sqs",
         operation=operation,
-    )
-    normalized_code: str = code.lower()
-
-    if (
-        normalized_code
-        in {
+        resource=queue,
+        uri=f"sqs://{queue}",
+        not_found={
             "awssimplequeueservice.nonexistentqueue",
             "aws.simplequeueservice.nonexistentqueue",
             "nonexistentqueue",
             "nosuchqueue",
-        }
-        or status_code == 404  # noqa: PLR2004
-    ):
-        return AWSResourceNotFound(
-            uri=uri,
-            code=code or None,
-            message=contextual_message,
-        )
-
-    if normalized_code in {
-        "accessdenied",
-        "accessdeniedexception",
-        "invalidaccesskeyid",
-        "signaturedoesnotmatch",
-    } or status_code in {401, 403}:
-        return AWSAccessDenied(
-            uri=uri,
-            code=code or None,
-            message=contextual_message,
-        )
-
-    return AWSError(
-        uri=uri,
-        code=code or None,
-        message=contextual_message,
+        },
     )
-
-
-def _format_error_message(
-    *,
-    message: str,
-    queue: str,
-    operation: str,
-) -> str:
-    base_message: str = message or "AWS request failed"
-    return f"{base_message} [provider=aws_sqs operation={operation} queue={queue}]"
