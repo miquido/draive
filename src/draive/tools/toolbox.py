@@ -10,7 +10,7 @@ from collections.abc import (
     Sequence,
 )
 from itertools import chain
-from typing import Any, ClassVar, Self, final, overload
+from typing import Any, ClassVar, Literal, Self, final, overload
 
 from haiway import (
     BasicValue,
@@ -223,13 +223,7 @@ class Toolbox(State):
         async with ctx.scope(f"tool.{tool}"):
             requested_tool: Tool | None = self.tools.get(tool)
             if requested_tool is None:
-                ctx.record_info(
-                    metric="tool.invocations",
-                    value=1,
-                    unit="count",
-                    kind="counter",
-                    attributes={"tool.name": tool, "tool.status": "unknown"},
-                )
+                _record_invocation(tool, status="unknown")
                 raise ToolException(
                     f"Requested unknown tool {tool}",
                     tool=tool,
@@ -241,13 +235,7 @@ class Toolbox(State):
                 tool_stream = requested_tool.call(**(arguments or {}))
 
             except Exception as exc:
-                ctx.record_info(
-                    metric="tool.invocations",
-                    value=1,
-                    unit="count",
-                    kind="counter",
-                    attributes={"tool.name": tool, "tool.status": "call_error"},
-                )
+                _record_invocation(tool, status="call_error")
                 if isinstance(exc, ToolArgumentsException):
                     raise  # describes the invalid argument only
 
@@ -261,13 +249,7 @@ class Toolbox(State):
                     accumulator.append(chunk)
 
             except Exception as exc:
-                ctx.record_info(
-                    metric="tool.invocations",
-                    value=1,
-                    unit="count",
-                    kind="counter",
-                    attributes={"tool.name": tool, "tool.status": "error"},
-                )
+                _record_invocation(tool, status="error")
                 if isinstance(exc, ToolArgumentsException):
                     raise  # describes the invalid argument only
 
@@ -276,13 +258,7 @@ class Toolbox(State):
             finally:
                 await tool_stream.aclose()  # release the tool stream
 
-            ctx.record_info(
-                metric="tool.invocations",
-                value=1,
-                unit="count",
-                kind="counter",
-                attributes={"tool.name": tool, "tool.status": "success"},
-            )
+            _record_invocation(tool, status="success")
             return MultimodalContent.of(*accumulator)
 
     def handle(
@@ -328,13 +304,7 @@ class Toolbox(State):
         tool: Tool | None = self.tools.get(request.tool)
         if tool is None:
             ctx.log_error(f"Requested unknown tool `{request.tool}` [{request.identifier}]")
-            ctx.record_info(
-                metric="tool.invocations",
-                value=1,
-                unit="count",
-                kind="counter",
-                attributes={"tool.name": request.tool, "tool.status": "unknown"},
-            )
+            _record_invocation(request.tool, status="unknown")
             yield ModelToolResponse(
                 identifier=request.identifier,
                 tool=request.tool,
@@ -352,13 +322,7 @@ class Toolbox(State):
 
             except Exception as exc:
                 _log_failure(request, exc, stage="a call error")
-                ctx.record_info(
-                    metric="tool.invocations",
-                    value=1,
-                    unit="count",
-                    kind="counter",
-                    attributes={"tool.name": request.tool, "tool.status": "call_error"},
-                )
+                _record_invocation(request.tool, status="call_error")
                 yield ModelToolResponse(
                     identifier=request.identifier,
                     tool=request.tool,
@@ -396,13 +360,7 @@ class Toolbox(State):
                                 )
                             )
 
-                ctx.record_info(
-                    metric="tool.invocations",
-                    value=1,
-                    unit="count",
-                    kind="counter",
-                    attributes={"tool.name": request.tool, "tool.status": "success"},
-                )
+                _record_invocation(request.tool, status="success")
                 yield ModelToolResponse(
                     identifier=request.identifier,
                     tool=request.tool,
@@ -421,13 +379,7 @@ class Toolbox(State):
                     " from within",
                     exception=exc,
                 )
-                ctx.record_info(
-                    metric="tool.invocations",
-                    value=1,
-                    unit="count",
-                    kind="counter",
-                    attributes={"tool.name": request.tool, "tool.status": "error"},
-                )
+                _record_invocation(request.tool, status="error")
                 yield ModelToolResponse(
                     identifier=request.identifier,
                     tool=request.tool,
@@ -440,13 +392,7 @@ class Toolbox(State):
 
             except Exception as exc:
                 _log_failure(request, exc, stage="an error")
-                ctx.record_info(
-                    metric="tool.invocations",
-                    value=1,
-                    unit="count",
-                    kind="counter",
-                    attributes={"tool.name": request.tool, "tool.status": "error"},
-                )
+                _record_invocation(request.tool, status="error")
                 yield ModelToolResponse(
                     identifier=request.identifier,
                     tool=request.tool,
@@ -699,6 +645,21 @@ async def _merging_output(  # noqa: C901, PLR0912
     for output in pending.values():
         for part in output:
             yield part
+
+
+def _record_invocation(
+    tool: str,
+    /,
+    *,
+    status: Literal["unknown", "call_error", "error", "success"],
+) -> None:
+    ctx.record_info(
+        metric="tool.invocations",
+        value=1,
+        unit="count",
+        kind="counter",
+        attributes={"tool.name": tool, "tool.status": status},
+    )
 
 
 def _is_reportable(exc: Exception, /) -> bool:
