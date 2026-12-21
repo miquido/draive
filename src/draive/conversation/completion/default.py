@@ -1,4 +1,4 @@
-from collections.abc import AsyncGenerator, MutableMapping, MutableSequence, Sequence
+from collections.abc import AsyncGenerator, Iterator, MutableMapping, MutableSequence, Sequence
 from typing import Any
 
 from haiway import as_list, ctx
@@ -18,11 +18,11 @@ from draive.models import (
     ModelInput,
     ModelInstructions,
     ModelOutput,
-    ModelOutputBlock,
+    ModelOutputChunk,
     ModelReasoning,
-    ModelReasoningChunk,
     ModelToolRequest,
     ModelToolResponse,
+    model_output_blocks,
 )
 from draive.models.types import ModelOutputStream
 from draive.multimodal import Multimodal, MultimodalContent, MultimodalContentPart
@@ -58,10 +58,8 @@ async def conversation_completion(  # noqa: C901, PLR0912, PLR0915
             )
 
         async with ctx.scope(f"conversation.loop_{iteration}"):
-            content_accumulator: MutableSequence[MultimodalContentPart] = []
-            reasoning_accumulator: MutableSequence[ModelReasoningChunk] = []
-            output_accumulator: MutableSequence[ModelOutputBlock] = []
-            tool_requests: MutableSequence[ModelToolRequest] = []
+            chunks_accumulator: MutableSequence[ModelOutputChunk] = []
+            request_events: MutableSequence[ConversationEvent] = []
 
             completion_stream: ModelOutputStream = GenerativeModel.completion(
                 instructions=instructions,
@@ -72,67 +70,30 @@ async def conversation_completion(  # noqa: C901, PLR0912, PLR0915
             )
             try:
                 async for chunk in completion_stream:
-                    if isinstance(chunk, ModelReasoningChunk):
-                        yield chunk
-
-                        if content_accumulator:
-                            content: MultimodalContent = MultimodalContent.of(*content_accumulator)
-                            output_accumulator.append(content)
-                            assistant_turn_accumulator.append(content)
-                            content_accumulator.clear()
-
-                        reasoning_accumulator.append(chunk)
-
-                    elif isinstance(chunk, ModelToolRequest):  # TODO: start handling immediately
+                    chunks_accumulator.append(chunk)
+                    if isinstance(chunk, ModelToolRequest):  # TODO: start handling immediately
                         event: ConversationEvent = ConversationEvent.tool_request(chunk)
+                        request_events.append(event)
                         yield event
-
-                        if content_accumulator:
-                            content: MultimodalContent = MultimodalContent.of(*content_accumulator)
-                            output_accumulator.append(content)
-                            assistant_turn_accumulator.append(content)
-                            content_accumulator.clear()
-
-                        if reasoning_accumulator:
-                            reasoning: Sequence[ModelReasoning] = ModelReasoning.blocks(
-                                reasoning_accumulator
-                            )
-                            output_accumulator.extend(reasoning)
-                            assistant_turn_accumulator.extend(reasoning)
-                            reasoning_accumulator.clear()
-
-                        output_accumulator.append(chunk)
-                        tool_requests.append(chunk)
-                        assistant_turn_accumulator.append(event)
 
                     else:
                         yield chunk
 
-                        if reasoning_accumulator:
-                            reasoning: Sequence[ModelReasoning] = ModelReasoning.blocks(
-                                reasoning_accumulator
-                            )
-                            output_accumulator.extend(reasoning)
-                            assistant_turn_accumulator.extend(reasoning)
-                            reasoning_accumulator.clear()
-
-                        content_accumulator.append(chunk)
-
             finally:
                 await completion_stream.aclose()
 
-            if content_accumulator:
-                content: MultimodalContent = MultimodalContent.of(*content_accumulator)
-                output_accumulator.append(content)
-                assistant_turn_accumulator.append(content)
+            model_output: ModelOutput = ModelOutput.of(*model_output_blocks(chunks_accumulator))
+            model_context.append(model_output)
+            # blocks keep the stream order of requests, the turn holds the events sent for them
+            events: Iterator[ConversationEvent] = iter(request_events)
+            for block in model_output.output:
+                if isinstance(block, ModelToolRequest):
+                    assistant_turn_accumulator.append(next(events))
 
-            if reasoning_accumulator:
-                reasoning: Sequence[ModelReasoning] = ModelReasoning.blocks(reasoning_accumulator)
-                output_accumulator.extend(reasoning)
-                assistant_turn_accumulator.extend(reasoning)
+                else:
+                    assistant_turn_accumulator.append(block)
 
-            model_context.append(ModelOutput.of(*output_accumulator))
-
+            tool_requests: Sequence[ModelToolRequest] = model_output.tool_requests
             if not tool_requests:
                 break  # end of loop
 
