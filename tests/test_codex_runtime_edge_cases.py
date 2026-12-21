@@ -719,6 +719,28 @@ async def test_session_lock_directory_preparation_past_the_deadline_ends_before_
 
 
 @pytest.mark.asyncio
+async def test_session_directory_failing_past_the_deadline_is_not_left_unretrieved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+
+    def failing(
+        self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+    ) -> None:
+        time.sleep(0.2)
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "mkdir", failing)
+    unhandled: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: unhandled.append(context))
+    with pytest.raises(TimeoutError):
+        async with session_lock(tmp_path / "state", str(uuid4()), deadline=Deadline.after(0.05)):
+            pytest.fail("Lock acquired after a failing directory preparation")
+    gc.collect()  # a failure nobody retrieved is reported once its task is collected
+    assert unhandled == []
+
+
+@pytest.mark.asyncio
 async def test_expired_deadline_before_lock_open_opens_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

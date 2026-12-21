@@ -357,6 +357,8 @@ async def _bounded(work: Callable[[], None], *, deadline: Deadline) -> None:
     # waited for past the deadline and when cancelled too, the timeout is reported after it
     timeout = _remaining(deadline)
     working: asyncio.Task[None] = asyncio.create_task(asyncio.to_thread(work))
+    # what fails past the deadline is of no concern, the timeout is reported
+    working.add_done_callback(discard_outcome)
     try:
         await asyncio.wait_for(asyncio.shield(working), timeout=timeout)
     finally:
