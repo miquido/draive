@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.128.0
+
+### Changed
+
+- **Breaking:** `DecisionModel.decide` and `DecisionGeneration.decide` raise `ValueError` instead of
+    `AssertionError` for empty questions or questions with repeated identifiers, also under
+    `python -O`, which used to skip the check.
+- Internal refactoring of the Ollama, System One and Gemini decision adapters: one owner for the
+    question keys, the expansion of a selection into one question per option and its reassembly,
+    the level criteria and the choice of the rated level. Each adapter keeps its own wire types,
+    limits and confidence.
+
 ## 0.127.3
 
 ### Changed

@@ -29,12 +29,10 @@ from draive.models import (
     DecisionCheckAnswer,
     DecisionChoice,
     DecisionChoiceAnswer,
-    DecisionOption,
     DecisionQuestion,
     DecisionRating,
     DecisionRatingAnswer,
     DecisionSelection,
-    DecisionSelectionAnswer,
     ModelException,
     ModelInputInvalid,
     ModelOutputFailed,
@@ -42,6 +40,13 @@ from draive.models import (
     record_decision_invocation,
     record_decision_metrics,
     record_usage_metrics,
+)
+from draive.models._decision_keys import (
+    level_criterion,
+    question_key,
+    rated_level_index,
+    selection_answer,
+    selection_questions,
 )
 from draive.multimodal import ArtifactContent, Multimodal, MultimodalContent, TextContent
 from draive.resources import ResourceContent, ResourceReference
@@ -191,7 +196,7 @@ class GeminiDecisions(GeminiAPI):
                 return tuple(
                     _answer(
                         question,
-                        key=_question_key(index),
+                        key=question_key(index),
                         answers=answers,
                     )
                     for index, question in enumerate(questions)
@@ -316,11 +321,9 @@ def _request_questions(
     questions: Sequence[DecisionQuestion],
     /,
 ) -> dict[str, QuestionParam]:
-    # questions are keyed by their position, selections are resolved as
-    # an independent noul question for each of their options
     request: dict[str, QuestionParam] = {}
     for index, question in enumerate(questions):
-        key: str = _question_key(index)
+        key: str = question_key(index)
         match question:
             case DecisionCheck():
                 request[key] = _noul_question(question.criteria)
@@ -329,17 +332,15 @@ def _request_questions(
                 request[key] = _choice_question(question)
 
             case DecisionSelection():
-                for option_index, option in enumerate(question.options):
-                    request[_option_key(key, index=option_index)] = _noul_question(
-                        _option_instructions(question.criteria, option=option)
-                    )
+                for option_key, instructions in selection_questions(question, key=key):
+                    request[option_key] = _noul_question(instructions)
 
             case DecisionRating():
                 _validate_criteria(question.identifier, criteria=question.levels)
                 request[key] = {
                     "type": "score",
                     "instructions": question.criteria,
-                    "criteria": [_level_criterion(level) for level in question.levels],
+                    "criteria": [level_criterion(level) for level in question.levels],
                 }
 
     if len(request) > _MAX_QUESTIONS:
@@ -349,36 +350,6 @@ def _request_questions(
         )
 
     return request
-
-
-def _question_key(
-    index: int,
-    /,
-) -> str:
-    return f"q{index}"
-
-
-def _option_key(
-    key: str,
-    /,
-    *,
-    index: int,
-) -> str:
-    return f"{key}_{index}"
-
-
-def _option_instructions(
-    instructions: str,
-    /,
-    *,
-    option: DecisionOption,
-) -> str:
-    if option.description:
-        return (
-            f"{instructions}\n\nDoes this option apply? {option.identifier}: {option.description}"
-        )
-
-    return f"{instructions}\n\nDoes this option apply? {option.identifier}"
 
 
 def _noul_question(
@@ -423,17 +394,6 @@ def _validate_criteria(
         raise ValueError(f"Decision question '{key}' supports up to {_MAX_CRITERIA} criteria")
 
 
-def _level_criterion(
-    level: DecisionOption,
-    /,
-) -> str:
-    # score criteria are plain descriptions, the level position is its value
-    if level.description:
-        return f"{level.identifier}: {level.description}"
-
-    return level.identifier
-
-
 def _answer(
     question: DecisionQuestion,
     /,
@@ -449,7 +409,11 @@ def _answer(
             return _choice_answer(question, answer=answers.get(key))
 
         case DecisionSelection():
-            return _selection_answer(question, key=key, answers=answers)
+            return selection_answer(
+                question,
+                key=key,
+                probability=lambda option_key: _noul_probability(answers.get(option_key)),
+            )
 
         case DecisionRating():
             return _rating_answer(question, answer=answers.get(key))
@@ -505,30 +469,14 @@ def _choice_answer(
     raise ValueError("Decision completed without a matching choice answer")
 
 
-def _selection_answer(
-    question: DecisionSelection,
+def _noul_probability(
+    answer: Answer | None,
     /,
-    *,
-    key: str,
-    answers: Mapping[str, Answer],
-) -> DecisionSelectionAnswer:
-    probabilities: dict[str, float] = {}
-    for index, option in enumerate(question.options):
-        answer: Answer | None = answers.get(_option_key(key, index=index))
-        if not isinstance(answer, NoulAnswer):
-            raise ValueError("Decision completed without a matching noul answer")
+) -> float | None:
+    if isinstance(answer, NoulAnswer):
+        return answer.noul
 
-        probabilities[option.identifier] = answer.noul
-
-    return DecisionSelectionAnswer(
-        identifier=question.identifier,
-        selected=tuple(
-            option
-            for option in question.options
-            if probabilities[option.identifier] >= 0.5  # noqa: PLR2004
-        ),
-        meta=Meta.of({"probabilities": probabilities}),
-    )
+    return None
 
 
 def _rating_answer(
@@ -545,12 +493,7 @@ def _rating_answer(
         answer.probabilities.get(str(index), 0.0) for index in range(len(question.levels))
     )
     last: int = len(question.levels) - 1
-    index: int
-    if any(probabilities):
-        index = max(range(len(probabilities)), key=probabilities.__getitem__)
-
-    else:
-        index = min(max(round(answer.score), 0), last)
+    index: int = rated_level_index(probabilities, score=answer.score)
 
     return DecisionRatingAnswer(
         identifier=question.identifier,
