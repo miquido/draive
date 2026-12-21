@@ -5,6 +5,7 @@ import time
 import tomllib
 from collections.abc import AsyncGenerator, Mapping
 from pathlib import Path
+from types import TracebackType
 from typing import Any
 from uuid import uuid4
 
@@ -162,6 +163,66 @@ async def test_failure_during_stream_close_propagates_without_event() -> None:
                 break
         with pytest.raises(CodexFailed, match="cleanup failure"):
             await stream.aclose()
+
+
+class _HeldStream(AsyncGenerator[MultimodalContentPart | ProcessingEvent]):
+    # unlike a native generator, it still holds its resources after failing, until closed
+    def __init__(self, closing: Exception | None = None) -> None:
+        self.closing = closing
+        self.closed = False
+
+    async def asend(self, value: None) -> MultimodalContentPart | ProcessingEvent:
+        raise CodexFailed("failure")
+
+    async def athrow(
+        self,
+        typ: type[BaseException] | BaseException,
+        val: object = None,
+        tb: TracebackType | None = None,
+        /,
+    ) -> MultimodalContentPart | ProcessingEvent:
+        raise typ if isinstance(typ, BaseException) else typ()
+
+    async def aclose(self) -> None:
+        self.closed = True
+        if self.closing is not None:
+            raise self.closing
+
+
+@pytest.mark.asyncio
+async def test_failure_event_follows_stream_release() -> None:
+    stream = _HeldStream()
+    closed_at_event: list[bool] = []
+    async with ctx.scope(
+        "test",
+        CodexRunner(
+            binary="unused", credential=CodexApiKey(value="dummy"), running=lambda _: stream
+        ),
+    ):
+        with pytest.raises(CodexFailed, match="failure"):
+            async for chunk in codex_agent("held").call(input="hello"):
+                if isinstance(chunk, ProcessingEvent) and chunk.event == "codex.failed":
+                    closed_at_event.append(stream.closed)
+    assert closed_at_event == [True]
+
+
+@pytest.mark.asyncio
+async def test_failure_survives_stream_release_failure() -> None:
+    stream = _HeldStream(closing=RuntimeError("cleanup"))
+    events: list[ProcessingEvent] = []
+    async with ctx.scope(
+        "test",
+        CodexRunner(
+            binary="unused", credential=CodexApiKey(value="dummy"), running=lambda _: stream
+        ),
+    ):
+        with pytest.raises(CodexFailed, match="failure") as failure:
+            async for chunk in codex_agent("held").call(input="hello"):
+                if isinstance(chunk, ProcessingEvent):
+                    events.append(chunk)
+    assert failure.value.__notes__ == ["Cleanup failed with RuntimeError"]
+    assert [event.event for event in events] == ["codex.failed"]
+    assert events[0].meta == {"error": "CodexFailed"}
 
 
 @pytest.mark.asyncio

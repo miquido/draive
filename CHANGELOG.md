@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.128.0
+
+### Fixed
+
+- A Codex agent run that fails releases its run (the stream of the `CodexRunning`, with the
+    process, the session lock and the staged configuration it holds) before it yields the
+    `codex.failed` event, as the Claude Code agent does, and a failure while releasing it is added
+    as a note to the original error instead of replacing it. The default runner already released
+    on failure; this matters for `CodexRunning` implementations that release on `aclose()`.
+
 ## 0.127.3
 
 ### Changed
