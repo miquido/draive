@@ -8,6 +8,7 @@ from draive.evaluation import (
     PreparedEvaluator,
     PreparedEvaluatorScenario,
 )
+from draive.guardrails._translation import translated
 from draive.guardrails.metrics import guardrails_verdict
 from draive.guardrails.quality.types import GuardrailsQualityException, GuardrailsQualityVerifying
 from draive.guardrails.types import GuardrailsException, GuardrailsFailure
@@ -115,29 +116,24 @@ class GuardrailsQualityVerification(State):
             When the verification itself fails, i.e. the evaluator errors.
         """
         content = MultimodalContent.of(content)
-        try:
-            await self._verifying(
-                content,
-                **extra,
-            )
 
-        except GuardrailsQualityException, GuardrailsFailure:
-            raise
-
-        except GuardrailsException as exc:
-            raise GuardrailsQualityException(
+        def blocked(exc: GuardrailsException) -> GuardrailsQualityException:
+            return GuardrailsQualityException(
                 f"Quality guardrails triggered: {exc}",
                 content=content,
                 reason=str(exc),
                 meta=exc.meta,
-            ) from exc
+            )
 
-        except Exception as exc:
-            raise GuardrailsFailure(
-                f"Quality guardrails failed: {exc}",
-                cause=exc,
-                meta={"error_type": exc.__class__.__name__},
-            ) from exc
+        await translated(
+            self._verifying(
+                content,
+                **extra,
+            ),
+            verdict=GuardrailsQualityException,
+            blocked=blocked,
+            failure="Quality guardrails failed",
+        )
 
     _verifying: GuardrailsQualityVerifying
 
