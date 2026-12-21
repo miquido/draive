@@ -880,6 +880,48 @@ async def test_abandoned_config_write_failing_later_is_not_left_unretrieved(
         release.set()
 
 
+@pytest.mark.asyncio
+async def test_config_write_failing_after_a_cancellation_is_not_left_unretrieved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import threading
+
+    release = threading.Event()
+    original = codex_process._write_config
+
+    def stalled(directory: str, files: Mapping[str, str], commit: Commit) -> None:
+        release.wait(5)
+        original(directory, files, commit)
+
+    monkeypatch.setattr(codex_process, "_write_config", stalled)
+    unhandled: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: unhandled.append(context))
+    directory = tmp_path / "root" / "config"
+    directory.mkdir(parents=True)
+    try:
+        staging = asyncio.create_task(
+            codex_process._stage(
+                str(directory), {"config.toml": "x = 1\n"}, deadline=Deadline.after(10)
+            )
+        )
+        await asyncio.sleep(0.1)  # the worker waits
+        staging.cancel()
+        await asyncio.sleep(0.05)  # the staging waits for the worker it abandoned
+        directory.rmdir()  # the run removed its directories meanwhile, the worker fails then
+        directory.parent.rmdir()
+        release.set()
+        # not awaited - the traceback of the cancellation raised again would keep the worker
+        await asyncio.wait((staging,))
+        assert staging.cancelled()
+        del staging
+        gc.collect()  # a failure nobody retrieved is reported once its task is collected
+        assert unhandled == []
+
+    finally:
+        release.set()
+
+
 def _until_quiet(directory: Path) -> None:
     import time
 

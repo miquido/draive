@@ -332,6 +332,7 @@ async def bundled_catalog(
 async def _discard(directory: str, files: Sequence[str], writing: asyncio.Task[None]) -> None:
     # an abandoned write can still land, the files are removed once it finished
     await asyncio.wait((writing,))
+    discard_outcome(writing)  # it fails once the run removed its directory
     await asyncio.to_thread(_remove_config, directory, files)
 
 
