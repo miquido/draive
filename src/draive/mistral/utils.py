@@ -9,6 +9,7 @@ from mistralai.client.errors import MistralError
 from mistralai.client.types.basemodel import Unset
 
 from draive.models import ModelOutputFailed
+from draive.models.metrics import RATE_LIMIT_STATUS
 
 __all__ = (
     "mistral_error_reason",
@@ -38,7 +39,6 @@ def unwrap_missing_list_to_unset[Value](
         return list(value)
 
 
-RATE_LIMIT_STATUS_CODE: int = 429
 _MAX_DETAIL_LENGTH: int = 300
 
 
@@ -90,7 +90,7 @@ def mistral_failures(
         yield
 
     except MistralError as exc:
-        if exc.status_code == RATE_LIMIT_STATUS_CODE:
+        if exc.status_code == RATE_LIMIT_STATUS:
             raise
 
         raise ModelOutputFailed(

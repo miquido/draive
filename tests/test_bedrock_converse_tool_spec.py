@@ -56,7 +56,7 @@ def test_tool_config_without_description_passes_validation() -> None:
     assert tool_config is not None
     tool_spec = tool_config["tools"][0]["toolSpec"]
     assert "description" not in tool_spec
-    # missing parameters have to be replaced with an empty object schema
+    # a tool without arguments declares an empty object schema
     assert tool_spec["inputSchema"] == {
         "json": {
             "type": "object",

@@ -1,3 +1,4 @@
+import json
 from asyncio import sleep
 from collections.abc import (
     AsyncGenerator,
@@ -19,12 +20,14 @@ from typing import (
     Required,
     Self,
     TypedDict,
+    cast,
     final,
     runtime_checkable,
 )
 
 from haiway import (
     BasicValue,
+    DefaultFactory,
     Meta,
     MetaValues,
     State,
@@ -323,6 +326,13 @@ class ModelToolParametersSpecification(TypedDict, total=False):
     additionalProperties: Required[Literal[False]]
 
 
+_EMPTY_TOOL_PARAMETERS: ModelToolParametersSpecification = {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": False,
+}
+
+
 @final
 class ModelToolFunctionSpecification(State, serializable=True):
     """Serializable tool declaration exposed to a provider.
@@ -334,7 +344,8 @@ class ModelToolFunctionSpecification(State, serializable=True):
     description
         Optional model-facing description of tool behavior.
     parameters
-        Optional argument schema expected by the tool.
+        Argument schema expected by the tool, an empty object schema when the tool
+        takes no arguments.
     meta
         Additional metadata propagated with this declaration.
     """
@@ -345,7 +356,7 @@ class ModelToolFunctionSpecification(State, serializable=True):
         *,
         name: str,
         description: str | None = None,
-        parameters: ModelToolParametersSpecification | None = None,
+        parameters: ModelToolParametersSpecification = _EMPTY_TOOL_PARAMETERS,
         meta: Meta | MetaValues | None = None,
     ) -> Self:
         """Create a tool function specification with normalized metadata.
@@ -357,7 +368,7 @@ class ModelToolFunctionSpecification(State, serializable=True):
         description
             Optional model-facing tool description.
         parameters
-            Optional argument schema for tool invocation.
+            Argument schema for tool invocation, an empty object schema by default.
         meta
             Optional metadata merged into the resulting state.
 
@@ -375,7 +386,7 @@ class ModelToolFunctionSpecification(State, serializable=True):
 
     name: str
     description: str | None = None
-    parameters: ModelToolParametersSpecification | None = None
+    parameters: ModelToolParametersSpecification = DefaultFactory(lambda: _EMPTY_TOOL_PARAMETERS)
     meta: Meta = Meta.empty
 
 
@@ -506,6 +517,79 @@ class ModelToolRequest(State, serializable=True):
             arguments=arguments if arguments is not None else {},
             handling=handling,
             meta=Meta.of(meta),
+        )
+
+    @classmethod
+    def decoded(
+        cls,
+        identifier: str,
+        /,
+        *,
+        tool: str,
+        arguments: str | Mapping[str, Any] | None,
+        provider: str,
+        model: str,
+        meta: Meta | MetaValues | None = None,
+    ) -> Self:
+        """Create a tool request from arguments as received from a provider.
+
+        Parameters
+        ----------
+        identifier
+            Provider-generated tool call identifier.
+        tool
+            Requested tool name.
+        arguments
+            Arguments as a JSON object string or an already decoded mapping. ``None``,
+            a blank string and an explicit JSON ``null`` stand for no arguments.
+        provider
+            Provider identifier used when reporting invalid arguments.
+        model
+            Provider model identifier used when reporting invalid arguments.
+        meta
+            Optional metadata attached to the request.
+
+        Returns
+        -------
+        Self
+            Tool request instance.
+
+        Raises
+        ------
+        ModelOutputInvalid
+            If the arguments are not valid JSON or do not decode into an object.
+        """
+        decoded: Any
+        if isinstance(arguments, str):
+            try:
+                decoded = json.loads(arguments) if arguments.strip() else None
+
+            # malformed JSON raises ValueError, a too deeply nested one RecursionError
+            except (ValueError, RecursionError) as exc:
+                raise ModelOutputInvalid(
+                    provider=provider,
+                    model=model,
+                    reason=f"Tool arguments decoding error - {type(exc).__name__}: {exc}",
+                ) from exc
+
+        else:
+            decoded = arguments
+
+        if decoded is None:
+            return cls.of(identifier, tool=tool, meta=meta)
+
+        if not isinstance(decoded, Mapping):
+            raise ModelOutputInvalid(
+                provider=provider,
+                model=model,
+                reason=f"Tool arguments are not an object - {type(decoded).__name__}",
+            )
+
+        return cls.of(
+            identifier,
+            tool=tool,
+            arguments=cast(Mapping[str, BasicValue], decoded),
+            meta=meta,
         )
 
     identifier: str
@@ -834,7 +918,8 @@ class ModelOutputLimit(ModelException):
     model
         Provider model identifier used for generation.
     max_output_tokens
-        Maximum output token budget configured for the call.
+        Maximum output token budget configured for the call, ``None`` when no limit
+        was configured and the provider limit is not known.
 
     Notes
     -----
@@ -850,15 +935,16 @@ class ModelOutputLimit(ModelException):
         *,
         provider: str,
         model: str,
-        max_output_tokens: int,
+        max_output_tokens: int | None,
     ) -> None:
         super().__init__(
-            f"Exceeded output limit of {max_output_tokens} tokens"
-            f" for {model} model provided by {provider}",
+            "Exceeded output limit"
+            + ("" if max_output_tokens is None else f" of {max_output_tokens} tokens")
+            + f" for {model} model provided by {provider}",
             provider=provider,
             model=model,
         )
-        self.max_output_tokens: int = max_output_tokens
+        self.max_output_tokens: int | None = max_output_tokens
 
 
 @final

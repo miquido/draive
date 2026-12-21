@@ -2,16 +2,38 @@
 
 ## 0.128.0
 
-### Changed
+### Breaking
 
-- **Breaking:** `PostgresVectorIndex` raises `ValueError` instead of `AssertionError` for a
+- `PostgresVectorIndex` raises `ValueError` instead of `AssertionError` for a
     non-positive `mmr_multiplier`, an `attribute` that is neither a path nor a function, and a
     `score_threshold` given without a `query`.
-- **Breaking:** `SurrealConversationMemory` rejects the legacy offset pagination tokens, `"0"`
+- `SurrealConversationMemory` rejects the legacy offset pagination tokens, `"0"`
     included, with `ValueError`.
-- **Breaking:** `SurrealSessionContext.__aexit__` and `SurrealTransactionContext.__aexit__`
+- `SurrealSessionContext.__aexit__` and `SurrealTransactionContext.__aexit__`
     return `bool | None` and take their arguments positional-only, as
     `contextlib.AbstractAsyncContextManager` does; implementations returning `None` still conform.
+- `ModelOutputLimit.max_output_tokens` is `int | None`: `None` when the call had no
+    configured limit (it was `0`), and the message then omits the token count.
+- `BedrockInputGuardraisConfig` and `BedrockOutputGuardraisConfig` are renamed
+    `BedrockInputGuardrailsConfig` and `BedrockOutputGuardrailsConfig`.
+- `BedrockChatConfig.guardrail`, a `BedrockGuardrail(identifier=, version=)`, replaces
+    `guardrail_identifier` and `guardrail_version`, so a half-set guardrail is no longer possible
+    (it was skipped silently).
+- An output selection a provider does not support raises `NotImplementedError` from
+    Anthropic, Ollama and Bedrock, as the other adapters do (it was `ModelOutputFailed` or
+    `ModelInputInvalid`).
+- `ModelToolFunctionSpecification.parameters` is always present and defaults to the
+    empty object schema, `None` is no longer accepted. Every adapter sends it as is; Gemini live and
+    OpenAI realtime now send the explicit empty schema for a tool without arguments.
+- Ollama and Bedrock read their config when the response stream is first consumed, as
+    the other adapters do (it was when the call was made).
+
+### Added
+
+- `ModelToolRequest.decoded` decodes the tool arguments received from a provider into a request.
+
+### Changed
+
 - `Surreal.transaction()` hands the failure of its scope exit, such as a task spawned within the
     transaction which fails, to the transaction exit, which rolls back instead of committing; a
     failed commit reaches the session exit instead of a later failure replacing it.
@@ -19,6 +41,16 @@
     missing resource when both match, and every message ends with
     `[provider=aws_<service> operation=<operation> resource=<resource>]`. S3 messages gain that
     suffix, SQS messages name the queue as `resource=` instead of `queue=`.
+- Tool arguments are decoded the same way in every adapter: argument errors carry the same
+    reasons, and blank or whitespace-only arguments, as well as JSON `null`, are `{}` everywhere.
+- An error while building a request, other than an unsupported capability, is `ModelInputInvalid`
+    in every completion adapter. Previously some reached the caller raw (Gemini request config,
+    Anthropic tools) or as `ModelOutputFailed` (Anthropic system, thinking and output config,
+    Ollama response format and tools).
+- Gemini generating, like Gemini live, maps errors whose message contains `RESOURCE_EXHAUSTED` or
+    `quota` to a rate limit (`ModelQuotaLimit` when the reported quota is zero, `ModelRateLimit`
+    otherwise), and errors with `UNAVAILABLE` in the message or status 503 to a retryable
+    `ModelRateLimit`.
 
 ### Fixed
 

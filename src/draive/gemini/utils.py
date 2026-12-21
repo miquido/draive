@@ -6,10 +6,13 @@ from google.genai.types import SpeechConfigDict, ThinkingConfigDict, ThinkingLev
 from haiway import BasicValue, Missing
 
 from draive.gemini.config import GeminiConfig
+from draive.models import ModelException, ModelOutputFailed, model_rate_limit
+from draive.models.metrics import RATE_LIMIT_STATUS as RATE_LIMIT_STATUS_CODE
 
 __all__ = (
     "RATE_LIMIT_STATUS_CODE",
     "UNAVAILABLE_STATUS_CODE",
+    "api_failure",
     "combined_input_tokens",
     "quota_limit",
     "quota_limit_details",
@@ -18,7 +21,6 @@ __all__ = (
     "unwrap_missing",
 )
 
-RATE_LIMIT_STATUS_CODE = 429
 UNAVAILABLE_STATUS_CODE = 503
 
 
@@ -143,6 +145,62 @@ def _resolve_thinking_level(
 
         case "xhigh":
             return ThinkingLevel.XHIGH
+
+
+def api_failure(
+    error: APIError,
+    /,
+    *,
+    model: str,
+) -> ModelException:
+    """Translate a Gemini SDK error into a typed model failure.
+
+    Parameters
+    ----------
+    error
+        SDK error raised by the request.
+    model
+        Provider model identifier used for the request.
+
+    Returns
+    -------
+    ModelException
+        Rate limit for exhausted quotas, retryable rate limit for temporary unavailability
+        and a generic output failure for any other error.
+    """
+    # the Live API reports failures through websocket close codes, so the failure
+    # is also recognized from the reason carried within the error message
+    details: str = str(error)
+    if (
+        error.code == RATE_LIMIT_STATUS_CODE
+        or "RESOURCE_EXHAUSTED" in details
+        or "quota" in details.lower()
+    ):
+        return model_rate_limit(
+            provider="gemini",
+            model=model,
+            retry_after=None,
+            quota_limit=quota_limit(error),
+        )
+
+    if (
+        error.code == UNAVAILABLE_STATUS_CODE
+        or error.status == "UNAVAILABLE"
+        or "UNAVAILABLE" in details
+    ):
+        # temporary capacity failures are retryable, same as rate limits
+        return model_rate_limit(
+            provider="gemini",
+            model=model,
+            retry_after=None,
+            error_code="unavailable",
+        )
+
+    return ModelOutputFailed(
+        provider="gemini",
+        model=model,
+        reason=details,
+    )
 
 
 def quota_limit(error: APIError) -> int | None:

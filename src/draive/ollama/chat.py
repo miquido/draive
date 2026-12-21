@@ -12,7 +12,6 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
-    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -25,6 +24,7 @@ from draive.models import (
     ModelTools,
     ModelToolSpecification,
     ModelToolsSelection,
+    request_building,
 )
 from draive.models.metrics import provider_rate_limit, record_model_invocation, record_usage_metrics
 from draive.multimodal import MultimodalContent, TextContent
@@ -38,7 +38,7 @@ __all__ = ("OllamaChat",)
 
 
 class OllamaChat(OllamaAPI):
-    def completion(
+    async def completion(  # noqa: C901, PLR0912
         self,
         *,
         instructions: ModelInstructions,
@@ -48,26 +48,8 @@ class OllamaChat(OllamaAPI):
         config: OllamaChatConfig | None = None,
         **extra: Any,
     ) -> ModelOutputStream:
-        return self._completion_stream(
-            instructions=instructions,
-            tools=tools,
-            context=context,
-            output=output,
-            config=config or ctx.state(OllamaChatConfig),
-            **extra,
-        )
-
-    async def _completion_stream(  # noqa: C901, PLR0912
-        self,
-        *,
-        instructions: ModelInstructions,
-        tools: ModelTools,
-        context: ModelContext,
-        output: ModelOutputSelection,
-        config: OllamaChatConfig,
-        **extra: Any,
-    ) -> ModelOutputStream:
         async with ctx.scope("model.invocation"):
+            config = config or ctx.state(OllamaChatConfig)
             record_model_invocation(
                 provider="ollama",
                 model=config.model,
@@ -82,8 +64,12 @@ class OllamaChat(OllamaAPI):
                 thinking=config.thinking,
             )
 
+            # prepare the request outside of the request handling
             messages: list[Message]
-            try:
+            request_format: Literal["json"] | dict[str, Any] | None
+            request_tools: list[Tool] | None
+            request_options: Options
+            with request_building(provider="ollama", model=config.model):
                 # eagerly materialize to convert context errors to ModelInputInvalid here
                 messages = list(
                     _context_messages(
@@ -91,13 +77,19 @@ class OllamaChat(OllamaAPI):
                         context=context,
                     )
                 )
-
-            except Exception as exc:
-                raise ModelInputInvalid(
-                    provider="ollama",
-                    model=config.model,
-                    reason=str(exc) or type(exc).__name__,
-                ) from exc
+                request_format = _response_format(output)
+                request_tools = _tools_as_tool_config(
+                    tools.specification,
+                    tool_selection=tools.selection,
+                )
+                request_options = Options(
+                    temperature=unwrap_missing(config.temperature),
+                    num_predict=unwrap_missing(config.max_output_tokens),
+                    top_k=unwrap_missing(config.top_k),
+                    top_p=unwrap_missing(config.top_p),
+                    seed=unwrap_missing(config.seed),
+                    stop=unwrap_missing(config.stop_sequences),
+                )
 
             input_tokens: int | None = None
             output_tokens: int | None = None
@@ -110,19 +102,9 @@ class OllamaChat(OllamaAPI):
                     await self._client.chat(  # pyright: ignore[reportUnknownMemberType]
                         model=config.model,
                         messages=messages,
-                        format=_response_format(output),
-                        tools=_tools_as_tool_config(
-                            tools.specification,
-                            tool_selection=tools.selection,
-                        ),
-                        options=Options(
-                            temperature=unwrap_missing(config.temperature),
-                            num_predict=unwrap_missing(config.max_output_tokens),
-                            top_k=unwrap_missing(config.top_k),
-                            top_p=unwrap_missing(config.top_p),
-                            seed=unwrap_missing(config.seed),
-                            stop=unwrap_missing(config.stop_sequences),
-                        ),
+                        format=request_format,
+                        tools=request_tools,
+                        options=request_options,
                         think=unwrap_missing(config.thinking),
                         stream=True,
                     ),
@@ -155,7 +137,7 @@ class OllamaChat(OllamaAPI):
                         raise ModelOutputLimit(
                             provider="ollama",
                             model=config.model,
-                            max_output_tokens=unwrap_missing(config.max_output_tokens) or 0,
+                            max_output_tokens=unwrap_missing(config.max_output_tokens),
                         )
 
             except ModelException as exc:
@@ -325,15 +307,7 @@ def _tool_specification_as_tool(
         function=Tool.Function.model_construct(
             name=tool.name,
             description=tool.description,
-            parameters=cast(
-                Any,
-                tool.parameters
-                or {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": False,
-                },
-            ),
+            parameters=cast(Any, tool.parameters),
         ),
     )
 

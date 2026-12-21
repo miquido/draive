@@ -38,11 +38,9 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
-    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
-    ModelOutputInvalid,
     ModelOutputLimit,
     ModelOutputSelection,
     ModelOutputStream,
@@ -55,7 +53,9 @@ from draive.models import (
     model_rate_limit,
     record_model_invocation,
     record_usage_metrics,
+    request_building,
 )
+from draive.models.metrics import RATE_LIMIT_STATUS, zero_quota
 from draive.multimodal import (
     ArtifactContent,
     MultimodalContent,
@@ -65,8 +65,6 @@ from draive.multimodal import (
 from draive.resources import ResourceContent, ResourceReference
 
 __all__ = ("MistralCompletions",)
-
-RATE_LIMIT_STATUS_CODE: int = 429
 
 
 class MistralCompletions(MistralAPI):
@@ -96,31 +94,19 @@ class MistralCompletions(MistralAPI):
                 reasoning_effort=config.reasoning_effort,
             )
 
+            # prepare the request outside of the request handling
             tool_choice: ChatCompletionStreamRequestToolChoiceTypedDict
             tools_list: list[ChatCompletionStreamRequestToolTypedDict]
-            tool_choice, tools_list = _tools_as_tool_config(
-                tools.specification,
-                tool_selection=tools.selection,
-            )
-
-            # prepare the request outside of the request handling, errors
-            # of building it are input errors instead of output failures
-            try:
+            with request_building(provider="mistral", model=config.model):
+                tool_choice, tools_list = _tools_as_tool_config(
+                    tools.specification,
+                    tool_selection=tools.selection,
+                )
                 request_messages = _build_messages(
                     context=context,
                     instructions=instructions,
                 )
                 request_response_format = _response_format(output)
-
-            except NotImplementedError:
-                raise  # an unsupported capability is not an invalid input
-
-            except Exception as exc:
-                raise ModelInputInvalid(
-                    provider="mistral",
-                    model=config.model,
-                    reason=str(exc),
-                ) from exc
 
             usage: UsageInfo = UsageInfo()
             usage_recorded = False
@@ -252,7 +238,7 @@ class MistralCompletions(MistralAPI):
                             raise ModelOutputLimit(
                                 provider="mistral",
                                 model=config.model,
-                                max_output_tokens=0
+                                max_output_tokens=None
                                 if config.max_output_tokens is Missing
                                 else config.max_output_tokens,
                             )
@@ -268,26 +254,15 @@ class MistralCompletions(MistralAPI):
                 raise exc
 
             except Exception as exc:
-                if isinstance(exc, MistralError) and exc.status_code == RATE_LIMIT_STATUS_CODE:
-                    quota_capacity: int | None = None
-                    for header in ("x-ratelimit-limit-req-minute",):
-                        value = exc.headers.get(header)
-                        if value is None:
-                            continue
-
-                        try:
-                            if float(value) == 0:
-                                quota_capacity = 0
-                                break
-
-                        except ValueError:
-                            continue
-
+                if isinstance(exc, MistralError) and exc.status_code == RATE_LIMIT_STATUS:
                     raise model_rate_limit(
                         provider="mistral",
                         model=config.model,
                         retry_after=exc.headers.get("Retry-After"),
-                        quota_limit=quota_capacity,
+                        quota_limit=zero_quota(
+                            exc.headers,
+                            ("x-ratelimit-limit-req-minute",),
+                        ),
                     ) from exc
 
                 raise ModelOutputFailed(
@@ -361,36 +336,12 @@ def _tool_request(
         )
         return None
 
-    decoded: Any = tool_call.function.arguments
-    if isinstance(decoded, str):
-        try:
-            decoded = json.loads(decoded) if decoded.strip() else None
-
-        except Exception as exc:
-            raise ModelOutputInvalid(
-                provider="mistral",
-                model=model,
-                reason=f"Tool arguments decoding error - {type(exc).__name__}: {exc}",
-            ) from exc
-
-    arguments: dict[str, Any]
-    if decoded is None:
-        arguments = {}
-
-    elif isinstance(decoded, dict):
-        arguments = cast(dict[str, Any], decoded)
-
-    else:
-        raise ModelOutputInvalid(
-            provider="mistral",
-            model=model,
-            reason=f"Tool arguments are not an object - {type(decoded).__name__}",
-        )
-
-    return ModelToolRequest.of(
+    return ModelToolRequest.decoded(
         identifier,
         tool=tool_call.function.name,
-        arguments=arguments,
+        arguments=tool_call.function.arguments,
+        provider="mistral",
+        model=model,
     )
 
 
@@ -598,18 +549,12 @@ def _content_chunk_as_content_element(
 def _tool_specification_as_tool(
     tool: ModelToolSpecification,
 ) -> ToolTypedDict:
-    # Mistral requires a valid JSON schema object for parameters; provide a minimal placeholder
     return {
         "type": "function",
         "function": {
             "name": tool.name,
             "description": tool.description or "",
-            "parameters": cast(dict[str, Any], tool.parameters)
-            or {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": False,
-            },
+            "parameters": cast(dict[str, Any], tool.parameters),
         },
     }
 

@@ -172,24 +172,19 @@ def tool_parameters(
     # server schemas carry keywords the specification does not declare (`default`,
     # `minimum`...), decoding skips them while validating the rest, arguments stay closed
     try:
-        parameters: ModelToolParametersSpecification | None = (
-            ModelToolFunctionSpecification.from_mapping(
-                {
-                    "name": name,
-                    "parameters": {
-                        **_counted_object(_Translation(input_schema).translated_arguments()),
-                        "additionalProperties": False,
-                    },
+        parameters: ModelToolParametersSpecification = ModelToolFunctionSpecification.from_mapping(
+            {
+                "name": name,
+                "parameters": {
+                    **_counted_object(_Translation(input_schema).translated_arguments()),
+                    "additionalProperties": False,
                 },
-                ignore_extra=True,
-            ).parameters
-        )
+            },
+            ignore_extra=True,
+        ).parameters
 
     except ValidationError as exc:
         raise SchemaRejected(str(exc)) from exc
-
-    if parameters is None:
-        raise SchemaRejected("arguments are missing")
 
     return parameters
 

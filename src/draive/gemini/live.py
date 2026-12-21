@@ -34,10 +34,8 @@ from draive.gemini.content import (
     part_as_stream_elements,
 )
 from draive.gemini.utils import (
-    RATE_LIMIT_STATUS_CODE,
-    UNAVAILABLE_STATUS_CODE,
+    api_failure,
     combined_input_tokens,
-    quota_limit,
     speech_config,
     thinking_config,
 )
@@ -48,7 +46,6 @@ from draive.models import (
     ModelInstructions,
     ModelOutput,
     ModelOutputBlock,
-    ModelOutputFailed,
     ModelSession,
     ModelSessionEvent,
     ModelSessionInputChunk,
@@ -60,7 +57,6 @@ from draive.models import (
     ModelTools,
 )
 from draive.models.metrics import (
-    model_rate_limit,
     record_model_invocation,
     record_usage_metrics,
 )
@@ -199,34 +195,9 @@ class GeminiLive(GeminiAPI):
                         message: LiveServerMessage = await anext(read_stream)
 
                     except APIError as exc:
-                        # the Live API reports failures through websocket close codes,
-                        # so a rate limit is only recognizable from the close reason
-                        exc_details: str = str(exc)
-                        if (
-                            exc.code == RATE_LIMIT_STATUS_CODE
-                            or "RESOURCE_EXHAUSTED" in exc_details
-                            or "quota" in exc_details.lower()
-                        ):
-                            raise model_rate_limit(
-                                provider="gemini",
-                                model=config.model,
-                                retry_after=None,
-                                quota_limit=quota_limit(exc),
-                            ) from exc
-
-                        if exc.code == UNAVAILABLE_STATUS_CODE or "UNAVAILABLE" in exc_details:
-                            # temporary capacity failures are retryable, same as rate limits
-                            raise model_rate_limit(
-                                provider="gemini",
-                                model=config.model,
-                                retry_after=None,
-                                error_code="unavailable",
-                            ) from exc
-
-                        raise ModelOutputFailed(
-                            provider="gemini",
+                        raise api_failure(
+                            exc,
                             model=config.model,
-                            reason=str(exc),
                         ) from exc
 
                     except StopAsyncIteration:

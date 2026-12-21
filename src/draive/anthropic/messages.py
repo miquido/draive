@@ -1,8 +1,6 @@
-import json
 from collections.abc import (
     Generator,
     Iterable,
-    Mapping,
     MutableSequence,
     Sequence,
 )
@@ -39,7 +37,7 @@ from anthropic.types import (
 from anthropic.types.output_config_param import OutputConfigParam
 from anthropic.types.redacted_thinking_block_param import RedactedThinkingBlockParam
 from anthropic.types.thinking_block_param import ThinkingBlockParam
-from haiway import BasicValue, Missing, as_dict, ctx
+from haiway import Missing, as_dict, ctx
 
 from draive.anthropic.api import AnthropicAPI
 from draive.anthropic.config import AnthropicConfig
@@ -47,7 +45,6 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
-    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -64,7 +61,9 @@ from draive.models import (
     model_rate_limit,
     record_model_invocation,
     record_usage_metrics,
+    request_building,
 )
+from draive.models.metrics import zero_quota
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.resources import ResourceContent, ResourceReference
 
@@ -96,24 +95,29 @@ class AnthropicMessages(AnthropicAPI):
                 instructions_cache=config.instructions_cache,
             )
 
+            # prepare the request outside of the request handling
             messages: list[MessageParam]
-            try:
-                # eagerly materialize to convert context errors to ModelInputInvalid here
-                messages = list(_context_messages(context))
-
-            except Exception as exc:
-                raise ModelInputInvalid(
-                    provider=self._provider,
-                    model=config.model,
-                    reason=str(exc),
-                ) from exc
-
             tools_list: Iterable[ToolParam] | Omit
             tool_choice: ToolChoiceParam | Omit
-            tool_choice, tools_list = _tools_as_tool_params(
-                selection=tools.selection,
-                specification=tools.specification,
-            )
+            request_system: str | list[TextBlockParam] | Omit
+            request_thinking: ThinkingConfigParam | Omit
+            request_output_config: OutputConfigParam | Omit
+            with request_building(provider=self._provider, model=config.model):
+                # eagerly materialize to convert context errors to ModelInputInvalid here
+                messages = list(_context_messages(context))
+                tool_choice, tools_list = _tools_as_tool_params(
+                    selection=tools.selection,
+                    specification=tools.specification,
+                )
+                request_system = _system(
+                    instructions,
+                    cache_ttl=config.instructions_cache,
+                )
+                request_thinking = _thinking_config(config.thinking)
+                request_output_config = _output_config(
+                    output,
+                    effort=config.effort,
+                )
 
             try:
                 tool_accumulator: _ToolAccumulator | None = None
@@ -126,19 +130,13 @@ class AnthropicMessages(AnthropicAPI):
                 reasoning_block: str | None = None
                 async with self._client.messages.stream(
                     model=config.model,
-                    system=_system(
-                        instructions,
-                        cache_ttl=config.instructions_cache,
-                    ),
+                    system=request_system,
                     messages=messages,
                     max_tokens=config.max_output_tokens,
-                    thinking=_thinking_config(config.thinking),
+                    thinking=request_thinking,
                     tools=tools_list,
                     tool_choice=tool_choice,
-                    output_config=_output_config(
-                        output,
-                        effort=config.effort,
-                    ),
+                    output_config=request_output_config,
                     stop_sequences=omit
                     if cast(Any, config.stop_sequences) is Missing
                     else cast(Any, config.stop_sequences),
@@ -242,50 +240,12 @@ class AnthropicMessages(AnthropicAPI):
                                 if tool_accumulator is None:
                                     continue
 
-                                # a tool without arguments still delivers a single, empty
-                                # json fragment - decoding it would fail on empty input
-                                accumulated_arguments: str = "".join(
-                                    tool_accumulator["arguments"]
-                                ).strip()
-                                decoded_arguments: Any
-                                try:
-                                    decoded_arguments = (
-                                        json.loads(accumulated_arguments)
-                                        if accumulated_arguments
-                                        else None
-                                    )
-
-                                except Exception as exc:
-                                    raise ModelOutputInvalid(
-                                        provider=self._provider,
-                                        model=config.model,
-                                        reason=(
-                                            "Tool arguments decoding error - "
-                                            f"{type(exc).__name__}: {exc}"
-                                        ),
-                                    ) from exc
-
-                                # a tool call takes named arguments, anything else
-                                # would reach the tool as an unusable payload
-                                if decoded_arguments is not None and not isinstance(
-                                    decoded_arguments, Mapping
-                                ):
-                                    raise ModelOutputInvalid(
-                                        provider=self._provider,
-                                        model=config.model,
-                                        reason=(
-                                            "Tool arguments are not an object -"
-                                            f" {type(decoded_arguments).__name__}"
-                                        ),
-                                    )
-
-                                yield ModelToolRequest.of(
+                                yield ModelToolRequest.decoded(
                                     tool_accumulator["id"],
                                     tool=tool_accumulator["tool"],
-                                    arguments=cast(
-                                        Mapping[str, BasicValue] | None,
-                                        decoded_arguments,
-                                    ),
+                                    arguments="".join(tool_accumulator["arguments"]),
+                                    provider=self._provider,
+                                    model=config.model,
                                 )
                                 tool_accumulator = None
 
@@ -315,7 +275,7 @@ class AnthropicMessages(AnthropicAPI):
                                         raise ModelOutputLimit(
                                             provider=self._provider,
                                             model=config.model,
-                                            max_output_tokens=0
+                                            max_output_tokens=None
                                             if config.max_output_tokens is Missing
                                             else config.max_output_tokens,
                                         )
@@ -361,30 +321,19 @@ class AnthropicMessages(AnthropicAPI):
 
                 assert tool_accumulator is None  # nosec: B101
             except AnthropicRateLimitError as exc:
-                quota_capacity: int | None = None
-                for header in (
-                    "anthropic-ratelimit-requests-limit",
-                    "anthropic-ratelimit-tokens-limit",
-                    "anthropic-ratelimit-input-tokens-limit",
-                    "anthropic-ratelimit-output-tokens-limit",
-                ):
-                    value = exc.response.headers.get(header)
-                    if value is None:
-                        continue
-
-                    try:
-                        if float(value) == 0:
-                            quota_capacity = 0
-                            break
-
-                    except ValueError:
-                        continue
-
                 raise model_rate_limit(
                     provider=self._provider,
                     model=config.model,
                     retry_after=exc.response.headers.get("Retry-After"),
-                    quota_limit=quota_capacity,
+                    quota_limit=zero_quota(
+                        exc.response.headers,
+                        (
+                            "anthropic-ratelimit-requests-limit",
+                            "anthropic-ratelimit-tokens-limit",
+                            "anthropic-ratelimit-input-tokens-limit",
+                            "anthropic-ratelimit-output-tokens-limit",
+                        ),
+                    ),
                 ) from exc
 
             except (AnthropicOverloadedError, AnthropicServiceUnavailableError) as exc:
@@ -736,23 +685,11 @@ def _tools_as_tool_params(
 
     tool_params: list[ToolParam] = []
     for tool in specification:
-        input_schema: dict[str, Any]
-        if parameters := tool.parameters:
-            input_schema = cast(dict[str, Any], parameters)
-
-        else:
-            # Anthropic requires input_schema; provide an empty object schema when None
-            input_schema = {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": False,
-            }
-
         tool_params.append(
             {
                 "name": tool.name,
                 "description": tool.description or "",
-                "input_schema": input_schema,
+                "input_schema": cast(dict[str, Any], tool.parameters),
             }
         )
 
