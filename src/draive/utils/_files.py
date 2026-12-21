@@ -16,12 +16,27 @@ __all__ = (
     "fsync_directory",
     "grant_owner_access",
     "locked",
+    "private_directory",
     "remove_tree",
     "removed",
     "write_atomic",
 )
 
 _LOCK_POLL: Final[float] = 0.05
+
+
+def private_directory(
+    path: Path,
+    /,
+) -> None:
+    # every level created here is owned by the user only, `mkdir(parents=True)` would apply
+    # the mode to the last one - the levels which exist already are left as they are
+    try:
+        path.mkdir(mode=0o700, exist_ok=True)
+
+    except FileNotFoundError:  # its parent is missing
+        private_directory(path.parent)
+        path.mkdir(mode=0o700, exist_ok=True)
 
 
 def remove_tree(

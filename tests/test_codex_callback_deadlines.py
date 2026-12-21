@@ -5,7 +5,7 @@ import pytest
 from haiway import State, ctx
 
 from draive.codex._callbacks import CallbackExpired, CallbackFailed, callback_result
-from draive.codex._deadline import Deadline
+from draive.utils._deadline import Deadline
 
 
 class CallbackState(State):

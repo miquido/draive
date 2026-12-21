@@ -81,6 +81,16 @@
 - Internal refactoring of `draive.evaluators`: the LLM-judged evaluators share one helper for the
     judge request and one for rendering a model context, with prompts, inputs and scores
     unchanged.
+- Once the Codex app-server process exited, reads of its output wait up to one second in total for
+    more of it (was half a second), as Claude Code runs do, before a command which inherited the
+    output and holds it open no longer holds the run back; the end of its error output is waited
+    for as long.
+- Directories a Codex run creates for its session, the missing parents of
+    `CodexSessions.state_directory` included, are created readable by their owner only, as Claude
+    Code sessions are; before, missing parents got the default permissions.
+- `CodexConfig` and `CodexHTTPMCPServer` refuse a time which is not finite and positive with
+    `Value has to be a finite positive number`, and `max_output_bytes` below one with `Value has to
+    be at least 1`, as `ClaudeCodeConfig` does.
 
 ### Fixed
 
@@ -96,6 +106,23 @@
     overlap or contain one another as one merged span, the tail also when a secret arrives split
     across reads. Before, a shorter secret replaced first could break a longer one and leave part
     of it in the output.
+- A Codex agent run that fails releases its run (the stream of the `CodexRunning`, with the
+    process, the session lock and the staged configuration it holds) before it yields the
+    `codex.failed` event, as the Claude Code agent does, and a failure while releasing it is added
+    as a note to the original error instead of replacing it. The default runner already released
+    on failure; this matters for `CodexRunning` implementations that release on `aclose()`.
+- A Codex structured-output answer or model catalog nested deeper than the JSON parser can follow
+    fails with `CodexProtocolError` (`Codex final message is not valid JSON`, `Invalid Codex model
+    catalog`) instead of escaping as `RecursionError`.
+- A Codex run of a session whose time runs out, or which is cancelled, while it prepares the
+    directories of the run waits for that file work before it releases its session, and still
+    fails with `CodexTimedOut`; the timeout is now reported once that work ended. Before, the
+    abandoned work could create directories in the session after the lock was released. Staging
+    the configuration is still given up at the deadline.
+- A Claude Code output line nested deeper than the JSON parser can follow is skipped as malformed,
+    as other lines which are not messages are, instead of ending the run with `RecursionError`.
+- A ChatGPT access token refreshed during a Codex run is redacted from the `codex.mcp_server` event
+    of a server which failed to start afterwards, as the token the run started with is.
 
 ## 0.127.3
 

@@ -1028,6 +1028,12 @@ def test_an_entry_which_is_not_an_object_does_not_drop_its_neighbors(entry: Any)
     ) == (ClaudeCodeText(text="a"),)
 
 
+def test_a_message_nested_deeper_than_the_parser_follows_is_skipped() -> None:
+    nested: bytes = b"[" * 2_000_000 + b"]" * 2_000_000
+    assert parse_events(b'{"type": "assistant", "message": ' + nested + b"}") == ()
+    assert parse_events(nested) == ()
+
+
 def test_a_malformed_message_does_not_affect_the_next_one() -> None:
     assert parse_events(_line({"type": "assistant", "message": 5})) == ()
     assert parse_events(

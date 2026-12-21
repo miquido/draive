@@ -10,8 +10,7 @@ from typing import Any, Final, NamedTuple, final
 from haiway import BasicValue, Subprocess, SubprocessException, SubprocessMarker
 
 from draive.codex._callbacks import within
-from draive.codex._commit import Commit
-from draive.codex._deadline import Deadline
+from draive.codex._commit import Commit, discard_outcome
 from draive.codex._directories import Directories
 from draive.codex._json import strict_loads_object
 from draive.codex._wire import TurnWatch, parsed
@@ -23,6 +22,8 @@ from draive.codex.types import (
     CodexTimedOut,
     CodexUnavailable,
 )
+from draive.utils._deadline import Deadline
+from draive.utils._environment import INHERITED_VARIABLES
 from draive.utils._files import write_atomic
 from draive.utils._pipes import OutputOverLimit, discarding
 from draive.utils._processes import (
@@ -52,9 +53,6 @@ def _toml(value: BasicValue) -> str:
     raise ValueError("Unsupported Codex setting value")
 
 
-# the exit and the end of the error output follow the output, the output follows the exit - also
-# while a command which inherited it holds it open
-_ENDED_WAIT: Final[float] = 0.5
 _CATALOG_GRACE: Final[float] = 0.5  # each step of stopping the catalog process
 
 
@@ -97,7 +95,6 @@ class CodexConnection:
         )
         self._stopping: asyncio.Task[None] | None = None
         self._pump = asyncio.create_task(self._pumping())
-        self._exit = asyncio.create_task(self._end_output_after_exit())
         self._timer = asyncio.get_running_loop().call_at(deadline.at, self._expire)
 
     @property
@@ -107,6 +104,10 @@ class CodexConnection:
     @property
     def timed_out(self) -> bool:
         return self._timed_out
+
+    @property
+    def secrets(self) -> Sequence[str]:
+        return self._hold.stderr.secrets
 
     def hide(self, secret: str) -> None:
         # a credential which appears while the process runs, a refreshed token, is redacted from
@@ -173,14 +174,8 @@ class CodexConnection:
             self._output_ended = True
             self._turn_ended.set()  # nothing else will arrive
 
-    async def _end_output_after_exit(self) -> None:
-        # a command which inherited the output keeps it open after the app-server exited, the
-        # pump would wait for it - and for the deadline - without an end
-        await self._hold.process.wait()
-        self._hold.lines.end_after_waiting(_ENDED_WAIT)
-
     async def _ended(self, reason: str) -> CodexEnded:
-        await self._hold.ended(_ENDED_WAIT)
+        await self._hold.ended()
         return CodexEnded(
             reason, exit_code=self._hold.process.returncode, stderr=self._hold.stderr.text
         )
@@ -188,7 +183,7 @@ class CodexConnection:
     def _parsed(self, line: bytes) -> Mapping[str, Any] | _Malformed:
         try:
             message = strict_loads_object(line)
-        except ValueError, UnicodeError, RecursionError:  # too deeply nested
+        except ValueError, UnicodeError:
             return _Malformed("Invalid Codex message")
         if message is None:
             return _Malformed("Codex message is not an object")
@@ -252,13 +247,13 @@ class CodexConnection:
         self._timer.cancel()
         await completed(self._start_stopping())
         self._pump.cancel()
-        self._exit.cancel()
-        await asyncio.gather(self._pump, self._exit, return_exceptions=True)
+        await asyncio.gather(self._pump, return_exceptions=True)
 
 
 def _write_config(directory: str, files: Mapping[str, str], commit: Commit) -> None:
     root = Path(directory)
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # never its parents: an abandoned write must not recreate the root the run removed
+    root.mkdir(mode=0o700, exist_ok=True)
     for name, content in files.items():
         if not write_atomic(
             root / name, content, prefix=".config-", durable=False, replace=commit.replace
@@ -271,25 +266,7 @@ def _remove_config(directory: str, names: Sequence[str]) -> None:
         (Path(directory) / name).unlink(missing_ok=True)
 
 
-_INHERITED: Final[tuple[str, ...]] = (
-    "PATH",
-    "LANG",
-    "LANGUAGE",
-    "LC_ALL",
-    "LC_CTYPE",
-    # network reachability: proxies and trusted certificate authorities
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "CODEX_CA_CERTIFICATE",
-)
+_INHERITED: Final[tuple[str, ...]] = (*INHERITED_VARIABLES, "LANGUAGE", "CODEX_CA_CERTIFICATE")
 
 
 def _environment(environment: Mapping[str, str], directories: Directories) -> dict[str, str]:
@@ -391,7 +368,11 @@ async def _stage(directory: str, files: Mapping[str, str], *, deadline: Deadline
         # not land in it anymore - once abandoned the worker replaces nothing, what it already
         # replaced is removed here, still within the session lock
         try:
-            if not commit.abandon():  # replacing right now, which is quick
+            if commit.abandon():
+                # it fails once the run removed its directory
+                writing.add_done_callback(discard_outcome)
+
+            else:  # replacing right now, which is quick
                 with suppress(Exception):
                     await completed(writing)
         finally:

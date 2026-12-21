@@ -743,7 +743,11 @@ Closing the execution stream stops the app-server and what it started. Cancellat
 its next chunk triggers the same cleanup. Use `ctx.closing` as in the first example to also close
 the stream when the consumer leaves iteration early or is cancelled elsewhere in its own code. The
 invocation deadline includes template resolution, session-lock setup and waiting, process
-preparation, and application callbacks. It runs even when a consumer pauses between chunks. Stopping
+preparation, and application callbacks. It runs even when a consumer pauses between chunks.
+Preparing the home, configuration and temporary directories of the run cannot be interrupted, it is
+waited for once the deadline passed or the run was cancelled, before the run removes its directories
+or releases its session, so a stalled file system can hold the run past its deadline. Staging the
+configuration is given up at the deadline, its abandoned write changes nothing afterwards. Stopping
 takes the steps in order:
 
 1. recording the child processes of the app-server, then `turn/interrupt` of the active turn,

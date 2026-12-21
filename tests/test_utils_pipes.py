@@ -91,6 +91,26 @@ async def test_tail_redacts_a_secret_hidden_after_it_was_read() -> None:
 
 
 @pytest.mark.asyncio
+async def test_tail_redacts_the_end_of_a_secret_hidden_after_its_beginning_was_dropped() -> None:
+    tail = StderrTail(limit=16)
+
+    await _drained(tail, b"x" * 10 + b"LATE-SECRET" + b" and the rest")
+    tail.hide("LATE-SECRET")
+
+    assert tail.text == "*** and the rest"
+
+
+@pytest.mark.asyncio
+async def test_tail_shows_an_output_which_begins_like_the_end_of_a_secret() -> None:
+    tail = StderrTail(limit=32)
+
+    await _drained(tail, b"SECRET and the rest")
+    tail.hide("LATE-SECRET")
+
+    assert tail.text == "SECRET and the rest"
+
+
+@pytest.mark.asyncio
 async def test_tail_redacts_a_secret_split_between_reads() -> None:
     tail = StderrTail(("SECRET-VALUE",))
 
@@ -126,6 +146,7 @@ async def test_tail_redacts_a_secret_with_an_undecodable_byte_as_written() -> No
     await _drained(tail, b"a token-\xff b late-\xfe c")
 
     assert tail.text == "a *** b *** c"
+    assert tail.secrets == ("token-\udcff", "late-\udcfe")  # as they were given
 
 
 @pytest.mark.asyncio

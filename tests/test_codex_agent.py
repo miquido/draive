@@ -275,9 +275,9 @@ async def test_permissions_profile_survives_turn(tmp_path: Path, override: bool)
 
 @pytest.mark.asyncio
 async def test_session_lock_wait_obeys_deadline(tmp_path: Path) -> None:
-    from draive.codex._deadline import Deadline
     from draive.codex.sessions import session_lock
     from draive.codex.types import CodexTimedOut
+    from draive.utils._deadline import Deadline
 
     binary = write_fake_agent_codex(tmp_path)
     root = tmp_path / "state"

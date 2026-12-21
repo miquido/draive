@@ -1,3 +1,4 @@
+import asyncio
 import os
 import threading
 from pathlib import Path
@@ -33,3 +34,10 @@ class Commit:
             os.replace(source, destination)
             self._replaced = True
             return True
+
+
+def discard_outcome(task: asyncio.Task[None]) -> None:
+    # the worker of an abandoned commit ends however it ends, a failure is of no concern then -
+    # retrieved so that it is not reported as never retrieved
+    if not task.cancelled():
+        task.exception()

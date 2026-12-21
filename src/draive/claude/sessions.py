@@ -16,7 +16,6 @@ from draive.claude._storage import (
     session_lock,
     unavailable_on_os_error,
 )
-from draive.claude._validation import not_negative_number
 from draive.claude.exceptions import (
     ClaudeCodeSessionBusy,
     ClaudeCodeSessionExists,
@@ -38,6 +37,7 @@ from draive.utils._sessions import (
     temporary_prefix,
 )
 from draive.utils._tasks import completed
+from draive.utils._validation import not_negative_number
 
 __all__ = (
     "ClaudeCodeNewSession",

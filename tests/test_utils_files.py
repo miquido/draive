@@ -3,12 +3,13 @@ import errno
 import fcntl
 import os
 import shutil
+import stat
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from draive.utils._files import locked, remove_tree, removed, write_atomic
+from draive.utils._files import locked, private_directory, remove_tree, removed, write_atomic
 
 
 @pytest.mark.parametrize("readonly_directory", [True, False])
@@ -254,3 +255,37 @@ def test_read_record_strict_distinguishes_missing_malformed_and_unreadable(
 
     finally:
         path.chmod(0o600)
+
+
+def test_private_directory_creates_every_missing_level_private(tmp_path: Path) -> None:
+    tmp_path.chmod(0o755)
+    existing = tmp_path / "existing"
+    existing.mkdir(mode=0o755)
+    existing.chmod(0o755)
+    leaf = existing / "a" / "b" / "c"
+
+    private_directory(leaf)
+
+    for level in (existing / "a", existing / "a" / "b", leaf):
+        assert stat.S_IMODE(level.stat().st_mode) == 0o700
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o755  # left as it is
+
+
+def test_private_directory_leaves_an_existing_directory_as_it_is(tmp_path: Path) -> None:
+    directory = tmp_path / "shared"
+    directory.mkdir()
+    directory.chmod(0o750)
+
+    private_directory(directory)
+
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o750
+
+
+def test_private_directory_refuses_a_file_in_its_place(tmp_path: Path) -> None:
+    (tmp_path / "file").write_text("x")
+
+    with pytest.raises(FileExistsError):
+        private_directory(tmp_path / "file")
+
+    with pytest.raises(NotADirectoryError):
+        private_directory(tmp_path / "file" / "below")

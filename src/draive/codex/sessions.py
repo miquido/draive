@@ -11,10 +11,7 @@ from uuid import UUID, uuid4
 
 from haiway import State, Verifier, ctx
 
-from draive.codex._commit import Commit
-from draive.codex._deadline import Deadline
-from draive.codex._directories import private_directory
-from draive.codex._validation import nonempty
+from draive.codex._commit import Commit, discard_outcome
 from draive.codex._wire import SessionThread, parsed
 from draive.codex.exceptions import (
     CodexSessionBusy,
@@ -22,7 +19,8 @@ from draive.codex.exceptions import (
     CodexSessionMissing,
     CodexUnavailable,
 )
-from draive.utils._files import locked, write_atomic
+from draive.utils._deadline import Deadline
+from draive.utils._files import locked, private_directory, write_atomic
 from draive.utils._sessions import (
     SessionFailures,
     SessionPlace,
@@ -36,6 +34,7 @@ from draive.utils._sessions import (
     temporary_prefix,
 )
 from draive.utils._tasks import completed
+from draive.utils._validation import nonempty
 
 __all__ = ("CodexSession", "CodexSessionInfo", "CodexSessions")
 
@@ -345,8 +344,9 @@ async def bounded_mkdir(directory: Path, *, deadline: Deadline, private: bool = 
 
 
 def _mkdir(directory: Path, private: bool) -> None:
-    # directories owned by Draive stay private even when they already existed
-    private_directory(directory, parents=True, enforce=private)
+    private_directory(directory)
+    if private:  # directories owned by Draive stay private even when they already existed
+        directory.chmod(0o700)
 
 
 @final
@@ -417,16 +417,11 @@ async def save_session(
         if commit.abandon():
             # the worker can no longer replace the record, which belongs to the next
             # holder of the session lock once this one is released
-            writing.add_done_callback(_discard_result)
+            writing.add_done_callback(discard_outcome)
             raise TimeoutError("Codex session deadline expired while saving the thread mapping")
         with suppress(Exception):  # replacing right now, the result is read below
             await completed(writing)
     writing.result()
-
-
-def _discard_result(task: asyncio.Task[None]) -> None:
-    if not task.cancelled():
-        task.exception()
 
 
 def _save_session(
