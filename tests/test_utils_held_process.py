@@ -13,6 +13,7 @@ from haiway.helpers import processes as haiway_processes
 
 from draive.utils._pipes import OutputOverLimit
 from draive.utils._processes import (
+    OUTPUT_DRAIN,
     ProcessHold,
     ProcessStartFailed,
     ProcessStopFailed,
@@ -164,7 +165,8 @@ async def test_a_secret_with_an_undecodable_byte_of_the_environment_is_redacted(
             output_limit=1024,
             secrets=("token-\udcff",),
         ) as hold:
-            await hold.ended(5)
+            await asyncio.wait_for(hold.process.wait(), 5)
+            await hold.ended()
 
     assert hold.stderr.text == "a *** b"
 
@@ -380,6 +382,33 @@ async def test_a_release_ends_the_output_held_open_by_a_grandchild() -> None:
             _killed(grandchild)
 
 
+@pytest.mark.asyncio
+async def test_an_exit_ends_the_output_held_open_by_a_grandchild_after_the_drain() -> None:
+    grandchild: int | None = None
+    try:
+        async with ctx.scope("test"):
+            async with _held(
+                "import subprocess, sys\n"
+                f"child = subprocess.Popen([sys.executable, '-c', '# {_MARK}\\n"
+                "import time; time.sleep(60)'])\n"
+                "print(child.pid, flush=True)\n"
+                "print('last', end='', flush=True)",  # exits, the grandchild keeps the output
+            ) as hold:
+                grandchild = int(await asyncio.wait_for(hold.lines.next(), 5))
+                assert await asyncio.wait_for(hold.process.wait(), 5) == 0
+                loop = asyncio.get_running_loop()
+                began = loop.time()
+                # without its line end, then the end - not released, nobody stops the grandchild
+                assert await asyncio.wait_for(hold.lines.next(), 5) == b"last"
+                assert await asyncio.wait_for(hold.lines.next(), 5) == b""
+                assert loop.time() - began >= OUTPUT_DRAIN * 0.9
+                assert alive(grandchild)
+
+    finally:
+        if grandchild is not None:
+            _killed(grandchild)
+
+
 def _failing_stop(
     monkeypatch: pytest.MonkeyPatch,
     failure: Exception | None = None,
@@ -522,7 +551,7 @@ async def test_a_released_process_writing_both_outputs_while_it_stops_is_not_blo
                     await asyncio.wait_for(pending, 5)
 
                 assert await asyncio.wait_for(hold.process.wait(), 5) == 0
-                await hold.ended(5)
+                await hold.ended()
                 assert hold.stderr.text.endswith("*** end")
 
     finally:

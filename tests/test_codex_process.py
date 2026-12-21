@@ -136,7 +136,7 @@ async def test_process_exit_ends_the_output_a_command_holds_open(tmp_path: Path)
     try:
         async with _connection(tmp_path, scenario="inherited", timeout=5) as connection:
             with pytest.raises(CodexEnded) as raised:
-                await asyncio.wait_for(connection.receive(), 2)
+                await asyncio.wait_for(connection.receive(), 4)  # two drains of the output
         assert raised.value.exit_code == 3
     finally:
         _kill(tmp_path / "child.pid")

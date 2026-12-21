@@ -2,6 +2,13 @@
 
 ## 0.128.0
 
+### Changed
+
+- Once the Codex app-server process exited, reads of its output wait up to one second in total for
+    more of it (was half a second), as Claude Code runs do, before a command which inherited the
+    output and holds it open no longer holds the run back; the end of its error output is waited
+    for as long.
+
 ### Fixed
 
 - A Codex agent run that fails releases its run (the stream of the `CodexRunning`, with the

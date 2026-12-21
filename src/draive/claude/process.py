@@ -68,6 +68,7 @@ from draive.claude.types import (
 from draive.claude.workspace import CREDENTIALS_FILE, ClaudeCodeWorkspace
 from draive.utils._pipes import Lines, OutputOverLimit
 from draive.utils._processes import (
+    OUTPUT_DRAIN,
     ProcessHold,
     ProcessStartFailed,
     ProcessStopFailed,
@@ -78,9 +79,6 @@ from draive.utils._tasks import abandon, completed
 
 __all__ = ("run_process",)
 
-# the output of a process which exited is complete once reads waited this long for more of it,
-# whoever else holds its pipe
-_OUTPUT_DRAIN: Final[float] = 1.0
 # the turn ended by an interrupt - reported as a failed result
 _INTERRUPTED: Final[tuple[str, ...]] = ("aborted_streaming", "aborted_tools")
 # a sandbox which could not start is reported by the result of the run when it is missing, when it
@@ -98,7 +96,7 @@ def _drained_within(
 ) -> float:
     # whoever waits for a process to exit or flush waits at least for its output to drain, also
     # when the grace to stop it is shorter
-    return max(grace, _OUTPUT_DRAIN)
+    return max(grace, OUTPUT_DRAIN)
 
 
 @final
@@ -599,7 +597,7 @@ async def _ended(
 
     # the error output has ended with the process, let the tail be complete - unless a child
     # holds it open, what was read is what there is then
-    await hold.ended(_OUTPUT_DRAIN)
+    await hold.ended()
     return ClaudeCodeEnded(
         exit_code=exit_code, stderr=hold.stderr.text, session_id=observed.session_id
     )
@@ -1043,7 +1041,6 @@ async def _streamed(
     lines: Lines = hold.lines
     input: _Input = _Input(process.stdin, grace=launch.grace)  # noqa: A001
     stopper, handlers = _controls(launch, hold, input)
-    exit_task: asyncio.Task[None] = asyncio.create_task(_end_output_after_exit(hold))
     observed: _Observed = _Observed()
     try:
         pending: list[WireMessage] = await _begun(
@@ -1085,7 +1082,7 @@ async def _streamed(
 
     finally:
         # cleanup has to complete however the run ended, cancellation included
-        await completed(asyncio.create_task(_dispose(process, lines, stopper, handlers, exit_task)))
+        await completed(asyncio.create_task(_dispose(process, lines, stopper, handlers)))
 
 
 def _redacted(
@@ -1130,17 +1127,6 @@ def _hidden(
             return value
 
 
-async def _end_output_after_exit(
-    hold: ProcessHold,
-    /,
-) -> None:
-    # a child of the process which inherited its output keeps the pipe open after the exit,
-    # the reader would wait for it - and for the deadline of the run - without an end. What the
-    # process wrote is read nonetheless, also by a consumer which resumes much later
-    await hold.process.wait()
-    hold.lines.end_after_waiting(_OUTPUT_DRAIN)
-
-
 async def _result_seen(
     lines: Lines,
     /,
@@ -1162,7 +1148,6 @@ async def _dispose(
     lines: Lines,
     stopper: _Stopper,
     handlers: _Handlers,
-    exit_task: asyncio.Task[None],
     /,
 ) -> None:
     handlers.cancel()
@@ -1179,5 +1164,3 @@ async def _dispose(
             await stopper.released()
 
     await stopper.ended()
-    exit_task.cancel()
-    await asyncio.gather(exit_task, return_exceptions=True)
