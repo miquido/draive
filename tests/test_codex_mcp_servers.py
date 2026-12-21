@@ -136,6 +136,44 @@ async def test_failed_server_events_do_not_carry_secrets(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+async def test_failed_server_events_redact_a_token_containing_the_credential(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path, "mcp_failed_leak").updating(
+        mcp_servers={"r": CodexHTTPMCPServer(url="https://x.example", bearer_token="dummy-x")},
+    )
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
+        ),
+    ):
+        chunks = [c async for c in codex_agent("mcp", config=config).call(input="hi")]
+    failed = [c for c in chunks if isinstance(c, ProcessingEvent) and c.event == "codex.mcp_server"]
+    assert [dict(event.meta) for event in failed] == [
+        {"name": "r", "status": "failed", "error": "refused ***", "failure_reason": "bad ***"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_server_token_containing_the_credential_is_redacted_from_error_output(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path, "mcp_leak").updating(
+        mcp_servers={"r": CodexHTTPMCPServer(url="https://x.example", bearer_token="dummy-x")}
+    )
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
+        ),
+    ):
+        with pytest.raises(CodexEnded) as raised:
+            _: list[Any] = [c async for c in codex_agent("mcp", config=config).call(input="hi")]
+    assert raised.value.stderr == "***"
+
+
+@pytest.mark.asyncio
 async def test_server_token_is_redacted_from_error_output(tmp_path: Path) -> None:
     config = _config(tmp_path, "mcp_leak").updating(
         mcp_servers={"r": CodexHTTPMCPServer(url="https://x.example", bearer_token="key-secret")}

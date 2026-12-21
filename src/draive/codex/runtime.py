@@ -108,6 +108,7 @@ from draive.multimodal import (
 )
 from draive.tools import ToolException
 from draive.utils import ProcessingEvent
+from draive.utils._redaction import redacted
 from draive.utils._sessions import SessionStamp
 
 _INVALID_PARAMS: Final[int] = -32600
@@ -877,7 +878,7 @@ class _Output:
         for key, native in (("error", status.error), ("failure_reason", status.failure_reason)):
             if native is not None:
                 # the texts come from the server and can echo what it was given
-                meta[key] = _redacted(native, self._secrets)
+                meta[key] = redacted(native, self._secrets, mask="***")
         ctx.log_warning(f"Codex MCP server {status.name} failed to start")
         return (ProcessingEvent.of("codex.mcp_server", meta=meta),)
 
@@ -964,34 +965,6 @@ async def _project_guidance(
         )
     except OSError:
         raise CodexUnavailable("Unable to read Codex project instructions") from None
-
-
-def _redacted(text: str, secrets: Sequence[str]) -> str:
-    # secrets can overlap or contain one another, the spans are merged before anything is replaced
-    spans: list[tuple[int, int]] = []
-    for secret in secrets:
-        start = text.find(secret)
-        while start >= 0:
-            spans.append((start, start + len(secret)))
-            start = text.find(secret, start + 1)
-    if not spans:
-        return text
-    spans.sort()
-    merged: list[tuple[int, int]] = [spans[0]]
-    for start, end in spans[1:]:
-        last_start, last_end = merged[-1]
-        if start <= last_end:  # overlapping or adjacent
-            merged[-1] = (last_start, max(last_end, end))
-        else:
-            merged.append((start, end))
-    result: list[str] = []
-    position = 0
-    for start, end in merged:
-        result.append(text[position:start])
-        result.append("***")
-        position = end
-    result.append(text[position:])
-    return "".join(result)
 
 
 def _options(config: CodexConfig) -> CodexNativeOptions:

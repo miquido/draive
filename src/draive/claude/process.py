@@ -73,6 +73,7 @@ from draive.utils._processes import (
     ProcessStopFailed,
     held_process,
 )
+from draive.utils._redaction import redacted
 from draive.utils._tasks import abandon, completed
 
 __all__ = ("run_process",)
@@ -1114,11 +1115,12 @@ def _hidden(
 ) -> BasicValue:
     match value:
         case str():
-            return _hidden_text(value, secrets)
+            return redacted(value, secrets, mask="***")
 
         case Mapping():
             return {
-                _hidden_text(key, secrets): _hidden(item, secrets) for key, item in value.items()
+                redacted(key, secrets, mask="***"): _hidden(item, secrets)
+                for key, item in value.items()
             }
 
         case Sequence():
@@ -1126,18 +1128,6 @@ def _hidden(
 
         case _:
             return value
-
-
-def _hidden_text(
-    text: str,
-    secrets: Sequence[str],
-    /,
-) -> str:
-    for secret in secrets:
-        if secret:  # an empty one would be found everywhere
-            text = text.replace(secret, "***")
-
-    return text
 
 
 async def _end_output_after_exit(
