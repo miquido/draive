@@ -1,7 +1,7 @@
-from collections.abc import AsyncGenerator, Iterator, MutableMapping, MutableSequence, Sequence
+from collections.abc import AsyncGenerator, Iterator, MutableSequence
 from typing import Any
 
-from haiway import as_list, ctx
+from haiway import ctx
 
 from draive.conversation.state import ConversationMemory
 from draive.conversation.types import (
@@ -13,134 +13,97 @@ from draive.conversation.types import (
     merged_model_context,
 )
 from draive.models import (
-    GenerativeModel,
-    ModelContextElement,
+    ModelContext,
     ModelInput,
     ModelInstructions,
     ModelOutput,
-    ModelOutputChunk,
     ModelReasoning,
     ModelToolRequest,
     ModelToolResponse,
-    model_output_blocks,
 )
-from draive.models.types import ModelOutputStream
-from draive.multimodal import Multimodal, MultimodalContent, MultimodalContentPart
+from draive.multimodal import Multimodal, MultimodalContent
 from draive.tools import Toolbox
+from draive.tools._round import RoundItem, completion_round
 from draive.utils import ProcessingEvent
+from draive.utils.limits import DEFAULT_MAX_ITERATIONS
 
 __all__ = ("conversation_completion",)
 
-_MAX_ITERATIONS: int = 32
 
-
-async def conversation_completion(  # noqa: C901, PLR0912, PLR0915
+async def conversation_completion(
     *,
     instructions: ModelInstructions,
     toolbox: Toolbox,
     memory: ConversationMemory,
     message: Multimodal,
+    max_iterations: int | None = DEFAULT_MAX_ITERATIONS,
     **extra: Any,
 ) -> ConversationOutputStream:
     message = MultimodalContent.of(message)
-    model_context: MutableSequence[ModelContextElement] = as_list(
-        merged_model_context((*await memory.recall(), ModelInput.of(message)))
+    model_context: ModelContext = merged_model_context(
+        (*await memory.recall(), ModelInput.of(message))
     )
     assistant_turn_accumulator: MutableSequence[
         MultimodalContent | ModelReasoning | ConversationEvent
     ] = []
 
     iteration: int = 0
-    while True:  # loop until we get ModelOutput without tools
-        if iteration >= _MAX_ITERATIONS:
+    while True:  # loop until the context ends with ModelOutput
+        if max_iterations is not None and iteration >= max_iterations:
             raise ConversationException(
-                f"Conversation completion exceeded the limit of {_MAX_ITERATIONS} iterations"
+                f"Conversation completion exceeded the limit of {max_iterations} iterations"
             )
 
         async with ctx.scope(f"conversation.loop_{iteration}"):
-            chunks_accumulator: MutableSequence[ModelOutputChunk] = []
             request_events: MutableSequence[ConversationEvent] = []
-
-            completion_stream: ModelOutputStream = GenerativeModel.completion(
+            round_stream: AsyncGenerator[RoundItem] = completion_round(
                 instructions=instructions,
-                tools=toolbox.model_tools(iteration=iteration),
+                toolbox=toolbox,
                 context=model_context,
                 output="auto",
+                iteration=iteration,
                 **extra,
             )
             try:
-                async for chunk in completion_stream:
-                    chunks_accumulator.append(chunk)
-                    if isinstance(chunk, ModelToolRequest):  # TODO: start handling immediately
-                        event: ConversationEvent = ConversationEvent.tool_request(chunk)
+                async for item in round_stream:
+                    if isinstance(item, ModelToolRequest):  # TODO: start handling immediately
+                        event: ConversationEvent = ConversationEvent.tool_request(item)
                         request_events.append(event)
                         yield event
 
-                    else:
-                        yield chunk
-
-            finally:
-                await completion_stream.aclose()
-
-            model_output: ModelOutput = ModelOutput.of(*model_output_blocks(chunks_accumulator))
-            model_context.append(model_output)
-            # blocks keep the stream order of requests, the turn holds the events sent for them
-            events: Iterator[ConversationEvent] = iter(request_events)
-            for block in model_output.output:
-                if isinstance(block, ModelToolRequest):
-                    assistant_turn_accumulator.append(next(events))
-
-                else:
-                    assistant_turn_accumulator.append(block)
-
-            tool_requests: Sequence[ModelToolRequest] = model_output.tool_requests
-            if not tool_requests:
-                break  # end of loop
-
-            responses: MutableSequence[ModelToolResponse] = []
-            tools_output_accumulator: MutableMapping[
-                str, MutableSequence[MultimodalContentPart]
-            ] = {}
-            tools_stream: AsyncGenerator[
-                ModelToolResponse | ProcessingEvent | MultimodalContentPart
-            ] = toolbox.handle(tool_requests)
-            try:
-                async for chunk in tools_stream:
-                    if isinstance(chunk, ModelToolResponse):
-                        responses.append(chunk)
-                        event: ConversationEvent = ConversationEvent.tool_response(chunk)
+                    elif isinstance(item, ModelToolResponse):
+                        event: ConversationEvent = ConversationEvent.tool_response(item)
                         assistant_turn_accumulator.append(event)
                         yield event
 
-                    elif isinstance(chunk, ProcessingEvent):
-                        event: ConversationEvent = ConversationEvent.tool_event(chunk)
+                    elif isinstance(item, ProcessingEvent):
+                        event: ConversationEvent = ConversationEvent.tool_event(item)
                         assistant_turn_accumulator.append(event)
                         yield event
 
+                    elif isinstance(item, ModelInput):
+                        model_context = (*model_context, item)
+
+                    elif isinstance(item, ModelOutput):
+                        model_context = (*model_context, item)
+                        # blocks keep the stream order of requests,
+                        # the turn holds the events sent for them
+                        events: Iterator[ConversationEvent] = iter(request_events)
+                        assistant_turn_accumulator.extend(
+                            next(events) if isinstance(block, ModelToolRequest) else block
+                            for block in item.output
+                        )
+
                     else:
-                        tools_output_accumulator.setdefault(
-                            chunk.meta.get_str("request", default=""), []
-                        ).append(chunk)
-                        yield chunk
+                        yield item
 
             finally:
-                await tools_stream.aclose()
+                await round_stream.aclose()
 
-            ctx.log_debug("...received tool responses...")
+            if isinstance(model_context[-1], ModelOutput):
+                break  # model output without tools or tools output, end of loop
 
-            if tools_output_accumulator:  # tools direct result
-                ctx.log_debug("...tools generated output...")
-                tools_output = MultimodalContent.of(
-                    *(part for parts in tools_output_accumulator.values() for part in parts)
-                )
-                model_context.append(ModelInput.of(*responses))
-                model_context.append(ModelOutput.of(tools_output))
-                assistant_turn_accumulator.append(tools_output)
-                break  # end of loop
-
-            else:  # regular tools result
-                model_context.append(ModelInput.of(*responses))
-                iteration += 1  # continue next iteration
+        iteration += 1
 
     await memory.remember(
         ConversationUserTurn.of(message),

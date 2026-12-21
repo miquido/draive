@@ -85,8 +85,9 @@ from draive.steps.types import (
     StepTimeout,
 )
 from draive.tools import Tool, Toolbox
+from draive.tools._round import RoundItem, ToolsRoundItem, completion_round, tools_round
 from draive.utils import ProcessingEvent
-from draive.utils.limits import verify_max_iterations
+from draive.utils.limits import DEFAULT_MAX_ITERATIONS, verify_max_iterations
 
 __all__ = (
     "Step",
@@ -660,7 +661,7 @@ class Step:
         cls,
         *steps: Self | StepExecuting,
         condition: StepLoopConditionVerifying,
-        max_iterations: int | None = 32,
+        max_iterations: int | None = DEFAULT_MAX_ITERATIONS,
     ) -> Self:
         """Compose steps in a loop controlled by an async loop condition.
 
@@ -953,17 +954,22 @@ class Step:
                 return  # no tools requested
 
             async with ctx.scope("step.tools.handling"):
-                handling_stream: StepStream = _handling_tool_requests(
+                handling_stream: AsyncGenerator[ToolsRoundItem] = tools_round(
                     toolbox,
                     tool_requests,
-                    state=state,
                 )
                 try:
-                    async for chunk in handling_stream:
-                        yield chunk
+                    async for item in handling_stream:
+                        if isinstance(item, ModelInput | ModelOutput):
+                            state = state.appending_context(item)
+
+                        else:
+                            yield item
 
                 finally:
                     await handling_stream.aclose()
+
+                yield state
 
         return cls(step)
 
@@ -976,7 +982,7 @@ class Step:
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
         input: Template | Multimodal | None = None,  # noqa: A002
         output: ModelOutputSelection = "auto",
-        max_iterations: int | None = 32,
+        max_iterations: int | None = DEFAULT_MAX_ITERATIONS,
         **extra: Any,
     ) -> Self:
         """Create a step looping between completion and tool execution.
@@ -1023,7 +1029,7 @@ class Step:
         verify_max_iterations(max_iterations)
         toolbox: Toolbox = Toolbox.of(tools)
 
-        async def step(  # noqa: C901, PLR0912
+        async def step(
             state: StepState,
         ) -> StepStream:
             async with ctx.scope("step.completion.loop"):
@@ -1044,7 +1050,7 @@ class Step:
                     state = state.appending_context(ModelInput.of(MultimodalContent.of(input)))
 
                 iteration: int = 0
-                while True:  # loop until we get ModelOutput without tools
+                while True:  # loop until the context ends with ModelOutput
                     if max_iterations is not None and iteration >= max_iterations:
                         raise StepException(
                             f"Completion loop exceeded the limit of {max_iterations} iterations",
@@ -1053,59 +1059,36 @@ class Step:
                         )
 
                     async with ctx.scope(f"step.completion.loop.iteration_{iteration}"):
-                        model_output: ModelOutput
-                        ctx.log_debug("Generating completion...")
-                        chunks_accumulator: MutableSequence[ModelOutputChunk] = []
-
-                        completion_stream: ModelOutputStream = GenerativeModel.completion(
+                        round_stream: AsyncGenerator[RoundItem] = completion_round(
                             instructions=resolved_instructions,
-                            tools=toolbox.model_tools(iteration=iteration),
+                            toolbox=toolbox,
                             context=state.context,
                             output=output,
+                            iteration=iteration,
                             **extra,
                         )
                         try:
-                            async for chunk in completion_stream:
-                                yield chunk
-                                # TODO: start handling tool requests immediately
-                                chunks_accumulator.append(chunk)
+                            async for item in round_stream:
+                                if isinstance(item, ModelOutput):
+                                    state = state.appending_context(item)
+                                    yield state
 
-                        finally:
-                            await completion_stream.aclose()
-
-                        model_output: ModelOutput = ModelOutput.of(
-                            *model_output_blocks(chunks_accumulator)
-                        )
-
-                        state = state.appending_context(model_output)
-                        yield state
-
-                        tool_requests: Sequence[ModelToolRequest] = model_output.tool_requests
-                        if not tool_requests:
-                            break  # end of loop
-
-                        ctx.log_debug("...handling tool requests...")
-                        handling_stream: StepStream = _handling_tool_requests(
-                            toolbox,
-                            tool_requests,
-                            state=state,
-                        )
-                        try:
-                            async for chunk in handling_stream:
-                                if isinstance(chunk, StepState):
-                                    state = chunk
+                                elif isinstance(item, ModelInput):
+                                    # tool responses, tools output may follow within the round
+                                    state = state.appending_context(item)
 
                                 else:
-                                    yield chunk
+                                    yield item
 
                         finally:
-                            await handling_stream.aclose()
+                            await round_stream.aclose()
 
-                        yield state
                         if isinstance(state.context[-1], ModelOutput):
-                            break  # tools generated output directly, end of loop
+                            break  # model output without tools or tools output, end of loop
 
-                        iteration += 1  # continue next iteration
+                        yield state  # tool responses, continue next iteration
+
+                    iteration += 1
 
         return cls(step)
 
@@ -2348,50 +2331,6 @@ def _retry_delay(
 
         case make_delay:
             return make_delay(attempt, exception)
-
-
-async def _handling_tool_requests(
-    toolbox: Toolbox,
-    tool_requests: Sequence[ModelToolRequest],
-    /,
-    *,
-    state: StepState,
-) -> StepStream:
-    responses: MutableSequence[ModelToolResponse] = []
-    tools_output_accumulator: MutableMapping[str, MutableSequence[MultimodalContentPart]] = {}
-    tools_stream: AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart] = (
-        toolbox.handle(tool_requests)
-    )
-    try:
-        async for chunk in tools_stream:
-            if isinstance(chunk, ModelToolResponse):
-                responses.append(chunk)
-
-            elif not isinstance(chunk, ProcessingEvent):
-                tools_output_accumulator.setdefault(
-                    chunk.meta.get_str("request", default=""), []
-                ).append(chunk)
-
-            yield chunk
-
-    finally:
-        await tools_stream.aclose()
-
-    ctx.log_debug("...received tool responses...")
-
-    if tools_output_accumulator:  # tools direct result, state ends with ModelOutput
-        ctx.log_debug("...tools generated output...")
-        yield state.appending_context(
-            ModelInput.of(*responses),
-            ModelOutput.of(
-                MultimodalContent.of(
-                    *(part for parts in tools_output_accumulator.values() for part in parts)
-                )
-            ),
-        )
-
-    else:  # regular tools result, state ends with ModelInput
-        yield state.appending_context(ModelInput.of(*responses))
 
 
 async def _noop_stream() -> StepStream:

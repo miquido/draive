@@ -16,6 +16,7 @@ from draive.multimodal import (
     TemplatesRepository,
 )
 from draive.tools import Tool, Toolbox
+from draive.utils.limits import DEFAULT_MAX_ITERATIONS, verify_max_iterations
 
 __all__ = ("Conversation",)
 
@@ -32,6 +33,7 @@ class Conversation(State):
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
         memory: Sequence[ConversationTurn] | ConversationMemory = ConversationMemory.disabled,
         message: Template | Multimodal,
+        max_iterations: int | None = DEFAULT_MAX_ITERATIONS,
         **extra: Any,
     ) -> ConversationOutputStream: ...
 
@@ -43,6 +45,7 @@ class Conversation(State):
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
         memory: Sequence[ConversationTurn] | ConversationMemory = ConversationMemory.disabled,
         message: Template | Multimodal,
+        max_iterations: int | None = DEFAULT_MAX_ITERATIONS,
         **extra: Any,
     ) -> ConversationOutputStream: ...
 
@@ -54,8 +57,48 @@ class Conversation(State):
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
         memory: Sequence[ConversationTurn] | ConversationMemory = ConversationMemory.disabled,
         message: Template | Multimodal,
+        max_iterations: int | None = DEFAULT_MAX_ITERATIONS,
         **extra: Any,
     ) -> ConversationOutputStream:
+        """Stream a conversation completion for a message, running requested tools.
+
+        Completion and tool execution alternate until the model answers without
+        requesting tools, or a tool with ``handling="output"`` provides the output
+        directly. The user message and the assistant turn are remembered once the
+        stream is fully consumed.
+
+        Parameters
+        ----------
+        instructions : Template | ModelInstructions, default=""
+            Static instructions or a template resolved before the completion.
+        tools : Toolbox | Iterable[Tool], default=Toolbox.empty
+            Tools available to the model.
+        memory : Sequence[ConversationTurn] | ConversationMemory
+            Conversation memory, or constant turns used as its context.
+            Defaults to ``ConversationMemory.disabled``.
+        message : Template | Multimodal
+            User message, or a template resolved before the completion.
+        max_iterations : int | None, default=32
+            Safety limit of completion rounds, ``None`` disables it.
+        **extra : Any
+            Additional options forwarded to the completion.
+
+        Returns
+        -------
+        ConversationOutputStream
+            Stream of content and reasoning chunks and tool events. Consumers
+            stopping before its end should close it, i.e. through ``ctx.closing``.
+
+        Raises
+        ------
+        ValueError
+            When ``max_iterations`` is lower than 1, as the stream starts.
+        ConversationException
+            When the model keeps requesting tools after ``max_iterations`` rounds.
+        Exception
+            Propagates model, tool and memory failures.
+        """
+        verify_max_iterations(max_iterations)
         async with ctx.scope("conversation"):
             if isinstance(instructions, Template):
                 ctx.record_info(
@@ -77,6 +120,7 @@ class Conversation(State):
                 toolbox=Toolbox.of(tools),
                 memory=memory,
                 message=message,
+                max_iterations=max_iterations,
                 **extra,
             )
             try:

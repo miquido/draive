@@ -619,3 +619,23 @@ def test_generative_agent_rejects_non_positive_iteration_limit(max_iterations: i
 
 def test_generative_agent_accepts_unlimited_iterations() -> None:
     Agent.generative("helper", instructions="Use tools", max_iterations=None)
+
+
+@pytest.mark.asyncio
+async def test_generative_step_requires_agent_thread() -> None:
+    from draive.agents.agent import _generative_step  # pyright: ignore[reportPrivateUsage]
+
+    async def instructions() -> str:
+        return "Use tools"
+
+    step = _generative_step(
+        identity=AgentIdentity.of(name="helper"),
+        instructions=instructions,
+        toolbox=Toolbox.empty,
+        memory=AgentMemory.disabled,
+        output="auto",
+        max_iterations=None,
+    )
+    async with ctx.scope("test"):  # no AgentThread bound
+        with pytest.raises(AgentException, match="AgentThread is not available"):
+            _ = [chunk async for chunk in step.stream()]

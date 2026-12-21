@@ -347,7 +347,7 @@ class AgentMemory(State):
         ) -> StepState:
             return state.replacing_context(
                 await self._recalling(
-                    _current_thread(),
+                    current_thread(),
                     state.context,
                     **extra,
                 )
@@ -416,7 +416,7 @@ class AgentMemory(State):
             state: StepState,
         ) -> StepState:
             await self._remembering(
-                _current_thread(),
+                current_thread(),
                 state.context,
                 **extra,
             )
@@ -426,7 +426,7 @@ class AgentMemory(State):
         return remember
 
 
-def _current_thread() -> AgentThread:
+def current_thread() -> AgentThread:
     try:
         return ctx.state(AgentThread)
 
