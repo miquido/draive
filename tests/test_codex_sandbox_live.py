@@ -244,7 +244,7 @@ print("SANDBOX_RESULT=" + json.dumps(results), flush=True)
 
 def _processes() -> dict[int, tuple[int, str]]:
     output = subprocess.run(
-        ["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, check=True
+        ["ps", "-ww", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, check=True
     ).stdout
     processes: dict[int, tuple[int, str]] = {}
     for line in output.splitlines():

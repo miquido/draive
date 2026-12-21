@@ -94,7 +94,10 @@ def _no_run_outlives_its_test(tmp_path: Path) -> Generator[None]:
         if alive(pid)
         and str(tmp_path)
         in subprocess.run(
-            ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, check=False
+            ["ps", "-ww", "-o", "command=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
         ).stdout
     ]
     for pid in left:
