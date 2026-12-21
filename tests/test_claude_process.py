@@ -1595,7 +1595,8 @@ async def test_a_stop_begun_by_the_deadline_is_not_begun_again_by_closing_the_st
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     steps = _record_stops(monkeypatch, tmp_path)
-    launch = _permission_launch(tmp_path, scenario="interruptible", timeout=0.5, grace=5.0)
+    # the deadline leaves the start time to initialize, also under load
+    launch = _permission_launch(tmp_path, scenario="interruptible", timeout=1.5, grace=5.0)
 
     started = time.monotonic()
     async with aclosing(run_process(launch)) as stream:
@@ -1607,7 +1608,7 @@ async def test_a_stop_begun_by_the_deadline_is_not_begun_again_by_closing_the_st
                 break
 
     # the result read by the cleanup ends the grace, the process is not released by the stop
-    assert time.monotonic() - started < 4
+    assert time.monotonic() - started < 5
     assert steps == [
         ("snapshot", ["user"]),
         ("interrupt", ["user"]),

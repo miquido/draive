@@ -565,13 +565,14 @@ async def test_a_stop_begun_by_the_deadline_is_waited_for_and_not_begun_again(
 ) -> None:
     steps = _record_stops(monkeypatch)
     started = asyncio.get_running_loop().time()
-    async with _connection(tmp_path, scenario="ordered", timeout=0.5, grace=1.0) as connection:
+    # the deadline leaves the start time to answer, also under load
+    async with _connection(tmp_path, scenario="ordered", timeout=1.5, grace=1.0) as connection:
         await connection.receive()
         connection.begin_turn(Turn("thread", "turn", None))
         with pytest.raises(CodexTimedOut):
             await connection.receive()
         # left within the grace of the stop the deadline began
-    assert asyncio.get_running_loop().time() - started >= 1.4
+    assert asyncio.get_running_loop().time() - started >= 2.4
     assert steps == ["snapshot", "interrupt", "release"]
     assert _log(tmp_path) == ["EOF"]
 
