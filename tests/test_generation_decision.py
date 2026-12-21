@@ -91,11 +91,11 @@ async def test_decide_forwards_questions_and_returns_backend_answers() -> None:
         ),
     ],
 )
-async def test_decide_asserts_non_empty_unique_questions(
+async def test_decide_rejects_empty_or_duplicate_questions(
     questions: Sequence[DecisionQuestion],
 ) -> None:
     async with ctx.scope("test", DecisionGeneration(generating=_answering(()))):
-        with pytest.raises(AssertionError):
+        with pytest.raises(ValueError, match="question"):
             await DecisionGeneration.decide(input="any", questions=questions)
 
 

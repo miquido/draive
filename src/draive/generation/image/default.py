@@ -1,13 +1,9 @@
 from typing import Any
 
-from draive.generation.types import GenerationOutputMissing
-from draive.models import (
-    ModelInput,
-    ModelInstructions,
-)
-from draive.multimodal import Multimodal, MultimodalContent
+from draive.generation._media import generate_media
+from draive.models import ModelInstructions
+from draive.multimodal import Multimodal
 from draive.resources import ResourceContent, ResourceReference
-from draive.steps import Step
 
 __all__ = ("generate_image",)
 
@@ -18,13 +14,9 @@ async def generate_image(
     input: Multimodal,  # noqa: A002
     **extra: Any,
 ) -> ResourceContent | ResourceReference:
-    completion: MultimodalContent = await Step.generating_completion(
+    return await generate_media(
+        "image",
         instructions=instructions,
-        output="image",
+        input=input,
         **extra,
-    ).run((ModelInput.of(MultimodalContent.of(input)),))
-
-    if images := completion.images():
-        return images[-1]
-
-    raise GenerationOutputMissing("Generation completed without a valid image output")
+    )

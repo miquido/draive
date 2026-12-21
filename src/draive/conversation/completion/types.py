@@ -18,5 +18,6 @@ class ConversationCompleting(Protocol):
         toolbox: Toolbox,
         memory: ConversationMemory,
         message: Multimodal,
+        max_iterations: int | None,
         **extra: Any,
     ) -> ConversationOutputStream: ...

@@ -27,6 +27,18 @@
     OpenAI realtime now send the explicit empty schema for a tool without arguments.
 - Ollama and Bedrock read their config when the response stream is first consumed, as
     the other adapters do (it was when the call was made).
+- `DecisionModel.decide` and `DecisionGeneration.decide` raise `ValueError` instead of
+    `AssertionError` for empty questions or questions with repeated identifiers, also under
+    `python -O`, which used to skip the check.
+- `ConversationCompleting` implementations receive a `max_iterations` keyword
+    argument (`int | None`, `None` for no limit) and have to honor it; an implementation still
+    shaped as before, taking `**extra`, receives it there and enforces no limit.
+- The telemetry attribute recording the message template of
+    `Conversation.completion` is `input.template` (was `message.template`), as in every other
+    facade.
+- A generative agent step run without an `AgentThread` in the context raises
+    `AgentException` (was `ValueError`), as the agent memory operations do; the missing context
+    state is chained as its cause.
 
 ### Added
 
@@ -51,6 +63,20 @@
     `quota` to a rate limit (`ModelQuotaLimit` when the reported quota is zero, `ModelRateLimit`
     otherwise), and errors with `UNAVAILABLE` in the message or status 503 to a retryable
     `ModelRateLimit`.
+- Internal refactoring of the Ollama, System One and Gemini decision adapters: one owner for the
+    question keys, the expansion of a selection into one question per option and its reassembly,
+    the level criteria and the choice of the rated level. Each adapter keeps its own wire types,
+    limits and confidence.
+- `Conversation.completion(max_iterations=...)` makes the limit of model and tool rounds
+    configurable: 32 by default, `None` removes it, a value below 1 raises `ValueError` when the
+    stream starts. The limit message names the configured number.
+- `TemplatesRepository.resolved` and `TemplatesRepository.resolved_str` resolve a `Template` and
+    record its identifier under the given telemetry attribute; any other content is returned as
+    it is, without rendering braces in plain text.
+- Internal refactoring: steps, agents and conversation share one model and tools round and one
+    default iteration limit; each keeps its own loop, limit exception and telemetry scope names.
+    Conversation groups its output with `model_output_blocks`. Image and audio generation share
+    one default generator.
 
 ### Fixed
 

@@ -379,3 +379,76 @@ async def test_conversation_completion_stops_endless_tool_loop() -> None:
                     tools=Toolbox.of(echo),
                 )
             ]
+
+
+@pytest.mark.asyncio
+async def test_conversation_completion_applies_configured_iterations_limit() -> None:
+    calls = 0
+
+    @tool
+    async def echo(value: str) -> str:
+        return value
+
+    def mock_generating(**_: Any) -> AsyncIterable[ModelOutputChunk]:
+        nonlocal calls
+        calls += 1
+        return _stream_of(ModelToolRequest.of("call", tool="echo", arguments={"value": "x"}))
+
+    async with ctx.scope("test", GenerativeModel(generating=mock_generating), Conversation()):
+        with pytest.raises(ConversationException, match="limit of 2 iterations"):
+            _ = [
+                chunk
+                async for chunk in Conversation.completion(
+                    message="Hi",
+                    tools=Toolbox.of(echo),
+                    max_iterations=2,
+                )
+            ]
+
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_conversation_completion_without_iterations_limit_runs_past_default() -> None:
+    calls = 0
+
+    @tool
+    async def echo(value: str) -> str:
+        return value
+
+    def mock_generating(**_: Any) -> AsyncIterable[ModelOutputChunk]:
+        nonlocal calls
+        calls += 1
+        if calls > 40:  # past the default limit of 32
+            return _single_text_chunk("done")
+
+        return _stream_of(ModelToolRequest.of("call", tool="echo", arguments={"value": "x"}))
+
+    async with ctx.scope("test", GenerativeModel(generating=mock_generating), Conversation()):
+        chunks = [
+            chunk
+            async for chunk in Conversation.completion(
+                message="Hi",
+                tools=Toolbox.of(echo),
+                max_iterations=None,
+            )
+        ]
+
+    assert calls == 41
+    assert chunks[-1] == TextContent.of("done")
+
+
+@pytest.mark.asyncio
+async def test_conversation_completion_rejects_iterations_limit_below_one() -> None:
+    def mock_generating(**_: Any) -> AsyncIterable[ModelOutputChunk]:
+        return _single_text_chunk("unreachable")
+
+    async with ctx.scope("test", GenerativeModel(generating=mock_generating), Conversation()):
+        with pytest.raises(ValueError, match="max_iterations"):
+            _ = [
+                chunk
+                async for chunk in Conversation.completion(
+                    message="Hi",
+                    max_iterations=0,
+                )
+            ]

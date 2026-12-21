@@ -201,6 +201,34 @@ async def test_decide_builds_request_and_maps_answers() -> None:
 
 
 @pytest.mark.asyncio
+async def test_decide_reports_the_confidence_measured_by_the_server() -> None:
+    # unlike ollama and systemone, confidence is the server measure,
+    # not the probability of the decided outcome
+    async with ctx.scope("test", GeminiDecisionConfig(model="gemini-decision-1")):
+        answers = await _decisions(
+            {
+                "answers": {
+                    "q0": {"type": "noul", "noul": 0.82, "confidence": 0.64},
+                    "q1": {
+                        "type": "choice",
+                        "choice": "billing",
+                        "probabilities": {"billing": 0.9, "shipping": 0.1},
+                        "confidence": 0.8,
+                    },
+                    "q2": {
+                        "type": "score",
+                        "score": 1.3,
+                        "probabilities": {"0": 0.1, "1": 0.5, "2": 0.4},
+                        "confidence": 0.3,
+                    },
+                },
+            }
+        ).decide(input="I was charged twice", questions=_QUESTIONS)
+
+    assert [answer.meta["confidence"] for answer in answers] == [0.64, 0.8, 0.3]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("input", "questions"),
     [

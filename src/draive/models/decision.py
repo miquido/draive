@@ -3,6 +3,7 @@ from typing import Any, final, overload
 
 from haiway import State, statemethod
 
+from draive.models._decision_questions import verify_questions
 from draive.models.types import (
     DecisionAnswer,
     DecisionGenerating,
@@ -69,12 +70,13 @@ class DecisionModel(State):
         -------
         Sequence[DecisionAnswer]
             Answers in the order of the questions.
-        """
-        assert questions, "Decision requires at least one question"  # nosec: B101
-        assert len({question.identifier for question in questions}) == len(  # nosec: B101
-            questions
-        ), "Decision question identifiers have to be unique"
 
+        Raises
+        ------
+        ValueError
+            When questions are empty or their identifiers are not unique.
+        """
+        verify_questions(questions)
         return await self._generating(
             input=input,
             questions=questions,
