@@ -4,11 +4,22 @@ from collections.abc import Callable
 from haiway import Missing, Verifying
 
 __all__ = (
+    "nonempty",
     "not_negative_number",
     "positive_integer",
     "positive_number",
     "unless_missing",
+    "unless_none",
 )
+
+
+def nonempty(
+    value: str,
+) -> str:
+    if not value.strip():
+        raise ValueError("Value must not be empty")
+
+    return value
 
 
 def not_negative_number(
@@ -49,6 +60,23 @@ def unless_missing[Value](
     ) -> Value | Missing:
         if value is Missing:
             return Missing
+
+        return check(value)
+
+    return verified
+
+
+def unless_none[Value](
+    check: Callable[[Value], Value],
+    /,
+) -> Verifying[Value | None]:
+    """Apply a check to a value which is set and pass None through."""
+
+    def verified(
+        value: Value | None,
+    ) -> Value | None:
+        if value is None:
+            return None
 
         return check(value)
 

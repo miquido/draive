@@ -12,7 +12,6 @@ from uuid import UUID, uuid4
 from haiway import State, Verifier, ctx
 
 from draive.codex._commit import Commit
-from draive.codex._validation import nonempty
 from draive.codex._wire import SessionThread, parsed
 from draive.codex.exceptions import (
     CodexSessionBusy,
@@ -35,6 +34,7 @@ from draive.utils._sessions import (
     temporary_prefix,
 )
 from draive.utils._tasks import completed
+from draive.utils._validation import nonempty
 
 __all__ = ("CodexSession", "CodexSessionInfo", "CodexSessions")
 

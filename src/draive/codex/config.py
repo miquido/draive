@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from haiway import BasicValue, Configuration, Default, Sensitive, State, Verifier
 
-from draive.codex._validation import nonempty, positive_integer, positive_number, unless_none
+from draive.utils._validation import nonempty, positive_integer, positive_number, unless_none
 
 __all__ = (
     "CodexConfig",

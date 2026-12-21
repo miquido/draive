@@ -8,6 +8,9 @@
     more of it (was half a second), as Claude Code runs do, before a command which inherited the
     output and holds it open no longer holds the run back; the end of its error output is waited
     for as long.
+- `CodexConfig` and `CodexHTTPMCPServer` refuse a time which is not finite and positive with
+    `Value has to be a finite positive number`, and `max_output_bytes` below one with `Value has to
+    be at least 1`, as `ClaudeCodeConfig` does.
 
 ### Fixed
 

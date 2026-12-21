@@ -16,12 +16,12 @@ from haiway import (
 )
 
 from draive.claude._rules import scoped_tools
-from draive.claude._validation import (
+from draive.skills import Skill
+from draive.utils._validation import (
     positive_integer,
     positive_number,
     unless_missing,
 )
-from draive.skills import Skill
 
 __all__ = (
     "ClaudeCodeAccountConnectors",

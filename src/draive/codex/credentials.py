@@ -2,7 +2,7 @@ from typing import Annotated, Protocol, final
 
 from haiway import Sensitive, State, Verifier
 
-from draive.codex._validation import nonempty
+from draive.utils._validation import nonempty
 
 __all__ = ("CodexApiKey", "CodexChatGPTToken", "CodexCredential", "CodexTokenRefreshing")
 
