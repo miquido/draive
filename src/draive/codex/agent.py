@@ -6,7 +6,6 @@ from haiway import Meta, MetaValues, ctx
 
 from draive.agents import Agent, AgentIdentity, AgentMessage, AgentThread
 from draive.codex._callbacks import CallbackExpired, CallbackFailed, callback_result
-from draive.codex._deadline import Deadline
 from draive.codex.config import CodexConfig
 from draive.codex.sessions import CodexSession, CodexSessions
 from draive.codex.tools import verify_tools
@@ -22,6 +21,7 @@ from draive.codex.types import (
 from draive.multimodal import MultimodalContentPart, Template, TemplatesRepository
 from draive.tools import Tool, Toolbox
 from draive.utils import ProcessingEvent
+from draive.utils._deadline import Deadline
 
 __all__ = ("codex_agent",)
 

@@ -7,10 +7,10 @@ import pytest
 from haiway import ctx
 
 from draive import ModelToolRequest, ModelToolResponse, Toolbox, ToolError, ToolException, tool
-from draive.codex._deadline import Deadline  # pyright: ignore[reportPrivateUsage]
 from draive.codex.process import Turn
 from draive.codex.runtime import _tool_result  # pyright: ignore[reportPrivateUsage]
 from draive.tools import Tool
+from draive.utils._deadline import Deadline  # pyright: ignore[reportPrivateUsage]
 
 _MESSAGE = "unknown project 'Nope'"
 _SECRET = "sk-secret-token-0123"

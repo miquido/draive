@@ -28,12 +28,12 @@ from draive.codex import (
     CodexUnavailable,
     codex_agent,
 )
-from draive.codex._deadline import Deadline
 from draive.codex.process import connect
 from draive.codex.sessions import session_lock
 from draive.multimodal import MultimodalContentPart, Template, TemplatesRepository, TextContent
 from draive.tools import tool
 from draive.utils import ProcessingEvent
+from draive.utils._deadline import Deadline
 from tests._codex_agent_cli import write_fake_agent_codex
 from tests._codex_cli import directories_in, write_fake_codex
 

@@ -30,7 +30,6 @@ from draive.codex import (
     CodexWorkspaceSandbox,
     codex_agent,
 )
-from draive.codex._deadline import Deadline
 from draive.codex._directories import Directories
 from draive.codex.process import bundled_catalog
 from draive.codex.runtime import _workspace  # pyright: ignore[reportPrivateUsage]
@@ -38,6 +37,7 @@ from draive.codex.types import CodexOutputTooLarge
 from draive.multimodal import MultimodalContent, MultimodalContentPart, TextContent
 from draive.tools import Tool, Toolbox, tool
 from draive.utils import ProcessingEvent
+from draive.utils._deadline import Deadline
 from tests._codex_agent_cli import write_fake_agent_codex
 
 

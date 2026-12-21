@@ -12,7 +12,6 @@ from uuid import UUID, uuid4
 from haiway import State, Verifier, ctx
 
 from draive.codex._commit import Commit
-from draive.codex._deadline import Deadline
 from draive.codex._directories import private_directory
 from draive.codex._validation import nonempty
 from draive.codex._wire import SessionThread, parsed
@@ -22,6 +21,7 @@ from draive.codex.exceptions import (
     CodexSessionMissing,
     CodexUnavailable,
 )
+from draive.utils._deadline import Deadline
 from draive.utils._files import locked, write_atomic
 from draive.utils._sessions import (
     SessionFailures,

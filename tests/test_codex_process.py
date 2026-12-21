@@ -12,7 +12,6 @@ import pytest
 from haiway import BasicValue, SubprocessException, SubprocessMarker
 from haiway.helpers import processes as haiway_processes
 
-from draive.codex._deadline import Deadline
 from draive.codex.process import CodexConnection, Turn, connect
 from draive.codex.types import (
     CodexEnded,
@@ -22,6 +21,7 @@ from draive.codex.types import (
     CodexTimedOut,
     CodexUnavailable,
 )
+from draive.utils._deadline import Deadline
 from tests._codex_cli import directories_in, write_fake_codex
 
 

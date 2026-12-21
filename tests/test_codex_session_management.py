@@ -9,7 +9,6 @@ from uuid import UUID, uuid4
 import pytest
 from haiway import ctx
 
-from draive.codex._deadline import Deadline
 from draive.codex.agent import codex_agent
 from draive.codex.client import Codex
 from draive.codex.credentials import CodexApiKey
@@ -20,6 +19,7 @@ from draive.codex.exceptions import (
     CodexUnavailable,
 )
 from draive.codex.sessions import CodexSessions, save_session, session_lock, session_place
+from draive.utils._deadline import Deadline
 from draive.utils._sessions import SessionStamp
 from tests._codex_agent_cli import write_fake_agent_codex
 from tests.test_codex_agent import _config  # pyright: ignore[reportPrivateUsage]

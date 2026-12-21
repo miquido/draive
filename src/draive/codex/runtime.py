@@ -14,7 +14,6 @@ from haiway import BasicValue, FileException, State, SubprocessMarker, Temporary
 
 from draive.codex._callbacks import CallbackExpired, callback_result, within
 from draive.codex._catalog import CATALOG_FILE, minimal_catalog
-from draive.codex._deadline import Deadline
 from draive.codex._directories import Directories
 from draive.codex._json import strict_loads_object
 from draive.codex._native import (
@@ -108,6 +107,7 @@ from draive.multimodal import (
 )
 from draive.tools import ToolException
 from draive.utils import ProcessingEvent
+from draive.utils._deadline import Deadline
 from draive.utils._redaction import redacted
 from draive.utils._sessions import SessionStamp
 

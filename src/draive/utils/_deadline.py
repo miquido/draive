@@ -1,6 +1,8 @@
 import asyncio
 from typing import NamedTuple, final
 
+__all__ = ("Deadline",)
+
 
 @final
 class Deadline(NamedTuple):

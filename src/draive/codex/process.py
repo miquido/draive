@@ -11,7 +11,6 @@ from haiway import BasicValue, Subprocess, SubprocessException, SubprocessMarker
 
 from draive.codex._callbacks import within
 from draive.codex._commit import Commit
-from draive.codex._deadline import Deadline
 from draive.codex._directories import Directories
 from draive.codex._json import strict_loads_object
 from draive.codex._wire import TurnWatch, parsed
@@ -23,6 +22,7 @@ from draive.codex.types import (
     CodexTimedOut,
     CodexUnavailable,
 )
+from draive.utils._deadline import Deadline
 from draive.utils._files import write_atomic
 from draive.utils._pipes import OutputOverLimit, discarding
 from draive.utils._processes import (
