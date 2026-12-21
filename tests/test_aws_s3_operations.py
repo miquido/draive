@@ -131,6 +131,8 @@ async def test_non_s3_uri_is_rejected(method: str, tmp_path: Path) -> None:
         ("AccessDenied", 403, AWSAccessDenied),
         ("SignatureDoesNotMatch", 403, AWSAccessDenied),
         ("InternalError", 500, AWSError),
+        # access is checked before a missing resource
+        ("NoSuchKey", 403, AWSAccessDenied),
     ),
 )
 async def test_fetch_translates_errors(
@@ -146,6 +148,7 @@ async def test_fetch_translates_errors(
             await _mixin(client).fetch("s3://bucket/key")
 
     assert type(raised.value) is expected
+    assert "[provider=aws_s3 operation=download_fileobj resource=bucket/key]" in str(raised.value)
 
 
 @pytest.mark.asyncio
@@ -307,10 +310,12 @@ def test_no_such_bucket_error_points_to_the_bucket() -> None:
         error=_client_error("NoSuchBucket", 404),
         bucket="bucket",
         key="key",
+        operation="head_object",
     )
 
     assert isinstance(error, AWSResourceNotFound)
-    assert "s3://bucket/key" not in str(error)
+    assert error.uri == "s3://bucket"
+    assert "bucket/key" not in str(error)
 
 
 def test_sanitize_metadata_truncates_by_bytes_and_drops_empty() -> None:

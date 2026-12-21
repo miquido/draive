@@ -6,11 +6,10 @@ from typing import Any, Final
 from botocore.exceptions import ClientError
 from haiway import Missing, ObservabilityAttribute, asynchronous
 
+from draive.aws._errors import translated_client_error
 from draive.aws.api import AWSAPI
 from draive.aws.types import (
-    AWSAccessDenied,
     AWSError,
-    AWSResourceNotFound,
 )
 
 __all__ = ("AWSCloudwatchMixin",)
@@ -311,45 +310,12 @@ def translate_cloudwatch_error(
     service: str,
     operation: str,
     resource: str,
-) -> Exception:
-    error_info: Mapping[str, Any] = getattr(error, "response", {}).get("Error", {})
-    response_metadata: Mapping[str, Any] = getattr(error, "response", {}).get(
-        "ResponseMetadata", {}
-    )
-
-    code: str = str(error_info.get("Code") or "").strip()
-    message: str = str(error_info.get("Message") or str(error)).strip()
-    status_code: int | None = response_metadata.get("HTTPStatusCode")
-
-    normalized_code: str = code.lower()
-    uri: str = f"{service}://{resource}"
-    contextual_message: str = (
-        f"{message} [provider=aws_{service} operation={operation} resource={resource}]"
-    )
-
-    if normalized_code in {
-        "accessdenied",
-        "accessdeniedexception",
-        "invalidaccesskeyid",
-        "signaturedoesnotmatch",
-    } or status_code in {401, 403}:
-        return AWSAccessDenied(
-            uri=f"{service}://{resource}",
-            code=code or None,
-            message=contextual_message,
-        )
-
-    if (
-        status_code == 404 or normalized_code in {"resourcenotfoundexception", "notfound"}  # noqa: PLR2004
-    ):
-        return AWSResourceNotFound(
-            uri=uri,
-            code=code or None,
-            message=contextual_message,
-        )
-
-    return AWSError(
-        uri=uri,
-        code=code or None,
-        message=contextual_message,
+) -> AWSError:
+    return translated_client_error(
+        error,
+        service=service,
+        operation=operation,
+        resource=resource,
+        uri=f"{service}://{resource}",
+        not_found={"resourcenotfoundexception", "notfound"},
     )
