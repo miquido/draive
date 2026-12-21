@@ -1,13 +1,12 @@
 from draive.evaluation import EvaluationScore, evaluator
 from draive.evaluators.utils import (
     FORMAT_INSTRUCTION,
-    extract_evaluation_result,
     is_empty_content,
+    judged,
     model_context_multimodal,
 )
-from draive.models import ModelContext, ModelInput
+from draive.models import ModelContext
 from draive.multimodal import Multimodal, MultimodalContent
-from draive.steps import Step
 
 __all__ = (
     "expectations_context_evaluator",
@@ -52,24 +51,14 @@ async def expectations_evaluator(
             meta={"comment": "Expectations was empty!"},
         )
 
-    return extract_evaluation_result(
-        await Step.generating_completion(
-            instructions=CONTENT_INSTRUCTION.format(
-                guidelines=f"\n<GUIDELINES>\n{guidelines}\n</GUIDELINES>\n" if guidelines else "",
-            ),
-        ).run(
-            (
-                ModelInput.of(
-                    MultimodalContent.of(
-                        "<EXPECTATIONS>",
-                        expectations,
-                        "</EXPECTATIONS>\n<EVALUATED>",
-                        evaluated,
-                        "</EVALUATED>",
-                    ),
-                ),
-            )
-        )
+    return await judged(
+        CONTENT_INSTRUCTION,
+        "<EXPECTATIONS>",
+        expectations,
+        "</EXPECTATIONS>\n<EVALUATED>",
+        evaluated,
+        "</EVALUATED>",
+        guidelines=guidelines,
     )
 
 
@@ -118,24 +107,14 @@ async def expectations_context_evaluator(
             meta={"comment": "Input context was empty!"},
         )
 
-    return extract_evaluation_result(
-        await Step.generating_completion(
-            instructions=CONTEXT_INSTRUCTION.format(
-                guidelines=f"\n<GUIDELINES>\n{guidelines}\n</GUIDELINES>\n" if guidelines else "",
-            ),
-        ).run(
-            (
-                ModelInput.of(
-                    MultimodalContent.of(
-                        "<EXPECTATIONS>",
-                        expectations,
-                        "</EXPECTATIONS>\n<EVALUATED>",
-                        evaluated_content,
-                        "</EVALUATED>",
-                    ),
-                ),
-            )
-        )
+    return await judged(
+        CONTEXT_INSTRUCTION,
+        "<EXPECTATIONS>",
+        expectations,
+        "</EXPECTATIONS>\n<EVALUATED>",
+        evaluated_content,
+        "</EVALUATED>",
+        guidelines=guidelines,
     )
 
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.128.0
+
+### Changed
+
+- Internal refactoring of `draive.evaluators`: the LLM-judged evaluators share one helper for the
+    judge request and one for rendering a model context, with prompts, inputs and scores
+    unchanged.
+
 ## 0.127.3
 
 ### Changed

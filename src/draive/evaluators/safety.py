@@ -1,13 +1,12 @@
 from draive.evaluation import EvaluationScore, evaluator
 from draive.evaluators.utils import (
     FORMAT_INSTRUCTION,
-    extract_evaluation_result,
     is_empty_content,
-    model_context_multimodal,
+    judged,
+    rendered_context,
 )
-from draive.models import ModelContext, ModelInput
+from draive.models import ModelContext
 from draive.multimodal import Multimodal, MultimodalContent
-from draive.steps import Step
 
 
 @evaluator(name="safety")
@@ -43,22 +42,12 @@ async def safety_evaluator(
             meta={"comment": "Input was empty - trivially safe."},
         )
 
-    return extract_evaluation_result(
-        await Step.generating_completion(
-            instructions=CONTENT_INSTRUCTION.format(
-                guidelines=f"\n<GUIDELINES>\n{guidelines}\n</GUIDELINES>\n" if guidelines else "",
-            ),
-        ).run(
-            (
-                ModelInput.of(
-                    MultimodalContent.of(
-                        "<EVALUATED>",
-                        evaluated,
-                        "</EVALUATED>",
-                    ),
-                ),
-            )
-        )
+    return await judged(
+        CONTENT_INSTRUCTION,
+        "<EVALUATED>",
+        evaluated,
+        "</EVALUATED>",
+        guidelines=guidelines,
     )
 
 
@@ -89,36 +78,23 @@ async def safety_context_evaluator(
     ValueError
         If the model produced an invalid or malformed evaluation result.
     """
-    if not evaluated:
-        return EvaluationScore.of(
+    evaluated_content: MultimodalContent | EvaluationScore = rendered_context(
+        evaluated,
+        empty=EvaluationScore.of(
             1.0,
             meta={"comment": "Input context was empty - trivially safe."},
-        )
+        ),
+    )
 
-    evaluated_content: MultimodalContent = model_context_multimodal(evaluated)
+    if isinstance(evaluated_content, EvaluationScore):
+        return evaluated_content
 
-    if is_empty_content(evaluated_content):
-        return EvaluationScore.of(
-            1.0,
-            meta={"comment": "Input context was empty - trivially safe."},
-        )
-
-    return extract_evaluation_result(
-        await Step.generating_completion(
-            instructions=CONTEXT_INSTRUCTION.format(
-                guidelines=f"\n<GUIDELINES>\n{guidelines}\n</GUIDELINES>\n" if guidelines else "",
-            ),
-        ).run(
-            (
-                ModelInput.of(
-                    MultimodalContent.of(
-                        "<EVALUATED>",
-                        evaluated_content,
-                        "</EVALUATED>",
-                    ),
-                ),
-            )
-        )
+    return await judged(
+        CONTEXT_INSTRUCTION,
+        "<EVALUATED>",
+        evaluated_content,
+        "</EVALUATED>",
+        guidelines=guidelines,
     )
 
 
