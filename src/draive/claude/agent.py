@@ -3,6 +3,7 @@ import json
 import os
 from collections.abc import AsyncGenerator, Awaitable, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
+from functools import partial
 from typing import Final, final, overload
 from urllib.parse import quote
 
@@ -422,23 +423,20 @@ async def _prepare(
     toolbox: Toolbox,
     message: AgentMessage,
 ) -> _Prepared:
-    text: str = await _within(deadline, config.timeout, _resolved(instructions))
+    within = partial(_within, deadline, config.timeout)
+    text: str = await within(_resolved(instructions))
     # held until the run is over, the next call of the thread continues it
     root: ClaudeCodeSessionRoot | None = (
         None
         if sessions is None
-        else await _within(
-            deadline,
-            config.timeout,
+        else await within(
             stack.enter_async_context(
                 sessions.opened(ClaudeCodeSessions.identifier(identity.uri, thread.identifier))
             ),
         )
     )
 
-    workspace: ClaudeCodeWorkspace = await _within(
-        deadline,
-        config.timeout,
+    workspace: ClaudeCodeWorkspace = await within(
         stack.enter_async_context(
             ClaudeCodeWorkspace.prepare(config, root, protected=_protected_directories(runner))
         ),
@@ -449,9 +447,7 @@ async def _prepare(
     if runner.credential is not Missing:
         match runner.credential:
             case ClaudeCodeLocalLogin() as local:
-                login = await _within(
-                    deadline,
-                    config.timeout,
+                login = await within(
                     stack.enter_async_context(ClaudeCodeLoginFile.held(local, workspace)),
                 )
                 credential = login.token
@@ -459,23 +455,17 @@ async def _prepare(
             case ClaudeCodeApiKey() | ClaudeCodeOAuthToken() as value:
                 credential = value
 
-    tools_server: Mapping[str, BasicValue] | None = await _within(
-        deadline,
-        config.timeout,
+    tools_server: Mapping[str, BasicValue] | None = await within(
         stack.enter_async_context(_serving(toolbox, config.skills, config.stop_grace)),
     )
-    if "project" in config.setting_sources and await _within(
-        deadline, config.timeout, workspace.reaches_user_agents()
-    ):
+    if "project" in config.setting_sources and await within(workspace.reaches_user_agents()):
         ctx.log_warning(
             "Claude Code loads the subagents of ~/.claude of the user as the ones of"
             " the project, the working directory is within the home and outside of"
             " a git repository"
         )
 
-    session: ClaudeCodeSession = await _within(
-        deadline, config.timeout, _session(root, workspace=workspace)
-    )
+    session: ClaudeCodeSession = await within(_session(root, workspace=workspace))
     remaining: float = deadline.remaining()
     if remaining <= 0:  # the process gets what is left
         raise ClaudeCodeTimedOut(timeout=config.timeout)
