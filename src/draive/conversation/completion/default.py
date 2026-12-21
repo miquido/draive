@@ -1,4 +1,4 @@
-from collections.abc import AsyncGenerator, Iterator, MutableSequence
+from collections.abc import AsyncGenerator, MutableMapping, MutableSequence
 from typing import Any
 
 from haiway import ctx
@@ -55,7 +55,7 @@ async def conversation_completion(
             )
 
         async with ctx.scope(f"conversation.loop_{iteration}"):
-            request_events: MutableSequence[ConversationEvent] = []
+            request_events: MutableMapping[str, ConversationEvent] = {}
             round_stream: AsyncGenerator[RoundItem] = completion_round(
                 instructions=instructions,
                 toolbox=toolbox,
@@ -68,7 +68,7 @@ async def conversation_completion(
                 async for item in round_stream:
                     if isinstance(item, ModelToolRequest):  # TODO: start handling immediately
                         event: ConversationEvent = ConversationEvent.tool_request(item)
-                        request_events.append(event)
+                        request_events[item.identifier] = event
                         yield event
 
                     elif isinstance(item, ModelToolResponse):
@@ -86,11 +86,11 @@ async def conversation_completion(
 
                     elif isinstance(item, ModelOutput):
                         model_context = (*model_context, item)
-                        # blocks keep the stream order of requests,
-                        # the turn holds the events sent for them
-                        events: Iterator[ConversationEvent] = iter(request_events)
+                        # the turn holds the events sent for the requests
                         assistant_turn_accumulator.extend(
-                            next(events) if isinstance(block, ModelToolRequest) else block
+                            request_events[block.identifier]
+                            if isinstance(block, ModelToolRequest)
+                            else block
                             for block in item.output
                         )
 

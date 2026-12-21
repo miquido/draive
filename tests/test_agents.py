@@ -3,7 +3,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from haiway import Meta, ctx
+from haiway import ContextStateMissing, Meta, ctx
 
 from draive import Agent, AgentIdentity, AgentMessage
 from draive.agents import AgentException, AgentMemory, AgentsGroup, AgentThread, AgentUnavailable
@@ -637,5 +637,7 @@ async def test_generative_step_requires_agent_thread() -> None:
         max_iterations=None,
     )
     async with ctx.scope("test"):  # no AgentThread bound
-        with pytest.raises(AgentException, match="AgentThread is not available"):
+        with pytest.raises(AgentException, match="agent steps and memory operations") as raised:
             _ = [chunk async for chunk in step.stream()]
+
+    assert isinstance(raised.value.__cause__, ContextStateMissing)

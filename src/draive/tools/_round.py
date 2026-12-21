@@ -13,6 +13,7 @@ from draive.models import (
     ModelOutputSelection,
     ModelToolRequest,
     ModelToolResponse,
+    ModelTools,
     model_output_blocks,
 )
 from draive.models.types import ModelOutputStream
@@ -24,6 +25,7 @@ __all__ = (
     "RoundItem",
     "ToolsRoundItem",
     "completion_round",
+    "model_round",
     "tools_round",
 )
 
@@ -46,8 +48,8 @@ async def completion_round(
     # of tools_round when the output requests tools. The round ends with a ModelOutput
     # when the loop is finished and with a ModelInput when another round is needed.
     ctx.log_debug("Generating completion...")
-    chunks: MutableSequence[ModelOutputChunk] = []
-    completion_stream: ModelOutputStream = GenerativeModel.completion(
+    model_output: ModelOutput | None = None
+    model_stream: AsyncGenerator[ModelOutputChunk | ModelOutput] = model_round(
         instructions=instructions,
         tools=toolbox.model_tools(iteration=iteration),
         context=context,
@@ -55,18 +57,16 @@ async def completion_round(
         **extra,
     )
     try:
-        async for chunk in completion_stream:
-            yield chunk
-            # TODO: start handling tool requests immediately
-            chunks.append(chunk)
+        async for item in model_stream:
+            if isinstance(item, ModelOutput):
+                model_output = item
+
+            yield item
 
     finally:
-        await completion_stream.aclose()
+        await model_stream.aclose()
 
-    model_output: ModelOutput = ModelOutput.of(*model_output_blocks(chunks))
-    yield model_output
-
-    if not model_output.tool_requests:
+    if model_output is None or not model_output.tool_requests:
         return  # no tools requested, the round ends with the model output
 
     ctx.log_debug("...handling tool requests...")
@@ -80,6 +80,35 @@ async def completion_round(
 
     finally:
         await tools_stream.aclose()
+
+
+async def model_round(
+    *,
+    instructions: ModelInstructions,
+    tools: ModelTools,
+    context: ModelContext,
+    output: ModelOutputSelection,
+    **extra: Any,
+) -> AsyncGenerator[ModelOutputChunk | ModelOutput]:
+    # Streams the model chunks, then yields the ModelOutput assembled from them.
+    chunks: MutableSequence[ModelOutputChunk] = []
+    completion_stream: ModelOutputStream = GenerativeModel.completion(
+        instructions=instructions,
+        tools=tools,
+        context=context,
+        output=output,
+        **extra,
+    )
+    try:
+        async for chunk in completion_stream:
+            yield chunk
+            # TODO: start handling tool requests immediately
+            chunks.append(chunk)
+
+    finally:
+        await completion_stream.aclose()
+
+    yield ModelOutput.of(*model_output_blocks(chunks))
 
 
 async def tools_round(

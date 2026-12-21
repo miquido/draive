@@ -41,7 +41,6 @@ from draive.models import (
     DecisionChoiceAnswer,
     DecisionModel,
     DecisionOption,
-    GenerativeModel,
     ModelContext,
     ModelContextElement,
     ModelInput,
@@ -54,9 +53,7 @@ from draive.models import (
     ModelToolResponse,
     ModelTools,
     ModelToolSpecification,
-    model_output_blocks,
 )
-from draive.models.types import ModelOutputStream
 from draive.multimodal import (
     ArtifactContent,
     Multimodal,
@@ -85,7 +82,13 @@ from draive.steps.types import (
     StepTimeout,
 )
 from draive.tools import Tool, Toolbox
-from draive.tools._round import RoundItem, ToolsRoundItem, completion_round, tools_round
+from draive.tools._round import (
+    RoundItem,
+    ToolsRoundItem,
+    completion_round,
+    model_round,
+    tools_round,
+)
 from draive.utils import ProcessingEvent
 from draive.utils.limits import DEFAULT_MAX_ITERATIONS, verify_max_iterations
 
@@ -882,9 +885,7 @@ class Step:
                 else:
                     model_tools = ModelTools.of(*tools)
 
-                chunks_accumulator: MutableSequence[ModelOutputChunk] = []
-
-                completion_stream: ModelOutputStream = GenerativeModel.completion(
+                model_stream: AsyncGenerator[ModelOutputChunk | ModelOutput] = model_round(
                     instructions=resolved_instructions,
                     tools=model_tools,
                     context=state.context,
@@ -892,16 +893,15 @@ class Step:
                     **extra,
                 )
                 try:
-                    async for chunk in completion_stream:
-                        yield chunk
-                        chunks_accumulator.append(chunk)
+                    async for item in model_stream:
+                        if isinstance(item, ModelOutput):
+                            yield state.appending_context(item)
+
+                        else:
+                            yield item
 
                 finally:
-                    await completion_stream.aclose()
-
-                yield state.appending_context(
-                    ModelOutput.of(*model_output_blocks(chunks_accumulator))
-                )
+                    await model_stream.aclose()
 
         return cls(step)
 

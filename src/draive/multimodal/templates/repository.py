@@ -382,7 +382,6 @@ class TemplatesRepository(State):
         /,
         *,
         attribute: str,
-        **extra: Any,
     ) -> Multimodal: ...
 
     @overload
@@ -392,7 +391,6 @@ class TemplatesRepository(State):
         /,
         *,
         attribute: str,
-        **extra: Any,
     ) -> Multimodal: ...
 
     @statemethod
@@ -402,7 +400,6 @@ class TemplatesRepository(State):
         /,
         *,
         attribute: str,
-        **extra: Any,
     ) -> Multimodal:
         """Resolve a template or pass multimodal content through unrendered.
 
@@ -414,8 +411,6 @@ class TemplatesRepository(State):
         attribute : str
             Telemetry attribute name recording the template identifier when
             ``content`` is a template.
-        **extra : Any
-            Extra arguments forwarded to the underlying loading callable.
 
         Returns
         -------
@@ -431,7 +426,7 @@ class TemplatesRepository(State):
         """
         if isinstance(content, Template):
             ctx.record_info(attributes={attribute: content.identifier})
-            return await self.resolve(content, **extra)
+            return await self.resolve(content)
 
         return content
 
@@ -443,7 +438,6 @@ class TemplatesRepository(State):
         /,
         *,
         attribute: str,
-        **extra: Any,
     ) -> str: ...
 
     @overload
@@ -453,7 +447,6 @@ class TemplatesRepository(State):
         /,
         *,
         attribute: str,
-        **extra: Any,
     ) -> str: ...
 
     @statemethod
@@ -463,7 +456,6 @@ class TemplatesRepository(State):
         /,
         *,
         attribute: str,
-        **extra: Any,
     ) -> str:
         """Resolve a template to text or pass a string through unrendered.
 
@@ -475,8 +467,6 @@ class TemplatesRepository(State):
         attribute : str
             Telemetry attribute name recording the template identifier when
             ``content`` is a template.
-        **extra : Any
-            Extra arguments forwarded to the underlying loading callable.
 
         Returns
         -------
@@ -492,7 +482,7 @@ class TemplatesRepository(State):
         """
         if isinstance(content, Template):
             ctx.record_info(attributes={attribute: content.identifier})
-            return await self.resolve_str(content, **extra)
+            return await self.resolve_str(content)
 
         return content
 

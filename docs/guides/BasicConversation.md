@@ -58,9 +58,9 @@ async with ctx.scope(
 
 ## Limit Tool Rounds
 
-Each model call that requests tools starts another round. `max_iterations` caps the rounds (32 by
-default, `None` removes the limit); a conversation that keeps requesting tools past it fails with a
-`ConversationException`. A value below 1 raises `ValueError` once the stream is consumed.
+Every model call, the first one included, counts as one round. `max_iterations` caps the rounds (32
+by default, `None` removes the limit); a conversation that keeps requesting tools past it fails with
+a `ConversationException`. A value below 1 raises `ValueError` once the stream is consumed.
 
 ```python
 stream = Conversation.completion(

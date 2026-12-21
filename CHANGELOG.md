@@ -12,12 +12,14 @@
     the level criteria and the choice of the rated level. Each adapter keeps its own wire types,
     limits and confidence.
 - **Breaking:** `ConversationCompleting` implementations receive a `max_iterations` keyword
-    argument (`int | None`, `None` for no limit) and have to honor it.
+    argument (`int | None`, `None` for no limit) and have to honor it; an implementation still
+    shaped as before, taking `**extra`, receives it there and enforces no limit.
 - **Breaking:** the telemetry attribute recording the message template of
     `Conversation.completion` is `input.template` (was `message.template`), as in every other
     facade.
 - **Breaking:** a generative agent step run without an `AgentThread` in the context raises
-    `AgentException` (was `ValueError`), as the agent memory operations do.
+    `AgentException` (was `ValueError`), as the agent memory operations do; the missing context
+    state is chained as its cause.
 - `Conversation.completion(max_iterations=...)` makes the limit of model and tool rounds
     configurable: 32 by default, `None` removes it, a value below 1 raises `ValueError` when the
     stream starts. The limit message names the configured number.
