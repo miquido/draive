@@ -24,7 +24,7 @@ def specifications(toolbox: Toolbox) -> Sequence[Mapping[str, Any]]:
             "type": "function",
             "name": name,
             "description": tool.specification.description or "",
-            "inputSchema": tool.specification.parameters or {"type": "object", "properties": {}},
+            "inputSchema": tool.specification.parameters,
         }
         for name, tool in toolbox.tools.items()
     )
