@@ -744,6 +744,7 @@ def _generative_step(
                         context=state.context,
                         output=output,
                         iteration=iteration,
+                        extra={},
                     )
                     try:
                         async for item in round_stream:

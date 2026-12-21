@@ -890,7 +890,7 @@ class Step:
                     tools=model_tools,
                     context=state.context,
                     output=output,
-                    **extra,
+                    extra=extra,
                 )
                 try:
                     async for item in model_stream:
@@ -1065,7 +1065,7 @@ class Step:
                             context=state.context,
                             output=output,
                             iteration=iteration,
-                            **extra,
+                            extra=extra,
                         )
                         try:
                             async for item in round_stream:

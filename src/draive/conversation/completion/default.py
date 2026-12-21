@@ -62,7 +62,7 @@ async def conversation_completion(
                 context=model_context,
                 output="auto",
                 iteration=iteration,
-                **extra,
+                extra=extra,
             )
             try:
                 async for item in round_stream:

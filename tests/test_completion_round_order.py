@@ -423,3 +423,51 @@ async def test_conversation_completion_releases_tools_stream_when_closed_early()
         await stream.aclose()
 
     assert released == ["model", "tool"]
+
+
+def _extras_capturing_model(extras: list[dict[str, Any]]) -> GenerativeModel:
+    async def generating(
+        *,
+        instructions: ModelInstructions,
+        tools: ModelTools,
+        context: Sequence[ModelContextElement],
+        output: Any,
+        **extra: Any,
+    ) -> AsyncIterator[ModelOutputChunk]:
+        extras.append(extra)
+        yield _FINAL_TEXT
+
+    return GenerativeModel(generating=generating)
+
+
+@pytest.mark.asyncio
+async def test_looping_completion_forwards_extras_named_like_round_parameters() -> None:
+    extras: list[dict[str, Any]] = []
+
+    async with ctx.scope("test", _extras_capturing_model(extras)):
+        stream = Step.looping_completion(
+            tools=(),
+            toolbox="user toolbox",
+            iteration="user iteration",
+        )._executing(  # pyright: ignore[reportPrivateUsage]
+            state=StepState.of((_INPUT,))
+        )
+        _ = [item async for item in stream]
+
+    assert extras == [{"toolbox": "user toolbox", "iteration": "user iteration"}]
+
+
+@pytest.mark.asyncio
+async def test_conversation_completion_forwards_extras_named_like_round_parameters() -> None:
+    extras: list[dict[str, Any]] = []
+
+    async with ctx.scope("test", _extras_capturing_model(extras), Conversation()):
+        _ = [
+            chunk
+            async for chunk in Conversation.completion(
+                message="Hi",
+                iteration="user iteration",
+            )
+        ]
+
+    assert extras == [{"iteration": "user iteration"}]

@@ -1,4 +1,4 @@
-from collections.abc import AsyncGenerator, Collection, MutableMapping, MutableSequence
+from collections.abc import AsyncGenerator, Collection, Mapping, MutableMapping, MutableSequence
 from typing import Any
 
 from haiway import ctx
@@ -42,7 +42,7 @@ async def completion_round(
     context: ModelContext,
     output: ModelOutputSelection,
     iteration: int,
-    **extra: Any,
+    extra: Mapping[str, Any],
 ) -> AsyncGenerator[RoundItem]:
     # Streams the model chunks and yields the assembled ModelOutput, then the items
     # of tools_round when the output requests tools. The round ends with a ModelOutput
@@ -54,7 +54,7 @@ async def completion_round(
         tools=toolbox.model_tools(iteration=iteration),
         context=context,
         output=output,
-        **extra,
+        extra=extra,
     )
     try:
         async for item in model_stream:
@@ -88,7 +88,7 @@ async def model_round(
     tools: ModelTools,
     context: ModelContext,
     output: ModelOutputSelection,
-    **extra: Any,
+    extra: Mapping[str, Any],
 ) -> AsyncGenerator[ModelOutputChunk | ModelOutput]:
     # Streams the model chunks, then yields the ModelOutput assembled from them.
     chunks: MutableSequence[ModelOutputChunk] = []
