@@ -1,6 +1,6 @@
 import sys
-from collections.abc import Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from types import TracebackType
 from typing import Any, Literal, cast, get_args, overload
 from uuid import UUID, uuid4
@@ -648,12 +648,20 @@ class Surreal(State):
 
     @classmethod
     def transaction(cls) -> SurrealTransactionContext:
-        if ctx.contains_state(SurrealSession):
-            # reuse the active session but still scope the transaction session,
-            # otherwise statements executed within would run outside of the transaction
-            return _SurrealTransactionContext(session=_ActiveSessionContext())
+        # the transaction session is scoped even within an active session,
+        # otherwise statements executed within would run outside of the transaction
+        return _SurrealTransactionContext(session=cls._session())
 
-        return _SurrealTransactionContext(session=cls.prepare_session())
+    @classmethod
+    @asynccontextmanager
+    async def _session(cls) -> AsyncGenerator[SurrealSession]:
+        if ctx.contains_state(SurrealSession):
+            # the active session is owned by an outer scope
+            yield ctx.state(SurrealSession)
+
+        else:
+            async with cls.prepare_session() as session:
+                yield session
 
     @classmethod
     async def execute(
@@ -662,13 +670,7 @@ class Surreal(State):
         /,
         **variables: SurrealValue,
     ) -> Sequence[SurrealObject]:
-        if ctx.contains_state(SurrealSession):
-            return await SurrealSession.execute(
-                statement,
-                **variables,
-            )
-
-        async with cls.prepare_session() as session:
+        async with cls._session() as session:
             return await session.execute(
                 statement,
                 **variables,
@@ -682,13 +684,7 @@ class Surreal(State):
         *,
         identifier: AttributePath[Model, str] | UUID | str | None = None,
     ) -> str:
-        if ctx.contains_state(SurrealSession):
-            return await SurrealSession.create(
-                value,
-                identifier=identifier,
-            )
-
-        async with cls.prepare_session() as session:
+        async with cls._session() as session:
             return await session.create(
                 value,
                 identifier=identifier,
@@ -702,13 +698,7 @@ class Surreal(State):
         *,
         identifier: AttributePath[Model, str] | UUID | str,
     ) -> str:
-        if ctx.contains_state(SurrealSession):
-            return await SurrealSession.upsert(
-                value,
-                identifier=identifier,
-            )
-
-        async with cls.prepare_session() as session:
+        async with cls._session() as session:
             return await session.upsert(
                 value,
                 identifier=identifier,
@@ -724,15 +714,7 @@ class Surreal(State):
         requirements: AttributeRequirement[Model] | None = None,
         order: AttributePath[Model, object] | None = None,
     ) -> Paginated[Model]:
-        if ctx.contains_state(SurrealSession):
-            return await SurrealSession.fetch(
-                model,
-                pagination=pagination,
-                requirements=requirements,
-                order=order,
-            )
-
-        async with cls.prepare_session() as session:
+        async with cls._session() as session:
             return await session.fetch(
                 model,
                 pagination=pagination,
@@ -749,14 +731,7 @@ class Surreal(State):
         *,
         requirements: AttributeRequirement[Model] | None = None,
     ) -> None:
-        if ctx.contains_state(SurrealSession):
-            return await SurrealSession.delete(
-                table,
-                identifier,
-                requirements=requirements,
-            )
-
-        async with cls.prepare_session() as session:
+        async with cls._session() as session:
             return await session.delete(
                 table,
                 identifier,
@@ -772,14 +747,7 @@ class Surreal(State):
         schema: bool = False,
         kind: SurrealTableKind = "NORMAL",
     ) -> None:
-        if ctx.contains_state(SurrealSession):
-            return await SurrealSession.define_table(
-                table,
-                schema=schema,
-                kind=kind,
-            )
-
-        async with cls.prepare_session() as session:
+        async with cls._session() as session:
             return await session.define_table(
                 table,
                 schema=schema,
@@ -796,15 +764,7 @@ class Surreal(State):
         to_table: type[Target] | str,
         schema: bool = False,
     ) -> None:
-        if ctx.contains_state(SurrealSession):
-            return await SurrealSession.define_relation(
-                relation,
-                from_table=from_table,
-                to_table=to_table,
-                schema=schema,
-            )
-
-        async with cls.prepare_session() as session:
+        async with cls._session() as session:
             return await session.define_relation(
                 relation,
                 from_table=from_table,
@@ -824,17 +784,7 @@ class Surreal(State):
         *,
         content: Edge | Mapping[str, SurrealValue] | None = None,
     ) -> str | None:
-        if ctx.contains_state(SurrealSession):
-            return await SurrealSession.relate(
-                source_table,
-                source_identifier,
-                relation,
-                target_table,
-                target_identifier,
-                content=content,
-            )
-
-        async with cls.prepare_session() as session:
+        async with cls._session() as session:
             return await session.relate(
                 source_table,
                 source_identifier,
@@ -856,17 +806,7 @@ class Surreal(State):
         direction: Literal["out", "in"] = "out",
         pagination: Pagination | None = None,
     ) -> Paginated[Model]:
-        if ctx.contains_state(SurrealSession):
-            return await SurrealSession.related(
-                source_table,
-                source_identifier,
-                relation,
-                target,
-                direction=direction,
-                pagination=pagination,
-            )
-
-        async with cls.prepare_session() as session:
+        async with cls._session() as session:
             return await session.related(
                 source_table,
                 source_identifier,
@@ -885,26 +825,9 @@ class Surreal(State):
         super().__init__(_session_preparing=session_preparing)
 
 
-class _ActiveSessionContext:
-    __slots__ = ()
-
-    async def __aenter__(self) -> SurrealSession:
-        return ctx.state(SurrealSession)
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        # the session is owned by an outer scope
-        return None
-
-
 class _SurrealTransactionContext:
     __slots__ = (
         "_scope_context",
-        "_session",
         "_session_context",
         "_transaction_context",
     )
@@ -912,16 +835,14 @@ class _SurrealTransactionContext:
     def __init__(
         self,
         *,
-        session: SurrealSessionContext,
+        session: AbstractAsyncContextManager[SurrealSession],
     ) -> None:
-        self._session_context: SurrealSessionContext = session
-        self._session: SurrealSession | None = None
+        self._session_context: AbstractAsyncContextManager[SurrealSession] = session
         self._scope_context: AbstractAsyncContextManager[str] | None = None
         self._transaction_context: SurrealTransactionContext | None = None
 
     async def __aenter__(self) -> SurrealSession:
         session: SurrealSession = await self._session_context.__aenter__()
-        self._session = session
 
         try:
             transaction_context: SurrealTransactionContext = session.transaction()
@@ -944,7 +865,6 @@ class _SurrealTransactionContext:
 
         except BaseException:
             self._transaction_context = None
-            self._session = None
             await self._session_context.__aexit__(*sys.exc_info())
             raise
 
@@ -958,7 +878,6 @@ class _SurrealTransactionContext:
         transaction_context: SurrealTransactionContext | None = self._transaction_context
         self._scope_context = None
         self._transaction_context = None
-        self._session = None
         try:
             if scope_context is not None:
                 await scope_context.__aexit__(
