@@ -88,6 +88,9 @@
 - Directories a Codex run creates for its session, the missing parents of
     `CodexSessions.state_directory` included, are created readable by their owner only, as Claude
     Code sessions are; before, missing parents got the default permissions.
+- A Claude Code run whose stop fails - recording the child processes of the process or
+    interrupting the turn - logs the type of the error instead of dropping it; the run still ends
+    as it did and the process is stopped as before.
 - `CodexConfig` and `CodexHTTPMCPServer` refuse a time which is not finite and positive with
     `Value has to be a finite positive number`, and `max_output_bytes` below one with `Value has to
     be at least 1`, as `ClaudeCodeConfig` does.

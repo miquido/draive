@@ -66,12 +66,14 @@ from draive.claude.types import (
     ClaudeCodeUnfinished,
 )
 from draive.claude.workspace import CREDENTIALS_FILE, ClaudeCodeWorkspace
+from draive.utils._deadline import Deadline
 from draive.utils._pipes import Lines, OutputOverLimit
 from draive.utils._processes import (
     OUTPUT_DRAIN,
     ProcessHold,
     ProcessStartFailed,
     ProcessStopFailed,
+    TurnStop,
     held_process,
 )
 from draive.utils._redaction import redacted
@@ -484,99 +486,9 @@ class _Handlers:
         await abandon(tuple(self._tasks.values()), grace=self._grace)
 
 
-@final
-class _Stopper:
-    """Limit of the duration of a run and the way to stop it.
-
-    The turn is interrupted first - the session stays resumable - and the process released to
-    its hold after the grace period, which closes its input, terminates and kills it. A result
-    arriving ends the escalation, the run ends on its own then. The release does not wait for
-    whoever consumes the run, a paused consumer included.
-    """
-
-    __slots__ = (
-        "_escalation",
-        "_grace",
-        "_hold",
-        "_input",
-        "_on_stop",
-        "_timer",
-        "expired",
-        "settled",
-    )
-
-    def __init__(
-        self,
-        hold: ProcessHold,
-        input: _Input,  # noqa: A002
-        /,
-        *,
-        timeout: float,
-        grace: float,
-        on_stop: Callable[[], None],
-    ) -> None:
-        self._hold: ProcessHold = hold
-        self._input: _Input = input
-        self._grace: float = grace
-        self._on_stop: Callable[[], None] = on_stop
-        self.expired: bool = False
-        self.settled: bool = False
-        self._escalation: asyncio.Task[None] | None = None
-        self._timer: asyncio.TimerHandle = asyncio.get_running_loop().call_later(
-            timeout, self._expire
-        )
-
-    def _expire(self) -> None:
-        self.expired = True
-        self.stop()
-
-    def stop(self) -> None:
-        """Begin stopping the turn, once."""
-        if self._escalation is not None or self.settled:
-            return
-
-        self._on_stop()
-        self._escalation = asyncio.create_task(self._escalate())
-
-    async def _escalate(self) -> None:
-        try:
-            # taken while the process is the parent of what its tools run - the interrupt stops
-            # them, which can leave what they detached without a parent
-            await self._hold.process.snapshot()
-            await self._input.interrupt()
-            await asyncio.sleep(self._grace)
-
-        finally:
-            if not self.settled:  # a result ended the escalation, the run ends on its own
-                self.release()
-
-    def settle(self) -> None:
-        """The result is there, nothing is to be stopped anymore."""
-        self.settled = True
-        self._timer.cancel()
-        if self._escalation is not None:
-            self._escalation.cancel()
-
-    def release(self) -> None:
-        """Let the hold stop the process now."""
-        self._hold.release()
-
-    async def released(self) -> None:
-        """Wait until the turn was interrupted and the process released after the grace."""
-        if self._escalation is not None:
-            await asyncio.wait((self._escalation,))
-
-    async def ended(self) -> None:
-        """The cleanup takes over, nothing is stopped by the deadline anymore."""
-        self._timer.cancel()
-        if self._escalation is not None:
-            self._escalation.cancel()
-            await asyncio.gather(self._escalation, return_exceptions=True)
-
-
 async def _ended(
     launch: ClaudeCodeLaunch,
-    stopper: _Stopper,
+    stop: TurnStop,
     handlers: _Handlers,
     observed: _Observed,
     exit_code: int | None,
@@ -586,7 +498,7 @@ async def _ended(
     if handlers.failure is not None:
         return ClaudeCodeHandlerFailed(error=handlers.failure, session_id=observed.session_id)
 
-    if stopper.expired:
+    if stop.expired:
         return ClaudeCodeTimedOut(timeout=launch.timeout, session_id=observed.session_id)
 
     if exit_code is None:  # the output was closed but the process kept running
@@ -608,7 +520,7 @@ async def _begun(
     input: _Input,  # noqa: A002
     lines: Lines,
     observed: _Observed,
-    stopper: _Stopper,
+    stop: TurnStop,
     handlers: _Handlers,
     hold: ProcessHold,
     /,
@@ -616,9 +528,9 @@ async def _begun(
     # initialization first, the prompt only when its settings were applied - the messages the
     # process wrote meanwhile are returned last first
     initialized: _Initialized = await _initialized(
-        launch, input, lines, observed, stopper, handlers, hold
+        launch, input, lines, observed, stop, handlers, hold
     )
-    _check_initialization_timeout(launch, stopper, observed)
+    _check_initialization_timeout(launch, stop, observed)
     if initialized.confirmed:  # otherwise the run ended already, with no prompt to answer
         await input.line(launch.prompt)  # the user message of the turn
 
@@ -653,11 +565,11 @@ def _unconfirmed(
 
 def _check_initialization_timeout(
     launch: ClaudeCodeLaunch,
-    stopper: _Stopper,
+    stop: TurnStop,
     observed: _Observed,
     /,
 ) -> None:
-    if stopper.expired:
+    if stop.expired:
         raise ClaudeCodeTimedOut(timeout=launch.timeout, session_id=observed.session_id)
 
 
@@ -698,7 +610,7 @@ async def _initialized(
     input: _Input,  # noqa: A002
     lines: Lines,
     observed: _Observed,
-    stopper: _Stopper,
+    stop: TurnStop,
     handlers: _Handlers,
     hold: ProcessHold,
     /,
@@ -717,7 +629,7 @@ async def _initialized(
         }
     )
     while line := await _next_line(lines, observed):
-        _check_initialization_timeout(launch, stopper, observed)
+        _check_initialization_timeout(launch, stop, observed)
         message: WireMessage | None = decode_message(line)
         _check_initialization_message(message)
         match message:
@@ -772,7 +684,7 @@ async def _initialized(
     # the output ended before the answer
     exit_code: int | None = await _exit_code(hold.process, _drained_within(launch.grace))
     failure: ClaudeCodeFailed | ClaudeCodeUnavailable = await _ended(
-        launch, stopper, handlers, observed, exit_code, hold
+        launch, stop, handlers, observed, exit_code, hold
     )
     if isinstance(failure, ClaudeCodeEnded | ClaudeCodeUnfinished):
         raise _unconfirmed("the process ended before confirming initialization") from None
@@ -839,21 +751,22 @@ async def _control(
 def _concluded(
     result: ClaudeCodeResult,
     launch: ClaudeCodeLaunch,
-    stopper: _Stopper,
+    stop: TurnStop,
     handlers: _Handlers,
+    hold: ProcessHold,
     /,
 ) -> None:
-    stopper.settle()
+    stop.settle()
     handlers.cancel()  # nothing is asked anymore, the turn is over
     if handlers.failure is not None:
         raise ClaudeCodeHandlerFailed(error=handlers.failure, session_id=result.session_id)
 
-    if stopper.expired and _interrupted(result):
+    if stop.expired and _interrupted(result):
         raise ClaudeCodeTimedOut(timeout=launch.timeout, session_id=result.session_id)
 
     # nothing follows the turn - its input ends and the process exits, also while the consumer
     # holds the result, what its tools left behind is taken before
-    stopper.release()
+    hold.release()
 
 
 def _controls(
@@ -861,23 +774,21 @@ def _controls(
     hold: ProcessHold,
     input: _Input,  # noqa: A002
     /,
-) -> tuple[_Stopper, _Handlers]:
+) -> tuple[TurnStop, _Handlers]:
     # a stopping run stops its handlers and a failing handler stops the run, each is given what
     # stops the other when it is made
-    def stop_handlers() -> None:
+    def stop_handlers(_expired: bool) -> None:
         handlers.stop()
 
-    stopper: _Stopper = _Stopper(
+    stop: TurnStop = TurnStop(
         hold,
-        input,
-        timeout=launch.budget,
+        deadline=Deadline.after(launch.budget),
         grace=launch.grace,
+        interrupt=lambda: input.interrupt,  # the turn runs until its result settles the stop
         on_stop=stop_handlers,
     )
-    handlers: _Handlers = _Handlers(
-        launch.handling, input, grace=launch.grace, stop_run=stopper.stop
-    )
-    return stopper, handlers
+    handlers: _Handlers = _Handlers(launch.handling, input, grace=launch.grace, stop_run=stop.stop)
+    return stop, handlers
 
 
 async def run_process(
@@ -1040,11 +951,11 @@ async def _streamed(
     process: Subprocess = hold.process
     lines: Lines = hold.lines
     input: _Input = _Input(process.stdin, grace=launch.grace)  # noqa: A001
-    stopper, handlers = _controls(launch, hold, input)
+    stop, handlers = _controls(launch, hold, input)
     observed: _Observed = _Observed()
     try:
         pending: list[WireMessage] = await _begun(
-            launch, input, lines, observed, stopper, handlers, hold
+            launch, input, lines, observed, stop, handlers, hold
         )
         while (message := await _next_message(pending, lines, observed)) is not Missing:
             match message:
@@ -1068,7 +979,7 @@ async def _streamed(
                 observed = observed.after(event)
                 _verify_sandbox(event, observed)
                 if isinstance(event, ClaudeCodeResult):
-                    _concluded(event, launch, stopper, handlers)
+                    _concluded(event, launch, stop, handlers, hold)
 
                 yield event
 
@@ -1078,11 +989,11 @@ async def _streamed(
         # a process which closed its output exits right after, unless it is stuck - which is not
         # to hold the run back until its deadline. The cleanup stops what did not exit
         exit_code: int | None = await _exit_code(process, _drained_within(launch.grace))
-        raise await _ended(launch, stopper, handlers, observed, exit_code, hold)
+        raise await _ended(launch, stop, handlers, observed, exit_code, hold)
 
     finally:
         # cleanup has to complete however the run ended, cancellation included
-        await completed(asyncio.create_task(_dispose(process, lines, stopper, handlers)))
+        await completed(asyncio.create_task(_dispose(process, lines, stop, handlers)))
 
 
 def _redacted(
@@ -1146,21 +1057,30 @@ async def _result_seen(
 async def _dispose(
     process: Subprocess,
     lines: Lines,
-    stopper: _Stopper,
+    stop: TurnStop,
     handlers: _Handlers,
     /,
 ) -> None:
     handlers.cancel()
     await handlers.abandon()
-    if not stopper.settled and process.returncode is None:
-        # the turn is still running, ended gracefully the session stays resumable - the stop
-        # releases the process after the grace, which ends the reading
-        stopper.stop()
-        try:
+    try:
+        if not stop.settled and process.returncode is None:
+            # the turn is still running, ended gracefully the session stays resumable - the stop
+            # releases the process after the grace, which ends the reading
+            stop.stop()
             if await _result_seen(lines):
-                stopper.settle()
+                stop.settle()
 
-        except OutputOverLimit:  # the result can not be read, the turn is given the whole grace
-            await stopper.released()
+        # the output or the process ended, nothing is left to wait for
+        stop.turn_ended()
 
-    await stopper.ended()
+    except OutputOverLimit:  # the result can not be read, the turn is given the whole grace
+        pass
+
+    try:
+        await stop.stopped()
+
+    except Exception as exc:
+        # the run keeps how it ended, the hold stops what is left of it nonetheless - the message
+        # can carry sensitive data, the type only
+        ctx.log_error(f"Stopping the turn of Claude Code failed with {type(exc).__name__}")

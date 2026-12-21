@@ -199,14 +199,19 @@ async def test_timeout_stops_the_process_of_a_paused_consumer(tmp_path: Path) ->
 async def test_timeout_stops_the_process_of_a_paused_consumer_when_the_interrupt_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def failing(self: CodexConnection) -> None:
-        raise RuntimeError("interrupt failed")
+    write = CodexConnection._write
 
-    monkeypatch.setattr(CodexConnection, "_interrupt", failing)
+    async def failing(self: CodexConnection, message: Mapping[str, Any]) -> None:
+        if message.get("method") == "turn/interrupt":
+            raise RuntimeError("interrupt failed")
+        await write(self, message)
+
+    monkeypatch.setattr(CodexConnection, "_write", failing)
 
     async def consuming() -> AsyncGenerator[None]:
         async with _connection(tmp_path, scenario="hang", timeout=1.0) as connection:
             assert await connection.receive() == {"ready": True}
+            connection.begin_turn(Turn("thread", "turn", None))
             yield
 
     with _child_liveness(tmp_path) as descriptor:

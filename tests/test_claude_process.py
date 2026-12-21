@@ -1689,6 +1689,30 @@ async def test_a_failing_snapshot_releases_the_process_without_an_interrupt(
 
 
 @pytest.mark.asyncio
+async def test_a_failing_snapshot_is_logged_by_its_type_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _record_stops(monkeypatch, tmp_path)
+    logged: list[str] = []
+
+    async def failing(self: Any) -> None:
+        raise RuntimeError("snapshot failed with very-private detail")
+
+    def recording(message: str, *args: Any, **kwargs: Any) -> None:
+        logged.append(message)
+
+    monkeypatch.setattr(_RecordedProcess, "snapshot", failing)
+    monkeypatch.setattr(ctx, "log_error", recording)
+    launch = _permission_launch(tmp_path, scenario="hang", timeout=0.5, grace=0.5)
+
+    with pytest.raises(ClaudeCodeTimedOut):  # how the run ended is kept
+        await _events(launch)
+
+    assert logged == ["Stopping the turn of Claude Code failed with RuntimeError"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stop", ["close", "deadline"])
 async def test_a_process_left_without_a_parent_by_the_interrupt_is_killed_after_the_stop(
     tmp_path: Path,
