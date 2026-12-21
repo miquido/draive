@@ -18,6 +18,9 @@ from haiway import (
 from draive.claude._rules import scoped_tools
 from draive.skills import Skill
 from draive.utils._validation import (
+    absolute_path,
+    absolute_paths,
+    object_schema,
     positive_integer,
     positive_number,
     unless_missing,
@@ -191,7 +194,7 @@ def _verified_permissions(
         if key == "additionalDirectories" and rules is not Missing:
             for directory in rules:
                 if isinstance(directory, str):
-                    _absolute(directory)
+                    absolute_path(directory)
 
 
 def _unreserved_settings_environment(
@@ -208,15 +211,6 @@ def _unreserved_settings_environment(
         _unreserved_names(environment)
 
 
-def _object_schema(
-    value: Mapping[str, BasicValue],
-) -> Mapping[str, BasicValue]:
-    if value.get("type") != "object":
-        raise ValueError("Output schema has to be a JSON Schema of an object")
-
-    return value
-
-
 def _percent(
     value: int,
 ) -> int:
@@ -231,24 +225,6 @@ def _compaction_window(
 ) -> int:
     if value < _MINIMAL_COMPACTION_WINDOW:
         raise ValueError(f"Window has to be at least {_MINIMAL_COMPACTION_WINDOW} tokens")
-
-    return value
-
-
-def _absolute(
-    value: str,
-) -> str:
-    if not isabs(value):
-        raise ValueError(f"Directory '{value}' has to be absolute")
-
-    return value
-
-
-def _absolute_directories(
-    value: Sequence[str],
-) -> Sequence[str]:
-    for directory in value:
-        _absolute(directory)
 
     return value
 
@@ -529,10 +505,10 @@ class ClaudeCodeSandbox(State, serializable=True):
     """
 
     type: Literal["sandbox"] = "sandbox"
-    allowed_writes: Annotated[Sequence[str], Verifier(_absolute_directories)] = ()
-    denied_writes: Annotated[Sequence[str], Verifier(_absolute_directories)] = ()
-    denied_reads: Annotated[Sequence[str], Verifier(_absolute_directories)] = ()
-    allowed_reads: Annotated[Sequence[str], Verifier(_absolute_directories)] = ()
+    allowed_writes: Annotated[Sequence[str], Verifier(absolute_paths)] = ()
+    denied_writes: Annotated[Sequence[str], Verifier(absolute_paths)] = ()
+    denied_reads: Annotated[Sequence[str], Verifier(absolute_paths)] = ()
+    allowed_reads: Annotated[Sequence[str], Verifier(absolute_paths)] = ()
     excluded_commands: Sequence[str] = ()
     allowed_domains: Sequence[str] = ()
     denied_domains: Sequence[str] = ()
@@ -780,7 +756,7 @@ class ClaudeCodeConfig(Configuration):
     disallowed_tools: Sequence[str] = ()
     fallback_model: str | Missing = Missing
     output_schema: Annotated[
-        Mapping[str, BasicValue] | Missing, Verifier(unless_missing(_object_schema))
+        Mapping[str, BasicValue] | Missing, Verifier(unless_missing(object_schema))
     ] = DefaultFactory(lambda: Missing)
     max_turns: Annotated[int | Missing, Verifier(unless_missing(positive_integer))] = (
         DefaultFactory(lambda: Missing)
@@ -801,16 +777,16 @@ class ClaudeCodeConfig(Configuration):
     subagents: Mapping[str, Mapping[str, BasicValue]] = Default(
         factory=dict[str, Mapping[str, BasicValue]]
     )
-    plugin_directories: Annotated[Sequence[str], Verifier(_absolute_directories)] = ()
+    plugin_directories: Annotated[Sequence[str], Verifier(absolute_paths)] = ()
     skills: Sequence[Skill] = ()
     settings: Annotated[Mapping[str, BasicValue], Verifier(_settings)] = Default(
         factory=dict[str, BasicValue]
     )
     setting_sources: Sequence[Literal["user", "project", "local"]] = ()
-    directory: Annotated[str | Missing, Verifier(unless_missing(_absolute))] = DefaultFactory(
+    directory: Annotated[str | Missing, Verifier(unless_missing(absolute_path))] = DefaultFactory(
         lambda: Missing
     )
-    additional_directories: Annotated[Sequence[str], Verifier(_absolute_directories)] = ()
+    additional_directories: Annotated[Sequence[str], Verifier(absolute_paths)] = ()
     env: Annotated[Mapping[str, str], Verifier(_unreserved_names)] = Default(factory=dict[str, str])
     inherit_env: Annotated[Sequence[str], Verifier(_unreserved_names)] = ()
     compaction: ClaudeCodeCompaction = ClaudeCodeAutoCompaction()

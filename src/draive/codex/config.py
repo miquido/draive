@@ -1,12 +1,19 @@
 from collections.abc import Mapping, Sequence
-from os.path import isabs
 from re import fullmatch
 from typing import Annotated, Final, Literal, NamedTuple, final
 from urllib.parse import urlsplit
 
 from haiway import BasicValue, Configuration, Default, Sensitive, State, Verifier
 
-from draive.utils._validation import nonempty, positive_integer, positive_number, unless_none
+from draive.utils._validation import (
+    absolute_path,
+    absolute_paths,
+    nonempty,
+    object_schema,
+    positive_integer,
+    positive_number,
+    unless_none,
+)
 
 __all__ = (
     "CodexConfig",
@@ -25,19 +32,6 @@ __all__ = (
 
 _SHELL_PATH: Final[str] = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 MCP_TOKEN_PREFIX: Final[str] = "DRAIVE_MCP_"
-
-
-def _absolute_roots(value: Sequence[str]) -> Sequence[str]:
-    for root in value:
-        if not isabs(root):
-            raise ValueError(f"Writable root '{root}' has to be absolute")
-    return value
-
-
-def _absolute_directory(value: str) -> str:
-    if not isabs(value):
-        raise ValueError(f"Working directory '{value}' has to be absolute")
-    return value
 
 
 def _environment(value: Mapping[str, str]) -> Mapping[str, str]:
@@ -105,12 +99,6 @@ def _turn_options(value: Mapping[str, BasicValue]) -> Mapping[str, BasicValue]:
         raise ValueError("Codex output schema is set by CodexConfig.output_schema")
     if "summary" in value:
         raise ValueError("Codex reasoning summary is set by CodexConfig.reasoning_summary")
-    return value
-
-
-def _object_schema(value: Mapping[str, BasicValue]) -> Mapping[str, BasicValue]:
-    if value.get("type") != "object":
-        raise ValueError("Codex output schema has to be a JSON object schema")
     return value
 
 
@@ -197,7 +185,7 @@ class CodexWorkspaceSandbox(State, serializable=True):
         When a writable root is not absolute.
     """
 
-    writable_roots: Annotated[Sequence[str], Verifier(_absolute_roots)] = ()
+    writable_roots: Annotated[Sequence[str], Verifier(absolute_paths)] = ()
     network_access: bool = False
     exclude_slash_tmp: bool = True
     exclude_tmpdir: bool = False
@@ -599,7 +587,7 @@ class CodexConfig(Configuration):
     """
 
     model: str | None = None
-    directory: Annotated[str | None, Verifier(unless_none(_absolute_directory))] = None
+    directory: Annotated[str | None, Verifier(unless_none(absolute_path))] = None
     effort: Annotated[str | None, Verifier(unless_none(nonempty))] = None
     sandbox: CodexSandboxing = CodexReadOnlySandbox()
     approval_policy: Literal["never", "untrusted", "on-request"] = "never"
@@ -627,7 +615,7 @@ class CodexConfig(Configuration):
     experimental_api: bool = False
     reasoning_summary: Literal["auto", "concise", "detailed", "none"] | None = None
     output_schema: Annotated[
-        Mapping[str, BasicValue] | None, Verifier(unless_none(_object_schema))
+        Mapping[str, BasicValue] | None, Verifier(unless_none(object_schema))
     ] = None
 
     def options(self) -> Mapping[str, BasicValue]:

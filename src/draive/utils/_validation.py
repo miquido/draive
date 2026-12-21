@@ -1,11 +1,15 @@
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from os.path import isabs
 
-from haiway import Missing, Verifying
+from haiway import BasicValue, Missing, Verifying
 
 __all__ = (
+    "absolute_path",
+    "absolute_paths",
     "nonempty",
     "not_negative_number",
+    "object_schema",
     "positive_integer",
     "positive_number",
     "unless_missing",
@@ -45,6 +49,33 @@ def positive_integer(
 ) -> int:
     if value < 1:
         raise ValueError("Value has to be at least 1")
+
+    return value
+
+
+def object_schema(
+    value: Mapping[str, BasicValue],
+) -> Mapping[str, BasicValue]:
+    if value.get("type") != "object":
+        raise ValueError("Value has to be a JSON Schema of an object")
+
+    return value
+
+
+def absolute_path(
+    value: str,
+) -> str:
+    if not isabs(value):
+        raise ValueError(f"Path '{value}' has to be absolute")
+
+    return value
+
+
+def absolute_paths(
+    value: Sequence[str],
+) -> Sequence[str]:
+    for path in value:
+        absolute_path(path)
 
     return value
 
