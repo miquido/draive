@@ -77,6 +77,9 @@
     default iteration limit; each keeps its own loop, limit exception and telemetry scope names.
     Conversation groups its output with `model_output_blocks`. Image and audio generation share
     one default generator.
+- Internal refactoring of `draive.evaluators`: the LLM-judged evaluators share one helper for the
+    judge request and one for rendering a model context, with prompts, inputs and scores
+    unchanged.
 
 ### Fixed
 
