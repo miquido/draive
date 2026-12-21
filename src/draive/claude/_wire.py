@@ -462,7 +462,8 @@ def decode_message(
     try:
         return _Line.from_mapping({"message": json.loads(line)}, ignore_extra=True).message
 
-    except (ValidationError, ValueError, TypeError) as exc:
+    # a nesting deeper than the parser or the validation follows raises RecursionError
+    except (ValidationError, ValueError, TypeError, RecursionError) as exc:
         # the class only, the text of an error can echo the payload
         ctx.log_debug(f"Skipped a malformed Claude Code stream line ({type(exc).__name__})")
         return None

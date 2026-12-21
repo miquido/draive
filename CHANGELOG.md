@@ -27,6 +27,8 @@
     directory or releases its session, and still fails with `CodexTimedOut`. Before, the abandoned
     work could recreate the removed temporary directory, or write into the session directory after
     the lock was released; the timeout is now reported once that work ended.
+- A Claude Code output line nested deeper than the JSON parser can follow is skipped as malformed,
+    as other lines which are not messages are, instead of ending the run with `RecursionError`.
 
 ## 0.127.3
 
