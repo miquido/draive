@@ -2,7 +2,12 @@ from collections.abc import Callable, Iterator, Sequence
 
 from haiway import Meta
 
-from draive.models.types import DecisionOption, DecisionSelection, DecisionSelectionAnswer
+from draive.models.types import (
+    DecisionOption,
+    DecisionQuestion,
+    DecisionSelection,
+    DecisionSelectionAnswer,
+)
 
 __all__ = (
     "level_criterion",
@@ -10,7 +15,20 @@ __all__ = (
     "rated_level_index",
     "selection_answer",
     "selection_questions",
+    "verify_questions",
 )
+
+
+def verify_questions(
+    questions: Sequence[DecisionQuestion],
+    /,
+) -> None:
+    if not questions:
+        raise ValueError("Decision requires at least one question")
+
+    if len({question.identifier for question in questions}) != len(questions):
+        raise ValueError("Decision question identifiers have to be unique")
+
 
 # Shared by the decision adapters asking a System One model (ollama, systemone,
 # gemini): questions are keyed by their position, selections are resolved as an

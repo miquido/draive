@@ -18,7 +18,7 @@ from draive.models import (
     DecisionSelection,
     DecisionSelectionAnswer,
 )
-from draive.models.decision import verified_questions
+from draive.models._decision_questions import verify_questions
 from draive.multimodal import Multimodal, Template, TemplatesRepository
 
 __all__ = ("DecisionGeneration",)
@@ -89,7 +89,7 @@ class DecisionGeneration(State):
             When several questions failed together within the default
             implementation, grouping their underlying failures.
         """
-        questions = verified_questions(questions)
+        verify_questions(questions)
         async with ctx.scope("decision_generation"):
             ctx.record_info(
                 attributes={"decision.questions": [question.identifier for question in questions]},

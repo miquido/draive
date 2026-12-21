@@ -3,6 +3,7 @@ from typing import Any, final, overload
 
 from haiway import State, statemethod
 
+from draive.models._decision_questions import verify_questions
 from draive.models.types import (
     DecisionAnswer,
     DecisionGenerating,
@@ -10,22 +11,7 @@ from draive.models.types import (
 )
 from draive.multimodal import Multimodal
 
-__all__ = (
-    "DecisionModel",
-    "verified_questions",
-)
-
-
-def verified_questions(
-    questions: Sequence[DecisionQuestion],
-) -> Sequence[DecisionQuestion]:
-    if not questions:
-        raise ValueError("Decision requires at least one question")
-
-    if len({question.identifier for question in questions}) != len(questions):
-        raise ValueError("Decision question identifiers have to be unique")
-
-    return questions
+__all__ = ("DecisionModel",)
 
 
 @final
@@ -90,9 +76,10 @@ class DecisionModel(State):
         ValueError
             When questions are empty or their identifiers are not unique.
         """
+        verify_questions(questions)
         return await self._generating(
             input=input,
-            questions=verified_questions(questions),
+            questions=questions,
             **extra,
         )
 
