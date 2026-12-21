@@ -1,5 +1,4 @@
-import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from datetime import datetime
 from itertools import chain
 from typing import Any, NoReturn, cast, final
@@ -7,12 +6,9 @@ from uuid import UUID
 
 from haiway import Paginated, Pagination, ctx
 
+from draive.conversation._turns import decoded_turn
 from draive.conversation.state import ConversationMemory
-from draive.conversation.types import (
-    ConversationAssistantTurn,
-    ConversationTurn,
-    ConversationUserTurn,
-)
+from draive.conversation.types import ConversationTurn
 from draive.models import ModelContext
 from draive.surreal.state import Surreal
 from draive.surreal.types import SurrealObject
@@ -171,22 +167,6 @@ class SurrealConversationMemory:
         raise RuntimeError("SurrealConversationMemory instantiation is forbidden")
 
 
-def _turn_from_record(
-    record: SurrealObject,
-    /,
-) -> ConversationTurn:
-    payload: str = cast(str, record["payload"])
-    parsed: Mapping[str, object] = cast(Mapping[str, object], json.loads(payload))
-    turn_kind: object | None = parsed.get("turn")
-    if turn_kind == "user":
-        return ConversationUserTurn.from_json(payload)
-
-    if turn_kind == "assistant":
-        return ConversationAssistantTurn.from_json(payload)
-
-    raise ValueError(f"Unsupported conversation turn payload: {turn_kind}")
-
-
 async def _recall(
     *,
     thread_id: str,
@@ -208,7 +188,7 @@ async def _recall(
         thread_id=thread_id,
     )
 
-    return tuple(_turn_from_record(row) for row in rows)
+    return tuple(decoded_turn(cast(str, row["payload"])) for row in rows)
 
 
 async def _fetch_turns(
@@ -305,7 +285,9 @@ async def _fetch_turns(
     if len(rows) > pagination.limit and page_rows:
         next_token = f"conversation_memory:cursor:{cast(str, page_rows[-1]['identifier'])}"
 
-    turns: Sequence[ConversationTurn] = tuple(_turn_from_record(row) for row in reversed(page_rows))
+    turns: Sequence[ConversationTurn] = tuple(
+        decoded_turn(cast(str, row["payload"])) for row in reversed(page_rows)
+    )
     return Paginated[ConversationTurn](
         turns,
         pagination=pagination.with_token(next_token),
@@ -316,30 +298,17 @@ def _memory_pagination_token(
     pagination: Pagination,
     /,
 ) -> str | None:
-    if pagination.token is None:
-        return None
-
-    if isinstance(pagination.token, UUID):
-        return str(pagination.token)
-
-    if isinstance(pagination.token, str):
-        if pagination.token.startswith("conversation_memory:cursor:"):
-            cursor: str = pagination.token.removeprefix("conversation_memory:cursor:")
-            if cursor:
-                return cursor
-
-            raise ValueError("Invalid SurrealDB conversation memory pagination token")
-
-        try:
-            offset: int = max(int(pagination.token), 0)
-        except ValueError as exc:
-            raise ValueError("Invalid SurrealDB conversation memory pagination token") from exc
-
-        if offset == 0:
+    match pagination.token:
+        case None:
             return None
 
-        raise ValueError(
-            "SurrealDB conversation memory no longer supports non-zero offset pagination tokens"
-        )
+        case UUID() as identifier:
+            return str(identifier)
 
-    raise ValueError("Invalid SurrealDB conversation memory pagination token")
+        case str() as token if (
+            cursor := token.removeprefix("conversation_memory:cursor:")
+        ) and cursor != token:
+            return cursor
+
+        case _:
+            raise ValueError("Invalid SurrealDB conversation memory pagination token")

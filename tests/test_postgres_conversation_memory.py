@@ -102,10 +102,10 @@ async def test_postgres_conversation_memory_fetch_uses_pagination_token(
     ) -> Sequence[_FakeRow]:
         _ = statement
         match args:
-            case ("thread-1", 2):
-                return rows[1:]
+            case ("thread-1", 3):
+                return rows
 
-            case ("thread-1", identifier, 2):
+            case ("thread-1", identifier, 3):
                 assert identifier == turns[1].identifier
                 return rows[:1]
 
@@ -155,8 +155,8 @@ async def test_postgres_conversation_memory_recall_uses_latest_turns_in_order(
     ) -> Sequence[_FakeRow]:
         _ = statement
         match args:
-            case ("thread-1", 2):
-                return rows[1:]
+            case ("thread-1", 3):
+                return rows
 
             case _:
                 raise AssertionError(f"Unexpected fetch arguments: {args!r}")
@@ -204,3 +204,41 @@ async def test_postgres_conversation_memory_remember_reuses_bound_connection() -
         )
 
     assert events == ["begin", "execute", "execute", "commit"]
+
+
+@pytest.mark.asyncio
+async def test_postgres_conversation_memory_full_last_page_has_no_token() -> None:
+    base_time = datetime(2026, 3, 13, tzinfo=UTC)
+    turns: Sequence[ConversationTurn] = (
+        ConversationUserTurn.of(
+            MultimodalContent.of("first"),
+            identifier=uuid4(),
+            created=base_time,
+        ),
+        ConversationUserTurn.of(
+            MultimodalContent.of("second"),
+            identifier=uuid4(),
+            created=base_time + timedelta(seconds=1),
+        ),
+    )
+    rows = tuple(_row(turn) for turn in turns)
+
+    async def fake_fetch(
+        statement: str,
+        /,
+        *args: object,
+    ) -> Sequence[_FakeRow]:
+        # the table holds exactly two turns, the query returns the newest `limit` of them
+        match args:
+            case ("thread-1", int() as limit):
+                return rows[-limit:]
+
+            case _:
+                raise AssertionError(f"Unexpected fetch arguments: {args!r}")
+
+    async with ctx.scope("test", *postgres_states(fetch=fake_fetch)):
+        memory = PostgresConversationMemory.prepare(thread="thread-1")
+
+        page = await memory.fetch(Pagination.of(limit=2))
+        assert [turn.content[0].to_str() for turn in page.items] == ["first", "second"]
+        assert page.pagination.token is None
