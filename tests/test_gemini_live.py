@@ -76,8 +76,12 @@ def _prepare(
     /,
     *,
     context: Any = (),
+    connects: list[dict[str, Any]] | None = None,
 ) -> ModelSessionScope:
-    def _connect(**_: Any) -> Any:
+    def _connect(**kwargs: Any) -> Any:
+        if connects is not None:
+            connects.append(kwargs)
+
         return _FakeConnectionManager(session)
 
     model = object.__new__(GeminiLive)
@@ -94,6 +98,24 @@ def _prepare(
         output="text",
         config=GeminiConfig(model="gemini-live-test"),
     )
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_setup_has_no_history_config() -> None:
+    # gemini-live-1 rejects the setup carrying history_config, the initial history
+    # is sent as an incomplete client content turn without it
+    connects: list[dict[str, Any]] = []
+    scope: ModelSessionScope = _prepare(
+        _FakeSession(),
+        context=(ModelInput.of(MultimodalContent.of("hello")),),
+        connects=connects,
+    )
+
+    async with ctx.scope("test"), scope:
+        pass
+
+    assert len(connects) == 1
+    assert "history_config" not in connects[0]["config"]
 
 
 @pytest.mark.asyncio

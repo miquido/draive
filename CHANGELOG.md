@@ -34,6 +34,11 @@
     otherwise), and errors with `UNAVAILABLE` in the message or status 503 to a retryable
     `ModelRateLimit`.
 
+### Fixed
+
+- Gemini live no longer sends `history_config` in the session setup, which `gemini-live-1` rejects.
+    The initial history is sent as before, and both `gemini-live-1` and `gemini-4-live` recall it.
+
 ## 0.127.3
 
 ### Changed
