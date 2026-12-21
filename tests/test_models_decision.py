@@ -12,6 +12,7 @@ from draive import (
     DecisionModel,
     DecisionQuestion,
     Multimodal,
+    MultimodalContent,
     Template,
     TemplatesRepository,
 )
@@ -92,7 +93,7 @@ async def test_generation_facade_uses_the_scoped_decision_model_by_default() -> 
         answer = await DecisionGeneration.check(input="content", criteria="is it?", flag=1)
 
     assert answer.value is True
-    assert captured[0]["input"] == "content"
+    assert captured[0]["input"] == MultimodalContent.of("content")
     assert captured[0]["extra"] == {"flag": 1}
 
 

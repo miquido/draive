@@ -374,6 +374,128 @@ class TemplatesRepository(State):
         else:
             raise TemplateMissing(identifier=content.identifier)
 
+    @overload
+    @classmethod
+    async def resolved(
+        cls,
+        content: Template | Multimodal,
+        /,
+        *,
+        attribute: str,
+        **extra: Any,
+    ) -> MultimodalContent: ...
+
+    @overload
+    async def resolved(
+        self,
+        content: Template | Multimodal,
+        /,
+        *,
+        attribute: str,
+        **extra: Any,
+    ) -> MultimodalContent: ...
+
+    @statemethod
+    async def resolved(
+        self,
+        content: Template | Multimodal,
+        /,
+        *,
+        attribute: str,
+        **extra: Any,
+    ) -> MultimodalContent:
+        """Resolve a template or pass multimodal content through unrendered.
+
+        Parameters
+        ----------
+        content : Template | Multimodal
+            Template reference to resolve, or content used as is. Plain text is
+            never rendered, so braces in it are kept unchanged.
+        attribute : str
+            Telemetry attribute name recording the template identifier when
+            ``content`` is a template.
+        **extra : Any
+            Extra arguments forwarded to the underlying loading callable.
+
+        Returns
+        -------
+        resolved : MultimodalContent
+            Resolved template content or the given content as multimodal content.
+
+        Raises
+        ------
+        TemplateMissing
+            If a template has no repository content.
+        TemplateInvalid
+            If a required argument is missing or a template requires itself.
+        """
+        if isinstance(content, Template):
+            ctx.record_info(attributes={attribute: content.identifier})
+            return await self.resolve(content, **extra)
+
+        return MultimodalContent.of(content)
+
+    @overload
+    @classmethod
+    async def resolved_str(
+        cls,
+        content: Template | str,
+        /,
+        *,
+        attribute: str,
+        **extra: Any,
+    ) -> str: ...
+
+    @overload
+    async def resolved_str(
+        self,
+        content: Template | str,
+        /,
+        *,
+        attribute: str,
+        **extra: Any,
+    ) -> str: ...
+
+    @statemethod
+    async def resolved_str(
+        self,
+        content: Template | str,
+        /,
+        *,
+        attribute: str,
+        **extra: Any,
+    ) -> str:
+        """Resolve a template to text or pass a string through unrendered.
+
+        Parameters
+        ----------
+        content : Template | str
+            Template reference to resolve, or text used as is. Plain text is
+            never rendered, so braces in it are kept unchanged.
+        attribute : str
+            Telemetry attribute name recording the template identifier when
+            ``content`` is a template.
+        **extra : Any
+            Extra arguments forwarded to the underlying loading callable.
+
+        Returns
+        -------
+        resolved : str
+            Resolved template text or the given string.
+
+        Raises
+        ------
+        TemplateMissing
+            If a template has no repository content.
+        TemplateInvalid
+            If a required argument is missing or a template requires itself.
+        """
+        if isinstance(content, Template):
+            ctx.record_info(attributes={attribute: content.identifier})
+            return await self.resolve_str(content, **extra)
+
+        return content
+
     @statemethod
     async def load(
         self,

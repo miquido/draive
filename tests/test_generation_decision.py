@@ -23,7 +23,7 @@ from draive import (
     generate_completion_decisions,
 )
 from draive.models import GenerativeModel, ModelContext, ModelOutputChunk, ModelTools
-from draive.multimodal import Multimodal, TextContent
+from draive.multimodal import Multimodal, MultimodalContent, TextContent
 
 
 def _answering(
@@ -75,7 +75,7 @@ async def test_decide_forwards_questions_and_returns_backend_answers() -> None:
         )
 
     assert result == answers
-    assert captured["input"] == "I was charged twice"
+    assert captured["input"] == MultimodalContent.of("I was charged twice")
     assert captured["questions"] == questions
     assert captured["extra"] == {"trace_id": "trace-1"}
 

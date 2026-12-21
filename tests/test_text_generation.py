@@ -5,6 +5,7 @@ import pytest
 from haiway import ctx
 
 from draive.generation.text import TextGeneration
+from draive.multimodal import MultimodalContent
 from draive.tools import tool
 
 
@@ -20,7 +21,7 @@ async def test_text_generation_uses_custom_generator() -> None:
         **extra: Any,
     ) -> str:
         input_text = extra.pop("input")
-        assert isinstance(input_text, str)
+        assert isinstance(input_text, MultimodalContent)
         captured["instructions"] = instructions
         captured["input"] = input_text
         captured["tool_names"] = tuple(toolbox.tools.keys())
@@ -43,7 +44,7 @@ async def test_text_generation_uses_custom_generator() -> None:
 
     assert result == "done"
     assert captured["instructions"] == "answer shortly"
-    assert captured["input"] == "hello"
+    assert captured["input"] == MultimodalContent.of("hello")
     assert captured["tool_names"] == ("ping",)
     assert captured["examples"] == (("a", "b"),)
     assert captured["extra"]["trace_id"] == "trace-2"

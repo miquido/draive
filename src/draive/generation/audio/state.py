@@ -56,17 +56,15 @@ class AudioGeneration(State):
             Generated audio content or a reference to it.
         """
         async with ctx.scope("audio_generation"):
-            if isinstance(instructions, Template):
-                ctx.record_info(
-                    attributes={"instructions.template": instructions.identifier},
-                )
-                instructions = await TemplatesRepository.resolve_str(instructions)
+            instructions = await TemplatesRepository.resolved_str(
+                instructions,
+                attribute="instructions.template",
+            )
 
-            if isinstance(input, Template):
-                ctx.record_info(
-                    attributes={"input.template": input.identifier},
-                )
-                input = await TemplatesRepository.resolve(input)  # noqa: A001
+            input = await TemplatesRepository.resolved(  # noqa: A001
+                input,
+                attribute="input.template",
+            )
 
             return await self._generating(
                 instructions=instructions,

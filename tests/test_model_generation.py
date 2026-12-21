@@ -28,7 +28,7 @@ async def test_model_generation_uses_custom_generator() -> None:
         **extra: Any,
     ) -> State:
         input_text = extra.pop("input")
-        assert isinstance(input_text, str)
+        assert isinstance(input_text, MultimodalContent)
         captured["generated"] = generated
         captured["instructions"] = instructions
         captured["input"] = input_text
@@ -54,7 +54,7 @@ async def test_model_generation_uses_custom_generator() -> None:
     assert result == Person(name="Ada")
     assert captured["generated"] is Person
     assert captured["instructions"] == "return a person"
-    assert captured["input"] == "any"
+    assert captured["input"] == MultimodalContent.of("any")
     assert captured["tool_names"] == ("ping",)
     assert captured["examples"] == ()
     assert captured["decoder"] is None
@@ -74,7 +74,7 @@ async def test_model_generation_passes_decoder_to_generator() -> None:
         **extra: Any,
     ) -> State:
         input_text = extra.pop("input")
-        assert isinstance(input_text, str)
+        assert isinstance(input_text, MultimodalContent)
         _ = (generated, instructions, input_text, toolbox, examples, extra)
         assert decoder is not None
         return decoder(MultimodalContent.of('{"name":"Grace"}'))

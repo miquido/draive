@@ -523,15 +523,12 @@ class Step:
                     resolved_input = await input()
                     ctx.log_debug("...input provided!")
 
-                if isinstance(resolved_input, Template):
-                    ctx.record_info(
-                        attributes={"input.template": resolved_input.identifier},
-                    )
-                    resolved_input = await TemplatesRepository.resolve(resolved_input)
-
                 yield state.appending_context(
                     ModelInput.of(
-                        MultimodalContent.of(resolved_input),
+                        await TemplatesRepository.resolved(
+                            resolved_input,
+                            attribute="input.template",
+                        ),
                         meta=meta,
                     ),
                 )
@@ -585,13 +582,10 @@ class Step:
                     resolved_output = await output()
                     ctx.log_debug("...output provided!")
 
-                if isinstance(resolved_output, Template):
-                    ctx.record_info(
-                        attributes={"output.template": resolved_output.identifier},
-                    )
-                    resolved_output = await TemplatesRepository.resolve(resolved_output)
-
-                output_content: MultimodalContent = MultimodalContent.of(resolved_output)
+                output_content: MultimodalContent = await TemplatesRepository.resolved(
+                    resolved_output,
+                    attribute="output.template",
+                )
                 if emitting:
                     for part in output_content.parts:
                         yield part
@@ -857,21 +851,20 @@ class Step:
             state: StepState,
         ) -> StepStream:
             async with ctx.scope("step.completion"):
-                if isinstance(instructions, Template):
-                    ctx.record_info(attributes={"instructions.template": instructions.identifier})
-                    resolved_instructions: str = await TemplatesRepository.resolve_str(instructions)
+                resolved_instructions: str = await TemplatesRepository.resolved_str(
+                    instructions,
+                    attribute="instructions.template",
+                )
 
-                else:
-                    resolved_instructions = instructions
-
-                if isinstance(input, Template):
-                    ctx.record_info(attributes={"input.template": input.identifier})
+                if input is not None:
                     state = state.appending_context(
-                        ModelInput.of(await TemplatesRepository.resolve(input))
+                        ModelInput.of(
+                            await TemplatesRepository.resolved(
+                                input,
+                                attribute="input.template",
+                            )
+                        )
                     )
-
-                elif input is not None:
-                    state = state.appending_context(ModelInput.of(MultimodalContent.of(input)))
 
                 model_tools: ModelTools
                 if isinstance(tools, Toolbox):
@@ -974,7 +967,7 @@ class Step:
         return cls(step)
 
     @classmethod
-    def looping_completion(  # noqa: C901
+    def looping_completion(
         cls,
         /,
         *,
@@ -1033,21 +1026,20 @@ class Step:
             state: StepState,
         ) -> StepStream:
             async with ctx.scope("step.completion.loop"):
-                if isinstance(instructions, Template):
-                    ctx.record_info(attributes={"instructions.template": instructions.identifier})
-                    resolved_instructions: str = await TemplatesRepository.resolve_str(instructions)
+                resolved_instructions: str = await TemplatesRepository.resolved_str(
+                    instructions,
+                    attribute="instructions.template",
+                )
 
-                else:
-                    resolved_instructions = instructions
-
-                if isinstance(input, Template):
-                    ctx.record_info(attributes={"input.template": input.identifier})
+                if input is not None:
                     state = state.appending_context(
-                        ModelInput.of(await TemplatesRepository.resolve(input))
+                        ModelInput.of(
+                            await TemplatesRepository.resolved(
+                                input,
+                                attribute="input.template",
+                            )
+                        )
                     )
-
-                elif input is not None:
-                    state = state.appending_context(ModelInput.of(MultimodalContent.of(input)))
 
                 iteration: int = 0
                 while True:  # loop until the context ends with ModelOutput

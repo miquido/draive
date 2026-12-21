@@ -1,4 +1,6 @@
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 from haiway import Meta, Pagination, ctx
@@ -125,6 +127,62 @@ async def test_resolve_returns_raw_content_without_arguments() -> None:
     result = await repository.resolve("Hello world")
 
     assert result == MultimodalContent.of("Hello world")
+
+
+@pytest.mark.asyncio
+async def test_resolved_records_template_and_resolves_it() -> None:
+    repository = TemplatesRepository.volatile(welcome="Hello {%name%}")
+    records: list[Mapping[str, Any]] = []
+
+    def recording(*, attributes: Mapping[str, Any]) -> None:
+        records.append(attributes)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ctx, "record_info", recording)
+        result = await repository.resolved(
+            Template.of("welcome", arguments={"name": "Ada"}),
+            attribute="input.template",
+        )
+
+    assert result == MultimodalContent.of("Hello Ada")
+    assert records == [{"input.template": "welcome"}]
+
+
+@pytest.mark.asyncio
+async def test_resolved_keeps_plain_content_unrendered() -> None:
+    repository = TemplatesRepository()
+
+    result = await repository.resolved("keep {braces} {%name%}", attribute="input.template")
+
+    assert result == MultimodalContent.of("keep {braces} {%name%}")
+
+
+@pytest.mark.asyncio
+async def test_resolved_str_records_template_and_resolves_it() -> None:
+    repository = TemplatesRepository.volatile(welcome="Hello {%name%}")
+    records: list[Mapping[str, Any]] = []
+
+    def recording(*, attributes: Mapping[str, Any]) -> None:
+        records.append(attributes)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ctx, "record_info", recording)
+        result = await repository.resolved_str(
+            Template.of("welcome", arguments={"name": "Ada"}),
+            attribute="instructions.template",
+        )
+
+    assert result == "Hello Ada"
+    assert records == [{"instructions.template": "welcome"}]
+
+
+@pytest.mark.asyncio
+async def test_resolved_str_keeps_plain_string_unrendered() -> None:
+    repository = TemplatesRepository()
+
+    result = await repository.resolved_str("keep {braces} {%name%}", attribute="x.template")
+
+    assert result == "keep {braces} {%name%}"
 
 
 @pytest.mark.asyncio

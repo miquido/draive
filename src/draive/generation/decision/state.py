@@ -95,11 +95,10 @@ class DecisionGeneration(State):
                 attributes={"decision.questions": [question.identifier for question in questions]},
             )
 
-            if isinstance(input, Template):
-                ctx.record_info(
-                    attributes={"input.template": input.identifier},
-                )
-                input = await TemplatesRepository.resolve(input)  # noqa: A001
+            input = await TemplatesRepository.resolved(  # noqa: A001
+                input,
+                attribute="input.template",
+            )
 
             return await self._generating(
                 input=input,

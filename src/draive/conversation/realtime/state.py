@@ -76,11 +76,10 @@ class RealtimeConversation(State):
             scope = ctx.scope("conversation.realtime")
             await scope.__aenter__()
             try:
-                if isinstance(instructions, Template):
-                    ctx.record_info(
-                        attributes={"instructions.template": instructions.identifier},
-                    )
-                    instructions = await TemplatesRepository.resolve_str(instructions)
+                instructions = await TemplatesRepository.resolved_str(
+                    instructions,
+                    attribute="instructions.template",
+                )
 
                 session_scope = self._preparing(
                     instructions=instructions,

@@ -222,11 +222,10 @@ class Agent:
             identity = agent
 
         async def resolve_instructions() -> ModelInstructions:
-            if isinstance(instructions, Template):
-                ctx.record_info(attributes={"instructions.template": instructions.identifier})
-                return await TemplatesRepository.resolve_str(instructions)
-
-            return instructions
+            return await TemplatesRepository.resolved_str(
+                instructions,
+                attribute="instructions.template",
+            )
 
         return cls.steps(
             _generative_step(

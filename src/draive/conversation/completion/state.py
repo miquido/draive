@@ -100,17 +100,15 @@ class Conversation(State):
         """
         verify_max_iterations(max_iterations)
         async with ctx.scope("conversation"):
-            if isinstance(instructions, Template):
-                ctx.record_info(
-                    attributes={"instructions.template": instructions.identifier},
-                )
-                instructions = await TemplatesRepository.resolve_str(instructions)
+            instructions = await TemplatesRepository.resolved_str(
+                instructions,
+                attribute="instructions.template",
+            )
 
-            if isinstance(message, Template):
-                ctx.record_info(
-                    attributes={"message.template": message.identifier},
-                )
-                message = await TemplatesRepository.resolve(message)
+            message = await TemplatesRepository.resolved(
+                message,
+                attribute="input.template",
+            )
 
             if not isinstance(memory, ConversationMemory):
                 memory = ConversationMemory.constant(memory)
