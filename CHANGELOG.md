@@ -22,11 +22,12 @@
 - A Codex structured-output answer or model catalog nested deeper than the JSON parser can follow
     fails with `CodexProtocolError` (`Codex final message is not valid JSON`, `Invalid Codex model
     catalog`) instead of escaping as `RecursionError`.
-- A Codex run whose time runs out, or which is cancelled, while it prepares its directories or
-    stages its configuration waits for the file work in progress before it removes its temporary
-    directory or releases its session, and still fails with `CodexTimedOut`. Before, the abandoned
-    work could recreate the removed temporary directory, or write into the session directory after
-    the lock was released; the timeout is now reported once that work ended.
+- A Codex run whose time runs out, or which is cancelled, while it prepares its directories waits
+    for that file work before it removes its temporary directory or releases its session, and
+    still fails with `CodexTimedOut`; the timeout is now reported once that work ended. Before, the
+    abandoned work could recreate the removed temporary directory, or create directories in the
+    session after the lock was released. Staging the configuration is still given up at the
+    deadline, and its abandoned write no longer recreates a removed temporary directory.
 - A Claude Code output line nested deeper than the JSON parser can follow is skipped as malformed,
     as other lines which are not messages are, instead of ending the run with `RecursionError`.
 - A ChatGPT access token refreshed during a Codex run is redacted from the `codex.mcp_server` event

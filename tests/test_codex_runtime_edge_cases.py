@@ -29,6 +29,8 @@ from draive.codex import (
     CodexUnavailable,
     codex_agent,
 )
+from draive.codex import process as codex_process
+from draive.codex._commit import Commit
 from draive.codex.process import connect
 from draive.codex.sessions import session_lock
 from draive.multimodal import MultimodalContentPart, Template, TemplatesRepository, TextContent
@@ -626,16 +628,13 @@ async def test_configuration_staged_past_the_deadline_leaves_nothing_behind(
     system = tmp_path / "system"
     system.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(system))
-    original_mkdir = Path.mkdir
+    original_write = codex_process._write_config
 
-    def stalled(
-        self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
-    ) -> None:
-        if parents and self.name == "codex":  # the staging of the configuration only
-            time.sleep(1.5)
-        original_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+    def stalled(directory: str, files: Mapping[str, str], commit: Commit) -> None:
+        time.sleep(1.5)  # the abandoned worker goes on once the run removed its root
+        original_write(directory, files, commit)
 
-    monkeypatch.setattr(Path, "mkdir", stalled)
+    monkeypatch.setattr(codex_process, "_write_config", stalled)
     async with ctx.scope(
         "test",
         disposables=(

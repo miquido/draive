@@ -252,7 +252,8 @@ class CodexConnection:
 
 def _write_config(directory: str, files: Mapping[str, str], commit: Commit) -> None:
     root = Path(directory)
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # never its parents: an abandoned write must not recreate the root the run removed
+    root.mkdir(mode=0o700, exist_ok=True)
     for name, content in files.items():
         if not write_atomic(
             root / name, content, prefix=".config-", durable=False, replace=commit.replace
@@ -365,12 +366,11 @@ async def _stage(directory: str, files: Mapping[str, str], *, deadline: Deadline
     if not done:
         # the directory is reused by the next run of the session, so the abandoned write must
         # not land in it anymore - once abandoned the worker replaces nothing, what it already
-        # replaced is removed here, still within the session lock. It is waited for nonetheless,
-        # it creates the directory it writes to, a temporary one is removed after the run
-        commit.abandon()
+        # replaced is removed here, still within the session lock
         try:
-            with suppress(Exception):
-                await completed(writing)
+            if not commit.abandon():  # replacing right now, which is quick
+                with suppress(Exception):
+                    await completed(writing)
         finally:
             await _remove(directory, names, "Unable to remove the Codex configuration")
         raise CodexTimedOut("Codex timed out preparing its configuration")
