@@ -28,10 +28,8 @@ from draive.gemini.config import (
 )
 from draive.gemini.content import block_parts, part_as_stream_elements
 from draive.gemini.utils import (
-    RATE_LIMIT_STATUS_CODE,
-    UNAVAILABLE_STATUS_CODE,
+    api_failure,
     combined_input_tokens,
-    quota_limit,
     speech_config,
     thinking_config,
 )
@@ -47,7 +45,6 @@ from draive.models import (
     ModelOutputSelection,
     ModelOutputStream,
     ModelTools,
-    model_rate_limit,
     record_model_invocation,
     record_usage_metrics,
 )
@@ -213,27 +210,10 @@ class GeminiGenerating(GeminiAPI):
                         )
 
             except APIError as exc:
-                if exc.code == RATE_LIMIT_STATUS_CODE:
-                    raise model_rate_limit(
-                        provider="gemini",
-                        model=config.model,
-                        retry_after=None,
-                        quota_limit=quota_limit(exc),
-                    ) from exc
-
-                if exc.code == UNAVAILABLE_STATUS_CODE or exc.status == "UNAVAILABLE":
-                    # temporary capacity failures are retryable, same as rate limits
-                    raise model_rate_limit(
-                        provider="gemini",
-                        model=config.model,
-                        retry_after=None,
-                        error_code="unavailable",
-                    ) from exc
-
-                raise ModelOutputFailed(
+                raise api_failure(
+                    exc,
                     provider="gemini",
                     model=config.model,
-                    reason=str(exc),
                 ) from exc
 
             except ModelException as exc:

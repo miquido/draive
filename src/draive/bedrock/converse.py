@@ -1,4 +1,3 @@
-import json
 from base64 import b64decode, b64encode
 from collections.abc import (
     Generator,
@@ -10,7 +9,7 @@ from collections.abc import (
 )
 from typing import Any, Final, Literal, TypedDict, cast
 
-from haiway import BasicValue, Missing, asynchronous, ctx
+from haiway import Missing, asynchronous, ctx
 
 from draive.bedrock.api import BedrockAPI
 from draive.bedrock.config import BedrockChatConfig
@@ -324,28 +323,12 @@ def _accumulated_tool_request(
 ) -> ModelToolRequest:
     # a tool without arguments delivers no fragment at all
     accumulated: str = "".join(accumulator["arguments"]).strip()
-    arguments: Any
-    try:
-        arguments = json.loads(accumulated) if accumulated else None
-
-    except Exception as exc:
-        raise ModelOutputInvalid(
-            provider="bedrock",
-            model=model,
-            reason=f"Tool arguments decoding error - {type(exc).__name__}: {exc}",
-        ) from exc
-
-    if arguments is not None and not isinstance(arguments, Mapping):
-        raise ModelOutputInvalid(
-            provider="bedrock",
-            model=model,
-            reason=f"Tool arguments are not an object - {type(arguments).__name__}",
-        )
-
-    return ModelToolRequest.of(
+    return ModelToolRequest.decoded(
         accumulator["id"],
         tool=accumulator["tool"],
-        arguments=cast(Mapping[str, BasicValue] | None, arguments),
+        arguments=accumulated,
+        provider="bedrock",
+        model=model,
     )
 
 

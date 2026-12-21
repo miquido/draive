@@ -3,6 +3,7 @@ from haiway import ctx
 
 from draive import ModelQuotaLimit, ModelRateLimit
 from draive.models import model_rate_limit
+from draive.models.metrics import zero_quota
 
 
 @pytest.mark.asyncio
@@ -55,3 +56,20 @@ async def test_missing_retry_delay_keeps_randomized_backoff(retry_after: str | N
 
     assert isinstance(error, ModelRateLimit)
     assert 0.3 <= error.retry_after <= 3
+
+
+@pytest.mark.parametrize(
+    "headers, expected",
+    [
+        ({}, None),
+        ({"a": "0"}, 0),
+        ({"a": "0.0"}, 0),
+        ({"a": "10", "b": "0"}, 0),
+        ({"a": "10", "b": "20"}, None),
+        ({"a": "invalid", "b": "0"}, 0),
+        ({"a": "invalid"}, None),
+        ({"c": "0"}, None),
+    ],
+)
+def test_zero_quota_reads_named_headers(headers: dict[str, str], expected: int | None) -> None:
+    assert zero_quota(headers, ("a", "b")) == expected

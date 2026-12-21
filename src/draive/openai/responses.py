@@ -70,6 +70,7 @@ from draive.models import (
     record_model_invocation,
     record_usage_metrics,
 )
+from draive.models.metrics import zero_quota
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.openai.api import OpenAIAPI
 from draive.openai.config import OpenAIResponsesConfig
@@ -231,26 +232,13 @@ class OpenAIResponses(OpenAIAPI):
 
                                     case "function_call":
                                         assert isinstance(event.item, ResponseFunctionToolCall)  # nosec: B101
-                                        try:
-                                            yield ModelToolRequest.of(
-                                                event.item.call_id,
-                                                tool=event.item.name,
-                                                arguments=(
-                                                    json.loads(event.item.arguments)
-                                                    if event.item.arguments
-                                                    else {}
-                                                ),
-                                            )
-
-                                        except Exception as exc:
-                                            raise ModelOutputInvalid(
-                                                provider="openai",
-                                                model=config.model,
-                                                reason=(
-                                                    "Tool arguments decoding error - "
-                                                    f"{type(exc).__name__}: {exc}"
-                                                ),
-                                            ) from exc
+                                        yield ModelToolRequest.decoded(
+                                            event.item.call_id,
+                                            tool=event.item.name,
+                                            arguments=event.item.arguments,
+                                            provider="openai",
+                                            model=config.model,
+                                        )
 
                                     case "image_generation_call":
                                         assert isinstance(event.item, ImageGenerationCall)  # nosec: B101
@@ -367,28 +355,17 @@ class OpenAIResponses(OpenAIAPI):
                         )
 
             except OpenAIRateLimitError as exc:
-                quota_capacity: int | None = None
-                for header in (
-                    "x-ratelimit-limit-requests",
-                    "x-ratelimit-limit-tokens",
-                ):
-                    value = exc.response.headers.get(header)
-                    if value is None:
-                        continue
-
-                    try:
-                        if float(value) == 0:
-                            quota_capacity = 0
-                            break
-
-                    except ValueError:
-                        continue
-
                 raise model_rate_limit(
                     provider="openai",
                     model=config.model,
                     retry_after=exc.response.headers.get("Retry-After"),
-                    quota_limit=quota_capacity,
+                    quota_limit=zero_quota(
+                        exc.response.headers,
+                        (
+                            "x-ratelimit-limit-requests",
+                            "x-ratelimit-limit-tokens",
+                        ),
+                    ),
                     error_code=exc.code or exc.type,
                 ) from exc
 

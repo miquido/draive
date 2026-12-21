@@ -1,8 +1,6 @@
-import json
 from collections.abc import (
     Generator,
     Iterable,
-    Mapping,
     MutableSequence,
     Sequence,
 )
@@ -39,7 +37,7 @@ from anthropic.types import (
 from anthropic.types.output_config_param import OutputConfigParam
 from anthropic.types.redacted_thinking_block_param import RedactedThinkingBlockParam
 from anthropic.types.thinking_block_param import ThinkingBlockParam
-from haiway import BasicValue, Missing, as_dict, ctx
+from haiway import Missing, as_dict, ctx
 
 from draive.anthropic.api import AnthropicAPI
 from draive.anthropic.config import AnthropicConfig
@@ -65,6 +63,7 @@ from draive.models import (
     record_model_invocation,
     record_usage_metrics,
 )
+from draive.models.metrics import zero_quota
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.resources import ResourceContent, ResourceReference
 
@@ -258,45 +257,12 @@ class AnthropicMessages(AnthropicAPI):
                                 accumulated_arguments: str = "".join(
                                     tool_accumulator["arguments"]
                                 ).strip()
-                                decoded_arguments: Any
-                                try:
-                                    decoded_arguments = (
-                                        json.loads(accumulated_arguments)
-                                        if accumulated_arguments
-                                        else None
-                                    )
-
-                                except Exception as exc:
-                                    raise ModelOutputInvalid(
-                                        provider=self._provider,
-                                        model=config.model,
-                                        reason=(
-                                            "Tool arguments decoding error - "
-                                            f"{type(exc).__name__}: {exc}"
-                                        ),
-                                    ) from exc
-
-                                # a tool call takes named arguments, anything else
-                                # would reach the tool as an unusable payload
-                                if decoded_arguments is not None and not isinstance(
-                                    decoded_arguments, Mapping
-                                ):
-                                    raise ModelOutputInvalid(
-                                        provider=self._provider,
-                                        model=config.model,
-                                        reason=(
-                                            "Tool arguments are not an object -"
-                                            f" {type(decoded_arguments).__name__}"
-                                        ),
-                                    )
-
-                                yield ModelToolRequest.of(
+                                yield ModelToolRequest.decoded(
                                     tool_accumulator["id"],
                                     tool=tool_accumulator["tool"],
-                                    arguments=cast(
-                                        Mapping[str, BasicValue] | None,
-                                        decoded_arguments,
-                                    ),
+                                    arguments=accumulated_arguments,
+                                    provider=self._provider,
+                                    model=config.model,
                                 )
                                 tool_accumulator = None
 
@@ -372,30 +338,19 @@ class AnthropicMessages(AnthropicAPI):
 
                 assert tool_accumulator is None  # nosec: B101
             except AnthropicRateLimitError as exc:
-                quota_capacity: int | None = None
-                for header in (
-                    "anthropic-ratelimit-requests-limit",
-                    "anthropic-ratelimit-tokens-limit",
-                    "anthropic-ratelimit-input-tokens-limit",
-                    "anthropic-ratelimit-output-tokens-limit",
-                ):
-                    value = exc.response.headers.get(header)
-                    if value is None:
-                        continue
-
-                    try:
-                        if float(value) == 0:
-                            quota_capacity = 0
-                            break
-
-                    except ValueError:
-                        continue
-
                 raise model_rate_limit(
                     provider=self._provider,
                     model=config.model,
                     retry_after=exc.response.headers.get("Retry-After"),
-                    quota_limit=quota_capacity,
+                    quota_limit=zero_quota(
+                        exc.response.headers,
+                        (
+                            "anthropic-ratelimit-requests-limit",
+                            "anthropic-ratelimit-tokens-limit",
+                            "anthropic-ratelimit-input-tokens-limit",
+                            "anthropic-ratelimit-output-tokens-limit",
+                        ),
+                    ),
                 ) from exc
 
             except (AnthropicOverloadedError, AnthropicServiceUnavailableError) as exc:

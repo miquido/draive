@@ -4,7 +4,7 @@ from collections.abc import Coroutine, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import cast
+from typing import Final, cast
 
 from haiway import Missing, ObservabilityAttribute, ctx, gather
 
@@ -24,6 +24,7 @@ from draive.models.types import (
 )
 
 __all__ = (
+    "RATE_LIMIT_STATUS",
     "model_rate_limit",
     "provider_failure",
     "provider_gather",
@@ -35,6 +36,7 @@ __all__ = (
     "record_guardrails_invocation",
     "record_model_invocation",
     "record_usage_metrics",
+    "zero_quota",
 )
 
 
@@ -606,7 +608,42 @@ def _primary_failure(
     )
 
 
-_RATE_LIMIT_STATUS: int = 429
+RATE_LIMIT_STATUS: Final[int] = 429
+
+
+def zero_quota(
+    headers: Mapping[str, str],
+    names: Sequence[str],
+    /,
+) -> int | None:
+    """Recognize a rate limit caused by a quota of zero in response headers.
+
+    Parameters
+    ----------
+    headers : Mapping[str, str]
+        Headers of the rate limited response.
+    names : Sequence[str]
+        Names of the headers reporting a quota capacity.
+
+    Returns
+    -------
+    int | None
+        ``0`` when any of the named headers reports a capacity of zero, otherwise ``None``.
+        Values which are not numbers are ignored.
+    """
+    for name in names:
+        value: str | None = headers.get(name)
+        if value is None:
+            continue
+
+        try:
+            if float(value) == 0:
+                return 0
+
+        except ValueError:
+            continue
+
+    return None
 
 
 def provider_rate_limit(
@@ -654,7 +691,7 @@ def _is_rate_limited(
     if status is None:
         status = getattr(error, "code", None)
 
-    return status == _RATE_LIMIT_STATUS
+    return status == RATE_LIMIT_STATUS
 
 
 def _retry_after(

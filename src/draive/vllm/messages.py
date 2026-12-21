@@ -1,5 +1,5 @@
 import json
-from collections.abc import Iterable, Mapping, MutableMapping, MutableSequence, Sequence
+from collections.abc import Iterable, MutableMapping, MutableSequence, Sequence
 from typing import Any, Literal, cast, overload
 
 from haiway import Missing, as_list, ctx
@@ -51,6 +51,7 @@ from draive.models import (
     record_model_invocation,
     record_usage_metrics,
 )
+from draive.models.metrics import zero_quota
 from draive.multimodal import (
     ArtifactContent,
     MultimodalContent,
@@ -147,28 +148,17 @@ class VLLMMessages(VLLMAPI):
                 )
 
             except OpenAIRateLimitError as exc:
-                quota_capacity: int | None = None
-                for header in (
-                    "x-ratelimit-limit-requests",
-                    "x-ratelimit-limit-tokens",
-                ):
-                    value = exc.response.headers.get(header)
-                    if value is None:
-                        continue
-
-                    try:
-                        if float(value) == 0:
-                            quota_capacity = 0
-                            break
-
-                    except ValueError:
-                        continue
-
                 raise model_rate_limit(
                     provider=self._provider,
                     model=config.model,
                     retry_after=exc.response.headers.get("Retry-After"),
-                    quota_limit=quota_capacity,
+                    quota_limit=zero_quota(
+                        exc.response.headers,
+                        (
+                            "x-ratelimit-limit-requests",
+                            "x-ratelimit-limit-tokens",
+                        ),
+                    ),
                     error_code=exc.code or exc.type,
                 ) from exc
 
@@ -249,36 +239,12 @@ class VLLMMessages(VLLMAPI):
                             "name": str() as name,
                             "arguments": str() as args,
                         }:
-                            try:
-                                arguments: Any = json.loads(args) if args else {}
-
-                            except Exception as exc:
-                                raise ModelOutputInvalid(
-                                    provider=self._provider,
-                                    model=config.model,
-                                    reason=(
-                                        "Tool arguments decoding error - "
-                                        f"{type(exc).__name__}: {exc}"
-                                    ),
-                                ) from exc
-
-                            if arguments is None:
-                                arguments = {}  # an explicit null carries no arguments
-
-                            if not isinstance(arguments, Mapping):
-                                raise ModelOutputInvalid(
-                                    provider=self._provider,
-                                    model=config.model,
-                                    reason=(
-                                        "Tool arguments are not an object -"
-                                        f" {type(arguments).__name__}"
-                                    ),
-                                )
-
-                            yield ModelToolRequest.of(
+                            yield ModelToolRequest.decoded(
                                 identifier,
                                 tool=name,
-                                arguments=cast(Mapping[str, Any], arguments),
+                                arguments=args,
+                                provider=self._provider,
+                                model=config.model,
                             )
 
                         case _:
@@ -289,28 +255,17 @@ class VLLMMessages(VLLMAPI):
                             )
 
             except OpenAIRateLimitError as exc:
-                quota_capacity = None
-                for header in (
-                    "x-ratelimit-limit-requests",
-                    "x-ratelimit-limit-tokens",
-                ):
-                    value = exc.response.headers.get(header)
-                    if value is None:
-                        continue
-
-                    try:
-                        if float(value) == 0:
-                            quota_capacity = 0
-                            break
-
-                    except ValueError:
-                        continue
-
                 raise model_rate_limit(
                     provider=self._provider,
                     model=config.model,
                     retry_after=exc.response.headers.get("Retry-After"),
-                    quota_limit=quota_capacity,
+                    quota_limit=zero_quota(
+                        exc.response.headers,
+                        (
+                            "x-ratelimit-limit-requests",
+                            "x-ratelimit-limit-tokens",
+                        ),
+                    ),
                     error_code=exc.code or exc.type,
                 ) from exc
 

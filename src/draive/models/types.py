@@ -1,3 +1,4 @@
+import json
 from asyncio import sleep
 from collections.abc import (
     AsyncGenerator,
@@ -19,6 +20,7 @@ from typing import (
     Required,
     Self,
     TypedDict,
+    cast,
     final,
     runtime_checkable,
 )
@@ -506,6 +508,79 @@ class ModelToolRequest(State, serializable=True):
             arguments=arguments if arguments is not None else {},
             handling=handling,
             meta=Meta.of(meta),
+        )
+
+    @classmethod
+    def decoded(
+        cls,
+        identifier: str,
+        /,
+        *,
+        tool: str,
+        arguments: str | Mapping[str, Any] | None,
+        provider: str,
+        model: str,
+        meta: Meta | MetaValues | None = None,
+    ) -> Self:
+        """Create a tool request from arguments as received from a provider.
+
+        Parameters
+        ----------
+        identifier
+            Provider-generated tool call identifier.
+        tool
+            Requested tool name.
+        arguments
+            Arguments as a JSON object string or an already decoded mapping. ``None``,
+            a blank string and an explicit JSON ``null`` stand for no arguments.
+        provider
+            Provider identifier used when reporting invalid arguments.
+        model
+            Provider model identifier used when reporting invalid arguments.
+        meta
+            Optional metadata attached to the request.
+
+        Returns
+        -------
+        Self
+            Tool request instance.
+
+        Raises
+        ------
+        ModelOutputInvalid
+            If the arguments are not valid JSON or do not decode into an object.
+        """
+        decoded: Any
+        if isinstance(arguments, str):
+            try:
+                decoded = json.loads(arguments) if arguments.strip() else None
+
+            # malformed JSON raises ValueError, a too deeply nested one RecursionError
+            except (ValueError, RecursionError) as exc:
+                raise ModelOutputInvalid(
+                    provider=provider,
+                    model=model,
+                    reason=f"Tool arguments decoding error - {type(exc).__name__}: {exc}",
+                ) from exc
+
+        else:
+            decoded = arguments
+
+        if decoded is None:
+            return cls.of(identifier, tool=tool, meta=meta)
+
+        if not isinstance(decoded, Mapping):
+            raise ModelOutputInvalid(
+                provider=provider,
+                model=model,
+                reason=f"Tool arguments are not an object - {type(decoded).__name__}",
+            )
+
+        return cls.of(
+            identifier,
+            tool=tool,
+            arguments=cast(Mapping[str, BasicValue], decoded),
+            meta=meta,
         )
 
     identifier: str

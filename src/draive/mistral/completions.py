@@ -42,7 +42,6 @@ from draive.models import (
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
-    ModelOutputInvalid,
     ModelOutputLimit,
     ModelOutputSelection,
     ModelOutputStream,
@@ -56,6 +55,7 @@ from draive.models import (
     record_model_invocation,
     record_usage_metrics,
 )
+from draive.models.metrics import RATE_LIMIT_STATUS, zero_quota
 from draive.multimodal import (
     ArtifactContent,
     MultimodalContent,
@@ -65,8 +65,6 @@ from draive.multimodal import (
 from draive.resources import ResourceContent, ResourceReference
 
 __all__ = ("MistralCompletions",)
-
-RATE_LIMIT_STATUS_CODE: int = 429
 
 
 class MistralCompletions(MistralAPI):
@@ -268,26 +266,15 @@ class MistralCompletions(MistralAPI):
                 raise exc
 
             except Exception as exc:
-                if isinstance(exc, MistralError) and exc.status_code == RATE_LIMIT_STATUS_CODE:
-                    quota_capacity: int | None = None
-                    for header in ("x-ratelimit-limit-req-minute",):
-                        value = exc.headers.get(header)
-                        if value is None:
-                            continue
-
-                        try:
-                            if float(value) == 0:
-                                quota_capacity = 0
-                                break
-
-                        except ValueError:
-                            continue
-
+                if isinstance(exc, MistralError) and exc.status_code == RATE_LIMIT_STATUS:
                     raise model_rate_limit(
                         provider="mistral",
                         model=config.model,
                         retry_after=exc.headers.get("Retry-After"),
-                        quota_limit=quota_capacity,
+                        quota_limit=zero_quota(
+                            exc.headers,
+                            ("x-ratelimit-limit-req-minute",),
+                        ),
                     ) from exc
 
                 raise ModelOutputFailed(
@@ -361,36 +348,12 @@ def _tool_request(
         )
         return None
 
-    decoded: Any = tool_call.function.arguments
-    if isinstance(decoded, str):
-        try:
-            decoded = json.loads(decoded) if decoded.strip() else None
-
-        except Exception as exc:
-            raise ModelOutputInvalid(
-                provider="mistral",
-                model=model,
-                reason=f"Tool arguments decoding error - {type(exc).__name__}: {exc}",
-            ) from exc
-
-    arguments: dict[str, Any]
-    if decoded is None:
-        arguments = {}
-
-    elif isinstance(decoded, dict):
-        arguments = cast(dict[str, Any], decoded)
-
-    else:
-        raise ModelOutputInvalid(
-            provider="mistral",
-            model=model,
-            reason=f"Tool arguments are not an object - {type(decoded).__name__}",
-        )
-
-    return ModelToolRequest.of(
+    return ModelToolRequest.decoded(
         identifier,
         tool=tool_call.function.name,
-        arguments=arguments,
+        arguments=tool_call.function.arguments,
+        provider="mistral",
+        model=model,
     )
 
 
