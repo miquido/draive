@@ -4,41 +4,40 @@
 
 ### Breaking
 
-- `PostgresVectorIndex` raises `ValueError` instead of `AssertionError` for a
-    non-positive `mmr_multiplier`, an `attribute` that is neither a path nor a function, and a
-    `score_threshold` given without a `query`.
-- `SurrealConversationMemory` rejects the legacy offset pagination tokens, `"0"`
-    included, with `ValueError`.
-- `SurrealSessionContext.__aexit__` and `SurrealTransactionContext.__aexit__`
-    return `bool | None` and take their arguments positional-only, as
-    `contextlib.AbstractAsyncContextManager` does; implementations returning `None` still conform.
-- `ModelOutputLimit.max_output_tokens` is `int | None`: `None` when the call had no
-    configured limit (it was `0`), and the message then omits the token count.
+- `PostgresVectorIndex` raises `ValueError` instead of `AssertionError` for a non-positive
+    `mmr_multiplier`, an `attribute` that is neither a path nor a function, and a `score_threshold`
+    given without a `query`.
+- `SurrealConversationMemory` rejects the legacy offset pagination tokens, `"0"` included, with
+    `ValueError`.
+- `SurrealSessionContext.__aexit__` and `SurrealTransactionContext.__aexit__` return `bool | None`
+    and take their arguments positional-only, as `contextlib.AbstractAsyncContextManager` does;
+    implementations returning `None` still conform.
+- `ModelOutputLimit.max_output_tokens` is `int | None`: `None` when the call had no configured limit
+    (it was `0`), and the message then omits the token count.
 - `BedrockInputGuardraisConfig` and `BedrockOutputGuardraisConfig` are renamed
     `BedrockInputGuardrailsConfig` and `BedrockOutputGuardrailsConfig`.
 - `BedrockChatConfig.guardrail`, a `BedrockGuardrail(identifier=, version=)`, replaces
     `guardrail_identifier` and `guardrail_version`, so a half-set guardrail is no longer possible
     (it was skipped silently).
-- An output selection a provider does not support raises `NotImplementedError` from
-    Anthropic, Ollama and Bedrock, as the other adapters do (it was `ModelOutputFailed` or
+- An output selection a provider does not support raises `NotImplementedError` from Anthropic,
+    Ollama and Bedrock, as the other adapters do (it was `ModelOutputFailed` or
     `ModelInputInvalid`).
-- `ModelToolFunctionSpecification.parameters` is always present and defaults to the
-    empty object schema, `None` is no longer accepted. Every adapter sends it as is; Gemini live and
-    OpenAI realtime now send the explicit empty schema for a tool without arguments.
-- Ollama and Bedrock read their config when the response stream is first consumed, as
-    the other adapters do (it was when the call was made).
+- `ModelToolFunctionSpecification.parameters` is always present and defaults to the empty object
+    schema, `None` is no longer accepted. Every adapter sends it as is; Gemini live and OpenAI
+    realtime now send the explicit empty schema for a tool without arguments.
+- Ollama and Bedrock read their config when the response stream is first consumed, as the other
+    adapters do (it was when the call was made).
 - `DecisionModel.decide` and `DecisionGeneration.decide` raise `ValueError` instead of
-    `AssertionError` for empty questions or questions with repeated identifiers, also under
-    `python -O`, which used to skip the check.
-- `ConversationCompleting` implementations receive a `max_iterations` keyword
-    argument (`int | None`, `None` for no limit) and have to honor it; an implementation still
-    shaped as before, taking `**extra`, receives it there and enforces no limit.
-- The telemetry attribute recording the message template of
-    `Conversation.completion` is `input.template` (was `message.template`), as in every other
-    facade.
-- A generative agent step run without an `AgentThread` in the context raises
-    `AgentException` (was `ValueError`), as the agent memory operations do; the missing context
-    state is chained as its cause.
+    `AssertionError` for empty questions or questions with repeated identifiers, also under `python
+    -O`, which used to skip the check.
+- `ConversationCompleting` implementations receive a `max_iterations` keyword argument (`int |
+    None`, `None` for no limit) and have to honor it; an implementation still shaped as before,
+    taking `**extra`, receives it there and enforces no limit.
+- The telemetry attribute recording the message template of `Conversation.completion` is
+    `input.template` (was `message.template`), as in every other facade.
+- A generative agent step run without an `AgentThread` in the context raises `AgentException` (was
+    `ValueError`), as the agent memory operations do; the missing context state is chained as its
+    cause.
 
 ### Added
 
@@ -69,7 +68,9 @@
     limits and confidence.
 - `Conversation.completion(max_iterations=...)` makes the limit of model and tool rounds
     configurable: 32 by default, `None` removes it, a value below 1 raises `ValueError` when the
-    stream starts. The limit message names the configured number.
+    stream starts. The limit message names the configured number. A `max_iterations` passed among
+    the extra arguments of `Conversation.completion`, which used to reach the provider, is now this
+    limit.
 - `TemplatesRepository.resolved` and `TemplatesRepository.resolved_str` resolve a `Template` and
     record its identifier under the given telemetry attribute; any other content is returned as
     it is, without rendering braces in plain text.
@@ -91,6 +92,10 @@
     vector indexes do.
 - Gemini live no longer sends `history_config` in the session setup, which `gemini-live-1` rejects.
     The initial history is sent as before, and both `gemini-live-1` and `gemini-4-live` recall it.
+- Claude Code and Codex runs redact secrets which overlap or contain one another as one merged
+    span, in their events and in the kept stderr tail, also when a secret arrives split across
+    reads. Before, a shorter secret replaced first could break a longer one and leave part of it
+    in the output.
 
 ## 0.127.3
 
