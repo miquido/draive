@@ -60,6 +60,8 @@
     when the last page holds exactly `limit` turns.
 - `PostgresVectorIndex` search forwards its extra arguments to the query embedding, as the other
     vector indexes do.
+- Gemini live no longer sends `history_config` in the session setup, which `gemini-live-1` rejects.
+    The initial history is sent as before, and both `gemini-live-1` and `gemini-4-live` recall it.
 
 ## 0.127.3
 

@@ -498,9 +498,6 @@ def _live_connect_config(
         "max_output_tokens": None
         if config.max_output_tokens is Missing
         else config.max_output_tokens,
-        "history_config": {
-            "initial_history_in_client_content": True,
-        },
         "seed": None if config.seed is Missing else config.seed,
     }
 
