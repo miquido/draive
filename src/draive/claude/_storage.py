@@ -10,14 +10,13 @@ from uuid import UUID
 from haiway import FileException, TemporaryDirectory, ctx
 
 from draive.claude.exceptions import ClaudeCodeUnavailable
-from draive.utils._files import locked
+from draive.utils._files import locked, private_directory
 from draive.utils._sessions import SessionPlace
 
 __all__ = (
     "ClaudeCodeSessionRoot",
     "parent_path",
     "prepare_session_root",
-    "private_directory",
     "private_parent",
     "private_temporary",
     "session_lock",
@@ -157,17 +156,6 @@ class ClaudeCodeSessionRoot:
 
         _reported.add(key)
         return True
-
-
-def private_directory(
-    path: Path,
-    /,
-) -> None:
-    # every level created here is owned by the user only, `mkdir(parents=True)` would apply
-    # the mode to the last one
-    missing: list[Path] = [level for level in (path, *path.parents) if not level.exists()]
-    for level in reversed(missing):
-        level.mkdir(mode=0o700, exist_ok=True)
 
 
 def parent_path() -> Path:

@@ -12,7 +12,6 @@ from uuid import UUID, uuid4
 from haiway import State, Verifier, ctx
 
 from draive.codex._commit import Commit
-from draive.codex._directories import private_directory
 from draive.codex._validation import nonempty
 from draive.codex._wire import SessionThread, parsed
 from draive.codex.exceptions import (
@@ -22,7 +21,7 @@ from draive.codex.exceptions import (
     CodexUnavailable,
 )
 from draive.utils._deadline import Deadline
-from draive.utils._files import locked, write_atomic
+from draive.utils._files import locked, private_directory, write_atomic
 from draive.utils._sessions import (
     SessionFailures,
     SessionPlace,
@@ -345,8 +344,9 @@ async def bounded_mkdir(directory: Path, *, deadline: Deadline, private: bool = 
 
 
 def _mkdir(directory: Path, private: bool) -> None:
-    # directories owned by Draive stay private even when they already existed
-    private_directory(directory, parents=True, enforce=private)
+    private_directory(directory)
+    if private:  # directories owned by Draive stay private even when they already existed
+        directory.chmod(0o700)
 
 
 @final
