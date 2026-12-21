@@ -71,9 +71,9 @@ async def test_decide_works_on_an_instance_without_a_scope() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("identifiers", [(), ("a", "a")])
-async def test_decide_asserts_non_empty_unique_questions(identifiers: tuple[str, ...]) -> None:
+async def test_decide_rejects_empty_or_duplicate_questions(identifiers: tuple[str, ...]) -> None:
     async with ctx.scope("test", _backend()):
-        with pytest.raises(AssertionError):
+        with pytest.raises(ValueError, match="question"):
             await DecisionModel.decide(input="content", questions=_questions(*identifiers))
 
 

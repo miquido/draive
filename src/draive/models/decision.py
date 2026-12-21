@@ -10,7 +10,22 @@ from draive.models.types import (
 )
 from draive.multimodal import Multimodal
 
-__all__ = ("DecisionModel",)
+__all__ = (
+    "DecisionModel",
+    "verified_questions",
+)
+
+
+def verified_questions(
+    questions: Sequence[DecisionQuestion],
+) -> Sequence[DecisionQuestion]:
+    if not questions:
+        raise ValueError("Decision requires at least one question")
+
+    if len({question.identifier for question in questions}) != len(questions):
+        raise ValueError("Decision question identifiers have to be unique")
+
+    return questions
 
 
 @final
@@ -69,15 +84,15 @@ class DecisionModel(State):
         -------
         Sequence[DecisionAnswer]
             Answers in the order of the questions.
-        """
-        assert questions, "Decision requires at least one question"  # nosec: B101
-        assert len({question.identifier for question in questions}) == len(  # nosec: B101
-            questions
-        ), "Decision question identifiers have to be unique"
 
+        Raises
+        ------
+        ValueError
+            When questions are empty or their identifiers are not unique.
+        """
         return await self._generating(
             input=input,
-            questions=questions,
+            questions=verified_questions(questions),
             **extra,
         )
 

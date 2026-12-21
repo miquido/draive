@@ -18,6 +18,7 @@ from draive.models import (
     DecisionSelection,
     DecisionSelectionAnswer,
 )
+from draive.models.decision import verified_questions
 from draive.multimodal import Multimodal, Template, TemplatesRepository
 
 __all__ = ("DecisionGeneration",)
@@ -77,7 +78,7 @@ class DecisionGeneration(State):
 
         Raises
         ------
-        AssertionError
+        ValueError
             When questions are empty or their identifiers are not unique.
         GenerationOutputMissing
             When the default implementation could not resolve a valid answer.
@@ -88,7 +89,7 @@ class DecisionGeneration(State):
             When several questions failed together within the default
             implementation, grouping their underlying failures.
         """
-        assert questions and len({question.identifier for question in questions}) == len(questions)  # nosec: B101
+        questions = verified_questions(questions)
         async with ctx.scope("decision_generation"):
             ctx.record_info(
                 attributes={"decision.questions": [question.identifier for question in questions]},
