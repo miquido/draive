@@ -1,7 +1,5 @@
-import sys
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from types import TracebackType
 from typing import Any, Literal, cast, get_args, overload
 from uuid import UUID, uuid4
 
@@ -650,7 +648,7 @@ class Surreal(State):
     def transaction(cls) -> SurrealTransactionContext:
         # the transaction session is scoped even within an active session,
         # otherwise statements executed within would run outside of the transaction
-        return _SurrealTransactionContext(session=cls._session())
+        return _surreal_transaction(cls._session())
 
     @classmethod
     @asynccontextmanager
@@ -825,82 +823,14 @@ class Surreal(State):
         super().__init__(_session_preparing=session_preparing)
 
 
-class _SurrealTransactionContext:
-    __slots__ = (
-        "_scope_context",
-        "_session_context",
-        "_transaction_context",
-    )
-
-    def __init__(
-        self,
-        *,
-        session: AbstractAsyncContextManager[SurrealSession],
-    ) -> None:
-        self._session_context: AbstractAsyncContextManager[SurrealSession] = session
-        self._scope_context: AbstractAsyncContextManager[str] | None = None
-        self._transaction_context: SurrealTransactionContext | None = None
-
-    async def __aenter__(self) -> SurrealSession:
-        session: SurrealSession = await self._session_context.__aenter__()
-
-        try:
-            transaction_context: SurrealTransactionContext = session.transaction()
-            self._transaction_context = transaction_context
-            transaction_session: SurrealSession = await transaction_context.__aenter__()
-
-            try:
-                scope_context: AbstractAsyncContextManager[str] = ctx.scope(
-                    "surreal.transaction",
-                    transaction_session,
-                )
-                self._scope_context = scope_context
-                await scope_context.__aenter__()
-                return transaction_session
-
-            except BaseException:
-                self._scope_context = None
-                await transaction_context.__aexit__(*sys.exc_info())
-                raise
-
-        except BaseException:
-            self._transaction_context = None
-            await self._session_context.__aexit__(*sys.exc_info())
-            raise
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        scope_context: AbstractAsyncContextManager[str] | None = self._scope_context
-        transaction_context: SurrealTransactionContext | None = self._transaction_context
-        self._scope_context = None
-        self._transaction_context = None
-        try:
-            if scope_context is not None:
-                await scope_context.__aexit__(
-                    exc_type,
-                    exc_val,
-                    exc_tb,
-                )
-
-        finally:
-            try:
-                if transaction_context is not None:
-                    await transaction_context.__aexit__(
-                        exc_type,
-                        exc_val,
-                        exc_tb,
-                    )
-
-            finally:
-                await self._session_context.__aexit__(
-                    exc_type,
-                    exc_val,
-                    exc_tb,
-                )
+@asynccontextmanager
+async def _surreal_transaction(
+    session_context: AbstractAsyncContextManager[SurrealSession],
+) -> AsyncGenerator[SurrealSession]:
+    async with session_context as session:
+        async with session.transaction() as transaction_session:
+            async with ctx.scope("surreal.transaction", transaction_session):
+                yield transaction_session
 
 
 def _ordering_reference(

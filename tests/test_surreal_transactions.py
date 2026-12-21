@@ -557,3 +557,30 @@ async def test_surreal_transaction_enter_failure_closes_prepared_session() -> No
 
     assert raised.value is error
     assert events == [("session-exit", error)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("within_active_session", [False, True])
+async def test_surreal_transaction_rolls_back_when_scope_exit_fails(
+    within_active_session: bool,
+) -> None:
+    events: list[tuple[str, BaseException | None]] = []
+    session, session_preparing = _recording_session_contexts(events)
+    error = _TransactionBodyError()
+
+    async def failing_task() -> None:
+        raise error
+
+    async with ctx.scope("test", Surreal(session_preparing=session_preparing)):
+        async with ctx.scope("bound", session if within_active_session else None):
+            with pytest.raises(_TransactionBodyError) as raised:
+                async with Surreal.transaction():
+                    # the block completes, the transaction scope exit fails on the task
+                    ctx.spawn(failing_task)
+
+    assert raised.value is error
+    if within_active_session:
+        assert events == [("transaction-exit", error)]
+
+    else:
+        assert events == [("transaction-exit", error), ("session-exit", error)]

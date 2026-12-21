@@ -9,6 +9,12 @@
     `score_threshold` given without a `query`.
 - **Breaking:** `SurrealConversationMemory` rejects the legacy offset pagination tokens, `"0"`
     included, with `ValueError`.
+- **Breaking:** `SurrealSessionContext.__aexit__` and `SurrealTransactionContext.__aexit__`
+    return `bool | None` and take their arguments positional-only, as
+    `contextlib.AbstractAsyncContextManager` does; implementations returning `None` still conform.
+- `Surreal.transaction()` hands the failure of its scope exit, such as a task spawned within the
+    transaction which fails, to the transaction exit, which rolls back instead of committing; a
+    failed commit reaches the session exit instead of a later failure replacing it.
 - S3, SQS and CloudWatch translate AWS errors the same way: access denial is reported before a
     missing resource when both match, and every message ends with
     `[provider=aws_<service> operation=<operation> resource=<resource>]`. S3 messages gain that
