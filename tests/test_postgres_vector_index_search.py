@@ -1,10 +1,10 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 import pytest
 from haiway import AttributeRequirement, State, ctx
 
-from draive.embedding import VectorIndex
+from draive.embedding import Embedded, TextEmbedding, VectorIndex
 from draive.postgres.vector_index import PostgresVectorIndex
 
 from ._postgres_connection import postgres_states
@@ -147,3 +147,56 @@ async def test_reranking_search_decodes_the_embedding_as_floats(
         assert "embedding::REAL[] AS embedding" in statements[0]
         # the reranking consumed the decoded vectors and returned both documents
         assert {result.name for result in results} == {"first", "second"}
+
+
+@pytest.mark.asyncio
+async def test_search_forwards_extra_to_query_embedding() -> None:
+    statements: list[str] = []
+    arguments: list[tuple[Any, ...]] = []
+    seen: list[Mapping[str, Any]] = []
+
+    async def embedding(
+        values: Sequence[Any],
+        /,
+        attribute: Any = None,
+        **extra: Any,
+    ) -> Sequence[Embedded[Any]]:
+        seen.append(extra)
+        return tuple(Embedded(value=value, vector=(1.0, 0.0)) for value in values)
+
+    async with ctx.scope(
+        "test",
+        TextEmbedding(embedding=embedding),
+        *postgres_states(fetch=_fake_fetch(statements, arguments)),
+    ):
+        await PostgresVectorIndex.prepare().search(_Document, query="hello", dimensions=2)
+
+    assert seen == [{"dimensions": 2}]
+
+
+@pytest.mark.asyncio
+async def test_search_rejects_threshold_without_query() -> None:
+    statements: list[str] = []
+    arguments: list[tuple[Any, ...]] = []
+
+    async with ctx.scope("test", *postgres_states(fetch=_fake_fetch(statements, arguments))):
+        with pytest.raises(ValueError, match="score_threshold"):
+            await PostgresVectorIndex.prepare().search(_Document, score_threshold=0.5)
+
+    assert statements == []
+
+
+@pytest.mark.asyncio
+async def test_index_rejects_attribute_value() -> None:
+    async with ctx.scope("test", *postgres_states()):
+        with pytest.raises(ValueError, match=r"_Document\._\.path\.to\.property"):
+            await PostgresVectorIndex.prepare().index(
+                _Document,
+                attribute=cast(Any, "name"),
+                values=(_Document(name="first", count=1),),
+            )
+
+
+def test_prepare_rejects_non_positive_mmr_multiplier() -> None:
+    with pytest.raises(ValueError, match="mmr_multiplier"):
+        PostgresVectorIndex.prepare(mmr_multiplier=0)
