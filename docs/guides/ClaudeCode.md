@@ -913,8 +913,9 @@ bounded by it, and the worst case is their sum:
     interrupt first waits for the input to be free - a reply to a control request which draive does
     not know, to a malformed permission request, or of a permission handler which still returns a
     decision after the stop cancelled it can be written first - and that wait counts against the
-    same `stop_grace`. When the input is not free or not read within it, the interrupt is not
-    written and the process is released; its session may then not be resumable,
+    same `stop_grace`. When the input stays taken within it, the interrupt is not written; when the
+    process does not read its input, the interrupt may arrive late or not at all. The process is
+    released either way, and its session may then not be resumable,
 - haiway snapshots the descendants, waits for the process to exit after its input is closed,
     snapshots again, waits for the process group after `SIGTERM`, snapshots once more when it
     survived, finds the processes carrying the marker, kills the recorded and the discovered
