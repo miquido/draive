@@ -94,6 +94,9 @@
 - `CodexConfig` and `CodexHTTPMCPServer` refuse a time which is not finite and positive with
     `Value has to be a finite positive number`, and `max_output_bytes` below one with `Value has to
     be at least 1`, as `ClaudeCodeConfig` does.
+- `ClaudeCodeConfig` and `CodexConfig` refuse an output schema which is not one of an object with
+    `Value has to be a JSON Schema of an object`, and a path which is not absolute with `Path
+    '<path>' has to be absolute`; the wording of these errors differed between the two before.
 
 ### Fixed
 
@@ -119,10 +122,9 @@
     catalog`) instead of escaping as `RecursionError`.
 - A Codex run of a session whose time runs out, or which is cancelled, while it prepares the
     directories of the session or of the run waits for that file work before it releases its
-    session, and still
-    fails with `CodexTimedOut`; the timeout is now reported once that work ended. Before, the
-    abandoned work could create directories in the session after the lock was released. Staging
-    the configuration is still given up at the deadline.
+    session, and still fails with `CodexTimedOut`; the timeout is now reported once that work
+    ended. Before, the abandoned work could create directories in the session after the lock was
+    released. Staging the configuration is still given up at the deadline.
 - A Claude Code output line nested deeper than the JSON parser can follow is skipped as malformed,
     as other lines which are not messages are, instead of ending the run with `RecursionError`.
 - A ChatGPT access token refreshed during a Codex run is redacted from the `codex.mcp_server` event
