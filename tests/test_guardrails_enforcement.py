@@ -1,10 +1,24 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from types import CoroutineType, ModuleType
 from typing import Any, Literal
 
 import pytest
 from haiway import Meta, ctx
 
+import draive
+import draive.guardrails
+from draive import (
+    GuardrailsInputModerationException,
+    GuardrailsModeration,
+    GuardrailsOutputModerationException,
+    GuardrailsPrivacy,
+    GuardrailsPrivacyException,
+    GuardrailsQualityException,
+    GuardrailsQualityVerification,
+    GuardrailsSafety,
+    GuardrailsSafetyException,
+)
 from draive.guardrails._enforcement import enforced_assessment, enforced_protection
 from draive.guardrails.types import (
     GuardrailsAssessment,
@@ -23,6 +37,23 @@ from draive.multimodal import MultimodalContent
 
 type _Result = GuardrailsAssessment | GuardrailsRedaction | GuardrailsUnredactable
 type _Raising = Literal["failure", "error", "guardrails_error"]
+type _State = Literal["safety", "moderation.input", "moderation.output", "quality", "privacy"]
+type _Case = Literal["clean", "violation", "unredactable", "near_miss", "error", "cancelled"]
+
+_STATE_MODES: Sequence[tuple[_State, GuardrailsRedactingMode]] = (
+    ("safety", "blocking"),
+    ("safety", "recording"),
+    ("safety", "redacting"),
+    ("moderation.input", "blocking"),
+    ("moderation.input", "recording"),
+    ("moderation.output", "blocking"),
+    ("moderation.output", "recording"),
+    ("quality", "blocking"),
+    ("quality", "recording"),
+    ("privacy", "blocking"),
+    ("privacy", "recording"),
+    ("privacy", "redacting"),
+)
 
 _SENTINEL = "xyzzy-sentinel-1"
 _INPUT = MultimodalContent.of(f"input {_SENTINEL}")
@@ -738,3 +769,189 @@ async def test_concurrent_checks_keep_their_own_results(telemetry: _Telemetry) -
         ]
         * 50
     )
+
+
+def _checking(
+    state: _State,
+    mode: GuardrailsRedactingMode,
+    backend: Callable[..., CoroutineType[Any, Any, Any]],
+) -> tuple[Callable[[], Coroutine[Any, Any, Any]], type[GuardrailsException]]:
+    match state:
+        case "safety":
+            safety = GuardrailsSafety(mode=mode, sanitization=backend)
+            return (lambda: safety.sanitize(_INPUT)), GuardrailsSafetyException
+
+        case "privacy":
+            privacy = GuardrailsPrivacy(mode=mode, detecting=backend)
+            return (lambda: privacy.protect(_INPUT)), GuardrailsPrivacyException
+
+        case "moderation.input" | "moderation.output":
+            assert mode != "redacting"
+            moderation = GuardrailsModeration(
+                input_checking=backend,
+                input_mode=mode,
+                output_checking=backend,
+                output_mode=mode,
+            )
+            if state == "moderation.input":
+                return (lambda: moderation.check_input(_INPUT)), GuardrailsInputModerationException
+
+            return (lambda: moderation.check_output(_INPUT)), GuardrailsOutputModerationException
+
+        case "quality":
+            assert mode != "redacting"
+            quality = GuardrailsQualityVerification(verifying=backend, mode=mode)
+            return (lambda: quality.verify(_INPUT)), GuardrailsQualityException
+
+
+def _backend_result(
+    state: _State,
+    case: Literal["clean", "violation", "unredactable", "near_miss"],
+) -> _Result:
+    assessment: GuardrailsAssessment
+    match case:
+        case "clean":
+            assessment = _CLEAN
+
+        case "violation":
+            assessment = _VIOLATING
+
+        case "unredactable":
+            return GuardrailsUnredactable(assessment=_VIOLATING)
+
+        case "near_miss":
+            assessment = _NEAR_MISSING
+
+    if state not in ("safety", "privacy"):
+        return assessment
+
+    return GuardrailsRedaction(
+        content=_REDACTED if case == "violation" else _INPUT,
+        assessment=assessment,
+        restore=_restore if case == "violation" else None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "mode", "case", "outcome"),
+    [
+        (state, mode, case, outcome)
+        for state, mode in _STATE_MODES
+        for case, outcome in (
+            ("clean", "passed"),
+            (
+                "violation",
+                {"blocking": "blocked", "recording": "recorded", "redacting": "redacted"}[mode],
+            ),
+            ("unredactable", "recorded" if mode == "recording" else "blocked"),
+            ("near_miss", "passed"),
+            ("error", "failed"),
+            ("cancelled", "cancelled"),
+        )
+        # only the redacting kinds have content which a backend cannot redact
+        if case != "unredactable" or state in ("safety", "privacy")
+    ],
+)
+async def test_every_state_in_every_mode(
+    telemetry: _Telemetry,
+    state: _State,
+    mode: GuardrailsRedactingMode,
+    case: _Case,
+    outcome: str,
+) -> None:
+    error = RuntimeError("backend down")
+    started = asyncio.Event()
+
+    async def backend(content: MultimodalContent, /, **extra: Any) -> _Result:
+        match case:
+            case "error":
+                raise error
+
+            case "cancelled":
+                started.set()
+                await asyncio.Event().wait()
+                raise AssertionError("unreachable")
+
+            case "clean" | "violation" | "unredactable" | "near_miss":
+                return _backend_result(state, case)
+
+    check, kind_exception = _checking(state, mode, backend)
+    async with ctx.scope("test"):
+        match outcome:
+            case "failed":
+                with pytest.raises(GuardrailsFailure) as failure_info:
+                    await check()
+
+                assert failure_info.value.cause is error
+
+            case "cancelled":
+                task = asyncio.create_task(check())
+                await started.wait()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+            case "blocked":
+                with pytest.raises(kind_exception) as blocked_info:
+                    await check()
+
+                assert type(blocked_info.value) is kind_exception
+
+            case _:  # passed, recorded and redacted return
+                returned = await check()
+                assessment = _NEAR_MISSING if case == "near_miss" else _CLEAN
+                if case in ("violation", "unredactable"):
+                    assessment = _VIOLATING
+
+                if state in ("safety", "privacy"):
+                    assert returned == GuardrailsProtectedContent(
+                        content=_REDACTED if outcome == "redacted" else _INPUT,
+                        assessment=assessment,
+                        restore=_restore if outcome == "redacted" else None,
+                    )
+
+                else:
+                    assert returned is assessment
+
+    assert telemetry.verdicts() == [
+        {
+            "guardrails.kind": state,
+            "guardrails.mode": mode,
+            "guardrails.outcome": outcome,
+        }
+    ]
+
+
+def test_public_names_are_importable_from_draive() -> None:
+    from draive import (
+        GuardrailsPrivacy,
+        GuardrailsUnredactable,
+        RegexSanitizationRule,
+        guardrails_regex_pii_detector,
+    )
+
+    assert all(
+        (
+            GuardrailsPrivacy,
+            GuardrailsUnredactable,
+            RegexSanitizationRule,
+            guardrails_regex_pii_detector,
+        )
+    )
+
+
+@pytest.mark.parametrize("module", [draive, draive.guardrails])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "GuardrailsAnonymization",
+        "GuardrailsAnonymizedContent",
+        "GuardrailsContentAnonymizing",
+        "GuardrailsContentDeanonymizing",
+        "GuardrailsSafetySanitization",
+    ],
+)
+def test_removed_names_are_not_exported(module: ModuleType, name: str) -> None:
+    assert name not in module.__all__
+    assert name not in vars(module)
