@@ -1,4 +1,4 @@
-"""Agents using the Postgres memory on a live server, the interruption points of FR-32 included."""
+"""Agents using the Postgres memory on a live server, interrupted turns included."""
 
 from asyncio import Barrier
 from collections.abc import AsyncGenerator, MutableSequence, Sequence
@@ -52,7 +52,7 @@ from tests.test_agent_interruptions import (
     test_queued_messages_stay_queued,
 )
 
-# FR-32 acceptance 2, these run here with the memories defined below
+# these run here with the memories defined below
 __all__ = (
     "no_corrections",
     "test_closed_after_the_last_response",
@@ -128,7 +128,6 @@ async def _pending(connection: asyncpg.Connection, thread: UUID) -> Sequence[str
     ]
 
 
-# FR-19 acceptance 1, FR-41 acceptance 2, FR-56 - with the tools of a real round
 @pytest.mark.parametrize("bound", [False, True])
 async def test_tools_ending_together_record_on_one_connection(
     database: Database,
@@ -175,7 +174,7 @@ async def test_tools_ending_together_record_on_one_connection(
     assert await _pending(connection, question.thread) == []
 
 
-# FR-32, IP-11 as IP-5: an agent of this process continues the turn of a killed one
+# an agent of this process continues the turn of a killed one
 @pytest.mark.parametrize("rerun", [False, True])
 async def test_agent_continues_a_turn_killed_while_its_tool_ran(
     database: Database,
@@ -219,7 +218,7 @@ async def test_agent_continues_a_turn_killed_while_its_tool_ran(
     ]
 
 
-# FR-32, IP-11 as IP-9: killed right before and after the commit of finish
+# killed right before and after the commit of finish
 @pytest.mark.parametrize("step", ["commit", "committed"])
 async def test_agent_continues_a_turn_killed_inside_finish(
     database: Database,

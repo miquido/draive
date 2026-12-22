@@ -171,7 +171,6 @@ def test_limits_are_validated(arguments: dict[str, Any]) -> None:
         AgentMemory.volatile(**arguments)
 
 
-# FR-1 acceptance 1 and 3
 @pytest.mark.asyncio
 async def test_second_turn_waits_for_the_first_to_end() -> None:
     memory = AgentMemory.volatile()
@@ -190,7 +189,6 @@ async def test_second_turn_waits_for_the_first_to_end() -> None:
     _assert_idle(memory, first)
 
 
-# FR-1 acceptance 2
 @pytest.mark.asyncio
 async def test_turns_of_different_threads_do_not_wait() -> None:
     memory = AgentMemory.volatile()
@@ -201,7 +199,6 @@ async def test_turns_of_different_threads_do_not_wait() -> None:
     _completed_at_once(memory.begin(other_agent, _message("c")))
 
 
-# FR-2 acceptance 1
 @pytest.mark.asyncio
 async def test_turns_are_granted_in_order_of_waits() -> None:
     memory = AgentMemory.volatile()
@@ -233,7 +230,6 @@ async def test_turns_are_granted_in_order_of_waits() -> None:
     _assert_idle(memory, owner)
 
 
-# FR-2 acceptance 2
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ending", ["finish", "release"])
 async def test_call_arriving_when_a_turn_ends_queues_behind_waiters(ending: str) -> None:
@@ -258,7 +254,6 @@ async def test_call_arriving_when_a_turn_ends_queues_behind_waiters(ending: str)
     _assert_idle(memory, owner)
 
 
-# FR-4 acceptance 1
 @pytest.mark.asyncio
 async def test_waiting_for_a_turn_is_limited() -> None:
     memory = AgentMemory.volatile(turn_timeout=0.05)
@@ -287,7 +282,7 @@ async def test_waiting_for_a_turn_is_limited() -> None:
     _assert_idle(memory, owner)
 
 
-# FR-4 acceptance 2, counted for each waiter from the start of its wait
+# counted for each waiter from the start of its wait
 @pytest.mark.asyncio
 async def test_default_limit_of_waiting(clock: Callable[[], _Clock]) -> None:
     time = clock()
@@ -312,7 +307,6 @@ async def test_default_limit_of_waiting(clock: Callable[[], _Clock]) -> None:
     _assert_idle(memory, owner)
 
 
-# FR-4 acceptance 2
 @pytest.mark.asyncio
 async def test_unlimited_waiting(clock: Callable[[], _Clock]) -> None:
     time = clock()
@@ -330,7 +324,7 @@ async def test_unlimited_waiting(clock: Callable[[], _Clock]) -> None:
     _assert_idle(memory, owner)
 
 
-# FR-4 acceptance 3 - the limit is for waiting only
+# the limit is for waiting only
 @pytest.mark.asyncio
 async def test_granted_turn_is_not_limited(clock: Callable[[], _Clock]) -> None:
     time = clock()
@@ -348,7 +342,7 @@ async def test_granted_turn_is_not_limited(clock: Callable[[], _Clock]) -> None:
     _assert_idle(memory, owner)
 
 
-# FR-4, FR-5 - whichever comes first in an event loop iteration wins, never both
+# whichever comes first in an event loop iteration wins, never both
 @pytest.mark.asyncio
 @pytest.mark.parametrize("granted", [True, False])
 @pytest.mark.parametrize("following", [True, False])
@@ -387,7 +381,7 @@ async def test_timeout_and_end_of_turn_at_once(
     _assert_idle(memory, owner)
 
 
-# FR-4, FR-5 - the wait times out and is cancelled before the waiter runs
+# the wait times out and is cancelled before the waiter runs
 @pytest.mark.asyncio
 async def test_timeout_and_cancellation_at_once(clock: Callable[[], _Clock]) -> None:
     time = clock()
@@ -404,7 +398,6 @@ async def test_timeout_and_cancellation_at_once(clock: Callable[[], _Clock]) -> 
     _assert_idle(memory, owner)
 
 
-# FR-5 acceptance 1
 @pytest.mark.asyncio
 async def test_cancelled_waiter_leaves_the_line_without_a_trace() -> None:
     memory = AgentMemory.volatile()
@@ -426,7 +419,6 @@ async def test_cancelled_waiter_leaves_the_line_without_a_trace() -> None:
     _assert_idle(memory, owner)
 
 
-# FR-5
 @pytest.mark.asyncio
 async def test_cancelled_waiter_in_the_middle_of_the_line() -> None:
     memory = AgentMemory.volatile()
@@ -448,7 +440,7 @@ async def test_cancelled_waiter_in_the_middle_of_the_line() -> None:
     _assert_idle(memory, owner)
 
 
-# FR-5 acceptance 2, FR-8 - in both orders within one event loop iteration
+# in both orders within one event loop iteration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ending", ["finish", "release"])
 @pytest.mark.parametrize("cancelled_first", [True, False])
@@ -494,7 +486,7 @@ async def test_turn_ends_and_next_waiter_is_cancelled_at_once(
     _assert_idle(memory, owner)
 
 
-# FR-5 - a waiter closed instead of being cancelled
+# a waiter closed instead of being cancelled
 @pytest.mark.asyncio
 @pytest.mark.parametrize("granted", [True, False])
 async def test_closed_waiter_leaves_the_line(granted: bool) -> None:
@@ -514,7 +506,7 @@ async def test_closed_waiter_leaves_the_line(granted: bool) -> None:
     _assert_idle(memory, owner)
 
 
-# FR-1, FR-2, FR-5 - no turn is lost or granted twice however calls end
+# no turn is lost or granted twice however calls end
 @pytest.mark.asyncio
 async def test_turns_stay_exclusive_under_cancellations() -> None:
     memory = AgentMemory.volatile(turn_timeout=None)
@@ -550,7 +542,6 @@ async def test_turns_stay_exclusive_under_cancellations() -> None:
     _assert_idle(memory, thread)
 
 
-# FR-6 acceptance 1 and 2
 @pytest.mark.asyncio
 async def test_agent_reaching_itself_is_refused() -> None:
     memory = AgentMemory.volatile()
@@ -582,7 +573,6 @@ async def test_agent_reaching_itself_is_refused() -> None:
     _assert_idle(memory, owner)
 
 
-# FR-6 acceptance 2
 @pytest.mark.asyncio
 async def test_agent_reaching_itself_in_another_thread_is_not_refused() -> None:
     memory = AgentMemory.volatile()
@@ -591,7 +581,6 @@ async def test_agent_reaching_itself_in_another_thread_is_not_refused() -> None:
     _completed_at_once(memory.begin(_thread(enclosing=(owner.execution,)), None))
 
 
-# FR-6 acceptance 3, FR-10 acceptance 1 and 2
 @pytest.mark.asyncio
 async def test_queuing_does_not_wait_for_the_turn() -> None:
     memory = AgentMemory.volatile()
@@ -651,7 +640,7 @@ class _Disposable:
             raise self.exit_error
 
 
-# FR-8 acceptance 1 - begin fails or is cancelled while its beginning runs
+# begin fails or is cancelled while its beginning runs
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancelled", [True, False])
 @pytest.mark.parametrize("following", [True, False])
@@ -713,7 +702,7 @@ async def test_failing_or_cancelled_begin_releases_the_turn(
     _assert_idle(inner, thread)
 
 
-# FR-8 acceptance 1 and 3, FR-18 acceptance 2, FR-23 - every operation with a failing resource
+# every operation with a failing resource
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failing", ["enter", "exit"])
 @pytest.mark.parametrize(
@@ -765,7 +754,6 @@ async def test_failing_disposable_leaves_no_owner(
         _assert_idle(inner, thread)
 
 
-# FR-8 acceptance 2
 @pytest.mark.asyncio
 @pytest.mark.parametrize("point", ["enter", "exit"])
 @pytest.mark.parametrize("operation", ["begin", "discard"])
@@ -802,7 +790,7 @@ async def test_cancelled_in_a_disposable_leaves_no_owner(
         _assert_idle(inner, thread)
 
 
-# FR-8, FR-9 - releasing without owning, twice included
+# releasing without owning, twice included
 @pytest.mark.asyncio
 async def test_release_of_another_execution_does_nothing() -> None:
     memory = AgentMemory.volatile()
@@ -823,7 +811,6 @@ async def test_release_of_another_execution_does_nothing() -> None:
     _assert_idle(memory, owner)
 
 
-# FR-9 acceptance 1
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owned", [True, False])
 @pytest.mark.parametrize(
@@ -870,7 +857,6 @@ async def test_operations_require_owning_the_turn(
     _assert_idle(memory, owner)
 
 
-# FR-11 acceptance 2, FR-14 acceptance 1
 @pytest.mark.asyncio
 async def test_queued_messages_precede_the_new_one() -> None:
     memory = AgentMemory.volatile()
@@ -885,7 +871,6 @@ async def test_queued_messages_precede_the_new_one() -> None:
     assert _stored(memory, thread) == ((), (*messages, new), ())
 
 
-# FR-12 acceptance 1, FR-18 acceptance 1, FR-22
 @pytest.mark.asyncio
 async def test_repeated_pending_message_is_stored_once() -> None:
     memory = AgentMemory.volatile()
@@ -899,7 +884,6 @@ async def test_repeated_pending_message_is_stored_once() -> None:
         assert _stored(memory, thread) == ((), (message,), ())
 
 
-# FR-12 acceptance 2
 @pytest.mark.asyncio
 async def test_repeated_queued_message_keeps_its_place() -> None:
     memory = AgentMemory.volatile()
@@ -911,7 +895,7 @@ async def test_repeated_queued_message_keeps_its_place() -> None:
     assert _stored(memory, thread) == ((), (m, n), ())
 
 
-# FR-12 acceptance 3, FR-13 - repeats are recognized ahead of the limit
+# repeats are recognized ahead of the limit
 @pytest.mark.asyncio
 async def test_repeated_queuing_stores_nothing() -> None:
     memory = AgentMemory.volatile(queue_limit=1)
@@ -931,7 +915,6 @@ async def test_repeated_queuing_stores_nothing() -> None:
     assert _stored(memory, thread) == ((m, _output("answer")), (), (n,))
 
 
-# FR-12 acceptance 4
 @pytest.mark.asyncio
 async def test_message_removed_from_history_is_new_again() -> None:
     memory = AgentMemory.volatile()
@@ -944,7 +927,6 @@ async def test_message_removed_from_history_is_new_again() -> None:
     assert await memory.begin(thread, message) == (summary, _output("ok"), message)
 
 
-# FR-13 acceptance 1 and 2
 @pytest.mark.asyncio
 async def test_queue_is_limited() -> None:
     memory = AgentMemory.volatile(queue_limit=2)
@@ -961,7 +943,6 @@ async def test_queue_is_limited() -> None:
     assert _stored(memory, thread) == ((), (a, b), (c,))
 
 
-# FR-13 acceptance 3
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unlimited", [True, False])
 async def test_default_queue_limit(unlimited: bool) -> None:
@@ -981,7 +962,6 @@ async def test_default_queue_limit(unlimited: bool) -> None:
         assert len(_stored(memory, thread)[2]) == 128
 
 
-# FR-14 acceptance 2
 @pytest.mark.asyncio
 async def test_repeating_a_pending_message_leaves_the_queue_alone() -> None:
     memory = AgentMemory.volatile()
@@ -997,7 +977,6 @@ async def test_repeating_a_pending_message_leaves_the_queue_alone() -> None:
     assert _stored(memory, thread) == ((), (m, c), ())
 
 
-# FR-16 acceptance 1, FR-23
 @pytest.mark.asyncio
 async def test_finish_hands_over_queued_messages() -> None:
     memory = AgentMemory.volatile()
@@ -1025,7 +1004,6 @@ async def test_finish_hands_over_queued_messages() -> None:
     _assert_idle(memory, thread)
 
 
-# FR-22 acceptance 1 and 2
 @pytest.mark.asyncio
 async def test_released_turn_keeps_its_work() -> None:
     memory = AgentMemory.volatile()
@@ -1050,7 +1028,6 @@ async def test_released_turn_keeps_its_work() -> None:
     )
 
 
-# FR-22 acceptance 3, FR-31 acceptance 1
 @pytest.mark.asyncio
 @pytest.mark.parametrize("discarded", [True, False])
 async def test_failing_turns_accumulate_until_discarded(discarded: bool) -> None:
@@ -1074,7 +1051,6 @@ async def test_failing_turns_accumulate_until_discarded(discarded: bool) -> None
         assert await memory.begin(thread, None) == (*stored, *messages)
 
 
-# FR-31 acceptance 2 and 3
 @pytest.mark.asyncio
 async def test_discard_keeps_the_queue() -> None:
     memory = AgentMemory.volatile()
@@ -1092,7 +1068,7 @@ async def test_discard_keeps_the_queue() -> None:
     assert await memory.begin(thread, None) == (sent,)
 
 
-# FR-31 acceptance 3 - an unknown thread is not created
+# an unknown thread is not created
 @pytest.mark.asyncio
 async def test_operations_with_nothing_to_store_do_not_affect_other_threads() -> None:
     memory = AgentMemory.volatile(threads_limit=1)
@@ -1107,7 +1083,6 @@ async def test_operations_with_nothing_to_store_do_not_affect_other_threads() ->
     assert len(await memory.recall(stored, ())) == 1
 
 
-# FR-31 acceptance 4 (IP-8), FR-54
 @pytest.mark.asyncio
 async def test_discard_keeps_an_answered_message() -> None:
     memory = AgentMemory.volatile()
@@ -1122,7 +1097,6 @@ async def test_discard_keeps_an_answered_message() -> None:
     assert _stored(memory, thread) == ((m, _output("answer")), (), (c,))
 
 
-# FR-31 acceptance 5 (IP-6)
 @pytest.mark.asyncio
 async def test_discard_drops_a_round_without_its_direct_output() -> None:
     memory = AgentMemory.volatile()
@@ -1137,7 +1111,6 @@ async def test_discard_drops_a_round_without_its_direct_output() -> None:
     assert _stored(memory, thread) == ((), (), (c,))
 
 
-# FR-37 acceptance 2
 @pytest.mark.asyncio
 async def test_waiting_holds_no_resource() -> None:
     class Exclusive:
@@ -1170,7 +1143,6 @@ async def test_waiting_holds_no_resource() -> None:
         _assert_idle(inner, owner)
 
 
-# FR-38 acceptance 1 and 2
 @pytest.mark.asyncio
 async def test_threads_with_queued_messages_are_not_evicted() -> None:
     memory = AgentMemory.volatile(threads_limit=1)
@@ -1190,7 +1162,6 @@ async def test_threads_with_queued_messages_are_not_evicted() -> None:
     assert await memory.recall(second, ()) == ()
 
 
-# FR-38
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kept_by", ["owner", "journal", "queue"])
 async def test_least_recently_used_idle_threads_are_evicted(kept_by: str) -> None:
@@ -1218,7 +1189,7 @@ async def test_least_recently_used_idle_threads_are_evicted(kept_by: str) -> Non
     ]
 
 
-# FR-38 - releasing evicts when it ended a turn, neither it nor discarding refresh recency
+# releasing evicts when it ended a turn, neither it nor discarding refresh recency
 @pytest.mark.asyncio
 async def test_eviction_by_ending_a_turn() -> None:
     memory = AgentMemory.volatile(threads_limit=1)
@@ -1241,7 +1212,6 @@ async def test_eviction_by_ending_a_turn() -> None:
     assert list(_threads(memory)._threads) == [(third.agent_uri, third.identifier)]
 
 
-# FR-38 - recency
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("operation", "refreshing"),
@@ -1291,7 +1261,6 @@ async def test_recency_of_threads(operation: str, refreshing: bool) -> None:
     ]
 
 
-# FR-50 acceptance 1 (a)
 @pytest.mark.asyncio
 async def test_answered_message_is_refused_after_failed_hand_over() -> None:
     memory = AgentMemory.volatile()
@@ -1310,7 +1279,6 @@ async def test_answered_message_is_refused_after_failed_hand_over() -> None:
     assert await memory.begin(thread, None) == (a, _output("answer"), c)
 
 
-# FR-50 acceptance 2 (b) and 3 (c)
 @pytest.mark.asyncio
 async def test_message_answered_by_another_turn_is_refused() -> None:
     memory = AgentMemory.volatile()
@@ -1333,7 +1301,6 @@ async def test_message_answered_by_another_turn_is_refused() -> None:
     _assert_idle(memory, first)
 
 
-# FR-50 acceptance 4 (IP-8), FR-54 acceptance 1
 @pytest.mark.asyncio
 async def test_answered_pending_message_joins_the_history() -> None:
     memory = AgentMemory.volatile()
@@ -1357,7 +1324,6 @@ async def test_answered_pending_message_joins_the_history() -> None:
     assert _stored(memory, thread) == (history, (), ())
 
 
-# FR-50 acceptance 5 (IP-6), the part of the memory
 @pytest.mark.asyncio
 async def test_repeating_a_message_with_direct_output_due() -> None:
     memory = AgentMemory.volatile()
@@ -1378,7 +1344,6 @@ async def test_repeating_a_message_with_direct_output_due() -> None:
     assert _stored(memory, thread) == ((*context, _direct_output("x")), (), (c,))
 
 
-# FR-50 acceptance 7
 @pytest.mark.asyncio
 async def test_unanswered_message_of_the_history_is_not_stored_again() -> None:
     memory = AgentMemory.volatile()
@@ -1389,7 +1354,7 @@ async def test_unanswered_message_of_the_history_is_not_stored_again() -> None:
     assert await memory.begin(thread, m) == (_output("before"), m, sent)
 
 
-# FR-50 - an output requesting tools does not answer
+# an output requesting tools does not answer
 @pytest.mark.asyncio
 async def test_message_of_an_unfinished_round_is_not_answered() -> None:
     memory = AgentMemory.volatile()
@@ -1399,7 +1364,6 @@ async def test_message_of_an_unfinished_round_is_not_answered() -> None:
     assert await memory.begin(thread, m) == (m, _requesting("x"))
 
 
-# FR-52 acceptance 2
 @pytest.mark.asyncio
 async def test_recall_ignores_the_open_turn() -> None:
     memory = AgentMemory.volatile()
@@ -1411,7 +1375,6 @@ async def test_recall_ignores_the_open_turn() -> None:
     assert _completed_at_once(memory.recall(_thread(thread), (given,))) == (stored, given)
 
 
-# FR-52 acceptance 3
 @pytest.mark.asyncio
 async def test_remember_replaces_the_snapshot_only() -> None:
     memory = AgentMemory.volatile()
@@ -1425,7 +1388,6 @@ async def test_remember_replaces_the_snapshot_only() -> None:
     assert await memory.begin(_thread(thread), None) == (stored, pending, queued)
 
 
-# FR-54 acceptance 2
 @pytest.mark.asyncio
 async def test_new_message_follows_the_answered_work() -> None:
     memory = AgentMemory.volatile()
@@ -1444,7 +1406,6 @@ async def test_new_message_follows_the_answered_work() -> None:
     assert _stored(memory, thread) == (history, (), ())
 
 
-# FR-54 acceptance 3
 @pytest.mark.asyncio
 async def test_discard_after_a_refused_message_keeps_the_queue() -> None:
     memory = AgentMemory.volatile()
@@ -1461,7 +1422,6 @@ async def test_discard_after_a_refused_message_keeps_the_queue() -> None:
     assert await memory.begin(thread, None) == (*history, c)
 
 
-# FR-54 acceptance 4
 @pytest.mark.asyncio
 @pytest.mark.parametrize("discarded", [True, False])
 async def test_message_behind_a_direct_output_stays_pending(discarded: bool) -> None:
@@ -1488,7 +1448,6 @@ async def test_message_behind_a_direct_output_stays_pending(discarded: bool) -> 
             await memory.begin(thread, m)
 
 
-# FR-54 acceptance 5
 @pytest.mark.asyncio
 async def test_nothing_moves_without_an_answer_in_the_journal() -> None:
     memory = AgentMemory.volatile()
@@ -1503,7 +1462,7 @@ async def test_nothing_moves_without_an_answer_in_the_journal() -> None:
     assert _stored(memory, thread) == (history, journal, ())
 
 
-# FR-54 - a message of the snapshot ends up behind the output, it must not be dropped
+# a message of the snapshot ends up behind the output, it must not be dropped
 @pytest.mark.asyncio
 async def test_message_of_the_history_behind_a_direct_output_is_not_lost() -> None:
     memory = AgentMemory.volatile()
@@ -1521,7 +1480,6 @@ async def test_message_of_the_history_behind_a_direct_output_is_not_lost() -> No
     assert _stored(memory, thread) == ((*answered, m), (), ())
 
 
-# FR-54 acceptance 6
 @pytest.mark.parametrize("discarded", [False, True])
 @pytest.mark.asyncio
 async def test_message_of_the_history_joins_the_answered_part(discarded: bool) -> None:
@@ -1545,7 +1503,7 @@ async def test_message_of_the_history_joins_the_answered_part(discarded: bool) -
         assert _stored(memory, thread) == (snapshot, (n,), ())
 
 
-# FR-54 - exact for every short sequence of items
+# exact for every short sequence of items
 @pytest.mark.parametrize(
     "snapshot",
     [
@@ -1606,7 +1564,6 @@ def _is_plain_message(item: ContextItem) -> bool:
     return isinstance(item, ModelInput) and not item.contains_tools
 
 
-# FR-55 acceptance 1
 @pytest.mark.asyncio
 async def test_identifiers_which_are_not_uuids() -> None:
     initial = (
@@ -1629,7 +1586,7 @@ async def test_identifiers_which_are_not_uuids() -> None:
     assert _stored(memory, thread)[0][:3] == initial
 
 
-# FR-55 - given messages without a UUID can't be recognized
+# given messages without a UUID can't be recognized
 @pytest.mark.asyncio
 @pytest.mark.parametrize("meta", [{}, {"identifier": "order-17"}, {"identifier": 17}])
 async def test_message_without_uuid_is_always_stored(meta: dict[str, Any]) -> None:
@@ -1643,7 +1600,7 @@ async def test_message_without_uuid_is_always_stored(meta: dict[str, Any]) -> No
     assert await memory.begin(thread, message) == (message,) * 4
 
 
-# FR-55 - only messages match
+# only messages match
 @pytest.mark.asyncio
 async def test_output_with_the_identifier_is_not_the_message() -> None:
     memory = AgentMemory.volatile()
@@ -1654,7 +1611,6 @@ async def test_output_with_the_identifier_is_not_the_message() -> None:
     assert await memory.begin(thread, message) == (output, _output("answer"), message)
 
 
-# NFR-2
 @pytest.mark.asyncio
 async def test_waiting_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
@@ -1671,7 +1627,6 @@ async def test_waiting_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     _assert_logged(caplog, thread, logging.DEBUG, logging.WARNING)
 
 
-# NFR-2
 @pytest.mark.asyncio
 async def test_discarding_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
@@ -1701,7 +1656,7 @@ def _assert_logged(
     return records
 
 
-# FR-1, FR-5 - an entry exists only as long as the turn is owned
+# an entry exists only as long as the turn is owned
 @pytest.mark.asyncio
 async def test_gate_keeps_entries_of_owned_turns_only() -> None:
     gate = AgentTurnsGate(timeout=None)

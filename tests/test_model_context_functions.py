@@ -74,19 +74,16 @@ _ODD_STAMP = ModelOutput.of(
 )
 
 _MERGES: dict[str, tuple[ModelContext, Sequence[ContextItem], ModelContext]] = {
-    # FR-24 acceptance 1
     "unordered, repeated and unknown responses": (
         (),
         (_requesting("a", "b"), _B, _M, _A, _response("a", "again"), _response("x")),
         (_requesting("a", "b"), ModelInput.of(_A, _B), _M),
     ),
-    # FR-24 acceptance 2
     "interruption response behind a message": (
         (),
         (_requesting("a"), _M, _interrupted("a")),
         (_requesting("a"), ModelInput.of(_interrupted("a")), _M),
     ),
-    # FR-24 acceptance 3
     "direct output ahead of a message": (
         (),
         (_requesting("a"), _M, _A, _direct("a")),
@@ -203,7 +200,6 @@ def test_context_merged_applies_items(name: str) -> None:
     assert context_merged(context, items) == expected
 
 
-# FR-24 acceptance 4
 @pytest.mark.parametrize("name", _MERGES)
 def test_context_merged_one_by_one_equals_together(name: str) -> None:
     context, items, expected = _MERGES[name]
@@ -214,16 +210,13 @@ def test_context_merged_one_by_one_equals_together(name: str) -> None:
 
 
 _CONTINUATIONS: dict[str, tuple[ModelContext, ContextContinuation]] = {
-    # FR-25 acceptance 1
     "empty context": ((), ContextComplete()),
     "final output": ((_M, _FINAL), ContextComplete()),
     "one message": ((_M,), ContextAwaitingModel()),
-    # FR-25 acceptance 2
     "one response missing": (
         (_requesting("a", "b"), ModelInput.of(_B), _M),
         ContextAwaitingTools(requests=(_request("a"),)),
     ),
-    # FR-25 acceptance 3
     "output with requests as the last element": (
         (_M, _requesting("b", "a")),
         ContextAwaitingTools(requests=(_request("b"), _request("a"))),
@@ -262,7 +255,6 @@ def test_context_continuation(name: str) -> None:
     assert context_continuation(context) == expected
 
 
-# FR-47 acceptance 1
 _PAIRED: dict[str, ModelContext] = {
     "empty": (),
     "messages": (_M, _N, _FINAL),
@@ -296,13 +288,11 @@ def test_context_paired_leaves_paired_rounds(name: str) -> None:
 
 # context, paired context, numbers of added, dropped and moved responses
 _UNPAIRED: dict[str, tuple[ModelContext, ModelContext, tuple[int, int, int]]] = {
-    # FR-47 acceptance 2
     "earlier round without a response": (
         (_requesting("a", "b"), ModelInput.of(_A), _FINAL, _M),
         (_requesting("a", "b"), ModelInput.of(_A, _interrupted("b")), _FINAL, _M),
         (1, 0, 0),
     ),
-    # FR-47 acceptance 3
     "message ahead of the response": (
         (_requesting("a"), _M, ModelInput.of(_A)),
         (_requesting("a"), ModelInput.of(_A), _M),
@@ -324,7 +314,6 @@ _UNPAIRED: dict[str, tuple[ModelContext, ModelContext, tuple[int, int, int]]] = 
         (_requesting("a"), ModelInput.of(_A, _text("note"), meta={"k": "v"})),
         (0, 0, 1),
     ),
-    # FR-47 acceptance 4
     "response of a dropped request": (
         (_M, ModelInput.of(_A), _N, _FINAL),
         (_M, _N, _FINAL),
@@ -404,7 +393,6 @@ def test_context_paired_rebuilds_unpaired_rounds(name: str) -> None:
     assert (pairing.added, pairing.dropped, pairing.moved) == counts
 
 
-# FR-47 acceptance 5
 @pytest.mark.parametrize("name", _UNPAIRED)
 def test_context_paired_is_idempotent(name: str) -> None:
     paired = context_paired(_UNPAIRED[name][0])
@@ -437,7 +425,7 @@ def _random_item(random: Random) -> ContextItem:
             return _response(identifiers[0], text)
 
 
-# FR-24 acceptance 4 and FR-47 acceptance 5 over generated sequences, repeated with the same seeds
+# generated sequences, repeated with the same seeds
 @pytest.mark.parametrize("seed", range(200))
 def test_context_functions_hold_for_generated_items(seed: int) -> None:
     random = Random(seed)
@@ -474,7 +462,7 @@ def _without_responses(context: ModelContext) -> Sequence[object]:
     ]
 
 
-# FR-24, a journal of complete rounds needs no correction
+# a journal of complete rounds needs no correction
 def test_merged_rounds_are_paired() -> None:
     merged = context_merged(
         (_M,),
@@ -484,7 +472,6 @@ def test_merged_rounds_are_paired() -> None:
     assert context_paired(merged) is merged
 
 
-# FR-48
 def test_interruption_response_depends_on_the_request_only() -> None:
     request = ModelToolRequest.of("call-1", tool="write", arguments={"path": "x"}, meta={"k": "v"})
     response = interruption_response(request)
@@ -511,7 +498,6 @@ print(context_paired((ModelOutput.of(request),))[1].to_json(), end="")
 """
 
 
-# FR-48 acceptance 1
 @pytest.mark.asyncio
 async def test_interruption_response_serializes_equally_across_processes() -> None:
     outputs: list[bytes] = []

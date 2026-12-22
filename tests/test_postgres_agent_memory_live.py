@@ -165,7 +165,7 @@ async def _answered(
         context = (*context, *received)
 
 
-# the serialized form as stored before turns were added, with identifiers of any kind (FR-55)
+# the serialized form as stored before turns were added, with identifiers of any kind
 _OLD_SNAPSHOT = """[
     {"kind":"input","input":[{"type":"content","parts":[{"text":"text","meta":{}}]}],
         "meta":{"identifier":"order-17"}},
@@ -185,7 +185,6 @@ _OLD_CONTEXT = (
 )
 
 
-# FR-40, FR-45, FR-55 acceptance 2
 async def test_migration_keeps_rows_stored_before(
     empty_database: Database,
     connection: asyncpg.Connection,
@@ -241,7 +240,6 @@ async def test_migration_keeps_rows_stored_before(
         assert await memory.recall(thread, ()) == (*_OLD_CONTEXT, sent, new, output("next"))
 
 
-# FR-40
 async def test_migration_of_an_empty_database(
     empty_database: Database,
     connection: asyncpg.Connection,
@@ -276,7 +274,7 @@ async def test_migration_of_an_empty_database(
     }
 
 
-# FR-10, FR-14, FR-16, FR-18, FR-19 acceptance 1, FR-22: a turn seen by another connection
+# a turn seen by another connection
 async def test_each_operation_is_visible_to_other_connections(
     database: Database,
     connection: asyncpg.Connection,
@@ -327,7 +325,6 @@ async def test_each_operation_is_visible_to_other_connections(
         assert await _snapshots(connection, thread) == 2
 
 
-# FR-11 acceptance 3
 async def test_message_sent_by_another_process(
     database: Database,
 ) -> None:
@@ -341,7 +338,6 @@ async def test_message_sent_by_another_process(
         assert taking.returncode == 0
 
 
-# FR-12
 async def test_message_is_stored_once(
     database: Database,
     connection: asyncpg.Connection,
@@ -371,7 +367,6 @@ async def test_message_is_stored_once(
         assert await _stored(connection, thread) == ((output("summary"),), (m, n), ())
 
 
-# FR-13
 async def test_queue_is_limited(
     database: Database,
     connection: asyncpg.Connection,
@@ -408,7 +403,6 @@ async def test_queue_is_limited(
         ]
 
 
-# FR-16 acceptance 2, FR-43 acceptance 1
 @pytest.mark.parametrize("isolation", ["read committed", "repeatable read"])
 @pytest.mark.parametrize("committed", [True, False])
 async def test_finish_waits_for_an_uncommitted_message(
@@ -446,7 +440,6 @@ async def test_finish_waits_for_an_uncommitted_message(
         assert await _stored(connection, thread) == (context, (sent,) if committed else (), ())
 
 
-# FR-16 acceptance 3
 async def test_message_waits_for_an_uncommitted_finish(
     database: Database,
     connection: asyncpg.Connection,
@@ -472,7 +465,6 @@ async def test_message_waits_for_an_uncommitted_finish(
         assert await memory.begin(thread_of(thread), None) == (*context, sent)
 
 
-# FR-23 acceptance 1, FR-54 acceptance 5
 async def test_failing_delete_changes_nothing(
     database: Database,
     connection: asyncpg.Connection,
@@ -512,7 +504,6 @@ async def test_failing_delete_changes_nothing(
         assert await _stored(connection, thread) == ((*history, m, output("answer")), (), ())
 
 
-# FR-23 acceptance 2
 async def test_finish_keeps_items_of_another_instance(
     database: Database,
     connection: asyncpg.Connection,
@@ -532,7 +523,6 @@ async def test_finish_keeps_items_of_another_instance(
         assert context == (m, output("answer"), m, n)
 
 
-# FR-41 acceptance 2, the part of the memory
 async def test_records_on_a_single_connection(
     database: Database,
     connection: asyncpg.Connection,
@@ -564,7 +554,7 @@ async def test_records_on_a_single_connection(
                 memory.release(other)
 
 
-# FR-41, P-7 - limits of a bound connection
+# limits of a bound connection
 async def test_bound_connection_in_an_open_transaction(
     database: Database,
     connection: asyncpg.Connection,
@@ -605,7 +595,7 @@ class _TransactionDisposable:
         await self._acquired.__aexit__(exc_type, exc_val, exc_tb)
 
 
-# P-7 - as documented, the error of an answered message rolls a surrounding transaction back
+# as documented, the error of an answered message rolls a surrounding transaction back
 async def test_answered_message_within_a_transaction_of_a_disposable(
     database: Database,
     connection: asyncpg.Connection,
@@ -627,7 +617,6 @@ async def test_answered_message_within_a_transaction_of_a_disposable(
         assert await _stored(connection, thread) == ((m, output("answer")), (), ())
 
 
-# FR-37 acceptance 2
 async def test_waiting_holds_no_connection(
     database: Database,
 ) -> None:
@@ -648,7 +637,6 @@ async def test_waiting_holds_no_connection(
                 memory.release(waiter)
 
 
-# FR-44
 async def test_order_ignores_the_clock(
     database: Database,
     connection: asyncpg.Connection,
@@ -671,7 +659,6 @@ async def test_order_ignores_the_clock(
         assert await memory.begin(thread, None) == (first, second)
 
 
-# FR-50 acceptance 3 (c)
 async def test_lost_acknowledgement_of_finish(
     database: Database,
     connection: asyncpg.Connection,
@@ -703,7 +690,6 @@ async def test_lost_acknowledgement_of_finish(
         assert await memory.begin(thread, None) == (*history, c)
 
 
-# FR-51
 async def test_snapshot_of_a_turn_is_the_latest(
     database: Database,
     connection: asyncpg.Connection,
@@ -727,7 +713,6 @@ async def test_snapshot_of_a_turn_is_the_latest(
         assert [step[0].total_seconds() for step in steps[1:]] == [0.000001] * 2
 
 
-# FR-52 acceptance 2 and 3
 async def test_plain_use_takes_no_lock(
     database: Database,
     connection: asyncpg.Connection,
@@ -752,7 +737,6 @@ async def test_plain_use_takes_no_lock(
         assert await memory.begin(thread, None) == (output("after"), pending, queued)
 
 
-# FR-54 acceptance 1 to 3
 async def test_answered_work_joins_the_history(
     database: Database,
     connection: asyncpg.Connection,
@@ -780,7 +764,6 @@ async def test_answered_work_joins_the_history(
         assert await _snapshots(connection, thread) == 1
 
 
-# FR-54 acceptance 4 and 6
 @pytest.mark.parametrize("operation", ["begin", "discard"])
 async def test_messages_behind_a_direct_output(
     database: Database,
@@ -811,7 +794,7 @@ async def test_messages_behind_a_direct_output(
             assert await _stored(connection, thread) == (history, (), ())
 
 
-# FR-55 - the same as in the volatile memory
+# the same as in the volatile memory
 async def test_given_identifiers_which_are_not_canonical(
     database: Database,
 ) -> None:
@@ -829,7 +812,6 @@ async def test_given_identifiers_which_are_not_canonical(
             memory.release(thread)
 
 
-# FR-8 acceptance 2
 @pytest.mark.parametrize("obstacle", ["connection", "lock", "delete"])
 @pytest.mark.parametrize("cancelled", [True, False])
 async def test_failing_or_cancelled_discard(
@@ -907,7 +889,7 @@ _OPERATIONS: dict[str, Callable[[AgentMemory, AgentThread, ModelInput], Awaitabl
 }
 
 
-# FR-8, FR-18 acceptance 2, FR-32 (IP-2, IP-9): each step of each operation fails or is cancelled
+# each step of each operation fails or is cancelled
 @pytest.mark.parametrize("operation", _OPERATIONS)
 @pytest.mark.parametrize("cancelled", [True, False])
 async def test_interrupted_operation_takes_effect_at_once_or_not_at_all(
@@ -1006,7 +988,6 @@ async def _awaited(awaitable: Awaitable[object]) -> object:
     return await awaitable
 
 
-# NFR-3 acceptance 2, FR-32 (IP-5, IP-11)
 async def test_process_killed_while_a_tool_runs(
     database: Database,
     connection: asyncpg.Connection,
@@ -1028,7 +1009,7 @@ async def test_process_killed_while_a_tool_runs(
             assert await memory.finish(thread, context) == ()
 
 
-# NFR-3 acceptance 2, FR-32 (IP-9, IP-11): right after it got the lock, before and after the commit
+# right after it got the lock, before and after the commit
 @pytest.mark.parametrize("step", ["locked", "commit", "committed"])
 async def test_process_killed_inside_finish(
     database: Database,
@@ -1064,7 +1045,7 @@ async def test_process_killed_inside_finish(
         assert await _stored(connection, thread) == (context, (sent,), ())
 
 
-# FR-1, FR-41: threads don't affect each other
+# threads don't affect each other
 async def test_parallel_turns_of_many_threads(
     database: Database,
     connection: asyncpg.Connection,
@@ -1090,7 +1071,7 @@ async def test_parallel_turns_of_many_threads(
             ]
 
 
-# FR-1, FR-12, FR-14, FR-16, FR-41: no message is lost, repeated or left unnoticed
+# no message is lost, repeated or left unnoticed
 async def test_turns_and_senders_on_one_thread(
     database: Database,
     connection: asyncpg.Connection,

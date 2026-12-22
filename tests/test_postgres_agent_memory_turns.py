@@ -210,7 +210,6 @@ _ALL: Mapping[str, _Operation] = {
 }
 
 
-# FR-41 acceptance 1, FR-43
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", _ALL)
 async def test_operation_is_one_locked_transaction(operation: str) -> None:
@@ -236,7 +235,6 @@ async def test_operation_is_one_locked_transaction(operation: str) -> None:
         assert server.sent == sent
 
 
-# FR-42
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("identifier", "agent_uri", "key"),
@@ -256,7 +254,7 @@ async def test_lock_key(identifier: str, agent_uri: str, key: int) -> None:
     assert server.named(_LOCK) == [(key,)]
 
 
-# FR-43 - other users of a transaction keep the default of the server
+# other users of a transaction keep the default of the server
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bound", [True, False])
 @pytest.mark.parametrize("isolation", [None, "read_committed", "serializable"])
@@ -286,7 +284,6 @@ async def test_transaction_isolation(
     assert server.isolations == [isolation, None]
 
 
-# FR-9
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", _OWNED)
 async def test_operations_require_owning_the_turn(operation: str) -> None:
@@ -304,7 +301,6 @@ async def test_operations_require_owning_the_turn(operation: str) -> None:
     assert server.sent == []
 
 
-# FR-4, FR-13
 @pytest.mark.parametrize(
     "arguments",
     [
@@ -317,7 +313,6 @@ def test_limits_are_validated(arguments: Mapping[str, Any]) -> None:
         PostgresAgentMemory.instance(**arguments)
 
 
-# FR-13 acceptance 3
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("arguments", "queued", "accepted"),
@@ -348,7 +343,6 @@ async def test_queue_limit(
     assert server.steps[-1] == ("commit" if accepted else "rollback")
 
 
-# FR-4 acceptance 2
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("arguments", "delays"),
@@ -387,7 +381,7 @@ async def test_wait_for_a_turn_is_limited(
         await waiting
 
 
-# FR-8, FR-18 acceptance 2: whatever fails, nothing is committed and the turn is released
+# whatever fails, nothing is committed and the turn is released
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["begin", "discard"])
 @pytest.mark.parametrize("failure", [PostgresException("failed"), CancelledError()])
@@ -434,7 +428,7 @@ async def test_failing_operation_releases_the_turn(
         assert failing.steps[position + 1 :] == ([] if last else ["rollback"])
 
 
-# FR-50 - raised only after the transaction, which moves the answer (FR-54), was committed
+# raised only after the transaction, which moves the answer, was committed
 @pytest.mark.asyncio
 async def test_answered_message_is_refused_after_the_commit() -> None:
     m, equal = _message("m"), ModelInput.of(MultimodalContent.of("equal"))
@@ -462,7 +456,7 @@ async def test_answered_message_is_refused_after_the_commit() -> None:
     assert server.named("UPDATE") == []
 
 
-# FR-12, FR-14, FR-45: the order of the context, and what is stored for it
+# the order of the context, and what is stored for it
 @pytest.mark.asyncio
 async def test_begin_takes_the_queue_and_the_message() -> None:
     snapshot = (ModelInput.of(MultimodalContent.of("old")), _output("old"))
@@ -483,7 +477,7 @@ async def test_begin_takes_the_queue_and_the_message() -> None:
     assert server.named("INSERT INTO agent_memory (") == []
 
 
-# FR-12, FR-14 - a repeated message is not stored, one in the journal leaves the queue alone
+# a repeated message is not stored, one in the journal leaves the queue alone
 @pytest.mark.asyncio
 @pytest.mark.parametrize("place", ["snapshot", "journal", "queue"])
 async def test_begin_with_a_stored_message(place: str) -> None:
@@ -501,7 +495,7 @@ async def test_begin_with_a_stored_message(place: str) -> None:
     assert len(server.named("WITH queued")) == (0 if place == "journal" else 1)
 
 
-# FR-10, FR-12: known messages are not stored, also with a full queue
+# known messages are not stored, also with a full queue
 @pytest.mark.asyncio
 async def test_enqueue_of_a_stored_message() -> None:
     m = _message("m")
@@ -517,7 +511,7 @@ async def test_enqueue_of_a_stored_message() -> None:
     }
 
 
-# FR-55 - only a canonical identifier is recognized, others can repeat and can't name a row
+# only a canonical identifier is recognized, others can repeat and can't name a row
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("identifier", "looked_up"),
@@ -546,7 +540,7 @@ async def test_identifiers_of_queued_rows(identifier: str | int | None, looked_u
         assert len(set(rows)) == 2
 
 
-# FR-11, FR-16, FR-17, FR-23: the turn ends with an empty queue only, after the commit
+# the turn ends with an empty queue only, after the commit
 @pytest.mark.asyncio
 async def test_finish_ends_the_turn_with_an_empty_queue() -> None:
     queued, context = _message("queued"), (_message("m"), _output("answer"))
@@ -576,7 +570,7 @@ async def test_finish_ends_the_turn_with_an_empty_queue() -> None:
         await _assert_idle(memory, thread)
 
 
-# FR-29, FR-51 - no snapshot when nothing changed, else always the latest one
+# no snapshot when nothing changed, else always the latest one
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("finished", "changed", "stored"),
@@ -603,7 +597,7 @@ async def test_snapshot_is_stored_when_something_changed(
     )
 
 
-# FR-19, FR-20: items are stored in the given order as they are
+# items are stored in the given order as they are
 @pytest.mark.asyncio
 async def test_record_stores_items_in_order() -> None:
     server = _Server()
@@ -621,7 +615,7 @@ async def test_record_stores_items_in_order() -> None:
     ]
 
 
-# FR-14, FR-44 - by position, never by the clock
+# by position, never by the clock
 @pytest.mark.asyncio
 async def test_pending_rows_are_ordered_by_position() -> None:
     server = _Server(journal=(_message("j"),), queue=(_message("q"),))
@@ -634,7 +628,6 @@ async def test_pending_rows_are_ordered_by_position() -> None:
     assert all("created" not in step for step in reading)
 
 
-# FR-40
 @pytest.mark.asyncio
 async def test_migration_creates_the_pending_table() -> None:
     server = _Server()
@@ -658,7 +651,6 @@ async def test_migration_creates_the_pending_table() -> None:
     )
 
 
-# FR-31, NFR-2
 @pytest.mark.asyncio
 async def test_discarding_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)

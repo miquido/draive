@@ -82,7 +82,7 @@ def _assert_one_correction_logged(caplog: pytest.LogCaptureFixture) -> None:
     assert "secret-value" not in warning
 
 
-# FR-47 acceptance 6, and that the correction is never part of the state of the steps
+# the correction is never part of the state of the steps
 @pytest.mark.asyncio
 async def test_looping_completion_passes_paired_context(
     caplog: pytest.LogCaptureFixture,
@@ -98,7 +98,6 @@ async def test_looping_completion_passes_paired_context(
     _assert_one_correction_logged(caplog)
 
 
-# FR-47 acceptance 6
 @pytest.mark.asyncio
 async def test_conversation_completion_passes_paired_context(
     caplog: pytest.LogCaptureFixture,
@@ -123,7 +122,6 @@ async def test_conversation_completion_passes_paired_context(
     _assert_one_correction_logged(caplog)
 
 
-# FR-47 acceptance 2
 @pytest.mark.asyncio
 async def test_memory_keeps_the_context_without_the_correction() -> None:
     model, contexts = _answering_model()
@@ -143,7 +141,6 @@ async def test_memory_keeps_the_context_without_the_correction() -> None:
     assert tuple(recalled) == (*_UNPAIRED, _MESSAGE, _ANSWER)
 
 
-# FR-47 acceptance 1
 @pytest.mark.asyncio
 async def test_paired_context_is_passed_without_a_warning(
     caplog: pytest.LogCaptureFixture,
@@ -158,7 +155,6 @@ async def test_paired_context_is_passed_without_a_warning(
     assert not _warnings(caplog)
 
 
-# FR-47 acceptance 7
 @pytest.mark.asyncio
 async def test_responses_are_passed_in_request_order(
     caplog: pytest.LogCaptureFixture,

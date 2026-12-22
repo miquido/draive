@@ -90,7 +90,6 @@ RESPONSE_B = response(REQUEST_B, "result of b")
 RESPONSE_OUTPUT = response(REQUEST_OUTPUT, "output of o")
 
 
-# FR-1 acceptance 1, FR-3 acceptance 1
 @pytest.mark.asyncio
 async def test_turns_of_a_thread_run_one_at_a_time() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
@@ -119,7 +118,6 @@ async def test_turns_of_a_thread_run_one_at_a_time() -> None:
         )
 
 
-# FR-1 acceptance 2
 @pytest.mark.asyncio
 async def test_turns_of_different_threads_run_together() -> None:
     model = ScriptedModel()
@@ -137,7 +135,6 @@ async def test_turns_of_different_threads_run_together() -> None:
         assert await gather(*tasks) == ["done", "done"]
 
 
-# FR-1 acceptance 3
 @pytest.mark.asyncio
 async def test_parallel_calls_of_an_agent_take_turns() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
@@ -162,7 +159,6 @@ async def test_parallel_calls_of_an_agent_take_turns() -> None:
     assert [item.content.to_str() for item in exchanges] == ["one", "first", "two", "second"]
 
 
-# FR-2 acceptance 1
 @pytest.mark.asyncio
 async def test_calls_are_granted_the_turn_in_order() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
@@ -194,7 +190,7 @@ async def test_calls_are_granted_the_turn_in_order() -> None:
     assert ended == ["owner", "respond", "resume", "discard"]
 
 
-# FR-3 acceptance 2, FR-53: the consumer is not a part of the turn it consumes
+# the consumer is not a part of the turn it consumes
 @pytest.mark.asyncio
 async def test_consumer_starting_another_turn_waits() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
@@ -208,7 +204,6 @@ async def test_consumer_starting_another_turn_waits() -> None:
         assert await waiter == "second answer"
 
 
-# FR-4 acceptance 1
 @pytest.mark.asyncio
 async def test_waiting_for_a_turn_is_limited() -> None:
     memory, thread, model = AgentMemory.volatile(turn_timeout=0.05), uuid4(), ScriptedModel()
@@ -229,7 +224,6 @@ async def test_waiting_for_a_turn_is_limited() -> None:
         assert await owner == "done"
 
 
-# FR-4 acceptance 3
 @pytest.mark.asyncio
 async def test_parallel_call_waiting_too_long_gets_an_error() -> None:
     thread, model, timed_out = uuid4(), ScriptedModel(), Event()
@@ -262,7 +256,6 @@ async def test_parallel_call_waiting_too_long_gets_an_error() -> None:
     assert "AgentThreadBusy" in second.content.to_str()
 
 
-# FR-6 acceptance 1 and 3
 @pytest.mark.asyncio
 async def test_agent_calling_itself_gets_an_error() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
@@ -297,7 +290,6 @@ async def test_agent_calling_itself_gets_an_error() -> None:
     assert "AgentReentrant" in refused.content.to_str()
 
 
-# FR-6 acceptance 2
 @pytest.mark.parametrize("another_thread", [False, True])
 @pytest.mark.asyncio
 async def test_agent_reaching_itself_through_another(another_thread: bool) -> None:
@@ -330,7 +322,6 @@ async def test_agent_reaching_itself_through_another(another_thread: bool) -> No
         assert "AgentReentrant" in inner.content.to_str()
 
 
-# FR-8 acceptance 1
 @pytest.mark.parametrize("ending", ["failed", "cancelled", "closed", "begin", "leaving"])
 @pytest.mark.asyncio
 async def test_turn_is_released_however_it_ends(ending: str) -> None:
@@ -401,7 +392,7 @@ class _Failing:
         raise Interruption
 
 
-# FR-15, FR-10 acceptance 2: one completion with everything sent during the previous round
+# one completion with everything sent during the previous round
 @pytest.mark.asyncio
 async def test_message_sent_during_a_round_joins_the_next_one() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
@@ -429,7 +420,6 @@ async def test_message_sent_during_a_round_joins_the_next_one() -> None:
     ]
 
 
-# FR-16 acceptance 1, FR-17 acceptance 1
 @pytest.mark.asyncio
 async def test_message_sent_before_finish_is_answered_in_the_same_stream() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
@@ -450,7 +440,6 @@ async def test_message_sent_before_finish_is_answered_in_the_same_stream() -> No
         assert await stored(memory, thread) == completed
 
 
-# FR-17 acceptance 2
 @pytest.mark.asyncio
 async def test_handed_over_messages_do_not_reset_the_limit() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
@@ -475,7 +464,6 @@ async def test_handed_over_messages_do_not_reset_the_limit() -> None:
     assert model.contexts[-1][-1] == element(sent[-1])
 
 
-# FR-19 acceptance 1 and 2
 @pytest.mark.parametrize("failing", [None, "failed", "cancelled"])
 @pytest.mark.asyncio
 async def test_output_is_recorded_before_its_tools(failing: str | None) -> None:
@@ -525,7 +513,7 @@ async def test_output_is_recorded_before_its_tools(failing: str | None) -> None:
         assert await stored(memory, thread) == (element(start),)
 
 
-# FR-19 acceptance 3: a turn continuing an interrupted one, with parallel tools ending out of
+# a turn continuing an interrupted one, with parallel tools ending out of
 # order, messages sent during the rounds, a direct output and a hand-over
 @pytest.mark.asyncio
 async def test_working_context_equals_what_is_stored() -> None:
@@ -570,7 +558,7 @@ async def test_working_context_equals_what_is_stored() -> None:
     assert [len(context) for context in merged] == [7, 11, 15]
 
 
-# FR-20 acceptance 2, FR-56 acceptance 2: neither the consumer nor another tool delays it
+# neither the consumer nor another tool delays it
 @pytest.mark.asyncio
 async def test_response_is_recorded_when_its_tool_ends() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
@@ -601,7 +589,6 @@ async def test_response_is_recorded_when_its_tool_ends() -> None:
         assert (await stored(memory, thread))[-1] == ModelInput.of(RESPONSE_B)
 
 
-# FR-20 acceptance 3
 @pytest.mark.asyncio
 async def test_failing_record_ends_the_round() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
@@ -636,7 +623,7 @@ async def test_failing_record_ends_the_round() -> None:
         )
 
 
-# FR-20: a cancellation coming from the memory itself is not an end of the tool or the answer
+# a cancellation coming from the memory itself is not an end of the tool or the answer
 @pytest.mark.parametrize(
     "output", [(REQUEST_A,), (REQUEST_A, REQUEST_B), (TextContent.of("done"),)]
 )
@@ -659,7 +646,6 @@ async def test_record_cancelled_from_within_fails_the_turn(output: Sequence[Any]
     assert len(model.contexts) == 1
 
 
-# FR-21 acceptance 1 and 2
 @pytest.mark.parametrize("sending", [False, True])
 @pytest.mark.asyncio
 async def test_direct_output_ends_the_round(sending: bool) -> None:
@@ -693,7 +679,6 @@ async def test_direct_output_ends_the_round(sending: bool) -> None:
     assert len(model.contexts) == (2 if sending else 1)
 
 
-# FR-22 acceptance 1 and 2, FR-29 acceptance 1
 @pytest.mark.asyncio
 async def test_failed_turn_keeps_its_finished_rounds() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
@@ -727,7 +712,6 @@ async def test_failed_turn_keeps_its_finished_rounds() -> None:
     assert calls == ["a", "b"]
 
 
-# FR-22 acceptance 3
 @pytest.mark.parametrize("discarded", [False, True])
 @pytest.mark.asyncio
 async def test_failing_work_is_kept_until_discarded(discarded: bool) -> None:
@@ -752,7 +736,6 @@ async def test_failing_work_is_kept_until_discarded(discarded: bool) -> None:
             assert model.contexts[-1] == tuple(element(item) for item in messages)
 
 
-# FR-26 acceptance 1 to 3 through an agent, FR-24 acceptance 2, NFR-2
 @pytest.mark.asyncio
 async def test_interrupted_calls_are_reported_or_rerun(
     caplog: pytest.LogCaptureFixture,
@@ -805,7 +788,7 @@ async def test_interrupted_calls_are_reported_or_rerun(
     assert not [item for item in caplog.records if "secret" in item.getMessage()]
 
 
-# NFR-2: a turn with nothing interrupted does not log it
+# a turn with nothing interrupted does not log it
 @pytest.mark.asyncio
 async def test_new_turn_logs_no_continuation(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
@@ -819,7 +802,6 @@ async def test_new_turn_logs_no_continuation(caplog: pytest.LogCaptureFixture) -
     assert not [item for item in caplog.records if "interrupted work" in item.getMessage()]
 
 
-# FR-27 acceptance 3
 @pytest.mark.asyncio
 async def test_interrupted_rerun_is_run_again() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel((REQUEST_A,))
@@ -875,7 +857,7 @@ async def _interrupted(memory: AgentMemory, model: ScriptedModel, of: AgentMessa
         )
 
 
-# FR-28 acceptance 1, FR-50 acceptance 6, and its partial output when it fails
+# a failing one keeps its partial output
 @pytest.mark.parametrize("failing", [False, True])
 @pytest.mark.parametrize("repeated", [False, True])
 @pytest.mark.asyncio
@@ -896,7 +878,7 @@ async def test_rerun_output_ends_the_turn(failing: bool, repeated: bool) -> None
     assert returned.tool_responses[0].status == ("error" if failing else "success")
 
 
-# FR-28: nothing is due from a rerun without any output, the error goes to the model
+# nothing is due from a rerun without any output, the error goes to the model
 @pytest.mark.asyncio
 async def test_failing_rerun_without_output_goes_to_the_model() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel((REQUEST_RERUN,))
@@ -907,7 +889,7 @@ async def test_failing_rerun_without_output_goes_to_the_model() -> None:
         assert await collected(agent.resume(thread=thread)) == "done"
 
 
-# FR-28: a recorded error with partial output goes to the model as well
+# a recorded error with partial output goes to the model as well
 @pytest.mark.asyncio
 async def test_recorded_error_with_partial_output_is_not_due() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel((REQUEST_RERUN,))
@@ -924,7 +906,7 @@ async def test_recorded_error_with_partial_output_is_not_due() -> None:
         assert await collected(resumed) == "done"
 
 
-# FR-28 acceptance 3, and recorded output first, then that of a rerun which alone is emitted
+# recorded output first, then that of a rerun which alone is emitted
 @pytest.mark.parametrize("interrupted_request", [REQUEST_A, REQUEST_RERUN])
 @pytest.mark.asyncio
 async def test_recorded_output_with_an_interrupted_call(interrupted_request: Any) -> None:
@@ -965,7 +947,7 @@ async def test_recorded_output_with_an_interrupted_call(interrupted_request: Any
         assert model.contexts == [(*completed, element(following))]
 
 
-# FR-28: the handling of the request has precedence, a removed tool counts as "response"
+# the handling of the request has precedence, a removed tool counts as "response"
 @pytest.mark.parametrize(
     ("handling", "tools", "due"),
     [
@@ -994,7 +976,7 @@ async def test_handling_of_recorded_responses(
         assert await collected(resumed) == ("" if due else "done")
 
 
-# FR-28: a finished output tool without any content gives no direct output
+# a finished output tool without any content gives no direct output
 @pytest.mark.asyncio
 async def test_recorded_response_without_content_is_not_due() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel((text("done"),))
@@ -1010,7 +992,6 @@ async def test_recorded_response_without_content_is_not_due() -> None:
         assert await collected(agent_with(memory, handover).resume(thread=thread)) == "done"
 
 
-# FR-50 acceptance 1
 @pytest.mark.asyncio
 async def test_answered_message_after_a_failed_hand_over() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
@@ -1038,7 +1019,6 @@ async def test_answered_message_after_a_failed_hand_over() -> None:
         )
 
 
-# FR-50 acceptance 2
 @pytest.mark.asyncio
 async def test_message_answered_by_a_waiting_turn() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
@@ -1065,7 +1045,7 @@ async def test_message_answered_by_a_waiting_turn() -> None:
         assert await history(memory, thread) == (element(first), element(second), answer("both"))
 
 
-# FR-50 acceptance 5, and messages behind the due output stay for the next run (P-5)
+# messages behind the due output stay for the next run
 @pytest.mark.parametrize("following", ["discard", "resume"])
 @pytest.mark.asyncio
 async def test_repeating_a_message_with_recorded_direct_output_due(following: str) -> None:
@@ -1109,7 +1089,6 @@ async def test_repeating_a_message_with_recorded_direct_output_due(following: st
         assert await history(memory, thread) == (*completed, element(sent), answer("to sent"))
 
 
-# FR-50 acceptance 7, FR-12 acceptance 4
 @pytest.mark.parametrize("kept", [False, True])
 @pytest.mark.asyncio
 async def test_repeating_a_message_after_compaction(kept: bool) -> None:
@@ -1128,7 +1107,6 @@ async def test_repeating_a_message_after_compaction(kept: bool) -> None:
         )
 
 
-# FR-54 acceptance 1
 @pytest.mark.asyncio
 async def test_discard_after_refusing_an_answered_message_keeps_the_answer() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel((text("answer"),))
@@ -1179,7 +1157,6 @@ class _Exclusive:
         self.entered = False
 
 
-# FR-56 acceptance 1
 @pytest.mark.asyncio
 async def test_records_run_one_at_a_time() -> None:
     resource, thread, model = _Exclusive(), uuid4(), ScriptedModel()
@@ -1209,7 +1186,7 @@ async def test_records_run_one_at_a_time() -> None:
     assert resource.entries >= 6  # each of the records entered it
 
 
-# NFR-5, also when tools of the dropped stream are still running
+# also when tools of the dropped stream are still running
 @pytest.mark.parametrize("dropped_during", ["completion", "tools"])
 @pytest.mark.asyncio
 async def test_dropped_stream_releases_the_turn(dropped_during: str) -> None:
@@ -1242,7 +1219,6 @@ async def test_dropped_stream_releases_the_turn(dropped_during: str) -> None:
             assert await collected(agent.respond(message("next", thread))) == "next"
 
 
-# FR-13 acceptance 1 and 2, FR-14
 @pytest.mark.asyncio
 async def test_messages_over_the_limit_are_rejected() -> None:
     memory, thread, model = AgentMemory.volatile(queue_limit=2), uuid4(), ScriptedModel()
@@ -1261,7 +1237,6 @@ async def test_messages_over_the_limit_are_rejected() -> None:
     assert model.contexts == [(element(sent[0]), element(sent[1]))]
 
 
-# FR-55
 @pytest.mark.asyncio
 async def test_history_with_other_identifiers() -> None:
     initial: ModelContext = tuple(
@@ -1287,7 +1262,6 @@ async def test_history_with_other_identifiers() -> None:
         )
 
 
-# FR-53
 class _Enclosing:
     """Agent executor reporting the executions it runs inside of."""
 
@@ -1305,7 +1279,6 @@ class _Enclosing:
         return self.seen[-1]
 
 
-# FR-53 acceptance 1
 @pytest.mark.asyncio
 async def test_consumer_is_not_inside_of_the_turn() -> None:
     reporting = _Enclosing()
@@ -1323,7 +1296,6 @@ async def test_consumer_is_not_inside_of_the_turn() -> None:
         assert await reporting.check() == ()
 
 
-# FR-53 acceptance 2
 @pytest.mark.parametrize("requests", [(REQUEST_A,), (REQUEST_A, REQUEST_B)])
 @pytest.mark.asyncio
 async def test_tools_are_inside_of_the_turn(requests: Sequence[Any]) -> None:
@@ -1348,7 +1320,7 @@ async def test_tools_are_inside_of_the_turn(requests: Sequence[Any]) -> None:
     assert set(reporting.seen) == {(executions[0],)}
 
 
-# FR-53: closing the stream runs the code of the turn as well
+# closing the stream runs the code of the turn as well
 @pytest.mark.asyncio
 async def test_closing_is_inside_of_the_turn() -> None:
     reporting, executions = _Enclosing(), []
@@ -1370,7 +1342,7 @@ async def test_closing_is_inside_of_the_turn() -> None:
         assert await reporting.check() == ()
 
 
-# FR-53 acceptance 3: outermost first, the consuming turn stays listed between the chunks
+# outermost first, the consuming turn stays listed between the chunks
 @pytest.mark.asyncio
 async def test_consumer_inside_of_a_tool_keeps_its_own_turn() -> None:
     reporting = _Enclosing()

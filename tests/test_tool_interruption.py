@@ -62,7 +62,6 @@ async def _resumed(toolbox: Toolbox, *requests: ModelToolRequest) -> list[_Chunk
 
 
 def test_interruption_type_is_exported() -> None:
-    # FR-26, FR-27
     from draive.tools import ToolInterruption as exported
 
     assert exported is ToolInterruption
@@ -83,7 +82,6 @@ def test_interruption_is_set_by_tool_and_reports_by_default(
     target: Tool,
     expected: ToolInterruption,
 ) -> None:
-    # FR-26, FR-27
     assert target.interruption == expected
 
 
@@ -103,14 +101,13 @@ def test_updating_interruption(
     interruption: ToolInterruption | None,
     expected: ToolInterruption,
 ) -> None:
-    # FR-26, FR-27
     assert original.updating(interruption=interruption).interruption == expected
     assert original.updating(name="renamed", interruption=interruption).interruption == expected
 
 
 @pytest.mark.parametrize("interruption", ["report", "rerun"])
 def test_updating_function_keeps_interruption(interruption: ToolInterruption) -> None:
-    # FR-26, FR-27 - a replaced function builds a new tool instead of copying it
+    # a replaced function builds a new tool instead of copying it
     async def replacement() -> str:
         return "replaced"
 
@@ -121,7 +118,7 @@ def test_updating_function_keeps_interruption(interruption: ToolInterruption) ->
 @pytest.mark.asyncio
 @pytest.mark.parametrize("handling", ["response", "output"])
 async def test_report_tool_is_not_run(handling: draive.ModelToolHandling) -> None:
-    # FR-26, FR-28 - an interrupted "report" tool yields only the interruption response
+    # an interrupted "report" tool yields only the interruption response
     calls: list[str] = []
 
     @tool(handling=handling)
@@ -138,7 +135,6 @@ async def test_report_tool_is_not_run(handling: draive.ModelToolHandling) -> Non
 
 @pytest.mark.asyncio
 async def test_removed_tool_is_reported() -> None:
-    # FR-26
     request = _request("1", "removed")
 
     assert await _resumed(Toolbox.of(_rerun_coroutine_tool), request) == [
@@ -153,7 +149,6 @@ async def test_agent_tools_are_reported(
     exposing: str,
     handling: draive.ModelToolHandling,
 ) -> None:
-    # FR-26
     calls: list[AgentMessage] = []
 
     async def executing(message: AgentMessage) -> AsyncGenerator[MultimodalContentPart]:
@@ -175,7 +170,6 @@ async def test_agent_tools_are_reported(
 
 @pytest.mark.asyncio
 async def test_rerun_tool_gets_the_same_arguments_and_returns_its_result() -> None:
-    # FR-27
     received: list[str] = []
 
     @tool(interruption="rerun")
@@ -198,7 +192,7 @@ async def test_rerun_tool_gets_the_same_arguments_and_returns_its_result() -> No
 
 @pytest.mark.asyncio
 async def test_rerun_tools_run_concurrently_and_are_delivered_in_request_order() -> None:
-    # FR-27 - each tool waits for the other one, running them one by one would time out
+    # each tool waits for the other one, running them one by one would time out
     first_started = asyncio.Event()
     second_started = asyncio.Event()
     second_finishing = asyncio.Event()
@@ -234,7 +228,6 @@ async def test_rerun_tools_run_concurrently_and_are_delivered_in_request_order()
 
 @pytest.mark.asyncio
 async def test_rerun_output_tool_streams_stamped_parts_then_its_response() -> None:
-    # FR-27, FR-28
     @tool(handling="output", interruption="rerun")
     async def speak() -> AsyncGenerator[MultimodalContentPart]:
         yield TextContent.of("hello ")
@@ -256,7 +249,6 @@ async def test_rerun_output_tool_streams_stamped_parts_then_its_response() -> No
 
 @pytest.mark.asyncio
 async def test_failing_rerun_tool_gives_error_response() -> None:
-    # FR-27
     @tool(interruption="rerun")
     async def fail() -> str:
         raise draive.ToolError("not available")
@@ -276,7 +268,6 @@ async def test_failing_rerun_tool_gives_error_response() -> None:
 
 @pytest.mark.asyncio
 async def test_resume_closing_early_releases_running_tools() -> None:
-    # FR-27
     started = asyncio.Event()
     released: list[str] = []
 
@@ -307,7 +298,7 @@ async def test_resume_closing_early_releases_running_tools() -> None:
 
 @pytest.mark.asyncio
 async def test_cancelled_rerun_yields_no_response() -> None:
-    # FR-27 - the request stays unanswered, so the next continuation can run it again
+    # the request stays unanswered, so the next continuation can run it again
     started = asyncio.Event()
     received: list[_Chunk] = []
     released: list[str] = []

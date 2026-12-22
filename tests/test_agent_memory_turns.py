@@ -182,7 +182,6 @@ def test_thread_and_message_have_unique_identifiers() -> None:
     assert AgentMessage.from_json(message.to_json()).identifier == message.identifier
 
 
-# NFR-1
 @pytest.mark.parametrize(
     "error",
     [
@@ -201,7 +200,6 @@ def test_turn_errors_are_exported_as_their_siblings(error: type[AgentException])
     assert AgentUnavailable.__name__ in draive.__all__
 
 
-# NFR-1
 def test_turn_protocols_are_exported_from_agents_only() -> None:
     assert draive.AgentMemoryTurns is AgentMemoryTurns
     for name in (
@@ -256,7 +254,6 @@ async def test_operations_use_turns() -> None:
     ]
 
 
-# FR-35, FR-36
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_ctx", [False, True])
 async def test_memory_without_turns_uses_recall_and_remember(with_ctx: bool) -> None:
@@ -301,7 +298,6 @@ async def test_memory_without_turns_uses_recall_and_remember(with_ctx: bool) -> 
     assert len(calls) == 3
 
 
-# FR-35
 @pytest.mark.asyncio
 async def test_disabled_memory_has_no_turns() -> None:
     with pytest.raises(AgentUnsupported):
@@ -314,7 +310,6 @@ async def test_disabled_memory_has_no_turns() -> None:
         await AgentMemory.disabled.discard(_thread())
 
 
-# FR-8
 @pytest.mark.asyncio
 async def test_begin_releases_when_beginning_fails() -> None:
     turns = _Turns(failing="beginning")
@@ -325,7 +320,7 @@ async def test_begin_releases_when_beginning_fails() -> None:
     assert turns.extras == [1, 1, 1]
 
 
-# FR-5, FR-8 - a refused call does not own the turn, so it must not release it
+# a refused call does not own the turn, so it must not release it
 @pytest.mark.asyncio
 async def test_failing_acquire_releases_nothing() -> None:
     turns = _Turns(failing="acquiring")
@@ -339,7 +334,6 @@ async def test_failing_acquire_releases_nothing() -> None:
     assert turns.calls == ["acquiring", "acquiring"]
 
 
-# FR-8
 @pytest.mark.asyncio
 async def test_begin_releases_when_beginning_is_cancelled() -> None:
     turns = _Turns(blocking="beginning")
@@ -352,7 +346,6 @@ async def test_begin_releases_when_beginning_is_cancelled() -> None:
     assert turns.calls == ["acquiring", "beginning", "releasing"]
 
 
-# FR-8
 @pytest.mark.asyncio
 async def test_discard_releases_when_discarding_fails() -> None:
     turns = _Turns(failing="discarding")
@@ -362,7 +355,6 @@ async def test_discard_releases_when_discarding_fails() -> None:
     assert turns.calls == ["acquiring", "discarding", "releasing"]
 
 
-# FR-8
 @pytest.mark.asyncio
 async def test_discard_releases_when_discarding_is_cancelled() -> None:
     turns = _Turns(blocking="discarding")
@@ -375,7 +367,6 @@ async def test_discard_releases_when_discarding_is_cancelled() -> None:
     assert turns.calls == ["acquiring", "discarding", "releasing"]
 
 
-# FR-37
 @pytest.mark.asyncio
 async def test_with_ctx_binds_state_everywhere_and_disposables_around_storage_only() -> None:
     turns = _Turns()
@@ -406,7 +397,7 @@ async def test_with_ctx_binds_state_everywhere_and_disposables_around_storage_on
     assert disposable.entered == disposable.exited == 6
 
 
-# FR-8 - cleanup can run out of any scope
+# cleanup can run out of any scope
 def test_with_ctx_releases_outside_of_scope() -> None:
     turns = _Turns()
     turns.memory().with_ctx(_Marker(label="marker"), disposables=(_Disposable(),)).release(

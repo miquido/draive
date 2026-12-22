@@ -1,4 +1,4 @@
-"""Interruption points of TDS-005, FR-32, one test per row of its table.
+"""Turns interrupted at each point and continued, one test per point.
 
 The tests take the memory from the ``memories`` fixture and observe threads only through the
 ``AgentMemory`` methods. A module testing another memory imports them, together with the
@@ -54,7 +54,7 @@ def memories() -> MemoryFactory:
 
 @pytest.fixture(autouse=True)
 def no_corrections(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
-    # FR-47 acceptance 1, the pairing check has nothing to do in the default loop
+    # the pairing check has nothing to do in the default loop
     yield
     assert not [
         record
@@ -101,7 +101,6 @@ async def _cancelled(task: Task[Any]) -> None:
         await task
 
 
-# IP-1
 @pytest.mark.asyncio
 async def test_interrupted_while_waiting_for_the_turn(memories: MemoryFactory) -> None:
     started, unblocked, thread = Event(), Event(), uuid4()
@@ -130,7 +129,7 @@ async def _waits_for(task: Task[Any]) -> None:
     assert not task.done()
 
 
-# IP-1, the limit is a setting of the memory
+# the limit is a setting of the memory
 @pytest.mark.asyncio
 async def test_timed_out_while_waiting_for_the_turn() -> None:
     memory, thread = AgentMemory.volatile(turn_timeout=0.02), uuid4()
@@ -152,7 +151,6 @@ async def test_timed_out_while_waiting_for_the_turn() -> None:
         assert await stored(memory, thread) == (element(question), answer("answer"))
 
 
-# IP-3, IP-10
 @pytest.mark.parametrize("interruption", ["failed", "cancelled", "closed"])
 @pytest.mark.asyncio
 async def test_interrupted_while_the_model_streams(
@@ -204,7 +202,6 @@ async def test_interrupted_while_the_model_streams(
     assert model.contexts == [round_1[:1], round_1, round_1]
 
 
-# IP-4
 @pytest.mark.asyncio
 async def test_interrupted_before_the_tools_start(memories: MemoryFactory) -> None:
     calls: MutableSequence[str] = []
@@ -236,7 +233,6 @@ async def test_interrupted_before_the_tools_start(memories: MemoryFactory) -> No
     )
 
 
-# IP-5, FR-20 acceptance 1, FR-25 acceptance 4
 @pytest.mark.asyncio
 async def test_interrupted_while_tools_run(memories: MemoryFactory) -> None:
     calls: MutableSequence[str] = []
@@ -278,7 +274,6 @@ async def test_interrupted_while_tools_run(memories: MemoryFactory) -> None:
     )
 
 
-# IP-5
 @pytest.mark.parametrize("cancelled", [False, True])
 @pytest.mark.asyncio
 async def test_interrupted_while_a_response_is_recorded(
@@ -322,7 +317,6 @@ async def test_interrupted_while_a_response_is_recorded(
     assert calls == ["r", "r"]
 
 
-# IP-6, FR-28 acceptance 2
 @pytest.mark.parametrize("continued_by", ["resume", "respond"])
 @pytest.mark.asyncio
 async def test_interrupted_before_the_direct_output(
@@ -374,7 +368,7 @@ async def test_interrupted_before_the_direct_output(
     assert calls == ["o"]
 
 
-# IP-7, FR-17: the iteration count is a new one
+# the iteration count is a new one
 @pytest.mark.asyncio
 async def test_interrupted_between_rounds(memories: MemoryFactory) -> None:
     calls: MutableSequence[str] = []
@@ -405,7 +399,6 @@ async def test_interrupted_between_rounds(memories: MemoryFactory) -> None:
     assert calls == ["a", "b", "a"]
 
 
-# IP-8, FR-29 acceptance 4, FR-50 acceptance 4
 @pytest.mark.parametrize("continued_by", ["resume", "respond"])
 @pytest.mark.asyncio
 async def test_interrupted_before_finish(memories: MemoryFactory, continued_by: str) -> None:
@@ -432,7 +425,7 @@ async def test_interrupted_before_finish(memories: MemoryFactory, continued_by: 
     assert len(model.contexts) == 1
 
 
-# IP-10, closed while the consumer holds a chunk of a tool: as IP-5
+# closed while the consumer holds a chunk of a tool
 @pytest.mark.asyncio
 async def test_closed_while_a_tool_streams(memories: MemoryFactory) -> None:
     released: MutableSequence[str] = []
@@ -460,14 +453,14 @@ async def test_closed_while_a_tool_streams(memories: MemoryFactory) -> None:
             ModelOutput.of(REQUEST_OUTPUT),
         )
 
-        # reported to the model, a completion follows - FR-28 acceptance 4
+        # reported to the model, a completion follows
         model.extend((text("answer"),))
         assert await collected(agent_with(memories(), handover).resume(thread=thread)) == "answer"
 
     assert model.contexts[-1][-1] == ModelInput.of(interruption_response(REQUEST_OUTPUT))
 
 
-# IP-10, closed while the consumer holds output delivered after the last response: as IP-6
+# closed while the consumer holds output delivered after the last response
 @pytest.mark.asyncio
 async def test_closed_after_the_last_response(memories: MemoryFactory) -> None:
     held, thread = Event(), uuid4()
@@ -510,8 +503,18 @@ async def test_closed_after_the_last_response(memories: MemoryFactory) -> None:
 
 
 # at every point queued messages stay queued: the ones after an interruption are out of the reach
-# of discard, FR-31 acceptance 2, 4 and 5
-@pytest.mark.parametrize("point", ["IP-3", "IP-4", "IP-5", "IP-6", "IP-7", "IP-8"])
+# of discard
+@pytest.mark.parametrize(
+    "point",
+    [
+        "completion",
+        "requests stored",
+        "storing a response",
+        "storing direct output",
+        "iteration limit",
+        "finishing",
+    ],
+)
 @pytest.mark.asyncio
 async def test_queued_messages_stay_queued(memories: MemoryFactory, point: str) -> None:
     thread: UUID = uuid4()
@@ -533,22 +536,22 @@ async def test_queued_messages_stay_queued(memories: MemoryFactory, point: str) 
     max_iterations: int = 32
     answered: ModelContext = ()
     match point:
-        case "IP-3":
+        case "completion":
             model = ScriptedModel((send, Interruption()))
 
-        case "IP-4":
+        case "requests stored":
             model = ScriptedModel((REQUEST_A,))
             memory = hooked(memory, recorded=sending_on(is_requesting))
 
-        case "IP-5":
+        case "storing a response":
             model = ScriptedModel((REQUEST_A,))
             memory = hooked(memory, recording=sending_on(is_response_of("a")))
 
-        case "IP-6":
+        case "storing direct output":
             model = ScriptedModel((REQUEST_OUTPUT,))
             memory = hooked(memory, recording=sending_on(is_final))
 
-        case "IP-7":
+        case "iteration limit":
             model = ScriptedModel((send, REQUEST_A))
             max_iterations = 1
 

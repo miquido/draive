@@ -42,7 +42,6 @@ from tests._agent_turns import (
 )
 
 
-# NFR-1 acceptance 2
 @pytest.mark.parametrize("name", ["AgentSending", "AgentResuming", "AgentDiscarding"])
 def test_protocols_are_exported_as_their_sibling(name: str) -> None:
     assert name in draive.agents.__all__
@@ -116,7 +115,6 @@ def _steps_agent() -> Agent:
     )
 
 
-# FR-35 acceptance 1 to 3
 @pytest.mark.parametrize(
     "create",
     [
@@ -179,7 +177,6 @@ async def test_message_is_stored_with_its_identifier(operation: str) -> None:
     assert contexts == [(expected,)]
 
 
-# FR-10 acceptance 1
 @pytest.mark.asyncio
 async def test_send_does_not_wait_for_the_running_turn() -> None:
     memory, thread = AgentMemory.volatile(), uuid4()
@@ -201,7 +198,6 @@ async def test_send_does_not_wait_for_the_running_turn() -> None:
         assert await task == "12"
 
 
-# FR-11 acceptance 1 and 2, FR-14 acceptance 1
 @pytest.mark.asyncio
 async def test_sent_messages_wait_for_the_next_turn() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
@@ -219,7 +215,6 @@ async def test_sent_messages_wait_for_the_next_turn() -> None:
     assert model.contexts == [tuple(element(item) for item in (*sent, new))]
 
 
-# FR-12 acceptance 1, FR-14 acceptance 2
 @pytest.mark.asyncio
 async def test_repeating_a_failed_message_answers_it_once() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel((Interruption(),))
@@ -236,7 +231,6 @@ async def test_repeating_a_failed_message_answers_it_once() -> None:
     assert model.contexts == [(element(m),), (element(m), element(c))]
 
 
-# FR-12 acceptance 2 and 3
 @pytest.mark.asyncio
 async def test_sent_message_is_stored_once() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel((text("done"),))
@@ -257,7 +251,6 @@ async def test_sent_message_is_stored_once() -> None:
     assert model.contexts == [(element(m), element(n))]
 
 
-# FR-29 acceptance 2
 @pytest.mark.asyncio
 async def test_resume_answers_queued_messages() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel((text("done"),))
@@ -268,7 +261,6 @@ async def test_resume_answers_queued_messages() -> None:
         assert await history(memory, thread) == (element(sent), answer("done"))
 
 
-# FR-29 acceptance 3, FR-31 acceptance 3
 @pytest.mark.parametrize("known", [False, True])
 @pytest.mark.asyncio
 async def test_nothing_to_resume_or_discard(known: bool) -> None:
@@ -287,7 +279,6 @@ async def test_nothing_to_resume_or_discard(known: bool) -> None:
     assert len(model.contexts) == int(known)
 
 
-# FR-31 acceptance 1 and 2
 @pytest.mark.asyncio
 async def test_discard_drops_what_the_failed_turn_had_taken() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel((text("first"),))
@@ -315,7 +306,7 @@ async def test_discard_drops_what_the_failed_turn_had_taken() -> None:
     )
 
 
-# FR-35: a skill agent provides the operations as a generative one does
+# a skill agent provides the operations as a generative one does
 @pytest.mark.asyncio
 async def test_skill_agent_supports_the_operations() -> None:
     skill = Skill.of("skill", description="tested", instructions="do it")
@@ -349,7 +340,7 @@ REQUEST_A = request("a", "lookup", key="a")
 REQUEST_OUTPUT = request("o", "handover", key="o")
 
 
-# FR-36: a completion always comes first, whatever the recalled context looks like
+# a completion always comes first, whatever the recalled context looks like
 @pytest.mark.parametrize(
     "recalled",
     [
@@ -383,7 +374,6 @@ async def test_memory_without_turns_continues_nothing(recalled: ModelContext) ->
     assert remembered == [(*recalled, element(start), answer("done"))]
 
 
-# FR-36 acceptance 2
 @pytest.mark.parametrize("disabled", [False, True])
 @pytest.mark.asyncio
 async def test_memory_without_turns_has_no_exclusion(disabled: bool) -> None:
@@ -409,7 +399,7 @@ async def test_memory_without_turns_has_no_exclusion(disabled: bool) -> None:
         assert await gather(*tasks) == ["done", "done"]
 
 
-# FR-36: an abandoned turn is not remembered, as before
+# an abandoned turn is not remembered, as before
 @pytest.mark.asyncio
 async def test_memory_without_turns_keeps_no_unfinished_work() -> None:
     remembered: MutableSequence[ModelContext] = []
