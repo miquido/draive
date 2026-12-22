@@ -16,6 +16,7 @@ from draive.models import (
     ModelTools,
     model_output_blocks,
 )
+from draive.models._context import ContextPairing, context_pairing
 from draive.models.types import ModelOutputStream
 from draive.multimodal import MultimodalContent, MultimodalContentPart
 from draive.tools.toolbox import Toolbox
@@ -91,11 +92,21 @@ async def model_round(
     extra: Mapping[str, Any],
 ) -> AsyncGenerator[ModelOutputChunk | ModelOutput]:
     # Streams the model chunks, then yields the ModelOutput assembled from them.
+    # Providers reject tool requests separated from their responses, so the completion gets
+    # the paired context. It is used for this request only, never stored.
+    pairing: ContextPairing = context_pairing(context)
+    if pairing.context is not context:
+        ctx.log_warning(
+            "Model context had unpaired tool requests or responses,"
+            f" corrected for the completion - added: {pairing.added},"
+            f" dropped: {pairing.dropped}, moved: {pairing.moved}"
+        )
+
     chunks: MutableSequence[ModelOutputChunk] = []
     completion_stream: ModelOutputStream = GenerativeModel.completion(
         instructions=instructions,
         tools=tools,
-        context=context,
+        context=pairing.context,
         output=output,
         **extra,
     )
