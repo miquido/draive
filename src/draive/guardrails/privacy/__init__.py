@@ -1,13 +1,9 @@
-from draive.guardrails.privacy.state import GuardrailsAnonymization
-from draive.guardrails.privacy.types import (
-    GuardrailsAnonymizedContent,
-    GuardrailsContentAnonymizing,
-    GuardrailsContentDeanonymizing,
-)
+from draive.guardrails.privacy.regex import guardrails_regex_pii_detector
+from draive.guardrails.privacy.state import GuardrailsPrivacy
+from draive.guardrails.privacy.types import GuardrailsPrivacyException
 
 __all__ = (
-    "GuardrailsAnonymization",
-    "GuardrailsAnonymizedContent",
-    "GuardrailsContentAnonymizing",
-    "GuardrailsContentDeanonymizing",
+    "GuardrailsPrivacy",
+    "GuardrailsPrivacyException",
+    "guardrails_regex_pii_detector",
 )

@@ -1,0 +1,669 @@
+import asyncio
+import inspect
+import time
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+import pytest
+from haiway import ContextStateMissing, Meta, ctx
+
+import draive
+from draive.guardrails import (
+    GuardrailsFailure,
+    GuardrailsPrivacy,
+    GuardrailsPrivacyException,
+    guardrails_regex_pii_detector,
+)
+from draive.guardrails.types import (
+    GuardrailsAssessment,
+    GuardrailsException,
+    GuardrailsNearMiss,
+    GuardrailsRedactingMode,
+    GuardrailsRedaction,
+    GuardrailsRestoring,
+    GuardrailsViolation,
+)
+from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
+from draive.resources import ResourceContent, ResourceReference
+
+_DETECTOR = guardrails_regex_pii_detector()
+
+
+async def _detected(content: str | MultimodalContent, **extra: Any) -> GuardrailsRedaction:
+    result = await _DETECTOR(MultimodalContent.of(content), **extra)
+    assert isinstance(result, GuardrailsRedaction)
+    return result
+
+
+async def _findings(text: str) -> Mapping[str, type]:
+    result = await _detected(text)
+    return {rule: type(finding) for rule, finding in result.assessment.findings.items()}
+
+
+async def _restore(content: MultimodalContent, /) -> MultimodalContent:
+    return MultimodalContent.of("restored")
+
+
+_VIOLATION = GuardrailsAssessment(
+    findings={"pii:email": GuardrailsViolation(score=None)},
+    meta=Meta.of({"source": "unit"}),
+)
+
+
+async def _fake_redacting(content: MultimodalContent, /, **extra: Any) -> GuardrailsRedaction:
+    return GuardrailsRedaction(
+        content=MultimodalContent.of("[EMAIL_1]"),
+        assessment=_VIOLATION,
+        restore=_restore,
+    )
+
+
+_DOWN = GuardrailsFailure("provider down", cause=RuntimeError("network"))
+
+
+async def _failing(content: MultimodalContent, /, **extra: Any) -> GuardrailsRedaction:
+    raise _DOWN
+
+
+class _Telemetry:
+    def __init__(self) -> None:
+        self.records: list[tuple[str, Mapping[str, Any]]] = []
+        self.logs: list[tuple[str, Sequence[Any], Mapping[str, Any]]] = []
+
+    def recording(self, level: str) -> Callable[..., None]:
+        def record(**kwargs: Any) -> None:
+            self.records.append((level, kwargs))
+
+        return record
+
+    def logging(self, level: str) -> Callable[..., None]:
+        def log(*args: Any, **kwargs: Any) -> None:
+            self.logs.append((level, args, kwargs))
+
+        return log
+
+    def outcomes(self) -> list[str]:
+        return [
+            record["attributes"]["guardrails.outcome"]
+            for _, record in self.records
+            if record.get("metric") == "guardrails.verdicts"
+        ]
+
+
+@pytest.fixture
+def telemetry(monkeypatch: pytest.MonkeyPatch) -> _Telemetry:
+    telemetry = _Telemetry()
+    for level in ("debug", "info", "warning", "error"):
+        monkeypatch.setattr(ctx, f"record_{level}", telemetry.recording(level))
+        monkeypatch.setattr(ctx, f"log_{level}", telemetry.logging(level))
+
+    return telemetry
+
+
+# State
+
+
+def test_privacy_requires_mode_and_detector() -> None:
+    parameters = inspect.signature(GuardrailsPrivacy.__init__).parameters
+
+    assert list(parameters) == ["self", "mode", "detecting"]
+    assert all(
+        parameters[name].default is inspect.Parameter.empty for name in ("mode", "detecting")
+    )
+    assert GuardrailsPrivacy(mode="redacting", detecting=_DETECTOR).mode == "redacting"
+    missing: dict[str, Any] = {"mode": "redacting"}
+    with pytest.raises(TypeError):
+        GuardrailsPrivacy(**missing)
+
+    missing = {"detecting": _DETECTOR}
+    with pytest.raises(TypeError):
+        GuardrailsPrivacy(**missing)
+
+
+def test_privacy_replaces_anonymization_exports() -> None:
+    for removed in (
+        "GuardrailsAnonymization",
+        "GuardrailsAnonymizedContent",
+        "GuardrailsContentAnonymizing",
+        "GuardrailsContentDeanonymizing",
+    ):
+        assert not hasattr(draive, removed)
+
+    assert draive.GuardrailsPrivacy is GuardrailsPrivacy
+    assert draive.GuardrailsPrivacyException is GuardrailsPrivacyException
+    assert draive.guardrails_regex_pii_detector is guardrails_regex_pii_detector
+    assert issubclass(GuardrailsPrivacyException, GuardrailsException)
+    assert "mode" not in inspect.signature(GuardrailsPrivacy.protect).parameters
+
+
+@pytest.mark.asyncio
+async def test_privacy_unbound_raises_context_state_missing(telemetry: _Telemetry) -> None:
+    async with ctx.scope("test"):
+        with pytest.raises(ContextStateMissing):
+            await GuardrailsPrivacy.protect("a@b.example")
+
+    assert telemetry.outcomes() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("blocking", "recording", "redacting"))
+async def test_privacy_detector_failure_stays_a_failure(
+    telemetry: _Telemetry,
+    mode: GuardrailsRedactingMode,
+) -> None:
+    async with ctx.scope("test", GuardrailsPrivacy(mode=mode, detecting=_failing)):
+        with pytest.raises(GuardrailsFailure) as exc_info:
+            await GuardrailsPrivacy.protect("hello")
+
+    assert exc_info.value is _DOWN
+    assert telemetry.outcomes() == ["failed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "content", "restored"),
+    (
+        ("recording", "mail a@b.example", False),
+        ("redacting", "[EMAIL_1]", True),
+    ),
+)
+async def test_privacy_result_follows_mode(
+    telemetry: _Telemetry,
+    mode: GuardrailsRedactingMode,
+    content: str,
+    restored: bool,
+) -> None:
+    async with ctx.scope("test", GuardrailsPrivacy(mode=mode, detecting=_fake_redacting)):
+        result = await GuardrailsPrivacy.protect("mail a@b.example")
+
+    assert result.content.to_str() == content
+    assert result.assessment is _VIOLATION
+    assert (result.restore is _restore) is restored
+    assert (result.restore is None) is not restored
+
+
+@pytest.mark.asyncio
+async def test_privacy_blocking_exception_carries_violations_and_meta_only(
+    telemetry: _Telemetry,
+) -> None:
+    async with ctx.scope("test", GuardrailsPrivacy(mode="blocking", detecting=_fake_redacting)):
+        with pytest.raises(GuardrailsPrivacyException) as exc_info:
+            await GuardrailsPrivacy.protect("mail a@b.example")
+
+    exc = exc_info.value
+    assert str(exc) == "Privacy guardrails triggered: pii:email"
+    assert exc.violations == {"pii:email": GuardrailsViolation(score=None)}
+    assert exc.meta == Meta.of({"source": "unit"})
+    assert not hasattr(exc, "content")
+    assert "a@b.example" not in repr(exc.args)
+    assert telemetry.outcomes() == ["blocked"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "text", "outcome", "content"),
+    (
+        ("blocking", "no personal data", "passed", "no personal data"),
+        ("recording", "mail me: a@b.example", "recorded", "mail me: a@b.example"),
+        ("redacting", "mail me: a@b.example", "redacted", "mail me: [EMAIL_1]"),
+        ("blocking", "4111 1111 1111 1112", "passed", "4111 1111 1111 1112"),
+        ("redacting", "4111 1111 1111 1112", "passed", "4111 1111 1111 1112"),
+    ),
+)
+async def test_privacy_with_regex_detector_applies_mode(
+    telemetry: _Telemetry,
+    mode: GuardrailsRedactingMode,
+    text: str,
+    outcome: str,
+    content: str,
+) -> None:
+    async with ctx.scope("test", GuardrailsPrivacy(mode=mode, detecting=_DETECTOR)):
+        result = await GuardrailsPrivacy.protect(text)
+
+    assert result.content.to_str() == content
+    assert telemetry.outcomes() == [outcome]
+
+
+@pytest.mark.asyncio
+async def test_privacy_blocking_with_regex_detector_raises() -> None:
+    async with ctx.scope("test", GuardrailsPrivacy(mode="blocking", detecting=_DETECTOR)):
+        with pytest.raises(GuardrailsPrivacyException) as exc_info:
+            await GuardrailsPrivacy.protect("mail me: a@b.example")
+
+    assert set(exc_info.value.violations) == {"pii:email"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("blocking", "recording", "redacting"))
+@pytest.mark.parametrize(
+    "part",
+    (
+        ResourceContent.of(b"\x89PNG", mime_type="image/png"),
+        ResourceContent.of(b"plain", mime_type="text/plain"),
+        ResourceReference.of("https://example.com/a.png", mime_type="image/png"),
+        ArtifactContent.of(TextContent.of("a@b.example")),
+    ),
+)
+async def test_privacy_non_text_part_fails_the_check(
+    telemetry: _Telemetry,
+    mode: GuardrailsRedactingMode,
+    part: ResourceContent | ResourceReference | ArtifactContent,
+) -> None:
+    content = MultimodalContent(parts=(TextContent.of("hello"), part))
+    async with ctx.scope("test", GuardrailsPrivacy(mode=mode, detecting=_DETECTOR)):
+        with pytest.raises(GuardrailsFailure) as exc_info:
+            await GuardrailsPrivacy.protect(content)
+
+    assert str(exc_info.value).startswith("Regex PII detector supports only text, got ")
+    assert telemetry.outcomes() == ["failed"]
+
+
+@pytest.mark.asyncio
+async def test_privacy_concurrent_checks_keep_their_own_results() -> None:
+    privacy = GuardrailsPrivacy(mode="redacting", detecting=_DETECTOR)
+    emails = [f"user{index}@example.com" for index in range(50)]
+
+    async def protected(email: str) -> str:
+        result = await privacy.protect(f"write to {email}")
+        assert result.content.to_str() == "write to [EMAIL_1]"
+        assert result.restore is not None
+        return (await result.restore(MultimodalContent.of("[EMAIL_1]"))).to_str()
+
+    async with ctx.scope("test"):
+        restored = await asyncio.gather(*(protected(email) for email in emails))
+
+    assert restored == emails
+
+
+_SENTINEL = "xyzzy-1@example.com"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("blocking", "recording", "redacting"))
+async def test_regex_pii_keeps_content_out_of_telemetry_and_logs(
+    telemetry: _Telemetry,
+    mode: GuardrailsRedactingMode,
+) -> None:
+    text = f"contact {_SENTINEL} or 4111 1111 1111 1112"
+    restore: GuardrailsRestoring | None = None
+    async with ctx.scope("test", GuardrailsPrivacy(mode=mode, detecting=_DETECTOR)):
+        try:
+            result = await GuardrailsPrivacy.protect(text)
+            assert mode != "blocking"
+            restore = result.restore
+
+        except GuardrailsPrivacyException as exc:
+            assert mode == "blocking"
+            assert _SENTINEL not in f"{exc} {exc.args!r} {exc.violations!r} {exc.meta!r}"
+
+        recorded = len(telemetry.records)
+        if restore is not None:
+            restored = await restore(MultimodalContent.of("reply to [EMAIL_1]"))
+            assert restored.to_str() == f"reply to {_SENTINEL}"
+            # the restore records and logs nothing
+            assert len(telemetry.records) == recorded
+
+    rules = sorted(
+        record["attributes"]["guardrails.rule"]
+        for _, record in telemetry.records
+        if "event" in record
+    )
+    assert rules == ["pii:card", "pii:email"]
+    assert _SENTINEL not in repr(telemetry.records)
+    assert "4111" not in repr(telemetry.records)
+    assert telemetry.logs == []
+
+
+# regex PII detector
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_reports_every_category() -> None:
+    text = "a@b.example, +48 600 700 800, 4111 1111 1111 1111, DE89 3704 0044 0532 0130 00"
+
+    result = await _detected(text)
+
+    assert result.assessment.findings == {
+        "pii:email": GuardrailsViolation(score=None),
+        "pii:iban": GuardrailsViolation(score=None),
+        "pii:card": GuardrailsViolation(score=None),
+        "pii:phone": GuardrailsViolation(score=None),
+    }
+    assert result.content.to_str() == "[EMAIL_1], [PHONE_1], [CARD_1], [IBAN_1]"
+    for value in ("a@b.example", "600 700 800", "4111", "3704"):
+        assert value not in result.content.to_str()
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_without_personal_data_returns_input() -> None:
+    content = MultimodalContent.of("no personal data")
+
+    result = await _detected(content)
+
+    assert result.assessment.findings == {}
+    assert result.content is content
+    assert result.restore is None
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_empty_content() -> None:
+    result = await _detected(MultimodalContent.empty)
+
+    assert result.assessment.findings == {}
+    assert result.content is MultimodalContent.empty
+    assert result.restore is None
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_numbers_placeholders_and_restores_its_own() -> None:
+    result = await _detected("a@b.example, c@d.example, a@b.example")
+
+    assert result.content.to_str() == "[EMAIL_1], [EMAIL_2], [EMAIL_1]"
+    assert result.restore is not None
+    restored = await result.restore(MultimodalContent.of("Write to [EMAIL_2] or [EMAIL_9]."))
+    assert restored.to_str() == "Write to c@d.example or [EMAIL_9]."
+    assert (await result.restore(result.content)).to_str() == (
+        "a@b.example, c@d.example, a@b.example"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    (
+        ("see [EMAIL_1] and a@b.example", "see [EMAIL_1] and [EMAIL_2]"),
+        (
+            "[EMAIL_2] a@b.example c@d.example e@f.example",
+            "[EMAIL_2] [EMAIL_1] [EMAIL_3] [EMAIL_4]",
+        ),
+        # other categories and other spellings are not taken
+        ("[PHONE_1] [EMAIL_01] a@b.example", "[PHONE_1] [EMAIL_01] [EMAIL_1]"),
+    ),
+)
+async def test_regex_pii_skips_placeholders_in_content(text: str, redacted: str) -> None:
+    result = await _detected(text)
+
+    assert result.content.to_str() == redacted
+    assert result.restore is not None
+    assert (await result.restore(result.content)).to_str() == text
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_skips_placeholders_of_later_parts() -> None:
+    content = MultimodalContent(
+        parts=(
+            TextContent.of("a@b.example"),
+            TextContent.of("[EMAIL_1] stays", meta={"part": 2}),
+        )
+    )
+
+    result = await _detected(content)
+
+    assert [part.text for part in result.content.texts()] == ["[EMAIL_2]", "[EMAIL_1] stays"]
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_numbers_across_text_parts() -> None:
+    content = MultimodalContent(
+        parts=(
+            TextContent.of("c@d.example 600 700 800", meta={"part": 1}),
+            TextContent.of("a@b.example and c@d.example", meta={"part": 2}),
+        )
+    )
+
+    result = await _detected(content)
+
+    texts = result.content.texts()
+    assert [part.text for part in texts] == ["[EMAIL_1] [PHONE_1]", "[EMAIL_2] and [EMAIL_1]"]
+    assert [part.meta for part in texts] == [Meta.of({"part": 1}), Meta.of({"part": 2})]
+    assert result.restore is not None
+    restored = await result.restore(result.content)
+    assert restored == content
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_equal_values_share_placeholder_per_spelling() -> None:
+    result = await _detected("4111 1111 1111 1111 / 4111111111111111 / 4111 1111 1111 1111")
+
+    assert result.content.to_str() == "[CARD_1] / [CARD_2] / [CARD_1]"
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_restore_leaves_other_parts_and_text() -> None:
+    result = await _detected("a@b.example")
+    assert result.restore is not None
+    image = ResourceContent.of(b"\x89PNG", mime_type="image/png")
+    content = MultimodalContent(parts=(TextContent.of("[EMAIL_1] [IBAN_1] [EMAIL_1"), image))
+
+    restored = await result.restore(content)
+
+    assert restored.parts == (TextContent.of("a@b.example [IBAN_1] [EMAIL_1"), image)
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_restore_is_repeatable_concurrently(telemetry: _Telemetry) -> None:
+    result = await _detected("a@b.example and 600 700 800")
+    assert result.restore is not None
+    recorded = len(telemetry.records)
+
+    first, second = await asyncio.gather(
+        result.restore(result.content),
+        result.restore(result.content),
+    )
+
+    assert first == second
+    assert first.to_str() == "a@b.example and 600 700 800"
+    assert len(telemetry.records) == recorded
+    assert telemetry.logs == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "findings"),
+    (
+        ("4111 1111 1111 1111", {"pii:card": GuardrailsViolation}),
+        ("4111 1111 1111 1112", {"pii:card": GuardrailsNearMiss}),
+        ("4111-1111-1111-1111", {"pii:card": GuardrailsViolation}),
+        ("4111111111111111", {"pii:card": GuardrailsViolation}),
+        ("4111-1111 1111-1111", {"pii:card": GuardrailsViolation}),
+        # 12 and 19 digits, both passing Luhn
+        ("1234 5678 9015", {"pii:card": GuardrailsViolation}),
+        ("4111 1111 1111 1111 110", {"pii:card": GuardrailsViolation}),
+        # 11 digits are no card, only a phone number
+        ("41111111111", {"pii:phone": GuardrailsViolation}),
+        # double separators split the run, leaving a 12 digit candidate failing Luhn
+        ("4111  1111 1111 1111", {"pii:card": GuardrailsNearMiss}),
+        ("4111--1111-1111-1111", {"pii:card": GuardrailsNearMiss}),
+        # adjacent letters or digits
+        ("a4111111111111111", {}),
+        ("4111111111111111x", {}),
+        ("DE89 3704 0044 0532 0130 00", {"pii:iban": GuardrailsViolation}),
+        ("DE88 3704 0044 0532 0130 00", {"pii:iban": GuardrailsNearMiss}),
+        ("DE89370400440532013000", {"pii:iban": GuardrailsViolation}),
+        ("GB29 NWBK 6016 1331 9268 19", {"pii:iban": GuardrailsViolation}),
+        ("xDE89370400440532013000", {}),
+        ("de89370400440532013000", {}),
+        # longer than 34 characters
+        ("DE89370400440532013000DE89370400440532013000", {}),
+        # both checks failing and passing, the violation wins
+        (
+            "4111 1111 1111 1112 and 4111 1111 1111 1111",
+            {"pii:card": GuardrailsViolation},
+        ),
+    ),
+)
+async def test_regex_pii_cards_and_ibans(text: str, findings: Mapping[str, type]) -> None:
+    assert await _findings(text) == findings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    (
+        "4111 1111 1111 1112",
+        "DE88 3704 0044 0532 0130 00",
+    ),
+)
+async def test_regex_pii_failed_checks_stay_unredacted(text: str) -> None:
+    content = MultimodalContent.of(text)
+
+    result = await _detected(content)
+
+    assert result.content is content
+    assert result.restore is None
+    assert all(
+        isinstance(finding, GuardrailsNearMiss) and finding.score is None
+        for finding in result.assessment.findings.values()
+    )
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_card_inside_iban_is_the_iban() -> None:
+    # the card candidate 3704 0044 0532 0130 00 lies inside both IBANs
+    assert await _findings("DE89 3704 0044 0532 0130 00") == {"pii:iban": GuardrailsViolation}
+    assert await _findings("DE88 3704 0044 0532 0130 00") == {"pii:iban": GuardrailsNearMiss}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "redacted", "findings"),
+    (
+        ("600700800@example.com", "[EMAIL_1]", {"pii:email": GuardrailsViolation}),
+        # a 16 digit card failing Luhn is no phone either
+        ("4111 1111 1111 1112", "4111 1111 1111 1112", {"pii:card": GuardrailsNearMiss}),
+        # 13 digits passing Luhn: a card, not a phone
+        ("4222 2222 2222 2", "[CARD_1]", {"pii:card": GuardrailsViolation}),
+        ("4111 1111 1111 1111 2026", "[CARD_1] 2026", {"pii:card": GuardrailsViolation}),
+        (
+            "a@b.example 600 700 800 a@b.example",
+            "[EMAIL_1] [PHONE_1] [EMAIL_1]",
+            {"pii:email": GuardrailsViolation, "pii:phone": GuardrailsViolation},
+        ),
+    ),
+)
+async def test_regex_pii_spans_go_to_the_first_category(
+    text: str,
+    redacted: str,
+    findings: Mapping[str, type],
+) -> None:
+    result = await _detected(text)
+
+    assert result.content.to_str() == redacted
+    assert {rule: type(finding) for rule, finding in result.assessment.findings.items()} == (
+        findings
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "email"),
+    (
+        ("mail a.b+c@mail.example.org.", "a.b+c@mail.example.org"),
+        ("<x_y%z-1@sub-domain.example.co.uk>", "x_y%z-1@sub-domain.example.co.uk"),
+        ("a@b.example, next", "a@b.example"),
+    ),
+)
+async def test_regex_pii_emails(text: str, email: str) -> None:
+    result = await _detected(text)
+
+    assert result.assessment.findings == {"pii:email": GuardrailsViolation(score=None)}
+    assert result.restore is not None
+    assert (await result.restore(MultimodalContent.of("[EMAIL_1]"))).to_str() == email
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    (
+        "user@localhost",
+        "a@b.c",
+        "a@b.example1",
+        "@b.example",
+    ),
+)
+async def test_regex_pii_not_emails(text: str) -> None:
+    assert await _findings(text) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    (
+        "+48 600 700 800",
+        "600-700-800",
+        "(22) 123 45 67",
+        "+48600700",
+        "+48 (22) 123 45 67",
+        "(22)123.45.67",
+        "600.700.800",
+        # dots are no card separators, so 15 digits stay a phone number
+        "123.456.789.012.345",
+        "+123.456.789.012.345",
+    ),
+)
+async def test_regex_pii_phones(text: str) -> None:
+    result = await _detected(text)
+
+    assert result.assessment.findings == {"pii:phone": GuardrailsViolation(score=None)}
+    assert result.content.to_str() == "[PHONE_1]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    (
+        "12345678",
+        "2026-12-22",
+        "22.12.2026",
+        "+4860070",
+        "+1234567",
+        "600  700 800",
+        "600 700 800x",
+        "x600700800",
+        "(1) (2) 3 4 5 6 7 8 9",
+        "+(48) 600",
+    ),
+)
+async def test_regex_pii_not_phones(text: str) -> None:
+    assert await _findings(text) == {}
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_phone_inside_text() -> None:
+    result = await _detected("call (600 700 800) today")
+
+    assert result.content.to_str() == "call ([PHONE_1]) today"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    (
+        "1" * 200_000,
+        "1 " * 100_000,
+        "1-" * 100_000,
+        "1." * 100_000,
+        "(1" * 100_000,
+        "+1 " * 70_000,
+        "1 (2) " * 35_000,
+        "AB12 " * 40_000,
+        "a@" * 100_000,
+        "a@" + "b." * 100_000,
+        "a@" + "b" * 100_000 + "!",
+        "a." * 100_000 + "@",
+        "4111 1111 1111 1112 " * 10_000,
+    ),
+)
+async def test_regex_pii_long_adversarial_input_is_linear(text: str) -> None:
+    started = time.perf_counter()
+
+    await _detected(text)
+
+    assert time.perf_counter() - started < 5.0
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_ignores_extra_options() -> None:
+    result = await _detected("a@b.example", mode="ignored")
+
+    assert result.content.to_str() == "[EMAIL_1]"

@@ -6,10 +6,9 @@ from draive.guardrails.moderation import (
     GuardrailsOutputModerationException,
 )
 from draive.guardrails.privacy import (
-    GuardrailsAnonymization,
-    GuardrailsAnonymizedContent,
-    GuardrailsContentAnonymizing,
-    GuardrailsContentDeanonymizing,
+    GuardrailsPrivacy,
+    GuardrailsPrivacyException,
+    guardrails_regex_pii_detector,
 )
 from draive.guardrails.quality import (
     GuardrailsQualityException,
@@ -25,10 +24,6 @@ from draive.guardrails.safety import (
 from draive.guardrails.types import GuardrailsException, GuardrailsFailure
 
 __all__ = (
-    "GuardrailsAnonymization",
-    "GuardrailsAnonymizedContent",
-    "GuardrailsContentAnonymizing",
-    "GuardrailsContentDeanonymizing",
     "GuardrailsException",
     "GuardrailsFailure",
     "GuardrailsInputModerationException",
@@ -36,11 +31,14 @@ __all__ = (
     "GuardrailsModerationChecking",
     "GuardrailsModerationException",
     "GuardrailsOutputModerationException",
+    "GuardrailsPrivacy",
+    "GuardrailsPrivacyException",
     "GuardrailsQualityException",
     "GuardrailsQualityVerification",
     "GuardrailsQualityVerifying",
     "GuardrailsSafety",
     "GuardrailsSafetyException",
     "RegexSanitizationRule",
+    "guardrails_regex_pii_detector",
     "guardrails_regex_sanitizer",
 )
