@@ -636,14 +636,16 @@ async def test_failing_record_ends_the_round() -> None:
         )
 
 
-# FR-20: a cancellation coming from the memory itself is not an end of the tool
-@pytest.mark.parametrize("requests", [(REQUEST_A,), (REQUEST_A, REQUEST_B)])
+# FR-20: a cancellation coming from the memory itself is not an end of the tool or the answer
+@pytest.mark.parametrize(
+    "output", [(REQUEST_A,), (REQUEST_A, REQUEST_B), (TextContent.of("done"),)]
+)
 @pytest.mark.asyncio
-async def test_record_cancelled_from_within_fails_the_turn(requests: Sequence[Any]) -> None:
-    memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel(requests)
+async def test_record_cancelled_from_within_fails_the_turn(output: Sequence[Any]) -> None:
+    memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel(output)
 
     async def cancelled(item: Any) -> None:
-        if is_response_of("a")(item):
+        if is_response_of("a")(item) or (isinstance(item, ModelOutput) and not item.tool_requests):
             raise CancelledError
 
     async with ctx.scope("test", model.state):

@@ -189,7 +189,9 @@ class AgentMemory(State):
             instances they produce are also made available in context. The same
             instances are re-entered for every operation, so they must support
             repeated use - one-shot disposables would fail on the second memory
-            operation. Operations of different threads can overlap.
+            operation. They must also support overlapping use: operations of
+            different threads can overlap, and so can those of one thread, when
+            a message is queued during a turn or one turn follows another.
 
         Returns
         -------

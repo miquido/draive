@@ -59,7 +59,8 @@ class _Turn:
         self.context: ModelContext = context
 
     async def receive(self) -> None:
-        self.context = context_merged(self.context, await self._memory.receive(self._thread))
+        messages: Sequence[ModelInput] = await self._memory.receive(self._thread)
+        self.context = context_merged(self.context, messages)
 
     async def record(
         self,
@@ -67,7 +68,21 @@ class _Turn:
         /,
     ) -> None:
         async with self._recording:
-            await self._memory.record(self._thread, item)
+            try:
+                await self._memory.record(self._thread, item)
+
+            except CancelledError as exc:
+                task: Task[Any] | None = current_task()
+                if task is not None and task.cancelling() > 0:
+                    raise  # actual cancellation of the turn, propagate
+
+                # The memory awaited something cancelled. Merged streams take it for an end of
+                # their source, the turn would go on without the item.
+                raise AgentException(
+                    f"Recording work of agent {self._thread.agent_uri}"
+                    f" thread {self._thread.identifier} was cancelled from within"
+                ) from exc
+
             self.context = context_merged(self.context, (item,))
 
     async def record_response(
@@ -75,21 +90,7 @@ class _Turn:
         response: ModelToolResponse,
         /,
     ) -> ModelToolResponse:
-        try:
-            await self.record(response)
-
-        except CancelledError as exc:
-            task: Task[Any] | None = current_task()
-            if task is not None and task.cancelling() > 0:
-                raise  # actual cancellation of the round, propagate
-
-            # The memory awaited something cancelled. Merged tool streams take it for an end of
-            # the tool, the round would go on without the response.
-            raise AgentException(
-                f"Recording the response of tool `{response.tool}` [{response.identifier}]"
-                " was cancelled from within"
-            ) from exc
-
+        await self.record(response)
         return response
 
     async def finish(self) -> bool:
