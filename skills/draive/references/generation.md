@@ -33,7 +33,7 @@ async with ctx.scope(
 
 - Each client takes `features=` - the set of state types it installs - and reads credentials from
   the environment (`api_key=` overrides, where the provider has one). `Anthropic()` installs only
-  `GenerativeModel`; `OpenAI()` also installs realtime, embedding, image generation and moderation;
+  `GenerativeModel`; `OpenAI()` also installs realtime, embedding and image generation;
   `Gemini()` and `Ollama()` also install `DecisionModel`. The full table is in
   `providers-and-data.md`.
 - Change config for a block: `with

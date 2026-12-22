@@ -40,9 +40,50 @@
 - A generative agent step run without an `AgentThread` in the context raises `AgentException` (was
     `ValueError`), as the agent memory operations do; the missing context state is chained as its
     cause.
+- Every guardrails State requires a mode; `GuardrailsModeration` takes one per direction
+    (`input_mode`, `output_mode`).
+- A guardrails check called on the class with no State bound raises `ContextStateMissing` instead
+    of passing.
+- Guardrails backends return a `GuardrailsAssessment`, or a `GuardrailsRedaction` /
+    `GuardrailsUnredactable` for safety and privacy; a backend raising to signal a violation now
+    fails the check.
+- `check_input`, `check_output` and `verify` return a `GuardrailsAssessment`; `sanitize` returns
+    `GuardrailsProtectedContent`.
+- Guardrails exceptions carry `violations`; `reason` and `replacement` are removed.
+- `GuardrailsPrivacy` and `protect` replace `GuardrailsAnonymization` and `anonymize`, and
+    `GuardrailsAnonymizedContent`, `GuardrailsContentAnonymizing`,
+    `GuardrailsContentDeanonymizing` and `GuardrailsSafetySanitization` are replaced by the new
+    types.
+- `guardrails.verdicts` gains `guardrails.mode` and the outcomes `recorded` and `redacted`; four
+    new guardrails telemetry names are recorded.
+- Bedrock word-policy rule identifiers no longer hold the word.
+- `OpenAIModerationConfig` and `MistralModerationConfig` have a score floor, `near_miss_floor`,
+    unset by default.
+- The OpenAI, Mistral and Bedrock clients no longer register `GuardrailsModeration`; applications
+    bind the moderation methods.
+- The pass-everything defaults of moderation and quality guardrails are removed.
+- Bedrock guardrail requests send `outputScope="FULL"` in both directions.
+- `GuardrailsQualityException` keeps the evaluator report in `meta`, taken from the assessment.
+- The regex safety sanitizer no longer raises; its 3 masking rules block in blocking mode and mask
+    only in redacting mode.
+- `violations` of the moderation exceptions is `Mapping[str, GuardrailsViolation]` (was
+    `Mapping[str, float]`), as on every guardrails exception of a kind.
+- Bedrock findings no longer carry the score 1.0; grounding findings carry the service's score and
+    threshold.
+- The `features` types of the OpenAI, Mistral and Bedrock clients exclude `GuardrailsModeration`.
+- `RegexSanitizationRule.reason` is removed; `guardrails_regex_sanitizer` returns
+    `GuardrailsRedacting`.
+- OpenAI moderation fails on non-image resources and references, Mistral moderation on any resource
+    or reference.
 
 ### Added
 
+- Guardrails modes `blocking`, `recording` and, for safety and privacy, `redacting`, and an
+    assessment of violations and near misses returned by every check.
+- `guardrails_regex_pii_detector()` detects emails, phone numbers, card numbers and IBANs, redacts
+    them with placeholders and restores them.
+- Near-miss telemetry: the `guardrails.near_misses` counter and the `guardrails.near_miss` event,
+    besides `guardrails.violations` and `guardrails.violation`.
 - `ModelToolRequest.decoded` decodes the tool arguments received from a provider into a request.
 - `draive` re-exports haiway's `ConstantDefault`, `ComputedDefault`, `RequirementCondition` and its
     records `RequirementEqual`, `RequirementNotEqual`, `RequirementTextMatch`,

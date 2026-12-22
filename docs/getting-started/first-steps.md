@@ -131,13 +131,29 @@ async with ctx.scope(
 
 ## 7. Run Moderation Guardrails
 
-If your active provider registers moderation state, you can run guardrail checks directly.
+Bind `GuardrailsModeration` with a client's moderation method and a mode for each direction.
+`blocking` raises on a violation, `recording` only records it. See
+[Guardrails](../guides/Basics.md#guardrails) for the other checks.
 
 ```python
-from draive.guardrails import GuardrailsModeration
-from draive.multimodal import MultimodalContent
+from draive import GuardrailsModeration, ctx
+from draive.openai import OpenAI
 
-await GuardrailsModeration.check_input(MultimodalContent.of("some user content"))
+
+openai = OpenAI()
+
+async with ctx.scope(
+    "app",
+    GuardrailsModeration(
+        input_checking=openai.content_moderation,
+        input_mode="blocking",
+        output_checking=openai.content_moderation,
+        output_mode="recording",
+    ),
+    disposables=(openai,),
+):
+    await GuardrailsModeration.check_input("some user content")
+    await GuardrailsModeration.check_output("some assistant content")
 ```
 
 ## Next Steps

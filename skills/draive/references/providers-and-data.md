@@ -25,19 +25,22 @@ async with ctx.scope("app", OpenAIResponsesConfig(model="gpt-5.5"), disposables=
 
 | Adapter (wiring) | Env | Installs | Configs |
 | --- | --- | --- | --- |
-| `OpenAI()` | `OPENAI_API_KEY/BASE_URL/ORGANIZATION`; Azure `AZURE_OPENAI_API_KEY/API_BASE/API_VERSION/DEPLOYMENT_NAME` | `GenerativeModel`, `RealtimeGenerativeModel`, `TextEmbedding`, `ImageGeneration`, `GuardrailsModeration` | `OpenAIResponsesConfig`, `OpenAIEmbeddingConfig`, `OpenAIRealtimeConfig`, `OpenAIImageGenerationConfig`, `OpenAIModerationConfig` |
+| `OpenAI()` | `OPENAI_API_KEY/BASE_URL/ORGANIZATION`; Azure `AZURE_OPENAI_API_KEY/API_BASE/API_VERSION/DEPLOYMENT_NAME` | `GenerativeModel`, `RealtimeGenerativeModel`, `TextEmbedding`, `ImageGeneration` | `OpenAIResponsesConfig`, `OpenAIEmbeddingConfig`, `OpenAIRealtimeConfig`, `OpenAIImageGenerationConfig`, `OpenAIModerationConfig` |
 | `Anthropic()`, `Anthropic("bedrock", aws_region=)` | `ANTHROPIC_API_KEY`, `AWS_BEDROCK_REGION` | `GenerativeModel` | `AnthropicConfig` |
-| `Mistral()` | `MISTRAL_API_KEY`, `MISTRAL_SERVER_URL` (or `MISTRAL_ENDPOINT`) | `GenerativeModel`, `TextEmbedding`, `GuardrailsModeration` | `MistralChatConfig`, `MistralEmbeddingConfig`, `MistralModerationConfig` |
+| `Mistral()` | `MISTRAL_API_KEY`, `MISTRAL_SERVER_URL` (or `MISTRAL_ENDPOINT`) | `GenerativeModel`, `TextEmbedding` | `MistralChatConfig`, `MistralEmbeddingConfig`, `MistralModerationConfig` |
 | `Gemini()`, `Gemini(vertexai=True)` | `GEMINI_API_KEY` | `GenerativeModel`, `RealtimeGenerativeModel`, `TextEmbedding`, `DecisionModel` (not by default on Vertex AI, where the Decisions API is unavailable) | `GeminiConfig`, `GeminiEmbeddingConfig`, `GeminiDecisionConfig` |
 | `Ollama()` | `OLLAMA_SERVER_URL` or `OLLAMA_HOST` | `GenerativeModel`, `TextEmbedding`, `DecisionModel` (needs a pulled decision model, text only) | `OllamaChatConfig`, `OllamaEmbeddingConfig`, `OllamaDecisionConfig` |
 | `SystemOne(server_url=, images=)` | `SYSTEMONE_SERVER_URL` (default TypeSafe), `SYSTEMONE_API_KEY` or `TYPESAFE_API_KEY` | `DecisionModel` | `SystemOneConfig` |
 | `VLLM(base_url=)` | `VLLM_BASE_URL` (else `OPENAI_BASE_URL`, one is required), `VLLM_API_KEY` | `GenerativeModel`, `TextEmbedding` | `VLLMChatConfig`, `VLLMEmbeddingConfig` |
-| `Bedrock(aws_region=)` | `AWS_BEDROCK_REGION` | `GenerativeModel`, `GuardrailsModeration` | `BedrockChatConfig`, `BedrockGuardrail`, `BedrockInputGuardrailsConfig`, `BedrockOutputGuardrailsConfig` |
+| `Bedrock(aws_region=)` | `AWS_BEDROCK_REGION` | `GenerativeModel` | `BedrockChatConfig`, `BedrockGuardrail`, `BedrockInputGuardrailsConfig`, `BedrockOutputGuardrailsConfig` |
 | `Cohere()`, `Cohere("bedrock", aws_region=)` | `COHERE_API_KEY`, `COHERE_SERVER_URL` | `TextEmbedding`, `ImageEmbedding` (no chat) | `CohereTextEmbeddingConfig`, `CohereImageEmbeddingConfig` |
 
 - `SystemOne` speaks the System One decision API (`/v1/systemone`) of TypeSafe Jev, Ollama,
   gateways (OpenRouter, ...) and OpenJev; pick image delivery per server with `images=`
   (`"assets"` TypeSafe default, `"images"` Ollama, `"inline"` OpenJev).
+- No adapter installs guardrails: bind `OpenAI.content_moderation`, `Mistral.content_verification`
+  or the `Bedrock` `content_input_verification` / `content_output_verification` methods into
+  `GuardrailsModeration` (`workflows.md`).
 - `features=(...)` narrows what an adapter installs (`Mistral(features=(TextEmbedding,))`): chat
   from one provider, embeddings from another. Without it a later adapter's states replace the
   earlier one's of the same type.
