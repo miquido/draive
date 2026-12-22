@@ -135,7 +135,7 @@ class MCPTasksClient:
         """Call a tool of the server with one ``tools/call``.
 
         The call sends the ``x-mcp-header`` headers of the tool's listed schema for
-        ``arguments`` (FR-38), as a remote tool call does; the tool listing is reused while
+        ``arguments``, as a remote tool call does; the tool listing is reused while
         fresh, otherwise listed first as ``MCPClient.tools_fetch`` lists it. A tool not listed
         is called without them.
 

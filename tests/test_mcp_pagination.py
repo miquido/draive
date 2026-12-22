@@ -136,7 +136,7 @@ async def _aggregated(**servers: _PagedServer) -> AsyncIterator[MCPClients]:
             yield clients
 
 
-# --- FR-19: kept from tests/test_mcp_tools.py ---
+# --- kept from tests/test_mcp_tools.py ---
 
 
 @pytest.mark.asyncio
@@ -188,7 +188,7 @@ async def test_mcp_tools_fetch_stops_on_cyclic_cursors() -> None:
     assert server.cursors["tools/list"] == [None, "cursor-2", "cursor-3"]
 
 
-# --- FR-62: kept from tests/test_mcp_pagination.py ---
+# --- kept from tests/test_mcp_pagination.py ---
 
 
 @pytest.mark.asyncio
@@ -348,7 +348,7 @@ async def test_aggregate_tokens_the_clients_did_not_issue_list_from_the_start() 
     ]
 
 
-# --- FR-17: resources/list results by cursor ---
+# --- resources/list results by cursor ---
 
 
 @pytest.mark.asyncio
@@ -395,7 +395,7 @@ async def test_listings_are_not_reused_across_clients() -> None:
     assert server.cursors["tools/list"] == [None, None]
 
 
-# --- FR-19: a listing ends within request_timeout ---
+# --- a listing ends within request_timeout ---
 
 
 @pytest.mark.asyncio

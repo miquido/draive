@@ -132,7 +132,7 @@ async def _task_run(
                 return _MCPTaskOutcome(outcome=_INTERNAL_FAILURE)
 
         # the request context of the tools/call which created the task, in a
-        # scope without an observability of its own, recording through the try's (FR-56)
+        # scope without an observability of its own, recording through the try's
         outcome: _MCPTaskCompleted | _MCPTaskError
         async with ctx.scope(
             "draive.mcp.task",
@@ -144,7 +144,7 @@ async def _task_run(
                 with _jobs(MCPTaskToolsJobs):
                     outcome = _MCPTaskCompleted(result=await serving.tools_call(argument.request))
 
-            except MCPProtocolError as exc:  # unknown tool on this host, invalid params (FR-9)
+            except MCPProtocolError as exc:  # unknown tool on this host, invalid params
                 outcome = _MCPTaskError(
                     code=exc.code,
                     message=str(exc),
@@ -157,7 +157,7 @@ async def _task_run(
         return _MCPTaskOutcome(outcome=outcome)
 
     # never raised to haiway, which would log its message (C-6); a cancellation propagates,
-    # so a try a stopping runtime interrupts is given back without an outcome (FR-69)
+    # so a try a stopping runtime interrupts is given back without an outcome
     except Exception as exc:
         return _MCPTaskOutcome(outcome=_internal_failure(serving.server, exc))
 
@@ -211,7 +211,7 @@ async def _tools_call(
     serving: MCPServing = ctx.state(MCPServing)
     # decided by the tool alone, never by a `task` member of the params;
     # only an unknown tool is the core's to answer: a known task tool gets its task whatever
-    # its arguments, which fail within the task (FR-2)
+    # its arguments, which fail within the task
     name: BasicValue = request.params.get("name")
     tool: Tool | None = serving.tool(name) if isinstance(name, str) else None
     if tool is None or tool.execution != "task":
@@ -223,7 +223,7 @@ async def _tools_call(
         restored: State
         try:  # a principal class haiway can not serialize is found here
             principal_text = principal.to_json()
-            # decoded as the job decodes it (FR-11), the class being exactly the server's
+            # decoded as the job decodes it, the class being exactly the server's
             restored = type(principal).from_json(principal_text)
 
         except Exception as exc:
@@ -307,7 +307,7 @@ async def _created(
     try:
         return (job, await _summary(job.identifier))
 
-    except Exception:  # answered as a failure, the task never reaches the client (FR-55)
+    except Exception:  # answered as a failure, the task never reaches the client
         await _withdrawn(job.identifier)
         raise
 
@@ -386,8 +386,7 @@ async def _tasks_update(
     request: MCPRequest,
     /,
 ) -> Mapping[str, BasicValue]:
-    # acknowledged, inputResponses ignored: a draive task never waits for input (TDS-003
-    # FR-17, FR-6)
+    # acknowledged, inputResponses ignored: a draive task never waits for input
     if await _summary(_task_job(tasks, request)) is None:
         raise MCPProtocolError(INVALID_PARAMS, _UNKNOWN_TASK_MESSAGE)
 
@@ -485,6 +484,6 @@ def _jobs(
     state: type[MCPTasksJobs | MCPTaskToolsJobs],
     /,
 ) -> AbstractContextManager[None]:
-    # the runtime a host binds apart from the one of its context, the Claude Code bridge's
-    #, entered for one use at a time; the one of the context otherwise
+    # the runtime a host binds apart from the one of its context, the Claude Code bridge's,
+    # entered for one use at a time; the one of the context otherwise
     return ctx.state(state).binding if ctx.contains_state(state) else nullcontext()

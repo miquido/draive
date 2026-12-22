@@ -53,7 +53,7 @@ _QUOTED_LENGTH: Final[int] = 64
 _TEXT_VALUE_LENGTH: Final[int] = 64
 _PLAIN_NAME: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_\-]{1,64}")
 _HEADER_ANNOTATION: Final[str] = "x-mcp-header"
-# the property types a header may mirror; a number has no portable text form (FR-38)
+# the property types a header may mirror; a number has no portable text form
 _HEADER_TYPES: Final[frozenset[str]] = frozenset({"boolean", "integer", "string"})
 _DEFINITIONS: Final[Mapping[str, str]] = {
     "$defs": "#/$defs/",
@@ -89,7 +89,7 @@ class SchemaRejected(Exception):
 
 @final
 class ToolSchemas:
-    """The tool parameters and parameter headers of one remote tool (FR-38, FR-59, FR-75).
+    """The tool parameters and parameter headers of one remote tool.
 
     Built by ``of``, which rejects a tool whose ``inputSchema`` exceeds the schema limits, can
     not be translated into tool parameters or annotates parameters with invalid headers. Neither
@@ -134,9 +134,9 @@ class ToolSchemas:
         arguments: Mapping[str, BasicValue],
         /,
     ) -> Mapping[str, str]:
-        """The ``Mcp-Param-<name>`` headers of the annotated arguments present (FR-38).
+        """The ``Mcp-Param-<name>`` headers of the annotated arguments present.
 
-        The values are not encoded yet: the transport encodes every header (FR-37).
+        The values are not encoded yet: the transport encodes every header.
         """
         headers: dict[str, str] = {}
         for path, name in self._headers.items():
@@ -206,7 +206,7 @@ def _positions(
 ) -> Sequence[tuple[_Properties | None, Mapping[str, BasicValue]]]:
     # every object schema of the document with the chain of `properties` names leading to it
     # from the root, None off such a chain; the walk ends as soon as a limit is exceeded, so
-    # its work is bounded by the limits whatever the size of the schema (FR-75)
+    # its work is bounded by the limits whatever the size of the schema
     positions: list[tuple[_Properties | None, Mapping[str, BasicValue]]] = []
     pending: list[tuple[_Properties | None, Mapping[str, BasicValue], int]] = [((), schema, 0)]
     subschemas: int = 0
@@ -292,7 +292,7 @@ def _headers(
     /,
 ) -> Mapping[_Properties, str]:
     # x-mcp-header names a header only on a property reached from the root through
-    # `properties` alone, of a type with a text form, unique ignoring case (FR-38)
+    # `properties` alone, of a type with a text form, unique ignoring case
     headers: dict[_Properties, str] = {}
     names: set[str] = set()
     for path, node in positions:
@@ -418,7 +418,7 @@ class _Translation:
     without changing what the schema accepts raises `SchemaRejected`, keywords without
     an equivalent which only constrain values further (`minimum`, `pattern`...) are left
     for decoding to skip. Inlining repeats definitions, so the translated schema is held to
-    the schema limits as well, its values to the value limit as they are produced (FR-75).
+    the schema limits as well, its values to the value limit as they are produced.
     """
 
     __slots__ = (
@@ -627,7 +627,6 @@ class _Translation:
     ) -> None:
         # members and elements are counted where the translation produces them, every inlining
         # again - so neither the translation nor any later pass walks more than the limit allows
-        # (FR-75)
         self._values += values
         if self._values > MCP_SCHEMA_VALUE_LIMIT:
             raise SchemaRejected("its inputSchema exceeds the schema limits once translated")

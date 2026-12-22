@@ -115,7 +115,7 @@ class Completing:
         return self.result
 
 
-# --- FR-68, FR-173: declaration by wrapper class ---
+# --- declaration by wrapper class ---
 
 
 @pytest.mark.asyncio
@@ -170,7 +170,7 @@ def test_client_carries_only_the_extension_of_its_own_wrapper() -> None:
     assert not client.__mcp_carries__(_wrapper())
 
 
-# --- FR-150: extension fallback ---
+# --- extension fallback ---
 
 
 @pytest.mark.parametrize("advertised", [None, {}, {"x.example/other": {}}])
@@ -213,7 +213,7 @@ async def test_core_extension_the_server_lacks_is_inactive() -> None:
     assert completing.calls == []
 
 
-# --- FR-86, FR-165: completions ---
+# --- completions ---
 
 
 @pytest.mark.asyncio
@@ -327,7 +327,7 @@ async def test_completion_of_an_input_required_round_gets_the_request_as_last_se
     assert sent == MCPSentRequest(method="tools/call", params={"name": "t", "requestState": "s1"})
 
 
-# --- FR-171: raw-result request ---
+# --- raw-result request ---
 
 
 @pytest.mark.asyncio
@@ -441,7 +441,7 @@ async def test_raw_request_without_headers_sends_no_param_header() -> None:
         ]
 
 
-# --- FR-146: extension methods against the real server ---
+# --- extension methods against the real server ---
 
 
 async def _echo(request: MCPRequest) -> Mapping[str, BasicValue]:

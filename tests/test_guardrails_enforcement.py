@@ -158,9 +158,9 @@ def _assert_failure(
     label: str,
 ) -> None:
     if isinstance(error, GuardrailsFailure):
-        assert raised is error  # FR-6: unchanged
+        assert raised is error  # unchanged
 
-    else:  # FR-65
+    else:
         assert isinstance(raised, GuardrailsFailure)
         assert str(raised) == f"{label} guardrails failed: {error}"
         assert raised.cause is error
@@ -301,7 +301,7 @@ async def test_protection_modes(
 
                 assert exc_info.value.assessment is result.assessment
 
-            case "input":  # FR-8, FR-12
+            case "input":
                 assert await enforced_protection(
                     _returning(result),
                     kind="privacy",
@@ -314,7 +314,7 @@ async def test_protection_modes(
                     restore=None,
                 )
 
-            case "redaction":  # FR-9, FR-12
+            case "redaction":
                 assert isinstance(result, GuardrailsRedaction)
                 protected = await enforced_protection(
                     _returning(result),
@@ -461,7 +461,7 @@ async def test_cancellation_records_cancelled_and_propagates(telemetry: _Telemet
             with pytest.raises(asyncio.CancelledError):
                 await task
 
-            # FR-14: only the verdict, no violation or near-miss records
+            # only the verdict, no violation or near-miss records
             assert [record for _, record in telemetry.records] == [
                 {
                     "metric": "guardrails.verdicts",
@@ -585,7 +585,7 @@ async def test_assessment_records_every_finding_before_returning_or_raising(
         except _Blocked:
             assert mode == "blocking"
 
-        # FR-23: recorded by the time the check raised or returned
+        # recorded by the time the check raised or returned
         assert telemetry.records == [
             *_finding_records("quality", mode),
             (
@@ -700,8 +700,8 @@ async def test_no_content_or_meta_in_telemetry_or_logs(telemetry: _Telemetry) ->
                 pass
 
     assert telemetry.records  # the checks were recorded
-    assert _SENTINEL not in repr(telemetry.records)  # FR-21
-    assert telemetry.logs == []  # FR-67
+    assert _SENTINEL not in repr(telemetry.records)
+    assert telemetry.logs == []
 
 
 @pytest.mark.parametrize(

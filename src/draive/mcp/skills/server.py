@@ -70,7 +70,7 @@ def skill_files(
             raise ValueError(f"Two skills are named {skill.name}")
 
         names.add(skill.name)
-        if not is_skill_description(skill.description):  # one its clients would refuse (FR-52)
+        if not is_skill_description(skill.description):  # one its clients would refuse
             raise ValueError(f"Skill {skill.name} has a description with a control character")
 
         match skill.resources:
@@ -85,7 +85,7 @@ def skill_files(
                     if uri in resource_uris:
                         raise ValueError(f"Skill file {uri} is the URI of a resource")
 
-                    if not is_skill_uri(uri):  # one its clients would refuse (FR-52)
+                    if not is_skill_uri(uri):  # one its clients would refuse
                         raise ValueError(
                             f"Skill {skill.name} has a file path with a control, space or"
                             " bidirectional character"
@@ -218,7 +218,7 @@ async def skill_file_contents(
     data: bytes = content.to_bytes()
     mime_type: str = _mime_type(path, content)
     text: str
-    try:  # UTF-8 text, else blob, whatever the media type, re-encoding to these bytes (D-13)
+    try:  # UTF-8 text, else blob, whatever the media type, re-encoding to these bytes
         text = data.decode("utf-8")
 
     except UnicodeDecodeError:
@@ -273,7 +273,7 @@ async def _directory_read(
 
 
 # the skills extension a server with skills registers; its methods answer
-# from the entries of the serving state, a client not declaring it gets -32601 (FR-11)
+# from the entries of the serving state, a client not declaring it gets -32601
 SKILLS_EXTENSION: Final[MCPServerExtension] = MCPServerExtension(
     identifier=MCP_SKILLS_EXTENSION,
     settings={"directoryRead": True},

@@ -75,46 +75,46 @@ __all__ = (
 MCP_PROTOCOL_VERSION: Final[str] = "2026-07-28"
 """The one protocol revision draive speaks."""
 MCP_MRTR_RETRY_LIMIT: Final[int] = 8
-"""Retries of one call answered input-required with request state only (FR-28)."""
+"""Retries of one call answered input-required with request state only."""
 MCP_SCHEMA_DEPTH_LIMIT: Final[int] = 32
-"""Nesting levels of the ``inputSchema`` of one remote tool (FR-75)."""
+"""Nesting levels of the ``inputSchema`` of one remote tool."""
 MCP_SCHEMA_SUBSCHEMA_LIMIT: Final[int] = 1024
-"""Subschemas of the ``inputSchema`` of one remote tool (FR-75)."""
+"""Subschemas of the ``inputSchema`` of one remote tool."""
 MCP_SCHEMA_VALUE_LIMIT: Final[int] = 65_536
 """Object members and array elements of the tool parameters translated from one ``inputSchema``,
 values included, counted wherever inlined definitions repeat them; every 64 characters of a
-text, key or value, count as one more (FR-75)."""
+text, key or value, count as one more."""
 MCP_DEFAULT_MESSAGE_LIMIT: Final[int] = 16_777_216
 """Default ``message_limit`` of clients and servers, in bytes (16 MiB)."""
 MCP_RESOURCE_PAGE_CACHE_LIMIT: Final[int] = 8
-"""``resources/list`` results one client keeps for reuse at most, the latest stored (FR-17)."""
+"""``resources/list`` results one client keeps for reuse at most, the latest stored."""
 MCP_META_PROTOCOL_VERSION: Final[str] = "io.modelcontextprotocol/protocolVersion"
-"""Request ``_meta`` key of the protocol version (FR-6)."""
+"""Request ``_meta`` key of the protocol version."""
 MCP_META_CLIENT_CAPABILITIES: Final[str] = "io.modelcontextprotocol/clientCapabilities"
-"""Request ``_meta`` key of the client capabilities (FR-6)."""
+"""Request ``_meta`` key of the client capabilities."""
 MCP_META_CLIENT_INFO: Final[str] = "io.modelcontextprotocol/clientInfo"
-"""Request ``_meta`` key of the client implementation (FR-6)."""
+"""Request ``_meta`` key of the client implementation."""
 MCP_META_SERVER_INFO: Final[str] = "io.modelcontextprotocol/serverInfo"
-"""Result ``_meta`` key of the server implementation (FR-10)."""
+"""Result ``_meta`` key of the server implementation."""
 MCP_META_SUBSCRIPTION_ID: Final[str] = "io.modelcontextprotocol/subscriptionId"
-"""``_meta`` key tagging the messages of a subscription with its request ID (FR-25)."""
+"""``_meta`` key tagging the messages of a subscription with its request ID."""
 
 # --- facts shared by the modules of draive.mcp, private to it (not exported) ---
 
-# JSON-RPC error codes (FR-2, FR-4, FR-5, FR-7, FR-8, FR-14, FR-15, FR-40)
+# JSON-RPC error codes
 PARSE_ERROR: Final[int] = -32700
 INVALID_REQUEST: Final[int] = -32600
 METHOD_NOT_FOUND: Final[int] = -32601
 INVALID_PARAMS: Final[int] = -32602
 INTERNAL_ERROR: Final[int] = -32603
-RESOURCE_NOT_FOUND: Final[int] = -32002  # retired (FR-15), still read by clients (FR-143)
+RESOURCE_NOT_FOUND: Final[int] = -32002  # retired, still read by clients
 HEADER_MISMATCH: Final[int] = -32020
 MISSING_CAPABILITY: Final[int] = -32021
 UNSUPPORTED_PROTOCOL_VERSION: Final[int] = -32022
 MESSAGE_LIMIT_MINIMUM: Final[int] = 1024
 """Smallest ``message_limit`` of clients and servers, in bytes."""
 PARAMETER_HEADER_PREFIX: Final[str] = "Mcp-Param-"
-"""Prefix of the header names of tool parameters (FR-38)."""
+"""Prefix of the header names of tool parameters."""
 HTTP_TOKEN: Final[re.Pattern[str]] = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 """A token of RFC 9110, section 5.6.2: a field name, or the name of an auth-param."""
 
@@ -217,7 +217,7 @@ class MCPProtocolError(MCPException):
 
 @final
 class MCPIncompatiblePeer(MCPException):
-    """The peer is a legacy peer or shares no protocol version (FR-9, FR-89).
+    """The peer is a legacy peer or shares no protocol version.
 
     Parameters
     ----------
@@ -245,14 +245,14 @@ class MCPIncompatiblePeer(MCPException):
 
 @final
 class MCPInvalidMessage(MCPException):
-    """The peer sent a message breaking the protocol (FR-11, FR-29)."""
+    """The peer sent a message breaking the protocol."""
 
     __slots__ = ()
 
 
 @final
 class MCPHTTPError(MCPException):
-    """An HTTP status the client does not process as a response (FR-89, FR-123, FR-140).
+    """An HTTP status the client does not process as a response.
 
     Parameters
     ----------
@@ -280,7 +280,7 @@ class MCPHTTPError(MCPException):
 
 @final
 class MCPAuthenticationError(MCPException):
-    """A request was rejected and the authentication hook did not get it accepted (FR-123).
+    """A request was rejected and the authentication hook did not get it accepted.
 
     Parameters
     ----------
@@ -392,7 +392,7 @@ class MCPResultMessage(State):
         result: Mapping[str, BasicValue],
         /,
     ) -> str:
-        """Read the ``resultType`` of a result object (FR-11).
+        """Read the ``resultType`` of a result object.
 
         Parameters
         ----------
@@ -554,7 +554,7 @@ class MCPMessages:
 
         ``method`` with ``id`` is a request, ``method`` without ``id`` a notification,
         ``result`` with ``id`` a result, ``error`` with ``id`` an error and ``error`` without
-        ``id`` an unaddressed error (FR-2).
+        ``id`` an unaddressed error.
 
         Parameters
         ----------
@@ -610,7 +610,7 @@ class MCPImplementation(State):
 
 @final
 class MCPClientCapabilities(State):
-    """``ClientCapabilities`` of the schema; draive sends only ``extensions`` (FR-78)."""
+    """``ClientCapabilities`` of the schema; draive sends only ``extensions``."""
 
     elicitation: Mapping[str, BasicValue] | Missing = Missing
     experimental: Mapping[str, Mapping[str, BasicValue]] | Missing = Missing
@@ -622,7 +622,7 @@ class MCPClientCapabilities(State):
 @final
 class MCPServerCapabilities(State):
     """``ServerCapabilities`` of the schema; draive sends ``tools``, ``resources`` and
-    ``extensions`` (FR-57)."""
+    ``extensions``."""
 
     completions: Mapping[str, BasicValue] | Missing = Missing
     experimental: Mapping[str, Mapping[str, BasicValue]] | Missing = Missing
@@ -638,7 +638,7 @@ class MCPServerDescription(State):
     """``DiscoverResult`` of the schema, with the ``serverInfo`` of its ``_meta``.
 
     ``server_info`` is read from ``_meta`` by ``from_result``; a server leaves it ``Missing``
-    and adds ``serverInfo`` to every result itself (FR-10).
+    and adds ``serverInfo`` to every result itself.
     """
 
     supported_versions: Annotated[Sequence[str], Alias("supportedVersions")]
@@ -688,7 +688,7 @@ class MCPServerDescription(State):
 
 @final
 class MCPToolAnnotations(State):
-    """``ToolAnnotations`` of the schema, never trusted (FR-59)."""
+    """``ToolAnnotations`` of the schema, never trusted."""
 
     title: str | Missing = Missing
     read_only_hint: Annotated[bool | Missing, Alias("readOnlyHint")] = Missing
@@ -816,7 +816,7 @@ class MCPResourceTemplate(State):
 
 @final
 class MCPListToolsResult(State):
-    """``ListToolsResult`` of the schema; the cache fields may be absent (FR-17)."""
+    """``ListToolsResult`` of the schema; the cache fields may be absent."""
 
     tools: Sequence[MCPTool]
     next_cursor: Annotated[str | Missing, Alias("nextCursor")] = Missing
@@ -826,7 +826,7 @@ class MCPListToolsResult(State):
 
 @final
 class MCPListResourcesResult(State):
-    """``ListResourcesResult`` of the schema; the cache fields may be absent (FR-17)."""
+    """``ListResourcesResult`` of the schema; the cache fields may be absent."""
 
     resources: Sequence[MCPResource]
     next_cursor: Annotated[str | Missing, Alias("nextCursor")] = Missing
@@ -945,7 +945,7 @@ type MCPServerNotification = (
 
 @final
 class MCPInputRequiredResult(State):
-    """``InputRequiredResult`` of the schema, holding at least one of its members (FR-28).
+    """``InputRequiredResult`` of the schema, holding at least one of its members.
 
     Decoding takes ``inputRequests`` and ``requestState`` and ignores every other member.
 
@@ -999,7 +999,7 @@ class MCPInputRequiredResult(State):
 
 @final
 class MCPServerAuthorization(State):
-    """Authorization of the requests of an ``MCPServer`` endpoint (FR-111).
+    """Authorization of the requests of an ``MCPServer`` endpoint.
 
     Attributes
     ----------
@@ -1058,7 +1058,7 @@ class MCPAuthenticationChallenge(State):
 
 @final
 class MCPClientAuthentication(State):
-    """Authentication hook of an ``MCPClient`` (FR-122, FR-123), owned by the application.
+    """Authentication hook of an ``MCPClient``, owned by the application.
 
     Both functions may run concurrently for concurrent requests of one client. The returned
     header values are secrets the client never logs or serializes.

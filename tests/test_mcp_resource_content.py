@@ -195,7 +195,7 @@ def test_resource_link_keeps_its_metadata_and_is_scoped() -> None:
     assert reference.mime_type == "application/pdf"
 
 
-# --- FR-143: missing resources ---
+# --- missing resources ---
 
 
 @pytest.mark.asyncio

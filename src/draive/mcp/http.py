@@ -86,22 +86,22 @@ type MCPEndpointEvent = MCPNotificationMessage | Mapping[str, BasicValue]
 
 type MCPEndpointReply = Mapping[str, BasicValue] | AsyncGenerator[MCPEndpointEvent]
 """What a dispatch answers with: the result object, sent as one JSON body, or the messages of
-an SSE stream (FR-41)."""
+an SSE stream."""
 
 type MCPEndpointDispatch = Callable[
     [MCPRequest, str | int, MCPServing], Awaitable[MCPEndpointReply]
 ]
-"""Routes and handles a request which passed the checks of FR-138, given the request, its
+"""Routes and handles a request which passed the endpoint checks, given the request, its
 JSON-RPC ID and the serving state of the server.
 
 It raises ``MCPProtocolError`` for every JSON-RPC error it answers with, ``-32601`` for a method
-it does not serve (FR-5, FR-87). A result object is sent without ``_meta`` serverInfo, which the
-endpoint adds, and gets ``resultType`` ``"complete"`` when it has none (FR-10). A streamed reply
+it does not serve. A result object is sent without ``_meta`` serverInfo, which the
+endpoint adds, and gets ``resultType`` ``"complete"`` when it has none. A streamed reply
 yields its notifications and the result object in sending order; ``MCPProtocolError`` raised by
 the stream is sent as the error of the request and ends it. Any other exception is answered with
-``-32603`` and logged by its type only (FR-147, FR-72)."""
+``-32603`` and logged by its type only."""
 
-# HTTP status of a JSON-RPC error by its code (FR-2, FR-4, FR-5, FR-7, FR-8, FR-14, FR-40); an
+# HTTP status of a JSON-RPC error by its code; an
 # error of any other code, -32603 included, is sent with 200
 _ERROR_STATUS: Final[Mapping[int, int]] = {
     PARSE_ERROR: 400,
@@ -113,7 +113,7 @@ _ERROR_STATUS: Final[Mapping[int, int]] = {
     METHOD_NOT_FOUND: 404,
 }
 # Methods whose Mcp-Name header carries a parameter, by the name of that parameter: the core
-# methods (FR-40) and those of the tasks extension (its Streamable HTTP routing headers)
+# methods and those of the tasks extension (its Streamable HTTP routing headers)
 _NAMED_PARAMETERS: Final[Mapping[str, str]] = {
     "tools/call": "name",
     "resources/read": "uri",
@@ -122,9 +122,9 @@ _NAMED_PARAMETERS: Final[Mapping[str, str]] = {
     "tasks/update": "taskId",
     "tasks/cancel": "taskId",
 }
-# The visible ASCII a quoted string holds without escaping, no `"` and no `\` (FR-111)
+# The visible ASCII a quoted string holds without escaping, no `"` and no `\`
 _QUOTABLE: Final[re.Pattern[str]] = re.compile(r"[\t\x20\x21\x23-\x5b\x5d-\x7e]*")
-# A header value encoded by its sender (FR-37)
+# A header value encoded by its sender
 _BASE64_VALUE: Final[re.Pattern[str]] = re.compile(r"=\?base64\?(?P<payload>.*)\?=")
 # A Host value, uri-host [ ":" port ] (RFC 9110): an IPv6 literal in brackets, or a name of
 # RFC 3986 unreserved characters, which leaves out wildcards and sub-delimiters on purpose
@@ -187,7 +187,7 @@ class _Notification(State):
 
 
 @final
-class _Admitted(State):  # a request which passed steps 1 to 10 of FR-138
+class _Admitted(State):  # a request which passed every endpoint check
     id: str | int
     request: MCPRequest
     principal: State | None
@@ -196,25 +196,24 @@ class _Admitted(State):  # a request which passed steps 1 to 10 of FR-138
 
 @final
 class MCPEndpoint:
-    """The ASGI endpoint of an ``MCPServer`` (FR-134, FR-138), private to ``draive.mcp``.
+    """The ASGI endpoint of an ``MCPServer``, private to ``draive.mcp``.
 
     A callable object rather than a function or a method, so that a Starlette ``Route`` passes
-    it every HTTP method (FR-134). It answers every path it receives, checks each POST in the
-    order of FR-138 within its host context, and hands the requests which pass to ``dispatch``
-    inside a ``draive.mcp.request`` scope (FR-137), cancelling the handling when the client
-    disconnects (FR-22).
+    it every HTTP method. It answers every path it receives, checks each POST in the order of the
+    MCP HTTP transport within its host context, and hands the requests which pass to ``dispatch``
+    inside a ``draive.mcp.request`` scope, cancelling the handling when the client disconnects.
 
     Parameters
     ----------
     server_info
-        The implementation of the server, sent in the ``_meta`` of every result (FR-10); its
-        name names the server in logs (FR-72).
+        The implementation of the server, sent in the ``_meta`` of every result; its
+        name names the server in logs.
     identity
-        Identity token of the server, the one of the serving state it serves with (FR-114).
+        Identity token of the server, the one of the serving state it serves with.
     dispatch
         Routing and handling of the requests which pass the checks.
     authorization
-        Authorization of the requests (FR-111), ``None`` to ignore ``Authorization``.
+        Authorization of the requests, ``None`` to ignore ``Authorization``.
     allowed_hosts
         The ``Host`` values accepted, each a host with an optional port: one without a port
         accepts its host on any port, one with a port that port only. Hosts compare without
@@ -222,12 +221,12 @@ class MCPEndpoint:
         whose ``Host`` is missing, repeated or not accepted is answered with 421 before any
         other check, against DNS rebinding.
     allowed_origins
-        The ``Origin`` values accepted; a request without ``Origin`` is accepted (FR-40).
+        The ``Origin`` values accepted; a request without ``Origin`` is accepted.
     message_limit
-        Largest accepted request body, in bytes, at least 1024 (FR-40).
+        Largest accepted request body, in bytes, at least 1024.
     observability
-        Observability of the ``draive.mcp.endpoint`` scope every request is processed in
-        (FR-174), ``None`` to enter no such scope.
+        Observability of the ``draive.mcp.endpoint`` scope every request is processed in, ``None``
+        to enter no such scope.
 
     Raises
     ------
@@ -235,7 +234,7 @@ class MCPEndpoint:
         When ``message_limit`` is below 1024, an ``allowed_hosts`` entry is no host with an
         optional port (a port from 0 to 65535), or a ``challenge`` parameter of
         ``authorization`` has a name which is no HTTP token or a value which is no quoted
-        string without escapes (FR-111).
+        string without escapes.
     """
 
     __slots__ = (
@@ -462,7 +461,7 @@ class MCPEndpoint:
             return unauthorized
 
         # a principal of another class, a subclass included, would be bound where the
-        # server's extensions do not find it (FR-162): refused as authorizing failing
+        # server's extensions do not find it: refused as authorizing failing
         if type(principal) is not self._authorization.principal:
             return self._authorization_failure(type(principal).__name__)
 
@@ -473,7 +472,7 @@ class MCPEndpoint:
         kind: str,
         /,
     ) -> _Response:
-        # by type only, never the token nor the principal's contents (FR-111)
+        # by type only, never the token nor the principal's contents
         ctx.log_error("MCP server %s authorization failed: %s", self._server_name, kind)
         return _Response(status=500)
 
@@ -484,7 +483,7 @@ class MCPEndpoint:
         send: Send,
     ) -> None:
         async with ctx.scope("draive.mcp.request", admitted.principal, admitted.request):
-            # the handling is cancelled when the client leaves (FR-22); the scope joins both
+            # the handling is cancelled when the client leaves; the scope joins both
             responding = ctx.spawn(self._respond, admitted, send)
             disconnecting = ctx.spawn(_disconnected, receive)
             try:
@@ -607,7 +606,7 @@ class MCPEndpoint:
         exc: Exception,
         /,
     ) -> None:
-        # by type only: the message of an arbitrary exception may hold anything (FR-72, FR-147)
+        # by type only: the message of an arbitrary exception may hold anything
         ctx.log_error(
             "MCP server %s failed %s: %s",
             self._server_name,
@@ -730,7 +729,7 @@ def _message(
     except ValueError:
         return _unaddressed(400, PARSE_ERROR, "Parse error")
 
-    if isinstance(value, tuple):  # a batch, removed from MCP (FR-4)
+    if isinstance(value, tuple):  # a batch, removed from MCP
         return _unaddressed(400, INVALID_REQUEST, "Invalid request")
 
     try:
@@ -743,7 +742,7 @@ def _message(
         case WireRequest() | WireNotification():
             return message
 
-        case WireResult() | WireError():  # a client sends no responses (D-63)
+        case WireResult() | WireError():  # a client sends no responses
             return _unaddressed(400, INVALID_REQUEST, "Invalid request")
 
 
@@ -753,7 +752,7 @@ def _incoming(
     /,
 ) -> _Request | _Notification | _Response:
     match message:
-        case WireRequest(method="initialize"):  # a legacy client (FR-88)
+        case WireRequest(method="initialize"):  # a legacy client
             requested: BasicValue = message.params.get("protocolVersion")
             return _addressed(
                 message.id,
@@ -786,8 +785,8 @@ def _mcp_request(
     message: WireRequest,
     /,
 ) -> MCPRequest:
-    # the request metadata of FR-138 step 9: its presence first (-32602, FR-7), then the
-    # protocol version (-32022, FR-8), and the shape of the capabilities and the client
+    # the request metadata: its presence first (-32602), then the
+    # protocol version (-32022), and the shape of the capabilities and the client
     # implementation last (-32602), so a client speaking another version learns the supported
     # one whatever its capabilities look like; no message echoes a received value
     meta: BasicValue = message.params.get("_meta")
@@ -834,7 +833,7 @@ def _mcp_request(
         )
 
     # parsed JSON fails haiway's validation only by a nesting deeper than it validates, the
-    # answer the request got when that failed decoding it (FR-138 step 6)
+    # answer the request got when that failed decoding it
     except (TypeError, ValueError, ValidationError, RecursionError) as exc:
         raise MCPProtocolError(INVALID_REQUEST, "Invalid request") from exc
 
@@ -960,17 +959,17 @@ type MCPNotified = Callable[[MCPNotificationMessage], Awaitable[None]]
 """Receives each notification the response of a request carries, in receiving order; the
 response is not read further until it returns."""
 
-# Header names the transport owns (FR-37, FR-122), lower case
+# Header names the transport owns, lower case
 _TRANSPORT_HEADERS: Final[frozenset[str]] = frozenset(
     {"content-type", "accept", "mcp-protocol-version", "mcp-method", "mcp-name"}
 )
-# Codes of a server/discover rejection which come from a modern server (FR-89)
+# Codes of a server/discover rejection which come from a modern server
 _MODERN_REJECTIONS: Final[frozenset[int]] = frozenset(
     {UNSUPPORTED_PROTOCOL_VERSION, HEADER_MISMATCH, MISSING_CAPABILITY, INVALID_PARAMS}
 )
-# What a response holds besides the messages of its request, skipped with a warning (FR-72)
+# What a response holds besides the messages of its request, skipped with a warning
 type _Skipped = Literal["a response to an unknown ID", "a request of the server"]
-# A header value sent as it is: visible ASCII and space (FR-37)
+# A header value sent as it is: visible ASCII and space
 _PLAIN_VALUE: Final[re.Pattern[str]] = re.compile(r"[\x20-\x7e]*")
 _LINE_END: Final[re.Pattern[bytes]] = re.compile(rb"\r\n|\r|\n")
 _SUCCESSFUL: Final[range] = range(200, 300)
@@ -982,11 +981,11 @@ _CLIENT_ERROR: Final[range] = range(400, 500)
 class MCPHTTPTransport:
     """The HTTP transport of an MCP client, private to ``draive.mcp``.
 
-    Sends each request as its own POST (FR-37) through ``requesting``, with redirects disabled
-    (FR-140) and the given per-phase timeout (FR-139), calls the authentication hook for every
-    POST and on rejections (FR-122, FR-123), reads JSON and SSE responses within
-    ``message_limit`` (FR-76) and translates statuses and transport failures into the
-    exceptions of the client (FR-89). It keeps no state between requests.
+    Sends each request as its own POST through ``requesting``, with redirects disabled
+     and the given per-phase timeout, calls the authentication hook for every
+    POST and on rejections, reads JSON and SSE responses within
+    ``message_limit`` and translates statuses and transport failures into the
+    exceptions of the client. It keeps no state between requests.
 
     Parameters
     ----------
@@ -995,8 +994,8 @@ class MCPHTTPTransport:
     url
         The MCP endpoint.
     headers
-        Headers sent with every request, except those of a name the transport owns (FR-37);
-        their values are never logged (FR-124).
+        Headers sent with every request, except those of a name the transport owns;
+        their values are never logged.
     authentication
         The authentication hook, ``None`` to send no hook headers.
     authentication_retry_limit
@@ -1051,18 +1050,17 @@ class MCPHTTPTransport:
         """POST a request and read its response until the response to the request.
 
         The response is released before this returns or raises, and when the awaiting task is
-        cancelled, which cancels the request on the server (FR-21, FR-39). Responses to other
-        IDs and requests of the server are skipped with a warning, once per response (FR-72).
+        cancelled, which cancels the request on the server. Responses to other
+        IDs and requests of the server are skipped with a warning, once per response.
 
         Parameters
         ----------
         request
-            The request, sent unchanged by every resend (FR-3, FR-123).
+            The request, sent unchanged by every resend.
         timeout
-            Timeout of each phase of the HTTP exchange, each read included, in seconds
-            (FR-139, FR-141).
+            Timeout of each phase of the HTTP exchange, each read included, in seconds.
         headers
-            Additional headers of this request, encoded per FR-37.
+            Additional headers of this request, encoded as their values require.
         notified
             Receives the notifications of an SSE response.
 
@@ -1074,7 +1072,7 @@ class MCPHTTPTransport:
         Raises
         ------
         ValueError
-            When the hook returns a header the client owns (FR-122), or the parameters hold a
+            When the hook returns a header the client owns, or the parameters hold a
             number JSON has no form of; nothing is sent.
         TypeError
             When the parameters hold a value which is no JSON value; nothing is sent.
@@ -1083,15 +1081,15 @@ class MCPHTTPTransport:
         MCPTimeout
             When a phase of the exchange exceeds ``timeout``.
         MCPConnectionError
-            When the exchange fails, a message exceeds the message limit (FR-76) or the
+            When the exchange fails, a message exceeds the message limit or the
             response ends before the response to the request.
         MCPHTTPError
-            For a 3xx (FR-140), a 413 or 429 (FR-89), a 401 or 403 without the hook (FR-123),
+            For a 3xx, a 413 or 429, a 401 or 403 without the hook,
             or another status outside 2xx without a JSON-RPC error of the request.
         MCPAuthenticationError
-            When a rejection is not retried (FR-123).
+            When a rejection is not retried.
         MCPIncompatiblePeer
-            When ``server/discover`` is answered as by a legacy server (FR-89).
+            When ``server/discover`` is answered as by a legacy server.
         MCPInvalidMessage
             When the response is malformed, of another content type, or a JSON body without
             the response to the request.
@@ -1117,7 +1115,7 @@ class MCPHTTPTransport:
                     headers=sent,
                     body=body,
                     timeout=timeout,
-                    follow_redirects=False,  # hook headers never cross origins (FR-140)
+                    follow_redirects=False,  # hook headers never cross origins
                     stream=True,
                 )
                 stream: AsyncGenerator[bytes] = response.stream_body()
@@ -1159,7 +1157,7 @@ class MCPHTTPTransport:
                 and resends < self._authentication_retry_limit
             ):
                 resends += 1
-                continue  # the same message, with the same ID (FR-3)
+                continue  # the same message, with the same ID
 
             raise MCPAuthenticationError(
                 f"MCP request {request.method} was rejected with {challenge.status}",
@@ -1206,7 +1204,7 @@ class MCPHTTPTransport:
         added: Mapping[str, str] = await self._authentication.authorizing(
             MCPAuthenticationRequest(endpoint=self._url, method=method)
         )
-        # one owner per header name (FR-122); the value is a secret, the name is not
+        # one owner per header name; the value is a secret, the name is not
         configured: frozenset[str] = frozenset(name.lower() for name in self._headers)
         for name in added:
             if name.lower() in configured or transport_owned(name):
@@ -1343,7 +1341,7 @@ class MCPHTTPTransport:
                 raise _protocol_error(error, server=self._server)
 
             case WireNotification(method=method, params=params):
-                try:  # the members a notification is read by are typed (FR-27)
+                try:  # the members a notification is read by are typed
                     return MCPNotificationMessage(method=method, params=params)
 
                 # not chained: the exception may quote the received data

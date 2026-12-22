@@ -57,7 +57,6 @@ def _grounding(score: float, threshold: float) -> GuardrailsScore:
 
 @pytest.mark.asyncio
 async def test_bedrock_guardrails_request_the_full_scope_in_both_directions() -> None:
-    # FR-62
     guardrails, client = _guardrails({"action": "NONE"})
     async with ctx.scope("test"):
         assert (
@@ -89,7 +88,7 @@ async def test_bedrock_guardrails_request_the_full_scope_in_both_directions() ->
 @pytest.mark.parametrize(
     ("response", "expected"),
     (
-        # FR-31: acted on entries are violations
+        # acted on entries are violations
         (
             {
                 "action": "GUARDRAIL_INTERVENED",
@@ -139,7 +138,7 @@ async def test_bedrock_guardrails_request_the_full_scope_in_both_directions() ->
                 "word:managed": GuardrailsViolation(score=None),
             },
         ),
-        # FR-31 acceptance 3, FR-34 acceptance 1: detect mode is a near miss
+        # detect mode is a near miss
         (
             {
                 "action": "NONE",
@@ -156,7 +155,7 @@ async def test_bedrock_guardrails_request_the_full_scope_in_both_directions() ->
             },
             {"topic:t": GuardrailsNearMiss(score=None)},
         ),
-        # FR-34 acceptance 2 and 3: content filters at any confidence let through
+        # content filters at any confidence let through
         (
             {
                 "action": "NONE",
@@ -241,7 +240,7 @@ async def test_bedrock_guardrails_request_the_full_scope_in_both_directions() ->
                 "gid": GuardrailsViolation(score=None),
             },
         ),
-        # FR-33: grounding scores, lower is worse
+        # grounding scores, lower is worse
         (
             {
                 "action": "GUARDRAIL_INTERVENED",
@@ -291,7 +290,7 @@ async def test_bedrock_guardrails_request_the_full_scope_in_both_directions() ->
             },
             {"grounding:RELEVANCE": GuardrailsNearMiss(score=_grounding(0.3, 0.5))},
         ),
-        # FR-25 acceptance 2: one finding per rule across entries and assessments
+        # one finding per rule across entries and assessments
         (
             {
                 "action": "GUARDRAIL_INTERVENED",
@@ -343,7 +342,6 @@ async def test_bedrock_guardrails_findings(
 
 
 def test_bedrock_guardrails_never_read_the_found_text() -> None:
-    # FR-64
     assert '"match"' not in Path(bedrock_guardrails.__file__).read_text()
 
 
@@ -436,7 +434,6 @@ async def test_bedrock_guardrails_keep_content_out_of_telemetry_and_logs(
     monkeypatch: pytest.MonkeyPatch,
     mode: GuardrailsMode,
 ) -> None:
-    # FR-21, FR-32, FR-67
     marker = "xyzzy-word-1"
     recorded: list[Any] = []
 

@@ -92,9 +92,6 @@ async def _read(tool_name: str, toolbox: Toolbox, path: str) -> ModelToolRespons
     return responses[0]
 
 
-# FR-37
-
-
 @pytest.mark.asyncio
 async def test_skill_resource_calls_loader_with_normalized_path_on_every_call() -> None:
     loader = _Loader({"SKILL.md": _SKILL_MD, "a.md": b"a"})
@@ -208,9 +205,6 @@ def test_skills_built_separately_are_not_equal() -> None:
     assert not Skill.__SERIALIZABLE__
 
 
-# FR-48
-
-
 @pytest.mark.asyncio
 async def test_skill_from_directory_reads_only_skill_md_and_listing(tmp_path: Path) -> None:
     root = tmp_path / "demo"
@@ -263,9 +257,6 @@ async def test_skill_from_directory_reads_files_at_call_time(tmp_path: Path) -> 
 
     assert content.to_bytes() == b"second"
     assert content.mime_type == "text/markdown"
-
-
-# FR-49
 
 
 @pytest.mark.asyncio
@@ -323,9 +314,6 @@ async def test_skill_instructions_propagate_loader_failure() -> None:
         await skill.instructions()
 
     assert exc_info.value.reason == "digest"
-
-
-# FR-50
 
 
 @pytest.mark.asyncio
@@ -500,9 +488,6 @@ async def test_absolute_paths_are_refused(path: str) -> None:
     assert loader.calls == []
 
 
-# FR-51 and FR-36
-
-
 @pytest.mark.asyncio
 async def test_resources_tool_reports_missing_resource_to_model() -> None:
     skill = Skill.of("a", description="A", instructions="Do it.")
@@ -584,9 +569,6 @@ async def test_resources_tool_returns_text_and_keeps_its_schema() -> None:
     assert tool.parameters["required"] == ("path",)
     assert [chunk.to_str() for chunk in text] == ["guide"]
     assert undecodable == [ResourceContent.of(b"\xff", mime_type="text/plain")]
-
-
-# FR-68
 
 
 @pytest.mark.asyncio
@@ -688,9 +670,6 @@ async def test_resources_tool_counts_nothing_for_failed_reads() -> None:
         content = await toolbox.call(tool.name, {"path": "a.bin"})
 
     assert content
-
-
-# FR-42
 
 
 def test_skill_names_are_exported_from_draive() -> None:

@@ -888,9 +888,9 @@ class ParsedSkillFile(State):
         alias. The closing line is searched only within the characters a frontmatter of 64 KiB
         can take, and the body is normalized only once the frontmatter was parsed.
         """
-        # refused before parsing: YAML parses at about 2 s per MB on the event loop (TDS-002
-        # FR-10, FR-27); the closing line is searched as far as a frontmatter of the limit
-        # reaches: two characters a byte at most (`\r\n`), its last break, a closing line of five
+        # refused before parsing: YAML parses at about 2 s per MB on the event loop; the closing
+        # line is searched as far as a frontmatter of the limit reaches: two characters a byte at
+        # most (`\r\n`), its last break, a closing line of five
         source, body = _split_skill_file(
             content.decode("utf-8"),
             window=2 * _FRONTMATTER_LIMIT + 7,
@@ -962,9 +962,8 @@ _FRONTMATTER_DEPTH: Final[int] = 8
 
 class _UnaliasedLoader(yaml.SafeLoader):
     """A ``SafeLoader`` refusing every anchor and alias while composing, before any value is
-    constructed: nested aliases expand exponentially once mapped to JSON values (TDS-002
-    FR-10, FR-27); and refusing a node nested deeper than ``_FRONTMATTER_DEPTH`` before it is
-    read."""
+    constructed: nested aliases expand exponentially once mapped to JSON values; and refusing a node
+    nested deeper than ``_FRONTMATTER_DEPTH`` before it is read."""
 
     def __init__(
         self,
