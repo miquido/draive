@@ -40,6 +40,7 @@ from draive.claude._wire import (
     WireUser,
     decode_message,
 )
+from draive.models.metrics import RATE_LIMIT_STATUS
 
 __all__ = (
     "ClaudeCodeCompacted",
@@ -115,7 +116,6 @@ type ClaudeCodeErrorKind = Literal[
 
 
 _STATUS_UNAUTHORIZED: Final[int] = 401
-_STATUS_RATE_LIMITED: Final[int] = 429
 _STATUS_OVERLOADED: Final[int] = 529
 
 
@@ -467,7 +467,7 @@ class ClaudeCodeFailure(State):
             (self.subtype == "error_max_budget_usd", "max_budget"),
             (self.terminal_reason == "prompt_too_long", "context_overflow"),
             (
-                self.api_error_status == _STATUS_RATE_LIMITED
+                self.api_error_status == RATE_LIMIT_STATUS
                 or self.api_error_type == "rate_limit_error",
                 "rate_limit",
             ),

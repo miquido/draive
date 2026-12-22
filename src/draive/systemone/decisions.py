@@ -30,6 +30,7 @@ from draive.models._decision_questions import (
     selection_answer,
     selection_questions,
 )
+from draive.models.metrics import RATE_LIMIT_STATUS
 from draive.multimodal import ArtifactContent, Multimodal, MultimodalContent, TextContent
 from draive.resources import ResourceContent, ResourceReference
 from draive.systemone.api import SystemOneAPI, SystemOneImages
@@ -40,7 +41,7 @@ __all__ = ("SystemOneDecisions",)
 _DECISIONS_PATH: Final[str] = "/v1/systemone"
 _SUCCESS_STATUS_CODE: Final[int] = 200
 _INPUT_INVALID_STATUS_CODES: Final[frozenset[int]] = frozenset((400, 413, 422))
-_RATE_LIMIT_STATUS_CODES: Final[frozenset[int]] = frozenset((429, 503))
+_RATE_LIMIT_STATUS_CODES: Final[frozenset[int]] = frozenset((RATE_LIMIT_STATUS, 503))
 # image formats accepted as TypeSafe assets
 _ASSET_FORMATS: Final[Mapping[str, str]] = {
     "image/png": "png",

@@ -9,6 +9,7 @@ from urllib.parse import quote
 from haiway import BasicValue, Default, Meta, MetaValues, Missing, State, ctx
 
 from draive.agents import Agent, AgentIdentity, AgentMessage, AgentThread
+from draive.agents.state import current_thread
 from draive.claude._storage import ClaudeCodeSessionRoot
 from draive.claude.config import (
     ClaudeCodeAccountConnectors,
@@ -260,7 +261,7 @@ async def _executing(
             resolved: ClaudeCodeConfig = config or ctx.state(ClaudeCodeConfig)
             # everything before the process counts, it gets what is left
             deadline: Deadline = Deadline.after(resolved.timeout)
-            thread: AgentThread = _current_thread()
+            thread: AgentThread = current_thread()
             prepared: _Prepared = await _prepare(
                 stack,
                 deadline,
@@ -398,7 +399,9 @@ async def _prepare(
     message: AgentMessage,
 ) -> _Prepared:
     within = partial(_within, deadline, config.timeout)
-    text: str = await within(_resolved(instructions))
+    text: str = await within(
+        TemplatesRepository.resolved_str(instructions, attribute="instructions.template")
+    )
     # held until the run is over, the next call of the thread continues it
     root: ClaudeCodeSessionRoot | None = (
         None
@@ -508,23 +511,6 @@ async def _serving(
 
     async with ClaudeCodeToolsBridge.serve(toolbox, skills=skills, grace=grace) as bridge:
         yield bridge.mcp_server
-
-
-def _current_thread() -> AgentThread:
-    if not ctx.contains_state(AgentThread):
-        raise ClaudeCodeException("AgentThread not specified")
-
-    return ctx.state(AgentThread)
-
-
-async def _resolved(
-    instructions: Template | str,
-    /,
-) -> str:
-    if isinstance(instructions, Template):
-        return await TemplatesRepository.resolve_str(instructions)
-
-    return instructions
 
 
 async def _session(

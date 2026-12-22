@@ -37,6 +37,7 @@ from draive.codex.types import (
     CodexNetworkApproval,
     CodexProtocolError,
 )
+from draive.models.metrics import RATE_LIMIT_STATUS
 from draive.utils import ProcessingEvent
 
 LEGACY_APPROVALS: Final[frozenset[str]] = frozenset(("execCommandApproval", "applyPatchApproval"))
@@ -55,7 +56,6 @@ STAGED_NOTICES: Final[frozenset[str]] = frozenset(
 )
 
 _UNAUTHORIZED: Final[int] = 401
-_TOO_MANY_REQUESTS: Final[int] = 429
 _SERVER_ERROR: Final[int] = 500
 
 # every member of the native CodexErrorInfo, a member which is not listed (new in a later Codex
@@ -118,7 +118,7 @@ def applies(scope: NotificationScope, thread: str, turn: str) -> bool:
 def _status_kind(status: int | None) -> CodexErrorKind:
     if status == _UNAUTHORIZED:
         return "authentication"
-    if status == _TOO_MANY_REQUESTS:
+    if status == RATE_LIMIT_STATUS:
         return "rate_limit"
     if status is not None and status >= _SERVER_ERROR:
         return "overloaded"

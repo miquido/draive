@@ -141,6 +141,11 @@
 - A Claude Code call whose session state directory is accessible by its group or others records
     the `claude_code.state_directory_open` attribute on every such call instead of logging a
     warning once a process.
+- **Breaking:** `Tool.parameters` is a `ModelToolParametersSpecification`, no longer optional, as
+    `ModelToolFunctionSpecification.parameters` is.
+- A Claude Code agent call without a bound `AgentThread` fails with the `AgentException` the other
+    agents raise instead of `ClaudeCodeException`, and template instructions of a Claude Code agent
+    record the `instructions.template` attribute, as other agents do.
 
 ### Fixed
 

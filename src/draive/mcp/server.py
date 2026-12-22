@@ -733,14 +733,12 @@ def _or_missing(
 
 
 def _input_schema(
-    parameters: ModelToolParametersSpecification | None,
+    parameters: ModelToolParametersSpecification,
     /,
 ) -> Mapping[str, BasicValue]:
     # a tool without parameters is listed in the recommended form (FR-48), also when its
     # specification spells the empty object out
-    if not parameters or (
-        not parameters.get("properties") and parameters.get("additionalProperties") is False
-    ):
+    if not parameters.get("properties") and parameters.get("additionalProperties") is False:
         return _NO_PARAMETERS
 
     # specifications hold haiway collections (tuples, Map), sent as plain JSON objects

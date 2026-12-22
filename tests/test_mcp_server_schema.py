@@ -31,11 +31,6 @@ def test_input_schema_is_accepted_by_metaschema_validator() -> None:
     Draft202012Validator(schema).validate({"a": 1, "b": 2})
 
 
-@pytest.mark.parametrize("parameters", [None, {}], ids=["none", "empty"])
-def test_input_schema_of_a_tool_without_parameters(parameters: Any) -> None:
-    assert _input_schema(parameters) == {"type": "object", "additionalProperties": False}
-
-
 @tool
 async def argumentless() -> str:
     return "done"
