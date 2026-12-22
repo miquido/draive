@@ -458,13 +458,16 @@ async def _catalog(path: Path, scenario: str, *, timeout: float, limit: int) -> 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("scenario", "error"), [("hang", CodexTimedOut), ("large", CodexOutputTooLarge)]
+    ("scenario", "error", "timeout"),
+    # an output over the limit ends the read on its own, its deadline is only a bound - a short
+    # one races the start of the process on a loaded machine
+    [("hang", CodexTimedOut, 0.5), ("large", CodexOutputTooLarge, 30.0)],
 )
 async def test_bundled_catalog_is_bounded_and_killed(
-    tmp_path: Path, scenario: str, error: type[Exception]
+    tmp_path: Path, scenario: str, error: type[Exception], timeout: float
 ) -> None:
     with pytest.raises(error):
-        await _catalog(tmp_path, scenario, timeout=0.5, limit=1000)
+        await _catalog(tmp_path, scenario, timeout=timeout, limit=1000)
     pid = int((tmp_path / "pid").read_text())
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
