@@ -8,6 +8,7 @@ from haiway.types import refuse_assignment, refuse_deletion, same_copy, same_dee
 
 from draive.guardrails.types import (
     GuardrailsAssessment,
+    GuardrailsFailure,
     GuardrailsFinding,
     GuardrailsNearMiss,
     GuardrailsRedacting,
@@ -15,7 +16,8 @@ from draive.guardrails.types import (
     GuardrailsUnredactable,
     GuardrailsViolation,
 )
-from draive.multimodal import MultimodalContent, MultimodalContentPart, TextContent
+from draive.multimodal import ArtifactContent, MultimodalContent, MultimodalContentPart, TextContent
+from draive.resources import ResourceContent, ResourceReference
 
 __all__ = (
     "RegexSanitizationRule",
@@ -380,6 +382,62 @@ def _sanitized_text(
     return sanitized_text
 
 
+def _charset(
+    mime_type: str,
+) -> str:
+    for parameter in mime_type.split(";")[1:]:
+        key, _, value = parameter.partition("=")
+        if key.strip().lower() == "charset":
+            return value.strip().strip('"')
+
+    return "utf-8"
+
+
+def _sanitized_resource(
+    resource: ResourceContent,
+    *,
+    rules: Sequence[RegexSanitizationRule],
+    violated: MutableSet[str],
+    rejected: MutableSet[str],
+) -> ResourceContent:
+    charset: str = _charset(resource.mime_type)
+    try:
+        text: str = resource.to_bytes().decode(charset)
+
+    except (ValueError, LookupError) as exc:
+        # passing the part unread would report unverified text as safe
+        raise GuardrailsFailure(
+            "Regex safety sanitizer cannot read a text resource in its charset",
+            cause=exc,
+            meta={"error_type": exc.__class__.__name__},
+        ) from exc
+
+    sanitized_text: str = _sanitized_text(
+        text,
+        rules=rules,
+        violated=violated,
+        rejected=rejected,
+    )
+    if sanitized_text == text:
+        return resource
+
+    try:
+        encoded: bytes = sanitized_text.encode(charset)
+
+    except ValueError as exc:
+        raise GuardrailsFailure(
+            "Regex safety sanitizer cannot encode a masked text resource in its charset",
+            cause=exc,
+            meta={"error_type": exc.__class__.__name__},
+        ) from exc
+
+    return ResourceContent.of(
+        encoded,
+        mime_type=resource.mime_type,
+        meta=resource.meta,
+    )
+
+
 def _sanitized_content(
     content: MultimodalContent,
     *,
@@ -391,28 +449,42 @@ def _sanitized_content(
     mutated: bool = False
 
     for part in content.parts:
-        if not isinstance(part, TextContent):
-            sanitized_parts.append(part)
-            continue  # pass non-text parts as is
-
-        sanitized_text: str = _sanitized_text(
-            part.text,
-            rules=rules,
-            violated=violated,
-            rejected=rejected,
-        )
-
-        if sanitized_text != part.text:
-            mutated = True
-            sanitized_parts.append(
-                TextContent(
-                    text=sanitized_text,
-                    meta=part.meta,
+        match part:
+            case TextContent():
+                sanitized_text: str = _sanitized_text(
+                    part.text,
+                    rules=rules,
+                    violated=violated,
+                    rejected=rejected,
                 )
-            )
 
-        else:
-            sanitized_parts.append(part)
+                if sanitized_text != part.text:
+                    mutated = True
+                    sanitized_parts.append(
+                        TextContent(
+                            text=sanitized_text,
+                            meta=part.meta,
+                        )
+                    )
+
+                else:
+                    sanitized_parts.append(part)
+
+            case ResourceContent() if (
+                part.mime_type.partition(";")[0].strip().lower().startswith("text/")
+            ):
+                sanitized_resource: ResourceContent = _sanitized_resource(
+                    part,
+                    rules=rules,
+                    violated=violated,
+                    rejected=rejected,
+                )
+                mutated = mutated or sanitized_resource is not part
+                sanitized_parts.append(sanitized_resource)
+
+            case ResourceContent() | ResourceReference() | ArtifactContent():
+                # media and other files are not read, references never fetched
+                sanitized_parts.append(part)
 
     findings: dict[str, GuardrailsFinding] = {}
     for rule in rules:
@@ -440,11 +512,13 @@ def guardrails_regex_sanitizer(
     """
     Build a regex-based guardrail sanitizer for a specific rule set.
 
-    The sanitizer applies every rule, in order, to every text part, each rule to the text
-    masked by the rules before it. A rule with an accepted match is a violation, a rule whose
-    matches were all rejected by its validator is a near miss; neither has a score. Accepted
-    matches of rules with a mask are replaced by the mask; other parts pass unchanged. It never
-    raises for the content and logs nothing.
+    The sanitizer applies every rule, in order, to every text part and to the text of every
+    ``ResourceContent`` with a ``text/*`` MIME type, decoded in the charset it declares or
+    UTF-8, each rule to the text masked by the rules before it. A rule with an accepted match
+    is a violation, a rule whose matches were all rejected by its validator is a near miss;
+    neither has a score. Accepted matches of rules with a mask are replaced by the mask, a
+    masked text resource re-encoded with the same MIME type and meta; other parts pass
+    unchecked and unchanged. It logs nothing.
 
     Parameters
     ----------
@@ -456,6 +530,12 @@ def guardrails_regex_sanitizer(
     GuardrailsRedacting
         Sanitizer returning ``GuardrailsUnredactable`` when a violated rule has no mask, and
         otherwise ``GuardrailsRedaction`` with the masked content and no restore.
+
+    Raises
+    ------
+    GuardrailsFailure
+        From the returned sanitizer, when a ``text/*`` resource cannot be decoded in its
+        charset, or its masked text cannot be encoded back, in every mode.
     """
 
     assert len(rules) == len({rule.identifier for rule in rules})  # nosec: B101

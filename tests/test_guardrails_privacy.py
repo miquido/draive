@@ -206,8 +206,8 @@ async def test_privacy_blocking_exception_carries_violations_and_meta_only(
         ("blocking", "no personal data", "passed", "no personal data"),
         ("recording", "mail me: a@b.example", "recorded", "mail me: a@b.example"),
         ("redacting", "mail me: a@b.example", "redacted", "mail me: [EMAIL_1]"),
-        ("blocking", "4111 1111 1111 1112", "passed", "4111 1111 1111 1112"),
-        ("redacting", "4111 1111 1111 1112", "passed", "4111 1111 1111 1112"),
+        ("blocking", "4111111111111112", "passed", "4111111111111112"),
+        ("redacting", "4111111111111112", "passed", "4111111111111112"),
     ),
 )
 async def test_privacy_with_regex_detector_applies_mode(
@@ -284,7 +284,7 @@ async def test_regex_pii_keeps_content_out_of_telemetry_and_logs(
     telemetry: _Telemetry,
     mode: GuardrailsRedactingMode,
 ) -> None:
-    text = f"contact {_SENTINEL} or 4111 1111 1111 1112"
+    text = f"contact {_SENTINEL} or 4111111111111112"
     restore: GuardrailsRestoring | None = None
     async with ctx.scope("test", GuardrailsPrivacy(mode=mode, detecting=_DETECTOR)):
         try:
@@ -462,7 +462,9 @@ async def test_regex_pii_restore_is_repeatable_concurrently(telemetry: _Telemetr
     ("text", "findings"),
     (
         ("4111 1111 1111 1111", {"pii:card": GuardrailsViolation}),
-        ("4111 1111 1111 1112", {"pii:card": GuardrailsNearMiss}),
+        ("4111111111111112", {"pii:card": GuardrailsNearMiss}),
+        # its first three groups are a phone number once the card failed its check
+        ("4111 1111 1111 1112", {"pii:card": GuardrailsNearMiss, "pii:phone": GuardrailsViolation}),
         ("4111-1111-1111-1111", {"pii:card": GuardrailsViolation}),
         ("4111111111111111", {"pii:card": GuardrailsViolation}),
         ("4111-1111 1111-1111", {"pii:card": GuardrailsViolation}),
@@ -471,14 +473,21 @@ async def test_regex_pii_restore_is_repeatable_concurrently(telemetry: _Telemetr
         ("4111 1111 1111 1111 110", {"pii:card": GuardrailsViolation}),
         # 11 digits are no card, only a phone number
         ("41111111111", {"pii:phone": GuardrailsViolation}),
-        # double separators split the run, leaving a 12 digit candidate failing Luhn
-        ("4111  1111 1111 1111", {"pii:card": GuardrailsNearMiss}),
-        ("4111--1111-1111-1111", {"pii:card": GuardrailsNearMiss}),
+        # double separators split the run, leaving a 12 digit candidate failing Luhn, which
+        # frees those digits for the phone check
+        (
+            "4111  1111 1111 1111",
+            {"pii:card": GuardrailsNearMiss, "pii:phone": GuardrailsViolation},
+        ),
+        (
+            "4111--1111-1111-1111",
+            {"pii:card": GuardrailsNearMiss, "pii:phone": GuardrailsViolation},
+        ),
         # adjacent letters or digits
         ("a4111111111111111", {}),
         ("4111111111111111x", {}),
         ("DE89 3704 0044 0532 0130 00", {"pii:iban": GuardrailsViolation}),
-        ("DE88 3704 0044 0532 0130 00", {"pii:iban": GuardrailsNearMiss}),
+        ("DE88370400440532013000", {"pii:iban": GuardrailsNearMiss}),
         ("DE89370400440532013000", {"pii:iban": GuardrailsViolation}),
         ("GB29 NWBK 6016 1331 9268 19", {"pii:iban": GuardrailsViolation}),
         ("xDE89370400440532013000", {}),
@@ -487,7 +496,7 @@ async def test_regex_pii_restore_is_repeatable_concurrently(telemetry: _Telemetr
         ("DE89370400440532013000DE89370400440532013000", {}),
         # both checks failing and passing, the violation wins
         (
-            "4111 1111 1111 1112 and 4111 1111 1111 1111",
+            "4111111111111112 and 4111 1111 1111 1111",
             {"pii:card": GuardrailsViolation},
         ),
     ),
@@ -500,8 +509,8 @@ async def test_regex_pii_cards_and_ibans(text: str, findings: Mapping[str, type]
 @pytest.mark.parametrize(
     "text",
     (
-        "4111 1111 1111 1112",
-        "DE88 3704 0044 0532 0130 00",
+        "4111111111111112",
+        "DE88370400440532013000",
     ),
 )
 async def test_regex_pii_failed_checks_stay_unredacted(text: str) -> None:
@@ -519,9 +528,21 @@ async def test_regex_pii_failed_checks_stay_unredacted(text: str) -> None:
 
 @pytest.mark.asyncio
 async def test_regex_pii_card_inside_iban_is_the_iban() -> None:
-    # the card candidate 3704 0044 0532 0130 00 lies inside both IBANs
+    # the card candidate 3704 0044 0532 0130 00 lies inside the IBAN
     assert await _findings("DE89 3704 0044 0532 0130 00") == {"pii:iban": GuardrailsViolation}
-    assert await _findings("DE88 3704 0044 0532 0130 00") == {"pii:iban": GuardrailsNearMiss}
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_failed_iban_frees_its_digits() -> None:
+    # the card and phone checks still read the digits of an IBAN failing its check
+    result = await _detected("DE88 3704 0044 0532 0130 00")
+
+    assert result.content.to_str() == "DE88 [PHONE_1] 0130 00"
+    assert {rule: type(finding) for rule, finding in result.assessment.findings.items()} == {
+        "pii:iban": GuardrailsNearMiss,
+        "pii:card": GuardrailsNearMiss,
+        "pii:phone": GuardrailsViolation,
+    }
 
 
 @pytest.mark.asyncio
@@ -530,7 +551,28 @@ async def test_regex_pii_card_inside_iban_is_the_iban() -> None:
     (
         ("600700800@example.com", "[EMAIL_1]", {"pii:email": GuardrailsViolation}),
         # a 16 digit card failing Luhn is no phone either
-        ("4111 1111 1111 1112", "4111 1111 1111 1112", {"pii:card": GuardrailsNearMiss}),
+        ("4111111111111112", "4111111111111112", {"pii:card": GuardrailsNearMiss}),
+        # a card failing Luhn does not claim its digits: a phone number among them is redacted
+        (
+            "+44 20 7946 0958",
+            "[PHONE_1]",
+            {"pii:card": GuardrailsNearMiss, "pii:phone": GuardrailsViolation},
+        ),
+        (
+            "+49 30 1234 5678",
+            "[PHONE_1]",
+            {"pii:card": GuardrailsNearMiss, "pii:phone": GuardrailsViolation},
+        ),
+        (
+            "tel 0049 1512 3456789",
+            "tel [PHONE_1]",
+            {"pii:card": GuardrailsNearMiss, "pii:phone": GuardrailsViolation},
+        ),
+        (
+            "4111 1111 1111 1112",
+            "[PHONE_1] 1112",
+            {"pii:card": GuardrailsNearMiss, "pii:phone": GuardrailsViolation},
+        ),
         # 13 digits passing Luhn: a card, not a phone
         ("4222 2222 2222 2", "[CARD_1]", {"pii:card": GuardrailsViolation}),
         ("4111 1111 1111 1111 2026", "[CARD_1] 2026", {"pii:card": GuardrailsViolation}),
@@ -552,6 +594,39 @@ async def test_regex_pii_spans_go_to_the_first_category(
     assert {rule: type(finding) for rule, finding in result.assessment.findings.items()} == (
         findings
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "redacted", "rule"),
+    (
+        ("4111 1111 1111 1111 123", "[CARD_1] 123", "pii:card"),
+        ("card 4111 1111 1111 1111 12/27", "card [CARD_1] 12/27", "pii:card"),
+        ("2026 4111 1111 1111 1111", "2026 [CARD_1]", "pii:card"),
+        ("4111-1111-1111-1111-1", "[CARD_1]-1", "pii:card"),
+        # the longest passing run wins over a shorter one starting further left
+        ("1000 4111 1111 1111 1111", "1000 [CARD_1]", "pii:card"),
+        # of passing runs of equal length the leftmost wins
+        ("4111 1111 1111 1111 0002", "[CARD_1] 0002", "pii:card"),
+        # a group adjacent to a letter is never part of a card
+        ("x2026 4111 1111 1111 1111", "x2026 [CARD_1]", "pii:card"),
+        ("DE89 3704 0044 0532 0130 00 BIC COBADEFFXXX", "[IBAN_1] BIC COBADEFFXXX", "pii:iban"),
+        ("DE89 3704 0044 0532 0130 00 100 EUR", "[IBAN_1] 100 EUR", "pii:iban"),
+        ("DE89370400440532013000 EUR", "[IBAN_1] EUR", "pii:iban"),
+        ("XX12 DE89 3704 0044 0532 0130 00", "XX12 [IBAN_1]", "pii:iban"),
+    ),
+)
+async def test_regex_pii_redacts_passing_runs_inside_a_failed_one(
+    text: str,
+    redacted: str,
+    rule: str,
+) -> None:
+    result = await _detected(text)
+
+    assert result.content.to_str() == redacted
+    assert result.assessment.findings == {rule: GuardrailsViolation(score=None)}
+    assert result.restore is not None
+    assert (await result.restore(result.content)).to_str() == text
 
 
 @pytest.mark.asyncio
@@ -652,6 +727,12 @@ async def test_regex_pii_phone_inside_text() -> None:
         "a@" + "b" * 100_000 + "!",
         "a." * 100_000 + "@",
         "4111 1111 1111 1112 " * 10_000,
+        # one run, every sub-run from a group boundary checked
+        "1 " * 100_000 + "x",
+        "4111 1111 1111 1111 " * 25_000,
+        "AB12 1 " * 30_000,
+        "AB12 C D E F G H I J K L M N O P Q R S T U V W X Y Z " * 2_000,
+        "DE89 3704 0044 0532 0130 00 " * 8_000,
     ),
 )
 async def test_regex_pii_long_adversarial_input_is_linear(text: str) -> None:

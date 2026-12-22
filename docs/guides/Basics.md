@@ -236,6 +236,10 @@ async with ctx.scope(
 rules target prompt injection. A `RegexSanitizationRule` with a `mask` is redacted by replacing the
 match, a rule with `mask=None` can't be redacted.
 
+File parts with a `text/*` MIME type are checked like text, and masked in redacting mode. A text
+file which is not valid UTF-8 fails the check with `GuardrailsFailure`. Images, audio, other files,
+resource references and artifacts pass unchecked.
+
 ```python
 from draive import (
     GuardrailsProtectedContent,
@@ -268,9 +272,9 @@ finds in text:
 | `pii:card`  | 12 to 19 digits passing the Luhn check            |
 | `pii:iban`  | IBANs passing the mod-97 check                    |
 
-Card numbers are matched before phone numbers, so 12 to 19 digits separated only by spaces or
-hyphens which fail the Luhn check stay a `pii:card` near miss and are not redacted as a phone number
-(e.g. `+44 20 7946 0958`).
+A card number or IBAN failing its check is a near miss and doesn't stop the phone check, so
+`+44 20 7946 0958` is redacted as a phone number. A valid card number or IBAN next to other digits
+or words is still found.
 
 In redacting mode each value becomes a placeholder such as `[EMAIL_1]`, equal values share one, and
 `restore` puts the originals back (it is `None` when nothing was replaced). The detector checks text

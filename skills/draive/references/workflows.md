@@ -301,14 +301,16 @@ async with ctx.scope(
   not generic PII/secrets. Custom rules:
   `guardrails_regex_sanitizer(rules=(RegexSanitizationRule(identifier=, pattern=re.compile(..),
   mask="***" | None, validator=None),))` - `mask=None` cannot be redacted; identifiers must be
-  unique. Masks apply only in redacting mode.
+  unique. Masks apply only in redacting mode. `text/*` file parts are checked like text (and
+  masked in redacting mode), a non-UTF-8 text file fails the check; images, audio, other files,
+  links and artifacts pass unchecked.
 - `guardrails_regex_pii_detector()` finds emails, phones, cards (12-19 digits, Luhn) and IBANs
   (mod-97) as `pii:email|phone|card|iban`, replaces them with `[EMAIL_1]`-style placeholders and
-  restores them. Any non-text part fails the check. Cards are matched before phones: 12-19 digits
-  split only by spaces or hyphens which fail Luhn (e.g. `+44 20 7946 0958`) stay a `pii:card` near
-  miss, not redacted. Placeholders are numbered per call: restore only content derived from the
-  same protected result, and not into automatically rendered or fetched output (e.g. links) unless
-  intended, as restoring puts personal data back.
+  restores them. Any non-text part fails the check. A card or IBAN failing its check is a near miss
+  and doesn't stop the phone check (`+44 20 7946 0958` is redacted as a phone); a valid card or
+  IBAN next to other digits or words is still found. Placeholders are numbered per call: restore
+  only content derived from the same protected result, and not into automatically rendered or
+  fetched output (e.g. links) unless intended, as restoring puts personal data back.
 - Near misses are recorded, never enforced: OpenAI/Mistral scores at or above `near_miss_floor` on
   their moderation configs (off unless set), validator-rejected safety matches, cards/IBANs
   failing their check, and Bedrock entries with action `NONE` which are `detected` (detect mode) or

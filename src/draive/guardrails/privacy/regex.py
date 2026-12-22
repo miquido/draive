@@ -1,5 +1,7 @@
 import re
+import string
 from collections.abc import Callable, Iterator, Mapping, MutableSequence, MutableSet, Sequence, Set
+from itertools import accumulate
 from typing import Any, NamedTuple
 
 from draive.guardrails.types import (
@@ -20,6 +22,7 @@ __all__ = ("guardrails_regex_pii_detector",)
 # character in exactly one way, and the lookbehinds stop attempts inside a run of characters.
 # Adjacency is checked against ASCII letters and digits, so that text without spaces between
 # words (e.g. CJK) does not hide a number.
+_ASCII_ALNUM: frozenset[str] = frozenset(string.ascii_letters + string.digits)
 
 _EMAIL: re.Pattern[str] = re.compile(
     r"(?<![A-Za-z0-9._%+-])"
@@ -27,10 +30,13 @@ _EMAIL: re.Pattern[str] = re.compile(
     # a trailing dot ending a sentence is not a further character of the domain
     r"(?![A-Za-z0-9-]|\.[A-Za-z0-9-])"
 )
-_IBAN: re.Pattern[str] = re.compile(
-    r"(?<![A-Za-z0-9])[A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]){1,30}(?![A-Za-z0-9])"
-)
-_CARD: re.Pattern[str] = re.compile(r"(?<![A-Za-z0-9])[0-9](?:[ -]?[0-9]){11,18}(?![A-Za-z0-9])")
+# cards and IBANs are found as maximal runs of groups, each run matched once and never
+# backtracked; candidates are the parts of a run from a group boundary to a group boundary
+_IBAN_RUN: re.Pattern[str] = re.compile(r"[A-Z0-9]++(?: [A-Z0-9]++)*+")
+_IBAN_GROUP: re.Pattern[str] = re.compile(r"[A-Z0-9]+")
+_IBAN_HEAD: re.Pattern[str] = re.compile(r"[A-Z]{2}[0-9]{2}")
+_CARD_RUN: re.Pattern[str] = re.compile(r"[0-9]++(?:[ -][0-9]++)*+")
+_CARD_GROUP: re.Pattern[str] = re.compile(r"[0-9]+")
 # digits of a phone number: E.164 allows at most 15, a national number has at least 9
 _NATIONAL_DIGITS: range = range(9, 16)
 _INTERNATIONAL_DIGITS: range = range(8, 16)
@@ -75,59 +81,74 @@ def _phone_candidates(text: str) -> Iterator[tuple[int, int]]:
         yield match.span()
 
 
-def _unchecked(candidate: str) -> bool:
-    return True  # emails and phone numbers have no check digits
+# a doubled digit with its digits summed
+_LUHN_DOUBLED: dict[int, int] = str.maketrans("0123456789", "0246813579")
+# letters count as 10 to 35
+_IBAN_LETTERS: dict[int, str] = str.maketrans(
+    {letter: str(value) for value, letter in enumerate(string.ascii_uppercase, start=10)}
+)
 
 
-def _luhn_valid(candidate: str) -> bool:
-    checksum: int = 0
-    for position, character in enumerate(reversed(candidate.replace(" ", "").replace("-", ""))):
-        digit: int = int(character)
-        # every second digit from the right is doubled and its digits summed
-        checksum += sum(divmod(digit * 2, 10)) if position % 2 else digit
-
-    return checksum % 10 == 0
+def _luhn_valid(digits: str) -> bool:
+    reversed_digits: str = digits[::-1]
+    # every second digit from the right is doubled; the code of an ASCII digit is 48 + digit
+    summed: bytes = (reversed_digits[::2] + reversed_digits[1::2].translate(_LUHN_DOUBLED)).encode()
+    return (sum(summed) - 48 * len(summed)) % 10 == 0
 
 
-def _iban_valid(candidate: str) -> bool:
-    compact: str = candidate.replace(" ", "")
-    # letters count as 10 to 35, as int(character, 36) maps them
-    rearranged: str = "".join(str(int(character, 36)) for character in compact[4:] + compact[:4])
-    return int(rearranged) % 97 == 1
+def _iban_valid(compact: str) -> bool:
+    return int((compact[4:] + compact[:4]).translate(_IBAN_LETTERS)) % 97 == 1
 
 
-class _Category(NamedTuple):
+class _Matched(NamedTuple):
+    # every candidate is a violation: emails and phone numbers have no check digits
     rule: str
     label: str
     candidates: Callable[[str], Iterator[tuple[int, int]]]
+
+
+class _Checked(NamedTuple):
+    rule: str
+    label: str
+    run: re.Pattern[str]
+    group: re.Pattern[str]
+    # what a candidate starts with
+    head: re.Pattern[str]
+    # characters of a candidate without its separators
+    lengths: range
+    # takes the candidate without its separators
     verified: Callable[[str], bool]
 
 
-# detection order: each span goes to the first category reporting it
-_CATEGORIES: tuple[_Category, ...] = (
-    _Category(
+# detection order: each span goes to the first category reporting it as a violation
+_CATEGORIES: tuple[_Matched | _Checked, ...] = (
+    _Matched(
         rule="pii:email",
         label="EMAIL",
         candidates=_pattern_candidates(_EMAIL),
-        verified=_unchecked,
     ),
-    _Category(
+    _Checked(
         rule="pii:iban",
         label="IBAN",
-        candidates=_pattern_candidates(_IBAN),
+        run=_IBAN_RUN,
+        group=_IBAN_GROUP,
+        head=_IBAN_HEAD,
+        lengths=range(5, 35),
         verified=_iban_valid,
     ),
-    _Category(
+    _Checked(
         rule="pii:card",
         label="CARD",
-        candidates=_pattern_candidates(_CARD),
+        run=_CARD_RUN,
+        group=_CARD_GROUP,
+        head=_CARD_GROUP,
+        lengths=range(12, 20),
         verified=_luhn_valid,
     ),
-    _Category(
+    _Matched(
         rule="pii:phone",
         label="PHONE",
         candidates=_phone_candidates,
-        verified=_unchecked,
     ),
 )
 
@@ -136,26 +157,85 @@ _PLACEHOLDER: re.Pattern[str] = re.compile(
 )
 
 
+def _run_candidates(
+    text: str,
+    run: re.Match[str],
+    category: _Checked,
+) -> Iterator[tuple[int, int, str]]:
+    # every part of the run from a group boundary to a group boundary within the lengths, with
+    # its head, and not adjacent to a further ASCII letter or digit; at most lengths.stop - 1
+    # parts start at each group, so the search stays linear in the run length
+    groups: Sequence[tuple[int, int]] = [
+        group.span() for group in category.group.finditer(text, run.start(), run.end())
+    ]
+    compact: str = "".join(text[start:end] for start, end in groups)
+    offsets: Sequence[int] = list(accumulate((end - start for start, end in groups), initial=0))
+    first: int = 1 if run.start() > 0 and text[run.start() - 1] in _ASCII_ALNUM else 0
+    stop: int = len(groups) - (1 if text[run.end() : run.end() + 1] in _ASCII_ALNUM else 0)
+    for head in range(first, stop):
+        if category.head.match(text, *groups[head]) is None:
+            continue
+
+        for tail in range(head + 1, stop + 1):
+            length: int = offsets[tail] - offsets[head]
+            if length >= category.lengths.stop:
+                break
+
+            if length in category.lengths:
+                yield groups[head][0], groups[tail - 1][1], compact[offsets[head] : offsets[tail]]
+
+
+def _checked_spans(
+    text: str,
+    category: _Checked,
+    *,
+    claimed: bytearray,
+    missed: MutableSet[str],
+) -> Iterator[tuple[int, int]]:
+    for run in category.run.finditer(text):
+        checked: bool = False
+        # longest first and then leftmost: the caller takes each span not overlapping one taken
+        passing: MutableSequence[tuple[int, int, int]] = []
+        for start, end, value in _run_candidates(text, run, category):
+            if 1 in claimed[start:end]:
+                continue  # an earlier category reported this span
+
+            checked = True
+            if category.verified(value):
+                passing.append((-len(value), start, end))
+
+        if checked and not passing:
+            missed.add(category.rule)  # no candidate of the run passed, left unredacted
+
+        for _, start, end in sorted(passing):
+            yield start, end
+
+
 def _detected_spans(
     text: str,
     *,
     violated: MutableSet[str],
     missed: MutableSet[str],
-) -> Sequence[tuple[int, int, _Category]]:
+) -> Sequence[tuple[int, int, _Matched | _Checked]]:
+    # only violations claim their span: text failing a check stays open to later categories
     claimed: bytearray = bytearray(len(text))
-    spans: MutableSequence[tuple[int, int, _Category]] = []
+    spans: MutableSequence[tuple[int, int, _Matched | _Checked]] = []
     for category in _CATEGORIES:
-        for start, end in category.candidates(text):
+        violations: Iterator[tuple[int, int]]
+        match category:
+            case _Matched():
+                violations = category.candidates(text)
+
+            case _Checked():
+                violations = _checked_spans(text, category, claimed=claimed, missed=missed)
+
+        for start, end in violations:
             if 1 in claimed[start:end]:
-                continue  # an earlier category reported this span
+                continue  # an earlier category or a longer span of the run reported this span
 
             claimed[start:end] = b"\x01" * (end - start)
-            if category.verified(text[start:end]):
-                violated.add(category.rule)
-                spans.append((start, end, category))
-
-            else:
-                missed.add(category.rule)  # failed its check, left unredacted
+            violated.add(category.rule)
+            spans.append((start, end, category))
 
     return sorted(spans, key=lambda span: span[0])
 
@@ -276,9 +356,12 @@ def guardrails_regex_pii_detector() -> GuardrailsRedacting:
 
     The detector finds emails (``pii:email``), IBANs (``pii:iban``), payment card numbers
     (``pii:card``) and phone numbers (``pii:phone``) in the text parts of the content, in that
-    order: a span reported by one category is not checked by the later ones. A card number
-    must pass the Luhn check and an IBAN its mod-97 check; a candidate failing its check is a
-    near miss and stays unredacted. Findings have no score.
+    order: a span one category reports as a violation is not checked by the later ones. A
+    card number must pass the Luhn check and an IBAN its mod-97 check. Cards and IBANs are
+    checked as runs of groups and as every part of such a run from a group boundary to a
+    group boundary; the passing parts are violations, the longest taken first and then the
+    leftmost. A run with no passing part is a near miss, stays unredacted and is still
+    checked by the later categories. Findings have no score.
 
     Every violation is replaced by a numbered placeholder such as ``[EMAIL_1]``, counted per
     category in order of first occurrence and skipping placeholders the content already

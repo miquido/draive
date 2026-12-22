@@ -65,8 +65,9 @@
 - The pass-everything defaults of moderation and quality guardrails are removed.
 - Bedrock guardrail requests send `outputScope="FULL"` in both directions.
 - `GuardrailsQualityException` keeps the evaluator report in `meta`, taken from the assessment.
-- The regex safety sanitizer no longer raises; its 3 masking rules block in blocking mode and mask
-    only in redacting mode.
+- The regex safety sanitizer no longer raises on a violation; its 3 masking rules block in blocking
+    mode and mask only in redacting mode. It now checks `text/*` resources like text, and fails with
+    `GuardrailsFailure` on one which is not valid UTF-8.
 - `violations` of the moderation exceptions is `Mapping[str, GuardrailsViolation]` (was
     `Mapping[str, float]`), as on every guardrails exception of a kind.
 - Bedrock findings no longer carry the score 1.0; grounding findings carry the service's score and
