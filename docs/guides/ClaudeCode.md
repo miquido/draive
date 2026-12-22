@@ -1138,9 +1138,9 @@ another state directory - do not deny it: a state directory within the home is h
 `Bash` with the home, one outside of it, and the transcripts of its sessions with it, stays readable
 to them unless it is listed in their `denied_reads`. With `ClaudeCodeNoSandbox` a `Bash` command can
 read every session of the state directory. A configured `directory` is yours and shared by every run
-which uses it. The state directory itself is not changed by draive, a call warns when it is
-accessible by its group or others. The session key is
-`ClaudeCodeSessions.identifier(agent_uri, thread)`.
+which uses it. The state directory itself is not changed by draive, a call records the
+`claude_code.state_directory_open` attribute when it is accessible by its group or others. The
+session key is `ClaudeCodeSessions.identifier(agent_uri, thread)`.
 
 Calls of the same session wait for each other - an exclusive `flock` of
 `<state_directory>/runs/<session key>.lock` is held for the whole call, the wait counts into

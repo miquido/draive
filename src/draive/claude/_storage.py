@@ -23,8 +23,6 @@ __all__ = (
     "unavailable_on_os_error",
 )
 
-_reported: Final[set[str]] = set()  # state directories reported by this process
-
 
 @contextmanager
 def unavailable_on_os_error(
@@ -143,19 +141,14 @@ class ClaudeCodeSessionRoot:
         self.runs.chmod(0o700)  # also when it exists, it is ours
 
     def open_to_others(self) -> bool:
-        """Check if the state directory is accessible by its group or everybody, once a process.
+        """Check if the state directory is accessible by its group or everybody.
 
         Returns
         -------
         bool
-            Whether it is accessible by others and was not reported by this process yet.
+            Whether it is accessible by others.
         """
-        key: str = f"open:{self.state_directory}"
-        if key in _reported or not stat.S_IMODE(self.state_directory.stat().st_mode) & 0o077:
-            return False
-
-        _reported.add(key)
-        return True
+        return bool(stat.S_IMODE(self.state_directory.stat().st_mode) & 0o077)
 
 
 def parent_path() -> Path:
@@ -228,15 +221,12 @@ async def prepare_session_root(
     root: ClaudeCodeSessionRoot,
     /,
 ) -> None:
-    """Create the shared directories of a session root, warns about what needs attention."""
+    """Create the shared directories of a session root, records a state directory open to others."""
     with unavailable_on_os_error("Claude Code could not prepare its session state"):
         await asyncio.to_thread(root.prepare)
         if await asyncio.to_thread(root.open_to_others):
-            ctx.log_warning(
-                f"The Claude Code state directory {root.state_directory} is accessible by its"
-                " group or others, sessions of its runs are only isolated by their own"
-                " directories"
-            )
+            # sessions of its runs are only isolated by their own directories then
+            ctx.record_info(attributes={"claude_code.state_directory_open": True})
 
 
 @asynccontextmanager

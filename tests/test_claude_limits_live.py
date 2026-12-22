@@ -162,7 +162,7 @@ async def test_a_run_with_allowed_paths_deep_within_a_hidden_directory_starts(
             directory=str(work),
             launch=launch_at(str(root / "runs" / "one" / "launch")),
         )
-        arguments = ClaudeCodeLaunch.prepare_arguments(config)
+        arguments = ClaudeCodeLaunch._prepare_arguments(config)
         assert sum(len(argument) + 1 for argument in arguments) < _ARGMAX // 10
         # the rules are the reason for this layout - they fit no argument nor settings file
         rules = list(file_tool_denials(config, workspace))

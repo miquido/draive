@@ -1006,7 +1006,7 @@ def prepare_arguments(
     **arguments: Any,
 ) -> Sequence[str]:
     """Arguments of a launch."""
-    return ClaudeCodeLaunch.prepare_arguments(config, **arguments)
+    return ClaudeCodeLaunch._prepare_arguments(config, **arguments)
 
 
 def launch_files(
@@ -1016,7 +1016,7 @@ def launch_files(
     workspace: ClaudeCodeWorkspace = WORKSPACE,
 ) -> Mapping[str, str]:
     """Contents of the files of a launch by their names."""
-    return ClaudeCodeLaunch.prepare_files(config, workspace=workspace)
+    return ClaudeCodeLaunch._prepare_files(config, workspace=workspace)
 
 
 def denials_of(
@@ -1049,7 +1049,7 @@ def settings_of(
     **arguments: Any,
 ) -> Any:
     """Settings of a launch."""
-    return ClaudeCodeLaunch.prepare_settings(config, workspace=workspace, **arguments)
+    return ClaudeCodeLaunch._prepare_settings(config, workspace=workspace, **arguments)
 
 
 def mcp_servers_of(

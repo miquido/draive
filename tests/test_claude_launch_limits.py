@@ -234,7 +234,7 @@ STRESS: Sequence[Any] = (
 
 
 def _arguments(scenario: Scenario) -> Sequence[str]:
-    return ClaudeCodeLaunch.prepare_arguments(scenario.config)
+    return ClaudeCodeLaunch._prepare_arguments(scenario.config)
 
 
 def _launch(scenario: Scenario) -> ClaudeCodeLaunch:
@@ -248,7 +248,7 @@ def _launch(scenario: Scenario) -> ClaudeCodeLaunch:
 
 
 def _environment(scenario: Scenario) -> Mapping[str, str]:
-    return ClaudeCodeLaunch.prepare_environment(
+    return ClaudeCodeLaunch._prepare_environment(
         scenario.config, workspace=scenario.workspace, parent={}
     )
 
@@ -339,7 +339,7 @@ def test_content_of_the_configuration_never_appears_on_the_command_line(tmp_path
     )
     arguments = launch.arguments
     request = json.dumps(launch.initialize_request())
-    environment = ClaudeCodeLaunch.prepare_environment(config, workspace=workspace, parent={})
+    environment = ClaudeCodeLaunch._prepare_environment(config, workspace=workspace, parent={})
 
     for kind, marker in SENTINELS.items():
         assert not any(marker in argument for argument in arguments), kind

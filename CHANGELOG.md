@@ -134,6 +134,13 @@
     login keychain of the user, and sandboxed runs create empty directories (`bridge-spawn`,
     `daemon`, `debug`, `telemetry` and others) in the `.claude` of the run home, the `~/.claude` of
     the user with the default store.
+- **Breaking:** the static helpers of `ClaudeCodeLaunch` used only to build a launch -
+    `prepare_settings`, `prepare_files`, `prepare_arguments`, `prepare_environment`,
+    `inherited_environment`, `verify_connectors`, `verify_sandbox`, `verify_claude_md` and
+    `verify_allowed_servers` - are private; build a launch with `ClaudeCodeLaunch.of`.
+- A Claude Code call whose session state directory is accessible by its group or others records
+    the `claude_code.state_directory_open` attribute on every such call instead of logging a
+    warning once a process.
 
 ### Fixed
 
