@@ -2,6 +2,7 @@ from draive.agents.agent import Agent
 from draive.agents.group import AgentsGroup
 from draive.agents.state import AgentMemory
 from draive.agents.types import (
+    AgentDiscarding,
     AgentException,
     AgentExecuting,
     AgentIdentity,
@@ -21,6 +22,8 @@ from draive.agents.types import (
     AgentMessage,
     AgentMessageHandled,
     AgentReentrant,
+    AgentResuming,
+    AgentSending,
     AgentThread,
     AgentThreadBusy,
     AgentTurnLost,
@@ -30,6 +33,7 @@ from draive.agents.types import (
 
 __all__ = (
     "Agent",
+    "AgentDiscarding",
     "AgentException",
     "AgentExecuting",
     "AgentIdentity",
@@ -50,6 +54,8 @@ __all__ = (
     "AgentMessage",
     "AgentMessageHandled",
     "AgentReentrant",
+    "AgentResuming",
+    "AgentSending",
     "AgentThread",
     "AgentThreadBusy",
     "AgentTurnLost",

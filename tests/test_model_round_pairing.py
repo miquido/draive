@@ -156,3 +156,30 @@ async def test_paired_context_is_passed_without_a_warning(
 
     assert contexts == [(*_PAIRED, _MESSAGE)]
     assert not _warnings(caplog)
+
+
+# FR-47 acceptance 7
+@pytest.mark.asyncio
+async def test_responses_are_passed_in_request_order(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    model, contexts = _answering_model()
+    response_b = ModelToolResponse.of("b", tool="lookup", content="other")
+    context: ModelContext = (_REQUESTING, ModelInput.of(response_b, _RESPONSE_A))
+    memory = AgentMemory.volatile()
+    thread = AgentThread.of(uuid4(), agent_uri="agent://helper")
+
+    async with ctx.scope("test", model, thread):
+        await memory.remember(thread=thread, context=context)
+        await Step.sequence(
+            memory.recall_step(),
+            Step.looping_completion(),
+            memory.remember_step(),
+        ).process()
+        recalled = await memory.recall(thread=thread, context=())
+
+    assert contexts == [(_REQUESTING, ModelInput.of(_RESPONSE_A, response_b))]
+    assert tuple(recalled) == (*context, _ANSWER)
+    (warning,) = _warnings(caplog)
+    assert "added: 0, dropped: 0, moved: 2" in warning

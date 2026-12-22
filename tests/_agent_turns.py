@@ -1,0 +1,244 @@
+"""Shared part of the tests of agent turns.
+
+Everything here uses a memory only through the ``AgentMemory`` methods, so the tests built with it
+run against any memory providing turns.
+"""
+
+from asyncio import Event, timeout
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    MutableSequence,
+    Sequence,
+)
+from typing import Any
+from uuid import UUID
+
+from draive.agents import (
+    Agent,
+    AgentIdentity,
+    AgentMemory,
+    AgentMemoryTurns,
+    AgentMessage,
+    AgentThread,
+)
+from draive.models import (
+    GenerativeModel,
+    ModelContext,
+    ModelInput,
+    ModelOutput,
+    ModelOutputChunk,
+    ModelToolRequest,
+    ModelToolResponse,
+    ModelTools,
+)
+from draive.multimodal import MultimodalContent, MultimodalContentPart, TextContent
+from draive.tools import Tool, Toolbox
+
+# Gives the memory of one storage. Called again after an interruption, it can give another
+# instance using the same storage, as a restarted process would.
+type MemoryFactory = Callable[[], AgentMemory]
+type Recorded = ModelOutput | ModelToolResponse
+type Script = Sequence[ModelOutputChunk | Exception | Event | Callable[[], Awaitable[None]]]
+
+
+class Interruption(Exception):
+    pass
+
+
+class ScriptedModel:
+    """Model running one script per completion and recording the context of each.
+
+    Chunks of a script are streamed, exceptions raised, events and callables awaited.
+    """
+
+    def __init__(self, *scripts: Script) -> None:
+        self._scripts: MutableSequence[Script] = list(scripts)
+        self.contexts: MutableSequence[ModelContext] = []
+        self.state: GenerativeModel = GenerativeModel(generating=self._generating)
+
+    def extend(self, *scripts: Script) -> None:
+        self._scripts.extend(scripts)
+
+    async def _generating(
+        self,
+        *,
+        instructions: str,
+        tools: ModelTools,
+        context: ModelContext,
+        output: Any,
+        **extra: Any,
+    ) -> AsyncGenerator[ModelOutputChunk]:
+        self.contexts.append(tuple(context))
+        if not self._scripts:
+            raise AssertionError("Unexpected completion")
+
+        for item in self._scripts.pop(0):
+            if isinstance(item, Exception):
+                raise item
+
+            elif isinstance(item, Event):
+                await item.wait()
+
+            elif callable(item):
+                await item()
+
+            else:
+                yield item
+
+
+IDENTITY: AgentIdentity = AgentIdentity.of(uri="agent://tested", name="tested")
+
+
+def agent_with(
+    memory: AgentMemory,
+    *tools: Tool,
+    identity: AgentIdentity = IDENTITY,
+    max_iterations: int | None = 32,
+) -> Agent:
+    return Agent.generative(
+        identity,
+        instructions="",
+        tools=Toolbox.of(tools),
+        memory=memory,
+        max_iterations=max_iterations,
+    )
+
+
+def message(text: str, thread: UUID) -> AgentMessage:
+    return AgentMessage.of(text, thread=thread)
+
+
+def element(of: AgentMessage) -> ModelInput:
+    """What the message is stored as."""
+    return ModelInput.of(of.content, meta=of.meta.with_identifier(of.identifier))
+
+
+def text(value: str) -> TextContent:
+    return TextContent.of(value)
+
+
+def answer(value: str) -> ModelOutput:
+    return ModelOutput.of(MultimodalContent.of(value))
+
+
+def request(identifier: str, tool: str, **arguments: Any) -> ModelToolRequest:
+    return ModelToolRequest.of(identifier, tool=tool, arguments=arguments)
+
+
+def response(of: ModelToolRequest, content: str) -> ModelToolResponse:
+    return ModelToolResponse.of(of.identifier, tool=of.tool, content=content)
+
+
+def direct_output(of: ModelToolRequest, content: str) -> ModelOutput:
+    return ModelOutput.of(
+        MultimodalContent.of(
+            TextContent.of(content, meta={"tool": of.tool, "request": of.identifier})
+        )
+    )
+
+
+async def collected(stream: AsyncGenerator[Any]) -> str:
+    """Text of the whole stream, events not included."""
+    return MultimodalContent.of(
+        *[chunk async for chunk in stream if isinstance(chunk, MultimodalContentPart)]
+    ).to_str()
+
+
+def probe(thread: UUID, *, uri: str = IDENTITY.uri) -> AgentThread:
+    """A new execution on the thread."""
+    return AgentThread.of(thread, agent_uri=uri)
+
+
+async def history(memory: AgentMemory, thread: UUID, *, uri: str = IDENTITY.uri) -> ModelContext:
+    return tuple(await memory.recall(probe(thread, uri=uri), ()))
+
+
+async def stored(memory: AgentMemory, thread: UUID, *, uri: str = IDENTITY.uri) -> ModelContext:
+    """History with all of the pending work. Takes the queue as the next turn would.
+
+    It also proves that the turn of the thread is free.
+    """
+    execution: AgentThread = probe(thread, uri=uri)
+    async with timeout(1):
+        context: ModelContext = tuple(await memory.begin(execution, None))
+
+    memory.release(execution)
+    return context
+
+
+async def _nothing(item: Any) -> None:
+    pass
+
+
+def hooked(
+    memory: AgentMemory,
+    *,
+    recording: Callable[[Recorded], Awaitable[None]] = _nothing,
+    recorded: Callable[[Recorded], Awaitable[None]] = _nothing,
+    finishing: Callable[[ModelContext], Awaitable[None]] = _nothing,
+    receiving: Callable[[Sequence[ModelInput]], Awaitable[None]] = _nothing,
+) -> AgentMemory:
+    """The memory calling back before and after records, before finish and after receive."""
+
+    async def acquiring(thread: AgentThread, **extra: Any) -> None:
+        pass  # part of begin and discard
+
+    async def record(thread: AgentThread, *items: Recorded, **extra: Any) -> None:
+        for item in items:
+            await recording(item)
+
+        await memory.record(thread, *items)
+        for item in items:
+            await recorded(item)
+
+    async def finish(
+        thread: AgentThread, context: ModelContext, **extra: Any
+    ) -> Sequence[ModelInput]:
+        await finishing(context)
+        return await memory.finish(thread, context)
+
+    async def receive(thread: AgentThread, **extra: Any) -> Sequence[ModelInput]:
+        messages: Sequence[ModelInput] = await memory.receive(thread)
+        await receiving(messages)
+        return messages
+
+    return AgentMemory(
+        preparing=memory.prepare,
+        recalling=memory.recall,
+        remembering=memory.remember,
+        turns=AgentMemoryTurns(
+            acquiring=acquiring,
+            releasing=memory.release,
+            beginning=memory.begin,
+            receiving=receive,
+            recording=record,
+            finishing=finish,
+            enqueuing=memory.enqueue,
+            discarding=memory.discard,
+        ),
+    )
+
+
+def raising_on[Item](matching: Callable[[Item], bool]) -> Callable[[Item], Awaitable[None]]:
+    async def raising(item: Item) -> None:
+        if matching(item):
+            raise Interruption
+
+    return raising
+
+
+def is_requesting(item: Any) -> bool:
+    return isinstance(item, ModelOutput) and bool(item.tool_requests)
+
+
+def is_final(item: Any) -> bool:
+    return isinstance(item, ModelOutput) and not item.tool_requests
+
+
+def is_response_of(identifier: str) -> Callable[[Any], bool]:
+    def matching(item: Any) -> bool:
+        return isinstance(item, ModelToolResponse) and item.identifier == identifier
+
+    return matching

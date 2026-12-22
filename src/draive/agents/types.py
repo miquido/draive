@@ -17,6 +17,7 @@ from draive.tools import Tool
 from draive.utils import ProcessingEvent
 
 __all__ = (
+    "AgentDiscarding",
     "AgentException",
     "AgentExecuting",
     "AgentIdentity",
@@ -36,6 +37,8 @@ __all__ = (
     "AgentMessage",
     "AgentMessageHandled",
     "AgentReentrant",
+    "AgentResuming",
+    "AgentSending",
     "AgentThread",
     "AgentThreadBusy",
     "AgentTurnLost",
@@ -341,10 +344,82 @@ class AgentExecuting(Protocol):
 
 
 @runtime_checkable
+class AgentSending(Protocol):
+    """Runtime contract implemented by callables queuing messages for an agent.
+
+    Returns
+    -------
+    None
+        Completes once the message has been stored.
+    """
+
+    async def __call__(
+        self,
+        message: AgentMessage,
+    ) -> None:
+        """Queue a message for the current or a later turn of its thread.
+
+        Parameters
+        ----------
+        message : AgentMessage
+            Fully prepared agent message with thread and metadata.
+
+        Returns
+        -------
+        None
+            Completes once the message has been stored, without waiting for an answer.
+        """
+        ...
+
+
+@runtime_checkable
+class AgentResuming(Protocol):
+    """Runtime contract implemented by callables continuing the work of an agent.
+
+    Returns
+    -------
+    AsyncGenerator[MultimodalContentPart | ProcessingEvent]
+        Stream produced while continuing the thread.
+    """
+
+    def __call__(self) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
+        """Continue the thread of the ``AgentThread`` bound in scope.
+
+        Returns
+        -------
+        AsyncGenerator[MultimodalContentPart | ProcessingEvent]
+            Stream of visible output chunks and processing events, empty when there
+            is nothing to continue.
+        """
+        ...
+
+
+@runtime_checkable
+class AgentDiscarding(Protocol):
+    """Runtime contract implemented by callables dropping unfinished work of an agent.
+
+    Returns
+    -------
+    None
+        Completes once the work has been dropped.
+    """
+
+    async def __call__(self) -> None:
+        """Drop unfinished work of the ``AgentThread`` bound in scope.
+
+        Returns
+        -------
+        None
+            Completes once the work has been dropped.
+        """
+        ...
+
+
+@runtime_checkable
 class AgentMemoryPreparing(Protocol):
     """Runtime contract implemented by ``AgentMemory`` prepare callables.
 
-    Called lazily before each recall within a turn. Implementations must be
+    Called lazily at the start of each turn. Implementations must be
     idempotent per agent and thread - preparation may run once per turn and
     only the memory implementation knows whether an agent-thread pair is
     already prepared.

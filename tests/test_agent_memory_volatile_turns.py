@@ -1521,6 +1521,30 @@ async def test_message_of_the_history_behind_a_direct_output_is_not_lost() -> No
     assert _stored(memory, thread) == ((*answered, m), (), ())
 
 
+# FR-54 acceptance 6
+@pytest.mark.parametrize("discarded", [False, True])
+@pytest.mark.asyncio
+async def test_message_of_the_history_joins_the_answered_part(discarded: bool) -> None:
+    memory = AgentMemory.volatile()
+    thread = _thread()
+    s, n = _message("s"), _message("n")
+    await memory.remember(thread, (_requesting("a"), s))
+    await memory.begin(thread, None)
+    await memory.record(thread, _response("a"), _direct_output("a"))
+    await memory.enqueue(thread, n)
+    assert await memory.receive(thread) == (n,)
+    memory.release(thread)
+
+    snapshot = (_requesting("a"), ModelInput.of(_response("a")), _direct_output("a"), s)
+    if discarded:
+        await memory.discard(thread)
+        assert _stored(memory, thread) == (snapshot, (), ())
+
+    else:
+        assert await memory.begin(thread, None) == (*snapshot, n)
+        assert _stored(memory, thread) == (snapshot, (n,), ())
+
+
 # FR-54 - exact for every short sequence of items
 @pytest.mark.parametrize(
     "snapshot",

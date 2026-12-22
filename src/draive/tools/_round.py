@@ -1,4 +1,11 @@
-from collections.abc import AsyncGenerator, Collection, Mapping, MutableMapping, MutableSequence
+from collections.abc import (
+    AsyncGenerator,
+    Collection,
+    Mapping,
+    MutableMapping,
+    MutableSequence,
+    Sequence,
+)
 from typing import Any
 
 from haiway import ctx
@@ -16,10 +23,24 @@ from draive.models import (
     ModelTools,
     model_output_blocks,
 )
-from draive.models._context import ContextPairing, context_pairing
+from draive.models._context import (
+    ContextAwaitingModel,
+    ContextAwaitingTools,
+    ContextComplete,
+    ContextPairing,
+    context_continuation,
+    context_paired,
+    context_pairing,
+)
 from draive.models.types import ModelOutputStream
 from draive.multimodal import MultimodalContent, MultimodalContentPart
-from draive.tools.toolbox import Toolbox
+from draive.tools.toolbox import (
+    Toolbox,
+    ToolResponseRecording,
+    handled_requests,
+    recorded_output,
+    resumed_requests,
+)
 from draive.utils import ProcessingEvent
 
 __all__ = (
@@ -27,6 +48,7 @@ __all__ = (
     "ToolsRoundItem",
     "completion_round",
     "model_round",
+    "resumed_round",
     "tools_round",
 )
 
@@ -122,19 +144,70 @@ async def model_round(
     yield ModelOutput.of(*model_output_blocks(chunks))
 
 
-async def tools_round(
+def tools_round(
     toolbox: Toolbox,
     requests: Collection[ModelToolRequest],
     /,
+    *,
+    recording: ToolResponseRecording | None = None,
 ) -> AsyncGenerator[ToolsRoundItem]:
     # Streams the tool responses, events and direct output parts, then yields
     # ModelInput with the responses followed by ModelOutput with the direct output
     # when any tool produced it - tools output ends the loop.
+    return _tools_round(
+        handled_requests(toolbox, requests, recording=recording),
+        recorded_parts=(),
+    )
+
+
+def resumed_round(
+    toolbox: Toolbox,
+    context: ModelContext,
+    /,
+    *,
+    recording: ToolResponseRecording,
+) -> AsyncGenerator[ToolsRoundItem]:
+    # Completes the last round of the context as tools_round does. Only the requests without
+    # a response are resumed, the output of the others is not streamed again, but it is a part
+    # of the direct output.
+    requests: Sequence[ModelToolRequest] = ()
+    responses: Sequence[ModelToolResponse] = ()
+    # paired - each request has its response, the ones to resume that of an interrupted call
+    for element in context_paired(context):
+        match element:
+            case ModelOutput():
+                requests = element.tool_requests
+                responses = ()
+
+            case ModelInput():
+                responses = (*responses, *element.tool_responses)
+
+    unanswered: Sequence[ModelToolRequest] = ()
+    match context_continuation(context):
+        case ContextAwaitingTools() as awaiting:
+            unanswered = awaiting.requests
+
+        case ContextAwaitingModel() | ContextComplete():
+            pass  # nothing to resume, but the direct output can be missing
+
+    return _tools_round(
+        resumed_requests(toolbox, unanswered, recording=recording),
+        recorded_parts=tuple(
+            part
+            for request, response in zip(requests, responses, strict=True)
+            for part in recorded_output(toolbox, request, response)
+        ),
+    )
+
+
+async def _tools_round(
+    tools_stream: AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart],
+    /,
+    *,
+    recorded_parts: Sequence[MultimodalContentPart],
+) -> AsyncGenerator[ToolsRoundItem]:
     responses: MutableSequence[ModelToolResponse] = []
     tools_output: MutableMapping[str, MutableSequence[MultimodalContentPart]] = {}
-    tools_stream: AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart] = (
-        toolbox.handle(requests)
-    )
     try:
         async for chunk in tools_stream:
             if isinstance(chunk, ModelToolResponse):
@@ -151,8 +224,11 @@ async def tools_round(
     ctx.log_debug("...received tool responses...")
     yield ModelInput.of(*responses)
 
-    if tools_output:
+    if recorded_parts or tools_output:
         ctx.log_debug("...tools generated output...")
         yield ModelOutput.of(
-            MultimodalContent.of(*(part for parts in tools_output.values() for part in parts))
+            MultimodalContent.of(
+                *recorded_parts,
+                *(part for parts in tools_output.values() for part in parts),
+            )
         )

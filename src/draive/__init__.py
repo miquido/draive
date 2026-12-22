@@ -146,6 +146,7 @@ from haiway import (
 
 from draive.agents import (
     Agent,
+    AgentDiscarding,
     AgentException,
     AgentExecuting,
     AgentIdentity,
@@ -155,6 +156,8 @@ from draive.agents import (
     AgentMessage,
     AgentMessageHandled,
     AgentReentrant,
+    AgentResuming,
+    AgentSending,
     AgentsGroup,
     AgentThread,
     AgentThreadBusy,
@@ -382,6 +385,7 @@ from draive.utils import ProcessingEvent
 # annotated - the list is past the length pyright infers a literal tuple type for
 __all__: tuple[str, ...] = (
     "Agent",
+    "AgentDiscarding",
     "AgentException",
     "AgentExecuting",
     "AgentIdentity",
@@ -391,6 +395,8 @@ __all__: tuple[str, ...] = (
     "AgentMessage",
     "AgentMessageHandled",
     "AgentReentrant",
+    "AgentResuming",
+    "AgentSending",
     "AgentThread",
     "AgentThreadBusy",
     "AgentTurnLost",

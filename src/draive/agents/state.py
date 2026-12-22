@@ -49,10 +49,12 @@ class AgentMemory(State):
 
     A memory can additionally provide ``turns``: exclusive use of a thread, a
     queue of messages sent to it, and storing the work of a turn as it happens so
-    it can be continued. Without them ``begin`` and ``finish`` fall back to
-    ``recall`` and ``remember``, while continuing, queuing and discarding are
-    not supported. Use a thread either through turns or through plain recall and
-    remember - the latter neither wait for a turn nor touch its unfinished work.
+    it can be continued. ``Agent.generative`` and ``Agent.from_skill`` use them
+    through ``begin``, ``receive``, ``record``, ``finish`` and ``release``. Without
+    turns ``begin`` and ``finish`` fall back to ``recall`` and ``remember``, while
+    continuing, queuing and discarding are not supported. Use a thread either
+    through turns or through plain recall and remember - the latter neither wait
+    for a turn nor touch its unfinished work.
 
     Attributes
     ----------
@@ -264,7 +266,7 @@ class AgentMemory(State):
     ) -> Sequence[Tool] | None:
         """Prepare memory for a turn based on agent instructions.
 
-        Called lazily before each recall. Implementations must be idempotent
+        Called lazily before each turn. Implementations must be idempotent
         per agent and thread - only the memory implementation knows whether
         an agent-thread pair is already prepared.
 
@@ -734,6 +736,11 @@ def current_thread() -> AgentThread:
             " operations require an active agent thread bound in scope, e.g. by running"
             " within an Agent."
         ) from exc
+
+
+def has_turns(memory: AgentMemory, /) -> bool:
+    # internal to the default loop on purpose, turns are not a part of the public interface
+    return getattr(memory, "_turns", None) is not None
 
 
 async def _prepare(

@@ -1,0 +1,573 @@
+"""Interruption points of TDS-005, FR-32, one test per row of its table.
+
+The tests take the memory from the ``memories`` fixture and observe threads only through the
+``AgentMemory`` methods. A module testing another memory imports them, together with the
+``no_corrections`` fixture, and defines its own ``memories``.
+"""
+
+from asyncio import CancelledError, Event, Task, create_task, sleep
+from collections.abc import Awaitable, Callable, Iterator, MutableSequence, Sequence
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+from haiway import ctx
+
+from draive.agents import (
+    AgentException,
+    AgentMemory,
+    AgentMessageHandled,
+    AgentThreadBusy,
+)
+from draive.models import ModelContext, ModelInput, ModelOutput
+from draive.models._context import interruption_response
+from draive.multimodal import TextContent
+from draive.tools import Tool, tool
+from tests._agent_turns import (
+    Interruption,
+    MemoryFactory,
+    ScriptedModel,
+    agent_with,
+    answer,
+    collected,
+    direct_output,
+    element,
+    history,
+    hooked,
+    is_final,
+    is_requesting,
+    is_response_of,
+    message,
+    raising_on,
+    request,
+    response,
+    stored,
+    text,
+)
+
+
+@pytest.fixture
+def memories() -> MemoryFactory:
+    memory: AgentMemory = AgentMemory.volatile(turn_timeout=60)
+    return lambda: memory
+
+
+@pytest.fixture(autouse=True)
+def no_corrections(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
+    # FR-47 acceptance 1, the pairing check has nothing to do in the default loop
+    yield
+    assert not [
+        record
+        for when in ("setup", "call")
+        for record in caplog.get_records(when)
+        if "unpaired" in record.getMessage()
+    ]
+
+
+REQUEST_A = request("a", "lookup", key="a")
+REQUEST_B = request("b", "lookup", key="b")
+REQUEST_RERUN = request("r", "repeatable", key="r")
+REQUEST_OUTPUT = request("o", "handover", key="o")
+
+
+def _tools(calls: MutableSequence[str], *, blocked: str | None = None) -> Sequence[Tool]:
+    """Tools recording their calls, the call with the blocked key never ends."""
+
+    async def run(key: str) -> str:
+        calls.append(key)
+        if key == blocked:
+            await Event().wait()
+
+        return f"result of {key}"
+
+    @tool
+    async def lookup(key: str) -> str:
+        return await run(key)
+
+    @tool(interruption="rerun")
+    async def repeatable(key: str) -> str:
+        return await run(key)
+
+    @tool(handling="output")
+    async def handover(key: str) -> str:
+        return await run(key)
+
+    return (lookup, repeatable, handover)
+
+
+async def _cancelled(task: Task[Any]) -> None:
+    task.cancel()
+    with pytest.raises(CancelledError):
+        await task
+
+
+# IP-1
+@pytest.mark.asyncio
+async def test_interrupted_while_waiting_for_the_turn(memories: MemoryFactory) -> None:
+    started, unblocked, thread = Event(), Event(), uuid4()
+
+    async def start() -> None:
+        started.set()
+
+    question, late = message("question", thread), message("late", thread)
+    model = ScriptedModel((start, unblocked, text("answer")))
+    async with ctx.scope("test", model.state):
+        owner = create_task(collected(agent_with(memories()).respond(question)))
+        await started.wait()
+        waiter = create_task(collected(agent_with(memories()).respond(late)))
+        await _waits_for(waiter)
+        await _cancelled(waiter)
+        unblocked.set()
+
+        assert await owner == "answer"
+        assert await stored(memories(), thread) == (element(question), answer("answer"))
+
+
+async def _waits_for(task: Task[Any]) -> None:
+    for _ in range(20):
+        await sleep(0)
+
+    assert not task.done()
+
+
+# IP-1, the limit is a setting of the memory
+@pytest.mark.asyncio
+async def test_timed_out_while_waiting_for_the_turn() -> None:
+    memory, thread = AgentMemory.volatile(turn_timeout=0.02), uuid4()
+    started, unblocked = Event(), Event()
+
+    async def start() -> None:
+        started.set()
+
+    question = message("question", thread)
+    model = ScriptedModel((start, unblocked, text("answer")))
+    async with ctx.scope("test", model.state):
+        owner = create_task(collected(agent_with(memory).respond(question)))
+        await started.wait()
+        with pytest.raises(AgentThreadBusy):
+            await collected(agent_with(memory).respond(message("late", thread)))
+
+        unblocked.set()
+        assert await owner == "answer"
+        assert await stored(memory, thread) == (element(question), answer("answer"))
+
+
+# IP-3, IP-10
+@pytest.mark.parametrize("interruption", ["failed", "cancelled", "closed"])
+@pytest.mark.asyncio
+async def test_interrupted_while_the_model_streams(
+    memories: MemoryFactory,
+    interruption: str,
+) -> None:
+    calls: MutableSequence[str] = []
+    streaming, thread = Event(), uuid4()
+
+    async def hang() -> None:
+        streaming.set()
+        await Event().wait()
+
+    question = message("question", thread)
+    round_1: ModelContext = (
+        element(question),
+        ModelOutput.of(REQUEST_A),
+        ModelInput.of(response(REQUEST_A, "result of a")),
+    )
+    model = ScriptedModel(
+        (REQUEST_A,),
+        (text("part"), Interruption() if interruption == "failed" else hang, text("ial")),
+    )
+    async with ctx.scope("test", model.state):
+        stream = agent_with(memories(), *_tools(calls)).respond(question)
+        match interruption:
+            case "failed":
+                with pytest.raises(Interruption):
+                    await collected(stream)
+
+            case "cancelled":
+                task = create_task(collected(stream))
+                await streaming.wait()
+                await _cancelled(task)
+
+            case _:
+                assert await anext(stream) == text("part")
+                await stream.aclose()
+
+        assert await history(memories(), thread) == ()
+        assert await stored(memories(), thread) == round_1
+
+        model.extend((text("answer"),))
+        resumed = agent_with(memories(), *_tools(calls)).resume(thread=thread)
+        assert await collected(resumed) == "answer"
+        assert await history(memories(), thread) == (*round_1, answer("answer"))
+
+    assert calls == ["a"]
+    assert model.contexts == [round_1[:1], round_1, round_1]
+
+
+# IP-4
+@pytest.mark.asyncio
+async def test_interrupted_before_the_tools_start(memories: MemoryFactory) -> None:
+    calls: MutableSequence[str] = []
+    thread = uuid4()
+    question = message("question", thread)
+    requesting = ModelOutput.of(REQUEST_A, REQUEST_RERUN)
+    model = ScriptedModel((REQUEST_A, REQUEST_RERUN))
+    async with ctx.scope("test", model.state):
+        interrupted = hooked(memories(), recorded=raising_on(is_requesting))
+        with pytest.raises(Interruption):
+            await collected(agent_with(interrupted, *_tools(calls)).respond(question))
+
+        assert calls == []
+        assert await history(memories(), thread) == ()
+        assert await stored(memories(), thread) == (element(question), requesting)
+
+        model.extend((text("answer"),))
+        resumed = agent_with(memories(), *_tools(calls)).resume(thread=thread)
+        assert await collected(resumed) == "answer"
+
+    assert calls == ["r"]  # only the call declared safe to repeat
+    assert model.contexts[-1] == (
+        element(question),
+        requesting,
+        ModelInput.of(
+            interruption_response(REQUEST_A),
+            response(REQUEST_RERUN, "result of r"),
+        ),
+    )
+
+
+# IP-5, FR-20 acceptance 1, FR-25 acceptance 4
+@pytest.mark.asyncio
+async def test_interrupted_while_tools_run(memories: MemoryFactory) -> None:
+    calls: MutableSequence[str] = []
+    recorded, thread = Event(), uuid4()
+
+    async def notify(item: Any) -> None:
+        if is_response_of("b")(item):
+            recorded.set()
+
+    question, following = message("question", thread), message("following", thread)
+    requesting = ModelOutput.of(REQUEST_A, REQUEST_B)
+    model = ScriptedModel((REQUEST_A, REQUEST_B))
+    async with ctx.scope("test", model.state):
+        observed = hooked(memories(), recorded=notify)
+        task = create_task(
+            collected(agent_with(observed, *_tools(calls, blocked="a")).respond(question))
+        )
+        await recorded.wait()
+        await _cancelled(task)
+
+        assert sorted(calls) == ["a", "b"]
+        assert await history(memories(), thread) == ()
+        assert await stored(memories(), thread) == (
+            element(question),
+            requesting,
+            ModelInput.of(response(REQUEST_B, "result of b")),
+        )
+
+        model.extend((text("answer"),))
+        responding = agent_with(memories(), *_tools(calls)).respond(following)
+        assert await collected(responding) == "answer"
+
+    assert sorted(calls) == ["a", "b"]
+    assert model.contexts[-1] == (
+        element(question),
+        requesting,
+        ModelInput.of(interruption_response(REQUEST_A), response(REQUEST_B, "result of b")),
+        element(following),
+    )
+
+
+# IP-5
+@pytest.mark.parametrize("cancelled", [False, True])
+@pytest.mark.asyncio
+async def test_interrupted_while_a_response_is_recorded(
+    memories: MemoryFactory,
+    cancelled: bool,
+) -> None:
+    calls: MutableSequence[str] = []
+    recording, thread = Event(), uuid4()
+
+    async def interrupt(item: Any) -> None:
+        if is_response_of("r")(item):
+            recording.set()
+            if not cancelled:
+                raise Interruption
+
+            await Event().wait()
+
+    question = message("question", thread)
+    model = ScriptedModel((REQUEST_RERUN,))
+    async with ctx.scope("test", model.state):
+        interrupted = hooked(memories(), recording=interrupt)
+        task = create_task(collected(agent_with(interrupted, *_tools(calls)).respond(question)))
+        await recording.wait()
+        if cancelled:
+            await _cancelled(task)
+
+        else:
+            with pytest.raises(Interruption):
+                await task
+
+        # the tool has ended, but nothing tells that anymore
+        assert await stored(memories(), thread) == (
+            element(question),
+            ModelOutput.of(REQUEST_RERUN),
+        )
+
+        model.extend((text("answer"),))
+        resumed = agent_with(memories(), *_tools(calls)).resume(thread=thread)
+        assert await collected(resumed) == "answer"
+
+    assert calls == ["r", "r"]
+
+
+# IP-6, FR-28 acceptance 2
+@pytest.mark.parametrize("continued_by", ["resume", "respond"])
+@pytest.mark.asyncio
+async def test_interrupted_before_the_direct_output(
+    memories: MemoryFactory,
+    continued_by: str,
+) -> None:
+    calls: MutableSequence[str] = []
+    thread = uuid4()
+    question, following = message("question", thread), message("following", thread)
+    completed: ModelContext = (
+        element(question),
+        ModelOutput.of(REQUEST_OUTPUT),
+        ModelInput.of(response(REQUEST_OUTPUT, "result of o")),
+        direct_output(REQUEST_OUTPUT, "result of o"),
+    )
+    model = ScriptedModel((REQUEST_OUTPUT,))
+    async with ctx.scope("test", model.state):
+        # an uninterrupted turn gives the expected history
+        reference = message("question", uuid4())
+        assert await collected(agent_with(memories(), *_tools([])).respond(reference)) == (
+            "result of o"
+        )
+        assert await history(memories(), reference.thread) == (element(reference), *completed[1:])
+
+        model.extend((REQUEST_OUTPUT,))
+        interrupted = hooked(memories(), recording=raising_on(is_final))
+        with pytest.raises(Interruption):
+            await collected(agent_with(interrupted, *_tools(calls)).respond(question))
+
+        assert await history(memories(), thread) == ()
+        assert await stored(memories(), thread) == completed[:-1]
+
+        agent = agent_with(memories(), *_tools(calls))
+        if continued_by == "resume":
+            assert await collected(agent.resume(thread=thread)) == ""
+            assert len(model.contexts) == 2
+            assert await history(memories(), thread) == completed
+
+        else:
+            model.extend((text("answer"),))
+            assert await collected(agent.respond(following)) == "answer"
+            assert model.contexts[2:] == [(*completed, element(following))]
+            assert await history(memories(), thread) == (
+                *completed,
+                element(following),
+                answer("answer"),
+            )
+
+    assert calls == ["o"]
+
+
+# IP-7, FR-17: the iteration count is a new one
+@pytest.mark.asyncio
+async def test_interrupted_between_rounds(memories: MemoryFactory) -> None:
+    calls: MutableSequence[str] = []
+    thread = uuid4()
+    question = message("question", thread)
+    rounds: ModelContext = (
+        element(question),
+        ModelOutput.of(REQUEST_A),
+        ModelInput.of(response(REQUEST_A, "result of a")),
+        ModelOutput.of(REQUEST_B),
+        ModelInput.of(response(REQUEST_B, "result of b")),
+    )
+    model = ScriptedModel((REQUEST_A,), (REQUEST_B,))
+    async with ctx.scope("test", model.state):
+        with pytest.raises(AgentException, match="exceeded the limit of 2"):
+            await collected(
+                agent_with(memories(), *_tools(calls), max_iterations=2).respond(question)
+            )
+
+        assert await history(memories(), thread) == ()
+        assert await stored(memories(), thread) == rounds
+
+        model.extend((REQUEST_A,), (text("answer"),))
+        resumed = agent_with(memories(), *_tools(calls), max_iterations=2).resume(thread=thread)
+        assert await collected(resumed) == "answer"
+
+    assert model.contexts[2] == rounds
+    assert calls == ["a", "b", "a"]
+
+
+# IP-8, FR-29 acceptance 4, FR-50 acceptance 4
+@pytest.mark.parametrize("continued_by", ["resume", "respond"])
+@pytest.mark.asyncio
+async def test_interrupted_before_finish(memories: MemoryFactory, continued_by: str) -> None:
+    thread = uuid4()
+    question = message("question", thread)
+    model = ScriptedModel((text("answer"),))
+    async with ctx.scope("test", model.state):
+        interrupted = hooked(memories(), finishing=raising_on(lambda _: True))
+        with pytest.raises(Interruption):
+            await collected(agent_with(interrupted).respond(question))
+
+        assert await history(memories(), thread) == ()
+
+        if continued_by == "resume":
+            assert await collected(agent_with(memories()).resume(thread=thread)) == ""
+
+        else:
+            with pytest.raises(AgentMessageHandled):
+                await collected(agent_with(memories()).respond(question))
+
+        assert await history(memories(), thread) == (element(question), answer("answer"))
+        assert await stored(memories(), thread) == (element(question), answer("answer"))
+
+    assert len(model.contexts) == 1
+
+
+# IP-10, closed while the consumer holds a chunk of a tool: as IP-5
+@pytest.mark.asyncio
+async def test_closed_while_a_tool_streams(memories: MemoryFactory) -> None:
+    released: MutableSequence[str] = []
+
+    @tool(handling="output")
+    async def handover(key: str):
+        try:
+            yield TextContent.of("first ")
+            yield TextContent.of("second")
+
+        finally:
+            released.append(key)
+
+    thread = uuid4()
+    question = message("question", thread)
+    model = ScriptedModel((REQUEST_OUTPUT,))
+    async with ctx.scope("test", model.state):
+        stream = agent_with(memories(), handover).respond(question)
+        assert (await anext(stream)).to_str() == "first "
+        await stream.aclose()
+
+        assert released == ["o"]
+        assert await stored(memories(), thread) == (
+            element(question),
+            ModelOutput.of(REQUEST_OUTPUT),
+        )
+
+        # reported to the model, a completion follows - FR-28 acceptance 4
+        model.extend((text("answer"),))
+        assert await collected(agent_with(memories(), handover).resume(thread=thread)) == "answer"
+
+    assert model.contexts[-1][-1] == ModelInput.of(interruption_response(REQUEST_OUTPUT))
+
+
+# IP-10, closed while the consumer holds output delivered after the last response: as IP-6
+@pytest.mark.asyncio
+async def test_closed_after_the_last_response(memories: MemoryFactory) -> None:
+    held, thread = Event(), uuid4()
+    request_x, request_y = request("x", "handover", key="x"), request("y", "handover", key="y")
+
+    @tool(handling="output")
+    async def handover(key: str):
+        yield TextContent.of(key)
+        if key == "x":
+            await held.wait()
+
+    async def release(item: Any) -> None:
+        if is_response_of("y")(item):
+            held.set()
+
+    question = message("question", thread)
+    completed: ModelContext = (
+        element(question),
+        ModelOutput.of(request_x, request_y),
+        ModelInput.of(response(request_x, "x"), response(request_y, "y")),
+    )
+    model = ScriptedModel((request_x, request_y))
+    async with ctx.scope("test", model.state):
+        stream = agent_with(hooked(memories(), recorded=release), handover).respond(question)
+        assert [(await anext(stream)).to_str(), (await anext(stream)).to_str()] == ["x", "y"]
+        await stream.aclose()  # the output of y was held back until x ended
+
+        assert await stored(memories(), thread) == completed
+        assert await collected(agent_with(memories(), handover).resume(thread=thread)) == ""
+        assert await history(memories(), thread) == (
+            *completed,
+            ModelOutput.of(
+                direct_output(request_x, "x").content.appending(
+                    *direct_output(request_y, "y").content.parts
+                )
+            ),
+        )
+
+    assert len(model.contexts) == 1
+
+
+# at every point queued messages stay queued: the ones after an interruption are out of the reach
+# of discard, FR-31 acceptance 2, 4 and 5
+@pytest.mark.parametrize("point", ["IP-3", "IP-4", "IP-5", "IP-6", "IP-7", "IP-8"])
+@pytest.mark.asyncio
+async def test_queued_messages_stay_queued(memories: MemoryFactory, point: str) -> None:
+    thread: UUID = uuid4()
+    question, sent = message("question", thread), message("sent", thread)
+
+    async def send(item: Any = None) -> None:
+        await agent_with(memories()).send(sent)
+
+    def sending_on(matching: Callable[[Any], bool]) -> Callable[[Any], Awaitable[None]]:
+        async def raising(item: Any) -> None:
+            if matching(item):
+                await send()
+                raise Interruption
+
+        return raising
+
+    model: ScriptedModel
+    memory: AgentMemory = memories()
+    max_iterations: int = 32
+    answered: ModelContext = ()
+    match point:
+        case "IP-3":
+            model = ScriptedModel((send, Interruption()))
+
+        case "IP-4":
+            model = ScriptedModel((REQUEST_A,))
+            memory = hooked(memory, recorded=sending_on(is_requesting))
+
+        case "IP-5":
+            model = ScriptedModel((REQUEST_A,))
+            memory = hooked(memory, recording=sending_on(is_response_of("a")))
+
+        case "IP-6":
+            model = ScriptedModel((REQUEST_OUTPUT,))
+            memory = hooked(memory, recording=sending_on(is_final))
+
+        case "IP-7":
+            model = ScriptedModel((send, REQUEST_A))
+            max_iterations = 1
+
+        case _:
+            model = ScriptedModel((text("answer"),))
+            memory = hooked(memory, finishing=sending_on(lambda _: True))
+            answered = (element(question), answer("answer"))
+
+    async with ctx.scope("test", model.state):
+        with pytest.raises((Interruption, AgentException)):
+            await collected(
+                agent_with(memory, *_tools([]), max_iterations=max_iterations).respond(question)
+            )
+
+        agent = agent_with(memories(), *_tools([]))
+        await agent.discard(thread=thread)
+        assert await history(memories(), thread) == answered
+
+        model.extend((text("to sent"),))
+        assert await collected(agent.resume(thread=thread)) == "to sent"
+
+    assert model.contexts[-1] == (*answered, element(sent))
