@@ -364,7 +364,7 @@ async def test_task_tools_run_as_tasks_within_the_context_of_the_agent() -> None
                 read = await tasks.wait(principal.task_id, "read_principal_task", timeout=30)
                 assert read.to_str() == "{}"
 
-    # the task run records through the observability of the agent (TDS-003 FR-56)
+    # the task run records through the observability of the agent
     assert "read_marker_task was called" in recorder.logs
 
 

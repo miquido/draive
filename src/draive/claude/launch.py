@@ -689,7 +689,7 @@ def _plugin_arguments(
     /,
 ) -> Sequence[str]:
     # runs with skills get it as every run does: Claude Code 2.1.348 reaches no skills of the
-    # bridge with or without it (TDS-002 FR-60, D-58)
+    # bridge with or without it
     if not config.plugin_directories:
         return ("--disable-slash-commands",)  # plugins bring their own
 

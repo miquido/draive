@@ -2371,8 +2371,7 @@ def test_a_run_with_skills_and_no_tools_gets_the_server_the_pins_and_the_bundled
     assert launch.environment["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"] == "1"
 
 
-# TDS-002 FR-60 until the live check of FR-61 is recorded: the flag is passed exactly when no
-# plugin directory is configured, with skills or without
+# the flag is passed exactly when no plugin directory is configured, with skills or without
 @pytest.mark.parametrize(
     ("config", "passed"),
     [
