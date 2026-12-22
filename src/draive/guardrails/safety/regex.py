@@ -64,6 +64,7 @@ class RegexSanitizationRule:
 
     def __init__(
         self,
+        *,
         identifier: str,
         pattern: re.Pattern[str],
         mask: str | None,

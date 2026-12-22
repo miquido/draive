@@ -41,43 +41,93 @@
     `ValueError`), as the agent memory operations do; the missing context state is chained as its
     cause.
 - Every guardrails State requires a mode; `GuardrailsModeration` takes one per direction
-    (`input_mode`, `output_mode`).
+    (`input_mode`, `output_mode`). See [Guardrails](docs/guides/Basics.md#guardrails).
 - A guardrails check called on the class with no State bound raises `ContextStateMissing`. Before,
     moderation and quality checks passed and safety applied the default regex rules (the privacy
     check already raised).
 - Guardrails backends return a `GuardrailsAssessment`, or a `GuardrailsRedaction` /
     `GuardrailsUnredactable` for safety and privacy; a backend raising to signal a violation now
-    fails the check.
+    fails the check. Custom quality backends supply the evaluator report through
+    `GuardrailsAssessment.meta`, which the exception keeps in `meta`.
 - `check_input`, `check_output` and `verify` return a `GuardrailsAssessment`; `sanitize` returns
-    `GuardrailsProtectedContent`.
-- Guardrails exceptions carry `violations`; `reason` and `replacement` are removed.
-- `GuardrailsPrivacy` and `protect` replace `GuardrailsAnonymization` and `anonymize`, and
-    `GuardrailsAnonymizedContent`, `GuardrailsContentAnonymizing`,
-    `GuardrailsContentDeanonymizing` and `GuardrailsSafetySanitization` are replaced by the new
-    types.
-- `guardrails.verdicts` gains `guardrails.mode` and the outcomes `recorded` and `redacted`; four
-    new guardrails telemetry names are recorded.
-- Bedrock word-policy rule identifiers no longer hold the word.
-- `OpenAIModerationConfig` and `MistralModerationConfig` have a score floor, `near_miss_floor`,
-    unset by default.
-- The OpenAI, Mistral and Bedrock clients no longer register `GuardrailsModeration`; applications
-    bind the moderation methods.
+    `GuardrailsProtectedContent`, and a failing sanitizer raises `GuardrailsFailure` instead of
+    being reported as blocked content with a `GuardrailsSafetyException`.
+- The exceptions of every guardrails kind carry `violations`, a
+    `Mapping[str, GuardrailsViolation]` (on the moderation exceptions it was
+    `Mapping[str, float]`); `reason` and `replacement` are removed.
+- The message of those exceptions is `<Kind> guardrails triggered: <rules>`, where the kind
+    is `Input moderation`, `Output moderation`, `Safety`, `Privacy` or `Quality`; the Bedrock
+    output message no longer quotes AWS's `actionReason`.
+- `GuardrailsPrivacy` and `protect` replace `GuardrailsAnonymization` and `anonymize`, and the
+    backend parameter `anonymizing` is now `detecting`. `GuardrailsRedacting` replaces
+    `GuardrailsSafetySanitization` and `GuardrailsContentAnonymizing`, `GuardrailsProtectedContent`
+    replaces `GuardrailsAnonymizedContent`, and `GuardrailsRestoring` replaces
+    `GuardrailsContentDeanonymizing`.
+- `guardrails.verdicts` gains `guardrails.mode` and the outcomes `recorded` and `redacted`.
+- Bedrock word-policy findings are identified as `word:custom` and `word:managed` (were `word:`
+    followed by the matched word), and a regex entry without a name as `regex` (it was not reported
+    as a rule).
+- The OpenAI, Mistral and Bedrock clients no longer register `GuardrailsModeration`, and their
+    `features` types exclude it; applications bind the moderation methods. The OpenAI `features`
+    type is now a collection of `GenerativeModel`, `RealtimeGenerativeModel`, `TextEmbedding` and
+    `ImageGeneration` (was of any `State` type).
 - The pass-everything defaults of moderation and quality guardrails are removed.
 - Bedrock guardrail requests send `outputScope="FULL"` in both directions.
-- `GuardrailsQualityException` keeps the evaluator report in `meta`, taken from the assessment.
 - The regex safety sanitizer no longer raises on a violation; its 3 masking rules block in blocking
     mode and mask only in redacting mode. It now checks `text/*` resources like text, read as UTF-8,
     and fails with `GuardrailsFailure` on one declaring a charset other than UTF-8 or ASCII or which
     is not valid UTF-8.
-- `violations` of the moderation exceptions is `Mapping[str, GuardrailsViolation]` (was
-    `Mapping[str, float]`), as on every guardrails exception of a kind.
 - Bedrock findings no longer carry the score 1.0; grounding findings carry the service's score and
     threshold.
-- The `features` types of the OpenAI, Mistral and Bedrock clients exclude `GuardrailsModeration`.
-- `RegexSanitizationRule.reason` is removed; `guardrails_regex_sanitizer` returns
-    `GuardrailsRedacting`.
+- `RegexSanitizationRule.reason` is removed, which moves `mask` to the third position, and the
+    constructor is now keyword-only, so rules have to be built with keywords.
+    `guardrails_regex_sanitizer` returns `GuardrailsRedacting`.
 - OpenAI moderation fails on non-image resources and references, Mistral moderation on any resource
     or reference.
+- `ClaudeCodeLocalLogin` passes the login of the user through instead of copying a token to a file.
+    draive never reads, validates, copies or watches the login: each run points Claude Code at the
+    store of the login with `CLAUDE_SECURESTORAGE_CONFIG_DIR` (in the environment of the run only,
+    the run keeps its private home and configuration directory), and Claude Code reads, renews and
+    locks the login itself, so runs near expiry renew it and concurrent runs share one refresh
+    (verified with Claude Code 2.1.353). On macOS the home of the run links the keychains of the
+    user, and `~/.claude` for the default store, until the run ends, and the run gets `USER`, the
+    account of the keychain item. The `config_directory` string is passed as spelled, so on macOS it
+    has to be the one the Claude Code of the user gets as `CLAUDE_CONFIG_DIR`.
+- Entering the `ClaudeCode` scope no longer checks a `ClaudeCodeLocalLogin`, and account connectors
+    are no longer refused before the run for want of the `user:mcp_servers` scope - connectors the
+    account can not use are reported by Claude Code once the run started. `ClaudeCodeLoginUnusable`
+    is raised from the report of Claude Code (its `authentication_failed` message, as the reason)
+    when a run's login is not logged in, expired and not renewable, or rejected.
+- `ClaudeCodeAccessToken` and `ClaudeCodeResolvedCredential` are removed,
+    `ClaudeCodeLaunch.credential` is a `ClaudeCodeCredential | Missing`, and
+    `ClaudeCodeWorkspace.prepare` takes `login=` (the `ClaudeCodeLocalLogin` of the run, or `None`)
+    instead of `protected=`. A launch with a local login uses the store its workspace was prepared
+    with, and fails with `ClaudeCodeUnavailable` when the workspace was prepared without one, as a
+    launch with another credential does on a workspace prepared with a login.
+    `ClaudeCodeWorkspace.protected` is now a read-only property derived from its `login`, so it can
+    no longer be passed to the constructor or to `.updating()`.
+- The configuration directory of a `ClaudeCodeLocalLogin` has to be absolute once `~` is expanded: a
+    relative `config_directory` fails validation, a relative `CLAUDE_CONFIG_DIR` fails the run with
+    `ClaudeCodeUnavailable`.
+- The static helpers of `ClaudeCodeLaunch` used only to build a launch - `prepare_settings`,
+    `prepare_files`, `prepare_arguments`, `prepare_environment`, `inherited_environment`,
+    `verify_connectors`, `verify_sandbox`, `verify_claude_md` and `verify_allowed_servers` - are
+    removed from it; build a launch with `ClaudeCodeLaunch.of`.
+- `Tool.parameters` is a `ModelToolParametersSpecification`, no longer optional, as
+    `ModelToolFunctionSpecification.parameters` is.
+- A Claude Code agent call without a bound `AgentThread` fails with the `AgentException` the other
+    agents raise instead of `ClaudeCodeException`, and no longer reports `claude_code.failed` for
+    it.
+- A Codex agent call without a bound `AgentThread` fails with `AgentException` instead of haiway's
+    `ContextStateMissing`.
+- With `ClaudeCodeSandbox` and a local login, a path the configuration allows the run (allowed reads
+    or writes, additional or plugin directories, the working directory, in any spelling, case or
+    matching pattern) at or within the store of the login, or the keychains of the user on macOS,
+    fails the run with `ClaudeCodeUnavailable`, as one reaching the private directory of the runs
+    does. Before, such a path opened the login to the file tools and `Bash`. On macOS paths are
+    compared ignoring case and unicode form and through the `/System/Volumes/Data` firmlink, and the
+    store is denied in that canonical spelling as well; on Linux they are compared exactly, so the
+    private directory check no longer refuses a path which differs from it in case only.
 
 ### Added
 
@@ -85,9 +135,13 @@
     assessment of violations and near misses returned by every check.
 - `guardrails_regex_pii_detector()` detects emails, phone numbers, card numbers and IBANs, redacts
     them with placeholders and restores them.
-- Near-miss telemetry: the `guardrails.near_misses` counter and the `guardrails.near_miss` event,
-    besides `guardrails.violations` and `guardrails.violation`.
+- Guardrails telemetry of violations and near misses: the `guardrails.violations` and
+    `guardrails.near_misses` counters and the `guardrails.violation` and `guardrails.near_miss`
+    events.
+- `OpenAIModerationConfig` and `MistralModerationConfig` have an optional score floor for near
+    misses, `near_miss_floor`, unset by default.
 - `ModelToolRequest.decoded` decodes the tool arguments received from a provider into a request.
+- `ClaudeCodeWorkspace.home_of` returns the private home of the process within the root of a run.
 - `draive` re-exports haiway's `ConstantDefault`, `ComputedDefault`, `RequirementCondition` and its
     records `RequirementEqual`, `RequirementNotEqual`, `RequirementTextMatch`,
     `RequirementContains`, `RequirementContainsAny`, `RequirementContainedIn`, `RequirementAnd` and
@@ -156,30 +210,6 @@
 - `ClaudeCodeConfig` and `CodexConfig` refuse an output schema which is not one of an object with
     `Value has to be a JSON Schema of an object`, and a path which is not absolute with `Path
     '<path>' has to be absolute`; the wording of these errors differed between the two before.
-- **Breaking:** `ClaudeCodeLocalLogin` passes the login of the user through instead of copying a
-    token to a file. draive never reads, validates, copies or watches the login: each run points
-    Claude Code at the store of the login with `CLAUDE_SECURESTORAGE_CONFIG_DIR` (in the
-    environment of the run only, the run keeps its private home and configuration directory), and
-    Claude Code reads, renews and locks the login itself, so runs near expiry renew it and
-    concurrent runs share one refresh (verified with Claude Code 2.1.353). On macOS the home of the
-    run links the keychains of the user, and `~/.claude` for the default store, until the run ends,
-    and the run gets `USER`, the account of the keychain item.
-    The `config_directory` string is passed as spelled, so on macOS it has to be the one the Claude
-    Code of the user gets as `CLAUDE_CONFIG_DIR`.
-- **Breaking:** entering the `ClaudeCode` scope no longer checks a `ClaudeCodeLocalLogin`, and
-    account connectors are no longer refused before the run for want of the `user:mcp_servers`
-    scope - connectors the account can not use are reported by Claude Code once the run started.
-    `ClaudeCodeLoginUnusable` is raised from the report of Claude Code (its `authentication_failed`
-    message, as the reason) when a run's login is not logged in, expired and not renewable, or
-    rejected.
-- **Breaking:** `ClaudeCodeAccessToken` and `ClaudeCodeResolvedCredential` are removed,
-    `ClaudeCodeLaunch.credential` is a `ClaudeCodeCredential | Missing`, and
-    `ClaudeCodeWorkspace.prepare` takes `login=` (the `ClaudeCodeLocalLogin` of the run, or `None`)
-    instead of `protected=`. A launch with a local login uses the store its workspace was prepared
-    with, and fails with `ClaudeCodeUnavailable` when the workspace was prepared without one.
-- **Breaking:** the configuration directory of a `ClaudeCodeLocalLogin` has to be absolute once `~`
-    is expanded: a relative `config_directory` fails validation, a relative `CLAUDE_CONFIG_DIR`
-    fails the run with `ClaudeCodeUnavailable`.
 - With a local login the sandboxed `Bash` and the file tools are denied `~/Library/Keychains` on
     macOS as well as the login directory, and commands do not see `CLAUDE_SECURESTORAGE_CONFIG_DIR`;
     commands excluded from the sandbox, like those of `ClaudeCodeNoSandbox`, can reach the login.
@@ -187,38 +217,16 @@
     login keychain of the user, and sandboxed runs create empty directories (`bridge-spawn`,
     `daemon`, `debug`, `telemetry` and others) in the `.claude` of the run home, the `~/.claude` of
     the user with the default store.
-- **Breaking:** the static helpers of `ClaudeCodeLaunch` used only to build a launch -
-    `prepare_settings`, `prepare_files`, `prepare_arguments`, `prepare_environment`,
-    `inherited_environment`, `verify_connectors`, `verify_sandbox`, `verify_claude_md` and
-    `verify_allowed_servers` - are removed from it; build a launch with `ClaudeCodeLaunch.of`.
 - A Claude Code call whose session state directory is accessible by its group or others records
     the `claude_code.state_directory_open` attribute on every such call instead of logging a
     warning once a process.
-- **Breaking:** `Tool.parameters` is a `ModelToolParametersSpecification`, no longer optional, as
-    `ModelToolFunctionSpecification.parameters` is.
-- **Breaking:** a Claude Code agent call without a bound `AgentThread` fails with the
-    `AgentException` the other agents raise instead of `ClaudeCodeException`, and no longer reports
-    `claude_code.failed` for it.
-- **Breaking:** a Codex agent call without a bound `AgentThread` fails with `AgentException`
-    instead of haiway's `ContextStateMissing`.
 - Template instructions of Claude Code and Codex agents record the `instructions.template`
     attribute, as other agents do.
-- **Breaking:** with `ClaudeCodeSandbox` and a local login, a path the configuration allows the
-    run (allowed reads or writes, additional or plugin directories, the working directory, in any
-    spelling, case or matching pattern) at or within the store of the login, or the keychains of
-    the user on macOS, fails the run with `ClaudeCodeUnavailable`, as one reaching the private
-    directory of the runs does. Before, such a path opened the login to the file tools and `Bash`.
-    On macOS paths are compared ignoring case and unicode form and through the
-    `/System/Volumes/Data` firmlink, and the store is denied in that canonical spelling as well; on
-    Linux they are compared exactly, so the private directory check no longer refuses a path which
-    differs from it in case only.
 - Sandboxed Claude Code commands on Linux may read `/etc/alternatives`, through which Debian links
     default tools such as `cc`; before, a `cargo` build failed to find its linker.
 
 ### Fixed
 
-- `GuardrailsSafety.sanitize` passes a `GuardrailsFailure` of the sanitizer through instead of
-    reporting it as a blocked content `GuardrailsSafetyException`.
 - `PostgresConversationMemory` no longer returns a pagination token, and so an empty next page,
     when the last page holds exactly `limit` turns.
 - `PostgresVectorIndex` search forwards its extra arguments to the query embedding, as the other

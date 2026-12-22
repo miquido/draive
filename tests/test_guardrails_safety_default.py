@@ -56,7 +56,15 @@ def test_regex_sanitization_rule_has_no_reason() -> None:
     assert "reason" not in inspect.signature(RegexSanitizationRule).parameters
     legacy: dict[str, str] = {"reason": "legacy"}
     with pytest.raises(TypeError):
-        RegexSanitizationRule("r", re.compile("x"), None, None, **legacy)
+        RegexSanitizationRule(identifier="r", pattern=re.compile("x"), mask=None, **legacy)
+
+
+def test_regex_sanitization_rule_is_keyword_only() -> None:
+    # a positional call written for 0.127 would take its removed reason as the mask
+    positional: tuple[Any, ...] = ("r", re.compile("x"), "reason")
+
+    with pytest.raises(TypeError):
+        RegexSanitizationRule(*positional)
 
 
 @pytest.mark.asyncio

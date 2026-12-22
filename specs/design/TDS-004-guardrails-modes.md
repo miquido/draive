@@ -310,10 +310,10 @@ argument raises `TypeError`; haiway's own field validation raises `haiway.Valida
 
 ### Regex safety sanitizer
 
-| Name                         | Definition                                                                                                                                                                                                              |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `RegexSanitizationRule`      | `(identifier: str, pattern: re.Pattern[str], mask: str \| None, validator: Callable[[re.Match[str], str], bool] \| None = None)`: `reason` is removed (FR-73); `mask` `None` means the rule cannot be redacted (FR-43). |
-| `guardrails_regex_sanitizer` | `(*, rules: Sequence[RegexSanitizationRule] = DEFAULT_REGEX_RULES) -> GuardrailsRedacting`; was `-> GuardrailsSafetySanitization` (`guardrails/safety/regex.py:442-473`).                                               |
+| Name                         | Definition                                                                                                                                                                                                                 |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `RegexSanitizationRule`      | `(*, identifier: str, pattern: re.Pattern[str], mask: str \| None, validator: Callable[[re.Match[str], str], bool] \| None = None)`: `reason` is removed (FR-73); `mask` `None` means the rule cannot be redacted (FR-43). |
+| `guardrails_regex_sanitizer` | `(*, rules: Sequence[RegexSanitizationRule] = DEFAULT_REGEX_RULES) -> GuardrailsRedacting`; was `-> GuardrailsSafetySanitization` (`guardrails/safety/regex.py:442-473`).                                                  |
 
 ### Provider moderation methods
 
