@@ -5,7 +5,13 @@ from uuid import UUID, uuid4
 
 from haiway import Default, Meta, MetaValues, State
 
-from draive.models.types import ModelContext, ModelInstructions
+from draive.models.types import (
+    ModelContext,
+    ModelInput,
+    ModelInstructions,
+    ModelOutput,
+    ModelToolResponse,
+)
 from draive.multimodal import Multimodal, MultimodalContent, MultimodalContentPart
 from draive.tools import Tool
 from draive.utils import ProcessingEvent
@@ -14,12 +20,27 @@ __all__ = (
     "AgentException",
     "AgentExecuting",
     "AgentIdentity",
+    "AgentMailboxFull",
+    "AgentMemoryAcquiring",
+    "AgentMemoryBeginning",
+    "AgentMemoryDiscarding",
+    "AgentMemoryEnqueuing",
+    "AgentMemoryFinishing",
     "AgentMemoryPreparing",
     "AgentMemoryRecalling",
+    "AgentMemoryReceiving",
+    "AgentMemoryRecording",
+    "AgentMemoryReleasing",
     "AgentMemoryRemembering",
+    "AgentMemoryTurns",
     "AgentMessage",
+    "AgentMessageHandled",
+    "AgentReentrant",
     "AgentThread",
+    "AgentThreadBusy",
+    "AgentTurnLost",
     "AgentUnavailable",
+    "AgentUnsupported",
 )
 
 
@@ -41,6 +62,72 @@ class AgentUnavailable(AgentException):
     ------
     AgentUnavailable
         Raised when an agent reference points to an unavailable or unknown agent.
+    """
+
+
+@final
+class AgentThreadBusy(AgentException):
+    """Raised when the turn of a thread was not granted in time.
+
+    Raises
+    ------
+    AgentThreadBusy
+        Raised when waiting for the turn exceeded the limit, nothing of the call was stored.
+    """
+
+
+@final
+class AgentReentrant(AgentException):
+    """Raised when an agent reaches its own thread from within its current turn.
+
+    Raises
+    ------
+    AgentReentrant
+        Raised instead of waiting for a turn which can't end before the call does.
+    """
+
+
+@final
+class AgentMessageHandled(AgentException):
+    """Raised when a repeated message has already been answered.
+
+    Raises
+    ------
+    AgentMessageHandled
+        Raised when the answer is already part of the thread history, it needs no retry.
+    """
+
+
+@final
+class AgentMailboxFull(AgentException):
+    """Raised when a thread can't queue more messages.
+
+    Raises
+    ------
+    AgentMailboxFull
+        Raised when the limit of messages waiting for a turn is reached.
+    """
+
+
+@final
+class AgentUnsupported(AgentException):
+    """Raised when an agent or its memory lacks the requested operation.
+
+    Raises
+    ------
+    AgentUnsupported
+        Raised when the operation requires a memory with turns and there is none.
+    """
+
+
+@final
+class AgentTurnLost(AgentException):
+    """Raised when a turn operation is used without owning the turn.
+
+    Raises
+    ------
+    AgentTurnLost
+        Raised when the calling execution does not own the turn, nothing was changed.
     """
 
 
@@ -114,6 +201,9 @@ class AgentMessage(State, serializable=True):
         Normalized multimodal message payload.
     meta : Meta
         Additional message metadata.
+    identifier : UUID
+        Identifier of the message, unique for each new one. Delivering a message
+        with the same identifier again repeats it instead of adding another one.
     """
 
     @classmethod
@@ -151,6 +241,7 @@ class AgentMessage(State, serializable=True):
     created: datetime = Default(factory=lambda: datetime.now(UTC))
     content: MultimodalContent
     meta: Meta = Meta.empty
+    identifier: UUID = Default(factory=uuid4)
 
 
 @final
@@ -174,6 +265,11 @@ class AgentThread(State):
         UTC timestamp recording when the thread context was created.
     meta : Meta
         Metadata shared within the active agent execution scope.
+    execution : UUID
+        Identifier of the single agent call using the thread, unique for each
+        one. It names the owner of the thread turn.
+    enclosing : Sequence[UUID]
+        Executions this one runs inside of, outermost first.
     """
 
     @classmethod
@@ -211,6 +307,8 @@ class AgentThread(State):
     agent_uri: str
     created: datetime = Default(factory=lambda: datetime.now(UTC))
     meta: Meta = Meta.empty
+    execution: UUID = Default(factory=uuid4)
+    enclosing: Sequence[UUID] = ()
 
 
 @runtime_checkable
@@ -364,3 +462,332 @@ class AgentMemoryRemembering(Protocol):
             Completes once the context has been persisted.
         """
         ...
+
+
+@runtime_checkable
+class AgentMemoryAcquiring(Protocol):
+    """Runtime contract implemented by ``AgentMemoryTurns`` acquire callables.
+
+    A thread has one owner of its turn at a time, waiting executions are granted
+    the turn in the order in which they started waiting.
+    """
+
+    async def __call__(
+        self,
+        thread: AgentThread,
+        **extra: Any,
+    ) -> None:
+        """Wait for the turn of the thread and take it.
+
+        Parameters
+        ----------
+        thread : AgentThread
+            Executing agent thread scope to take the turn of, for its ``execution``.
+        **extra : Any
+            Additional implementation-specific arguments.
+
+        Returns
+        -------
+        None
+            Completes once the turn has been granted.
+
+        Raises
+        ------
+        AgentThreadBusy
+            Raised when the turn was not granted in time.
+        AgentReentrant
+            Raised when the call runs inside of the current turn.
+        """
+        ...
+
+
+@runtime_checkable
+class AgentMemoryReleasing(Protocol):
+    """Runtime contract implemented by ``AgentMemoryTurns`` release callables.
+
+    It is used for cleanup: it is not async, must not raise and has no effect when
+    the calling execution does not own the turn. Stored work is left unchanged.
+    """
+
+    def __call__(
+        self,
+        thread: AgentThread,
+        **extra: Any,
+    ) -> None:
+        """End the turn when the calling execution owns it.
+
+        Parameters
+        ----------
+        thread : AgentThread
+            Executing agent thread scope to end the turn of.
+        **extra : Any
+            Additional implementation-specific arguments.
+
+        Returns
+        -------
+        None
+            Completes once the turn has ended.
+        """
+        ...
+
+
+@runtime_checkable
+class AgentMemoryBeginning(Protocol):
+    """Runtime contract implemented by ``AgentMemoryTurns`` begin callables.
+
+    Implementations store everything or nothing. Work which was already answered
+    joins the stored context first, also when the message is rejected.
+    """
+
+    async def __call__(
+        self,
+        thread: AgentThread,
+        message: ModelInput | None,
+        **extra: Any,
+    ) -> ModelContext:
+        """Store the message and resolve the context to continue from.
+
+        Parameters
+        ----------
+        thread : AgentThread
+            Executing agent thread scope owning the turn.
+        message : ModelInput | None
+            Message to answer, ``None`` when only continuing the stored work.
+        **extra : Any
+            Additional implementation-specific arguments.
+
+        Returns
+        -------
+        ModelContext
+            Stored context followed by all work and messages not answered yet.
+
+        Raises
+        ------
+        AgentMessageHandled
+            Raised when the message has already been answered.
+        AgentTurnLost
+            Raised when the calling execution does not own the turn.
+        """
+        ...
+
+
+@runtime_checkable
+class AgentMemoryReceiving(Protocol):
+    """Runtime contract implemented by ``AgentMemoryTurns`` receive callables.
+
+    Taken messages belong to the turn, they are no longer queued.
+    """
+
+    async def __call__(
+        self,
+        thread: AgentThread,
+        **extra: Any,
+    ) -> Sequence[ModelInput]:
+        """Take all of the queued messages into the turn.
+
+        Parameters
+        ----------
+        thread : AgentThread
+            Executing agent thread scope owning the turn.
+        **extra : Any
+            Additional implementation-specific arguments.
+
+        Returns
+        -------
+        Sequence[ModelInput]
+            Taken messages in the order they were queued, empty when there are none.
+
+        Raises
+        ------
+        AgentTurnLost
+            Raised when the calling execution does not own the turn.
+        """
+        ...
+
+
+@runtime_checkable
+class AgentMemoryRecording(Protocol):
+    """Runtime contract implemented by ``AgentMemoryTurns`` record callables.
+
+    Recorded items are kept until the turn is finished or discarded, a turn which
+    ended otherwise is continued from them.
+    """
+
+    async def __call__(
+        self,
+        thread: AgentThread,
+        *items: ModelOutput | ModelToolResponse,
+        **extra: Any,
+    ) -> None:
+        """Add items produced by the turn to its stored work.
+
+        Parameters
+        ----------
+        thread : AgentThread
+            Executing agent thread scope owning the turn.
+        *items : ModelOutput | ModelToolResponse
+            Items to store in the order they were produced.
+        **extra : Any
+            Additional implementation-specific arguments.
+
+        Returns
+        -------
+        None
+            Completes once the items have been stored.
+
+        Raises
+        ------
+        AgentTurnLost
+            Raised when the calling execution does not own the turn.
+        """
+        ...
+
+
+@runtime_checkable
+class AgentMemoryFinishing(Protocol):
+    """Runtime contract implemented by ``AgentMemoryTurns`` finish callables.
+
+    The turn ends only when no message is queued at the same moment. Otherwise it
+    goes on with the queued messages, so none is left unnoticed.
+    """
+
+    async def __call__(
+        self,
+        thread: AgentThread,
+        context: ModelContext,
+        **extra: Any,
+    ) -> Sequence[ModelInput]:
+        """Replace the stored context and work of the turn, ending it if possible.
+
+        Parameters
+        ----------
+        thread : AgentThread
+            Executing agent thread scope owning the turn.
+        context : ModelContext
+            Full context of the finished turn.
+        **extra : Any
+            Additional implementation-specific arguments.
+
+        Returns
+        -------
+        Sequence[ModelInput]
+            Messages to continue the turn with, empty when the turn has ended.
+
+        Raises
+        ------
+        AgentTurnLost
+            Raised when the calling execution does not own the turn.
+        """
+        ...
+
+
+@runtime_checkable
+class AgentMemoryEnqueuing(Protocol):
+    """Runtime contract implemented by ``AgentMemoryTurns`` enqueue callables.
+
+    It does not wait for the turn. A message which is already stored is not
+    stored again.
+    """
+
+    async def __call__(
+        self,
+        thread: AgentThread,
+        message: ModelInput,
+        **extra: Any,
+    ) -> None:
+        """Queue the message for the current or a later turn.
+
+        Parameters
+        ----------
+        thread : AgentThread
+            Executing agent thread scope to queue the message for.
+        message : ModelInput
+            Message to be taken by a turn of the thread.
+        **extra : Any
+            Additional implementation-specific arguments.
+
+        Returns
+        -------
+        None
+            Completes once the message has been stored.
+
+        Raises
+        ------
+        AgentMailboxFull
+            Raised when the limit of queued messages is reached.
+        """
+        ...
+
+
+@runtime_checkable
+class AgentMemoryDiscarding(Protocol):
+    """Runtime contract implemented by ``AgentMemoryTurns`` discard callables.
+
+    Work which was already answered joins the stored context first. Queued
+    messages are kept.
+    """
+
+    async def __call__(
+        self,
+        thread: AgentThread,
+        **extra: Any,
+    ) -> None:
+        """Drop the stored work which was not answered.
+
+        Parameters
+        ----------
+        thread : AgentThread
+            Executing agent thread scope owning the turn.
+        **extra : Any
+            Additional implementation-specific arguments.
+
+        Returns
+        -------
+        None
+            Completes once the work has been dropped.
+
+        Raises
+        ------
+        AgentTurnLost
+            Raised when the calling execution does not own the turn.
+        """
+        ...
+
+
+@final
+class AgentMemoryTurns(State):
+    """Turns of an ``AgentMemory``: exclusive use of a thread and its unfinished work.
+
+    A turn is the time an execution owns a thread. Its work - messages, model
+    outputs and tool responses - is stored as it happens, so a turn which did not
+    finish can be continued or discarded. All operations are provided together,
+    each except ``acquiring`` must be a single atomic step on the thread.
+
+    Attributes
+    ----------
+    acquiring : AgentMemoryAcquiring
+        Waits for the turn and takes it.
+    releasing : AgentMemoryReleasing
+        Ends the turn leaving its work stored.
+    beginning : AgentMemoryBeginning
+        Stores the message of the turn and resolves its context.
+    receiving : AgentMemoryReceiving
+        Takes queued messages into the turn.
+    recording : AgentMemoryRecording
+        Stores items produced by the turn.
+    finishing : AgentMemoryFinishing
+        Stores the context of the turn and ends it or hands over queued messages.
+    enqueuing : AgentMemoryEnqueuing
+        Queues a message without waiting for the turn.
+    discarding : AgentMemoryDiscarding
+        Drops the unfinished work.
+    """
+
+    acquiring: AgentMemoryAcquiring
+    releasing: AgentMemoryReleasing
+    beginning: AgentMemoryBeginning
+    receiving: AgentMemoryReceiving
+    recording: AgentMemoryRecording
+    finishing: AgentMemoryFinishing
+    enqueuing: AgentMemoryEnqueuing
+    discarding: AgentMemoryDiscarding
