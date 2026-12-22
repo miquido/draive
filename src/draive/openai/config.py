@@ -68,8 +68,9 @@ class OpenAIRealtimeConfig(Configuration):
         ]
         | str
     ) = "gpt-realtime-2.1"
-    input_parameters: RealtimeAudioConfigInputParam
-    output_parameters: RealtimeAudioConfigOutputParam
+    # the api defaults apply to the parameters left out
+    input_parameters: RealtimeAudioConfigInputParam | Missing = Missing
+    output_parameters: RealtimeAudioConfigOutputParam | Missing = Missing
 
 
 class OpenAIEmbeddingConfig(Configuration):

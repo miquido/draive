@@ -231,3 +231,15 @@ async def test_reasoning_effort_reaches_the_request_only_when_set(
             pass
 
     assert requests[0]["reasoning_effort"] == expected
+
+
+@pytest.mark.parametrize("mime_type", ["text/plain", "Text/Plain; charset=utf-8"])
+def test_text_resources_are_inlined(mime_type: str) -> None:
+    chunks = list(_content_chunks((ResourceContent.of(b"plain", mime_type=mime_type),)))
+
+    assert chunks == [{"type": "text", "text": "plain"}]
+
+
+def test_text_prefixed_media_type_is_not_inlined() -> None:
+    with pytest.raises(ValueError, match="Unsupported"):
+        list(_content_chunks((ResourceContent.of(b"plain", mime_type="textual/plain"),)))

@@ -1,12 +1,12 @@
-from collections.abc import Generator, Sequence
-from typing import Any, Final
+from collections.abc import Generator, Mapping
+from typing import Any
 
 from haiway import Missing, ctx
 from openai.types import ModerationCreateResponse, ModerationMultiModalInputParam
 
 from draive.guardrails import GuardrailsFailure
 from draive.guardrails._findings import merged_finding
-from draive.guardrails.moderation._providers import scored_finding
+from draive.guardrails.moderation._providers import reported_finding
 from draive.guardrails.types import GuardrailsAssessment, GuardrailsFinding
 from draive.models import provider_failure, record_guardrails_invocation
 from draive.multimodal import ArtifactContent, Multimodal, MultimodalContent, TextContent
@@ -15,25 +15,6 @@ from draive.openai.config import OpenAIModerationConfig
 from draive.resources import ResourceContent, ResourceReference
 
 __all__ = ("OpenAIContentModeration",)
-
-# categories reported by the moderation models, each one pairing a flag within
-# `categories` with a score within `category_scores` and a `<name>_threshold`
-# configuration field
-_MODERATION_CATEGORIES: Final[Sequence[str]] = (
-    "harassment",
-    "harassment_threatening",
-    "hate",
-    "hate_threatening",
-    "illicit",
-    "illicit_violent",
-    "self_harm",
-    "self_harm_instructions",
-    "self_harm_intent",
-    "sexual",
-    "sexual_minors",
-    "violence",
-    "violence_graphic",
-)
 
 
 class OpenAIContentModeration(OpenAIAPI):
@@ -59,7 +40,8 @@ class OpenAIContentModeration(OpenAIAPI):
         Returns
         -------
         GuardrailsAssessment
-            Violations and near misses of the moderation categories.
+            Violations and near misses of the moderation categories, empty when nothing
+            was left to send.
 
         Raises
         ------
@@ -80,6 +62,9 @@ class OpenAIContentModeration(OpenAIAPI):
             moderated_content: list[ModerationMultiModalInputParam] = list(
                 _moderated_parts(MultimodalContent.of(content))
             )
+            if not moderated_content:
+                # only hidden artifacts, which are not moderated by design
+                return GuardrailsAssessment(findings={})
 
             response: ModerationCreateResponse
             with provider_failure(
@@ -94,11 +79,22 @@ class OpenAIContentModeration(OpenAIAPI):
 
             findings: dict[str, GuardrailsFinding] = {}
             for result in response.results:
-                for category in _MODERATION_CATEGORIES:
-                    threshold: float | Missing = getattr(moderation_config, f"{category}_threshold")
-                    finding: GuardrailsFinding | None = scored_finding(
-                        score=getattr(result.category_scores, category),
-                        flagged=bool(getattr(result.categories, category)),
+                # the sdk mappings hold what was responded, including the categories
+                # it does not declare, keyed by their wire names
+                flags: Mapping[str, bool | None] = result.categories.model_dump(by_alias=True)
+                scores: Mapping[str, float | None] = result.category_scores.model_dump(
+                    by_alias=True
+                )
+                for wire_name in dict.fromkeys((*flags, *scores)):
+                    category: str = wire_name.replace("/", "_").replace("-", "_")
+                    threshold: float | Missing = getattr(
+                        moderation_config,
+                        f"{category}_threshold",
+                        Missing,
+                    )
+                    finding: GuardrailsFinding | None = reported_finding(
+                        score=scores.get(wire_name),
+                        flagged=bool(flags.get(wire_name)),
                         threshold=None if threshold is Missing else threshold,
                         floor=moderation_config.near_miss_floor,
                     )

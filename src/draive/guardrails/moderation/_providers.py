@@ -10,7 +10,7 @@ from draive.guardrails.types import (
 )
 
 __all__ = (
-    "scored_finding",
+    "reported_finding",
     "verified_near_miss_floor",
 )
 
@@ -25,13 +25,17 @@ def verified_near_miss_floor(
     raise ValueError(f"Near miss floor has to be a value between 0 and 1, received: {value}")
 
 
-def scored_finding(
+def reported_finding(
     *,
-    score: float,
+    score: float | None,
     flagged: bool,
     threshold: float | None,
     floor: float | Missing,
 ) -> GuardrailsFinding | None:
+    if score is None:
+        # without a score only the provider flag can tell
+        return GuardrailsViolation(score=None) if flagged else None
+
     # a configured threshold replaces the provider flag, which decides
     # only for rules without a threshold
     violated: bool = flagged if threshold is None else score >= threshold

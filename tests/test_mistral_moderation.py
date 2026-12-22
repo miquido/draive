@@ -78,7 +78,7 @@ def _score(value: float, threshold: float | None) -> GuardrailsScore:
 @pytest.mark.parametrize(
     ("result", "config", "expected"),
     (
-        # FR-29: a configured threshold replaces the provider flag
+        # a configured threshold replaces the provider flag
         (
             _result({"hate": False, "pii": True}, {"hate": 0.6, "pii": 0.2}),
             MistralModerationConfig(category_thresholds={"hate": 0.5}),
@@ -108,7 +108,7 @@ def _score(value: float, threshold: float | None) -> GuardrailsScore:
             MistralModerationConfig(),
             {"hate": GuardrailsViolation(score=None)},
         ),
-        # FR-30: near misses at or above the floor only, none without a floor
+        # near misses at or above the floor only, none without a floor
         (
             _result({"violence": False}, {"violence": 0.7}),
             MistralModerationConfig(near_miss_floor=0.5),
@@ -146,7 +146,6 @@ async def test_mistral_moderation_findings(
 
 @pytest.mark.asyncio
 async def test_mistral_moderation_keeps_one_finding_per_rule_across_results() -> None:
-    # FR-25 acceptance 1
     assessment = await _assessed(
         _result({"hate": False, "violence": False}, {"hate": 0.7, "violence": 0.45}),
         _result({"hate": False, "violence": False}, {"hate": 0.9, "violence": 0.6}),
@@ -161,7 +160,6 @@ async def test_mistral_moderation_keeps_one_finding_per_rule_across_results() ->
 
 
 def test_mistral_moderation_floor_defaults_to_missing_and_stays_within_unit_range() -> None:
-    # FR-28, FR-69
     assert MistralModerationConfig().near_miss_floor is Missing
     assert MistralModerationConfig(near_miss_floor=0.0).near_miss_floor == 0.0
     for floor in (1.2, -0.1, float("nan")):
@@ -206,7 +204,6 @@ async def test_mistral_moderation_fails_on_parts_it_cannot_receive(
     mode: GuardrailsMode,
     part: ResourceContent | ResourceReference,
 ) -> None:
-    # FR-79 acceptance 1
     model, classifiers = _moderation(_result({}, {}))
     async with ctx.scope("test", _bound(model, mode=mode), MistralModerationConfig()):
         with pytest.raises(GuardrailsFailure) as raised:
@@ -218,7 +215,6 @@ async def test_mistral_moderation_fails_on_parts_it_cannot_receive(
 
 @pytest.mark.asyncio
 async def test_mistral_moderation_skips_hidden_artifacts_without_a_request() -> None:
-    # FR-79 acceptance 2
     model, classifiers = _moderation(_result({"hate": True}, {"hate": 0.9}))
     async with ctx.scope("test"):
         assessment = await model.content_verification(
@@ -236,7 +232,6 @@ async def test_mistral_moderation_keeps_content_out_of_telemetry_and_logs(
     monkeypatch: pytest.MonkeyPatch,
     mode: GuardrailsMode,
 ) -> None:
-    # FR-21, FR-67
     marker = "xyzzy-moderation-1"
     recorded: list[Any] = []
 

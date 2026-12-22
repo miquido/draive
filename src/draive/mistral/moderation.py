@@ -6,12 +6,8 @@ from mistralai.client.models import ModerationResponse
 
 from draive.guardrails import GuardrailsFailure
 from draive.guardrails._findings import merged_finding
-from draive.guardrails.moderation._providers import scored_finding
-from draive.guardrails.types import (
-    GuardrailsAssessment,
-    GuardrailsFinding,
-    GuardrailsViolation,
-)
+from draive.guardrails.moderation._providers import reported_finding
+from draive.guardrails.types import GuardrailsAssessment, GuardrailsFinding
 from draive.mistral.api import MistralAPI
 from draive.mistral.config import MistralModerationConfig
 from draive.mistral.utils import mistral_failures
@@ -110,7 +106,7 @@ class MistralContentModeration(MistralAPI):
                 flags: Mapping[str, bool] = result.categories or {}
                 scores: Mapping[str, float] = result.category_scores or {}
                 for category in dict.fromkeys((*flags, *scores)):
-                    finding: GuardrailsFinding | None = _finding(
+                    finding: GuardrailsFinding | None = reported_finding(
                         score=scores.get(category),
                         flagged=flags.get(category, False),
                         threshold=thresholds.get(category),
@@ -120,22 +116,3 @@ class MistralContentModeration(MistralAPI):
                         findings[category] = merged_finding(findings.get(category), finding)
 
             return GuardrailsAssessment(findings=findings)
-
-
-def _finding(
-    *,
-    score: float | None,
-    flagged: bool,
-    threshold: float | None,
-    floor: float | Missing,
-) -> GuardrailsFinding | None:
-    if score is None:
-        # without a score only the provider flag can tell
-        return GuardrailsViolation(score=None) if flagged else None
-
-    return scored_finding(
-        score=score,
-        flagged=flagged,
-        threshold=threshold,
-        floor=floor,
-    )
