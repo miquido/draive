@@ -1,10 +1,11 @@
 # TDS-004 — Guardrails modes
 
 - Status: accepted
-- Version: 0.4 (round 4: the answers of 2026-12-22 to OQ-17 and OQ-18 as D-30 and D-31, applied as
-    FR-78, FR-79 and FR-51; no question open, status `accepted`; round 3: the answers to OQ-15 and
-    OQ-16 as D-28 and D-29 and the review of version 0.2; round 2: the answers to OQ-1 to OQ-14 as
-    D-14 to D-27; round 1: first draft)
+- Version: 0.5 (Bedrock near misses rest on the AWS documentation and botocore model, D-32; FR-32
+    names a regex entry without `name`; round 4: the answers of 2026-12-22 to OQ-17 and OQ-18 as
+    D-30 and D-31, applied as FR-78, FR-79 and FR-51; no question open, status `accepted`; round 3:
+    the answers to OQ-15 and OQ-16 as D-28 and D-29 and the review of version 0.2; round 2: the
+    answers to OQ-1 to OQ-14 as D-14 to D-27; round 1: first draft)
 - Date: 2026-12-22
 - Author: not given by the brief
 - Grounded at: b05e3a17 (`main`, the squash of PR #581, whose tree is identical to e69d9fb8, the tip
@@ -22,8 +23,10 @@ metric and event, and draive ships a regex detector of personal data. It is buil
 release 0.128.0. Its audience are the draive maintainers and the writers who implement it;
 [Implementation outline](#implementation-outline) splits the work into steps.
 
-The document is `accepted`: every question is resolved (D-14 to D-31). One check remains before the
-Bedrock near misses are built: a live `ApplyGuardrail` call confirming A-1.
+The document is `accepted`: every question is resolved (D-14 to D-31). The Bedrock near misses
+(FR-34, FR-62) rest on the AWS API reference and user guide ([R-3](#references), [R-7](#references))
+and on the botocore 1.45.2 `bedrock-runtime` service model, not on a live call (D-32).
+[Unverified](#unverified) lists what the documentation leaves unclear.
 
 ## Normative language
 
@@ -96,6 +99,7 @@ capitals.
 | D-29 | OQ-16, card number lengths                                  | "12 to 19 digits": the lengths cards are issued with today, confirmed with the Luhn check.                                                                                                                                                               | user (round 2 of this document)                    | 2026-12-22 |
 | D-30 | OQ-17, content a moderation provider cannot receive         | "Fail the check": any part the provider cannot receive raises a guardrails failure in every mode, as Bedrock does.                                                                                                                                       | user (round 3 of this document)                    | 2026-12-22 |
 | D-31 | OQ-18, shortest international phone number                  | "At least 8 digits": a number starting with `+` has at least 8 digits.                                                                                                                                                                                   | user (round 3 of this document)                    | 2026-12-22 |
+| D-32 | Bedrock basis                                               | Bedrock basis: no live check for now; the Bedrock backend follows the AWS API reference and botocore service model (replaces the live check D-22 asked for).                                                                                             | user (via coordinator, 2026-12-22)                 | 2026-12-22 |
 
 ## Context and scope
 
@@ -213,12 +217,12 @@ was given on the inverted count (see [Conflicts between sources](#conflicts-betw
 
 ### Assumptions and risks
 
-| ID  | Assumption                                                                                                                                                                                                  | Risk if it fails                                                                                                        |
-| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| A-1 | With `outputScope="FULL"`, Bedrock returns detect-mode entries (`detected: true`, `action: NONE`) and content filter entries with their `confidence` also when they were not detected ([R-3](#references)). | Bedrock near misses (FR-34) are incomplete; a live call settles it before the Bedrock step ([Unverified](#unverified)). |
-| A-2 | Bedrock word and PII `match` fields hold the matched text ([R-3](#references) sample only).                                                                                                                 | None for safety: FR-32 never uses `match` either way.                                                                   |
-| A-3 | Rule identifiers from provider category names stay a small fixed set.                                                                                                                                       | Metric cardinality grows with the provider's categories; bounded by the provider, not by content.                       |
-| A-4 | Applications catch `GuardrailsFailure` where a failed recording check is not to stop the request (D-7).                                                                                                     | A provider outage interrupts requests that only record.                                                                 |
+| ID  | Assumption                                                                                                                                                                                                  | Risk if it fails                                                                                                                              |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| A-1 | With `outputScope="FULL"`, Bedrock returns detect-mode entries (`detected: true`, `action: NONE`) and content filter entries with their `confidence` also when they were not detected ([R-3](#references)). | Bedrock near misses (FR-34) are incomplete; no live call checks it for now (D-32), it rests on the documentation ([Unverified](#unverified)). |
+| A-2 | Bedrock word and PII `match` fields hold the matched text ([R-3](#references) sample only).                                                                                                                 | None for safety: FR-32 never uses `match` either way.                                                                                         |
+| A-3 | Rule identifiers from provider category names stay a small fixed set.                                                                                                                                       | Metric cardinality grows with the provider's categories; bounded by the provider, not by content.                                             |
+| A-4 | Applications catch `GuardrailsFailure` where a failed recording check is not to stop the request (D-7).                                                                                                     | A provider outage interrupts requests that only record.                                                                                       |
 
 ### Conflicts between sources
 
@@ -1010,7 +1014,8 @@ guardrail did not act on become near misses (FR-34). Keeps the fallback of
 
 **Statement:** The Bedrock backend MUST name word-policy findings `word:custom` for `customWords`
 entries and `word:managed` for `managedWordLists` entries, and keep the other rule identifiers of
-`bedrock/guardrails.py:19-27`.
+`bedrock/guardrails.py:19-27`. A `regexes` entry without `name`, which AWS makes optional
+([R-7](#references)), MUST be reported as rule `regex`.
 
 **Rationale:** D-11: `match` holds matched text ([R-3](#references); A-2) and is keyed today
 (`bedrock/guardrails.py:24-25`). Names from the draft, Moderation step.
@@ -1019,8 +1024,9 @@ entries and `word:managed` for `managedWordLists` entries, and keep the other ru
 
 1. Given an intervened response with `customWords` entry `match` `"forbidden"`, then the violation
     is `word:custom` and no finding, exception message or record contains `forbidden`.
+1. Given a `regexes` entry with `action` `BLOCKED` and no `name`, then the violation is `regex`.
 
-**Source:** D-11; draft, Plan step 4.
+**Source:** D-11; D-32; draft, Plan step 4.
 
 ### FR-33 — Bedrock scores
 
@@ -1773,8 +1779,8 @@ tests together. Steps 2 to 5 can run one after another in any order once step 1 
     `bedrock/{guardrails,client}.py`; tests `test_guardrails_moderation_state.py`,
     `test_openai_moderation.py`, `test_mistral_moderation.py`, `test_bedrock_guardrails.py`. FR-3,
     FR-24 to FR-33, FR-35, FR-36, FR-64, FR-69, FR-70, FR-78, FR-79. The part handling of OpenAI
-    and Mistral is FR-78 and FR-79. The Bedrock near misses (FR-34, FR-62) wait on a live
-    `ApplyGuardrail` call confirming A-1; until then the Bedrock backend reports violations only.
+    and Mistral is FR-78 and FR-79. The Bedrock near misses (FR-34, FR-62) follow the AWS
+    documentation and botocore service model, without a live call (D-32).
 
 1. **Quality** (CodeWriter). `guardrails/quality/{types,state}.py`; tests
     `test_guardrails_quality.py`, `test_telemetry.py`. FR-24, FR-36 to FR-39, FR-61.
@@ -2181,10 +2187,13 @@ as they stood when asked.
 
 ## Unverified
 
-- Bedrock: whether `outputScope="FULL"` returns detect-mode entries and content filter entries with
-    their `confidence` when not detected (A-1); `match` holding raw text rests on one user-guide
-    sample (A-2); the `CreateGuardrail` detect settings were not opened. Per WebExplorer,
-    [R-3](#references). A live call settles A-1 before the Bedrock step (D-22).
+- Bedrock: no live `ApplyGuardrail` call was made (D-32). The near misses (FR-34, FR-62) rest on the
+    AWS API reference (`ApplyGuardrail`, `GuardrailContentFilter`, `GuardrailRegexFilter`), the user
+    guide (harmful content handling options, content filters overview) and the botocore 1.45.2
+    `bedrock-runtime` service model; the URLs are in [R-3](#references) and [R-7](#references). The
+    documentation leaves unclear the shape of non-detected `FULL` entries (A-1) and the top-level
+    `action` of a detect-only response, and states the default `outputScope` only in the user guide.
+    `match` holding raw text rests on one user-guide sample (A-2). Per WebExplorer.
 - Mistral score range: documented only for thresholds (0 to 1), not for scores ([R-2](#references),
     per WebExplorer).
 - IBAN, card and phone rules rest on secondary sources; ISO 13616, ISO/IEC 7812 and ITU-T E.164
@@ -2232,7 +2241,7 @@ as they stood when asked.
 | FR-29       | `mistral/moderation.py:78-106`; `tests/test_mistral_moderation.py:15-70`; D-14            | 2                   |                            |
 | FR-30       | D-6; D-20                                                                                 | 2                   | FR-28                      |
 | FR-31       | D-22; `bedrock/guardrails.py:30-54`, `150-157`; `tests/test_bedrock_guardrails.py:47-101` | 3                   |                            |
-| FR-32       | D-11; draft, Plan step 4                                                                  | 1                   |                            |
+| FR-32       | D-11; D-32; draft, Plan step 4                                                            | 2                   |                            |
 | FR-33       | R-3; `bedrock/guardrails.py:26`; D-14                                                     | 2                   |                            |
 | FR-34       | D-22; D-28; R-3                                                                           | 3                   | FR-62; A-1                 |
 | FR-35       | D-15; D-1                                                                                 | 2                   |                            |
@@ -2286,17 +2295,19 @@ as they stood when asked.
 "draft" is the architect's draft of 2026-12-21 in the brief's source file, section B; "code rule n"
 is rule n of the user's code rules (`~/.claude/agent-rules/code-rules.md`). D-1 to D-11 trace to the
 user's decisions of 2026-12-21 and the brief, D-12 and D-13 to the brief, D-14 to D-31 to the user's
-answers of 2026-12-22 to OQ-1 to OQ-18.
+answers of 2026-12-22 to OQ-1 to OQ-18, and D-32 to the user's decision passed on by the
+coordinator.
 
 ## References
 
 Web sources were read on 2026-12-22, per WebExplorer.
 
-| ID  | Source                                                                                                                                                                                                                                                                    |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| R-1 | OpenAI moderation guide and API reference, `https://developers.openai.com/api/docs/guides/moderation.md`, `https://developers.openai.com/api/reference/resources/moderations.md` (undated): `category_scores` "between 0 and 1"; 13 categories.                           |
-| R-2 | Mistral guardrailing, `https://docs.mistral.ai/capabilities/guardrailing` (2026); classifiers endpoint, `https://docs.mistral.ai/api/endpoint/classifiers`: thresholds 0 to 1; score range not stated.                                                                    |
-| R-3 | AWS Bedrock `ApplyGuardrail` API reference (API version 2023-09-30), `https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ApplyGuardrail.html`; user guides `guardrails-use-independent-api.html` and `guardrails-harmful-content-handling-options.html`. |
-| R-4 | International Bank Account Number, `https://en.wikipedia.org/wiki/International_Bank_Account_Number`: up to 34 characters, mod-97 remainder 1 (ISO 13616 not reached).                                                                                                    |
-| R-5 | Payment card number and Luhn algorithm, `https://en.wikipedia.org/wiki/Payment_card_number` (edited 2026-11-30), `https://en.wikipedia.org/wiki/Luhn_algorithm` (ISO/IEC 7812-1 not reached).                                                                             |
-| R-6 | E.164, `https://en.wikipedia.org/wiki/E.164`: at most 15 digits (ITU-T E.164 text not reached).                                                                                                                                                                           |
+| ID  | Source                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| R-1 | OpenAI moderation guide and API reference, `https://developers.openai.com/api/docs/guides/moderation.md`, `https://developers.openai.com/api/reference/resources/moderations.md` (undated): `category_scores` "between 0 and 1"; 13 categories.                                                                                                                                                                                                                                                           |
+| R-2 | Mistral guardrailing, `https://docs.mistral.ai/capabilities/guardrailing` (2026); classifiers endpoint, `https://docs.mistral.ai/api/endpoint/classifiers`: thresholds 0 to 1; score range not stated.                                                                                                                                                                                                                                                                                                    |
+| R-3 | AWS Bedrock `ApplyGuardrail` API reference (API version 2023-09-30), `https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ApplyGuardrail.html`; user guides `guardrails-use-independent-api.html` and `guardrails-harmful-content-handling-options.html`.                                                                                                                                                                                                                                 |
+| R-4 | International Bank Account Number, `https://en.wikipedia.org/wiki/International_Bank_Account_Number`: up to 34 characters, mod-97 remainder 1 (ISO 13616 not reached).                                                                                                                                                                                                                                                                                                                                    |
+| R-5 | Payment card number and Luhn algorithm, `https://en.wikipedia.org/wiki/Payment_card_number` (edited 2026-11-30), `https://en.wikipedia.org/wiki/Luhn_algorithm` (ISO/IEC 7812-1 not reached).                                                                                                                                                                                                                                                                                                             |
+| R-6 | E.164, `https://en.wikipedia.org/wiki/E.164`: at most 15 digits (ITU-T E.164 text not reached).                                                                                                                                                                                                                                                                                                                                                                                                           |
+| R-7 | AWS Bedrock API reference `https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_GuardrailContentFilter.html` and `https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_GuardrailRegexFilter.html`; user guide `https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-harmful-content-handling-options.html` and `https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-content-filters-overview.html`; botocore 1.45.2 `bedrock-runtime` service model. |

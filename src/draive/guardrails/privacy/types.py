@@ -8,7 +8,11 @@ __all__ = ("GuardrailsPrivacyException",)
 
 
 class GuardrailsPrivacyException(GuardrailsException):
-    """Raised by a blocking privacy check whose content holds personal data.
+    """Content holds personal data the privacy check does not let through.
+
+    Raised in blocking mode when the detector's assessment has violations. In redacting mode
+    it is raised only for a violation the detector reports as unredactable
+    (``GuardrailsUnredactable``), which the regex detector never does.
 
     It carries no content, which would hold the personal data it was raised for.
 

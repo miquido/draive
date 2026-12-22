@@ -74,6 +74,8 @@ class GuardrailsPrivacy(State):
             redact in redacting mode.
         GuardrailsFailure
             When the detector fails.
+        ContextStateMissing
+            When called on the class with no privacy guardrails bound in the context.
         """
         checked: MultimodalContent = MultimodalContent.of(content)
 

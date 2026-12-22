@@ -293,7 +293,9 @@ async with ctx.scope(
 
 - Provider clients register no guardrails State: bind `OpenAI.content_moderation`,
   `Mistral.content_verification` or `Bedrock.content_input_verification` /
-  `content_output_verification` of a client entered as a disposable.
+  `content_output_verification` of a client entered as a disposable. The Bedrock methods need
+  `BedrockInputGuardrailsConfig` / `BedrockOutputGuardrailsConfig` (`guardrail_identifier`,
+  `guardrail_version`) bound in the scope or passed as `config=`.
 - `GuardrailsSafety(mode=...)` defaults to `guardrails_regex_sanitizer()` whose rules target prompt
   injection (ignore-instructions, system-prompt exfiltration, role override, encoded instructions),
   not generic PII/secrets. Custom rules:
@@ -302,10 +304,18 @@ async with ctx.scope(
   unique. Masks apply only in redacting mode.
 - `guardrails_regex_pii_detector()` finds emails, phones, cards (12-19 digits, Luhn) and IBANs
   (mod-97) as `pii:email|phone|card|iban`, replaces them with `[EMAIL_1]`-style placeholders and
-  restores them. Any non-text part fails the check.
+  restores them. Any non-text part fails the check. Cards are matched before phones: 12-19 digits
+  split only by spaces or hyphens which fail Luhn (e.g. `+44 20 7946 0958`) stay a `pii:card` near
+  miss, not redacted. Placeholders are numbered per call: restore only content derived from the
+  same protected result, and not into automatically rendered or fetched output (e.g. links) unless
+  intended, as restoring puts personal data back.
 - Near misses are recorded, never enforced: OpenAI/Mistral scores at or above `near_miss_floor` on
-  their moderation configs (off unless set), Bedrock detect-mode or let-through content filters,
-  validator-rejected safety matches, cards/IBANs failing their check.
+  their moderation configs (off unless set), validator-rejected safety matches, cards/IBANs
+  failing their check, and Bedrock entries with action `NONE` which are `detected` (detect mode) or
+  content filters rated LOW/MEDIUM/HIGH confidence and let through by the filter strength. Bedrock
+  violations are `BLOCKED`/`ANONYMIZED` entries (or the guardrail, when it intervened with none).
+  Requests use `outputScope="FULL"`, which per AWS does not apply to word filters and regexes, so
+  those are near misses only in detect mode. Matched text is never read.
 - Telemetry: `guardrails.verdicts`, `guardrails.violations`, `guardrails.near_misses` counters and
   `guardrails.violation`, `guardrails.near_miss` events - rule ids and scores, never content.
 - `GuardrailsQualityVerification.of(...)` takes a prepared evaluator or evaluator scenario

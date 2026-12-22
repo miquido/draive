@@ -5,14 +5,9 @@ from haiway import Missing, ctx
 from openai.types import ModerationCreateResponse, ModerationMultiModalInputParam
 
 from draive.guardrails import GuardrailsFailure
-from draive.guardrails.moderation._providers import merged_finding
-from draive.guardrails.types import (
-    GuardrailsAssessment,
-    GuardrailsFinding,
-    GuardrailsNearMiss,
-    GuardrailsScore,
-    GuardrailsViolation,
-)
+from draive.guardrails._findings import merged_finding
+from draive.guardrails.moderation._providers import scored_finding
+from draive.guardrails.types import GuardrailsAssessment, GuardrailsFinding
 from draive.models import provider_failure, record_guardrails_invocation
 from draive.multimodal import ArtifactContent, Multimodal, MultimodalContent, TextContent
 from draive.openai.api import OpenAIAPI
@@ -55,7 +50,7 @@ class OpenAIContentModeration(OpenAIAPI):
         Parameters
         ----------
         content : Multimodal
-            Content to moderate, text and images are sent to the provider.
+            Content to moderate, text, images and visible artifacts are sent to the provider.
         config : OpenAIModerationConfig | None
             Moderation configuration, the contextual one when not given.
         **extra : Any
@@ -71,6 +66,10 @@ class OpenAIContentModeration(OpenAIAPI):
         GuardrailsFailure
             When the content has a resource which is not an image, without calling the
             provider.
+        ModelRateLimit
+            When the provider answers with a rate limiting status.
+        ModelOutputFailed
+            When the provider call fails otherwise.
         """
         moderation_config: OpenAIModerationConfig = config or ctx.state(OpenAIModerationConfig)
         async with ctx.scope("guardrails.invocation"):
@@ -96,40 +95,17 @@ class OpenAIContentModeration(OpenAIAPI):
             findings: dict[str, GuardrailsFinding] = {}
             for result in response.results:
                 for category in _MODERATION_CATEGORIES:
-                    finding: GuardrailsFinding | None = _finding(
+                    threshold: float | Missing = getattr(moderation_config, f"{category}_threshold")
+                    finding: GuardrailsFinding | None = scored_finding(
                         score=getattr(result.category_scores, category),
                         flagged=bool(getattr(result.categories, category)),
-                        threshold=getattr(moderation_config, f"{category}_threshold"),
+                        threshold=None if threshold is Missing else threshold,
                         floor=moderation_config.near_miss_floor,
                     )
                     if finding is not None:
                         findings[category] = merged_finding(findings.get(category), finding)
 
             return GuardrailsAssessment(findings=findings)
-
-
-def _finding(
-    *,
-    score: float,
-    flagged: bool,
-    threshold: float | Missing,
-    floor: float | Missing,
-) -> GuardrailsFinding | None:
-    # a configured threshold replaces the model provided category flag,
-    # the flag is used only when no threshold was configured
-    violated: bool = flagged if threshold is Missing else score >= threshold
-    guardrails_score = GuardrailsScore(
-        value=score,
-        threshold=None if threshold is Missing else threshold,
-        worse="higher",
-    )
-    if violated:
-        return GuardrailsViolation(score=guardrails_score)
-
-    if floor is not Missing and score >= floor:
-        return GuardrailsNearMiss(score=guardrails_score)
-
-    return None
 
 
 def _moderated_parts(

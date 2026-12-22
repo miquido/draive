@@ -75,6 +75,8 @@ class GuardrailsSafety(State):
             cannot redact in redacting mode.
         GuardrailsFailure
             When the sanitizer fails.
+        ContextStateMissing
+            When called on the class with no safety guardrails bound in the context.
         """
         checked: MultimodalContent = MultimodalContent.of(content)
 

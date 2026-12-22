@@ -42,8 +42,9 @@
     cause.
 - Every guardrails State requires a mode; `GuardrailsModeration` takes one per direction
     (`input_mode`, `output_mode`).
-- A guardrails check called on the class with no State bound raises `ContextStateMissing` instead
-    of passing.
+- A guardrails check called on the class with no State bound raises `ContextStateMissing`. Before,
+    moderation and quality checks passed and safety applied the default regex rules (the privacy
+    check already raised).
 - Guardrails backends return a `GuardrailsAssessment`, or a `GuardrailsRedaction` /
     `GuardrailsUnredactable` for safety and privacy; a backend raising to signal a violation now
     fails the check.

@@ -5,12 +5,11 @@ from haiway import Missing, ctx
 from mistralai.client.models import ModerationResponse
 
 from draive.guardrails import GuardrailsFailure
-from draive.guardrails.moderation._providers import merged_finding
+from draive.guardrails._findings import merged_finding
+from draive.guardrails.moderation._providers import scored_finding
 from draive.guardrails.types import (
     GuardrailsAssessment,
     GuardrailsFinding,
-    GuardrailsNearMiss,
-    GuardrailsScore,
     GuardrailsViolation,
 )
 from draive.mistral.api import MistralAPI
@@ -54,6 +53,10 @@ class MistralContentModeration(MistralAPI):
         ------
         GuardrailsFailure
             When the content has a resource, without calling the provider.
+        ModelRateLimit
+            When the provider answers with a rate limiting status.
+        ModelOutputFailed
+            When the provider call fails otherwise.
         """
         moderation_config: MistralModerationConfig = config or ctx.state(MistralModerationConfig)
         async with ctx.scope("guardrails.invocation"):
@@ -130,18 +133,9 @@ def _finding(
         # without a score only the provider flag can tell
         return GuardrailsViolation(score=None) if flagged else None
 
-    # a configured threshold replaces the provider flag, which decides
-    # only for categories without a threshold
-    violated: bool = flagged if threshold is None else score >= threshold
-    guardrails_score = GuardrailsScore(
-        value=score,
+    return scored_finding(
+        score=score,
+        flagged=flagged,
         threshold=threshold,
-        worse="higher",
+        floor=floor,
     )
-    if violated:
-        return GuardrailsViolation(score=guardrails_score)
-
-    if floor is not Missing and score >= floor:
-        return GuardrailsNearMiss(score=guardrails_score)
-
-    return None

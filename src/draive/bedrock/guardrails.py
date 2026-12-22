@@ -7,7 +7,7 @@ from haiway import asynchronous, ctx
 from draive.bedrock.api import BedrockAPI
 from draive.bedrock.config import BedrockInputGuardrailsConfig, BedrockOutputGuardrailsConfig
 from draive.guardrails import GuardrailsFailure
-from draive.guardrails.moderation._providers import merged_finding
+from draive.guardrails._findings import merged_finding
 from draive.guardrails.types import (
     GuardrailsAssessment,
     GuardrailsFinding,
@@ -28,7 +28,6 @@ _NAMED_ENTRIES: Final[Sequence[tuple[str, str, str, str]]] = (
     ("contentPolicy", "filters", "type", ""),
     ("topicPolicy", "topics", "name", "topic:"),
     ("sensitiveInformationPolicy", "piiEntities", "type", "pii:"),
-    ("sensitiveInformationPolicy", "regexes", "name", "regex:"),
     ("contextualGroundingPolicy", "filters", "type", "grounding:"),
 )
 # word entries carry only the text they found, which never names a rule:
@@ -50,6 +49,11 @@ def _assessed_entries(
             for entry in assessment.get(policy, {}).get(entries, ()):
                 if field in entry:
                     yield policy, f"{prefix}{entry[field]}", entry
+
+        # the name of a regex is optional, its other fields hold content or a pattern
+        for entry in assessment.get("sensitiveInformationPolicy", {}).get("regexes", ()):
+            rule: str = f"regex:{entry['name']}" if "name" in entry else "regex"
+            yield "sensitiveInformationPolicy", rule, entry
 
         for policy, entries, rule in _WORD_ENTRIES:
             for entry in assessment.get(policy, {}).get(entries, ()):
@@ -134,7 +138,8 @@ class BedrockGuardrails(BedrockAPI):
         Parameters
         ----------
         content : Multimodal
-            Content to check, text and png or jpeg images are sent to the service.
+            Content to check. Text, ``text/*`` resources and visible artifacts are sent to
+            the service as text, png and jpeg images as images.
         config : BedrockInputGuardrailsConfig | None
             Guardrail configuration, the contextual one when not given.
         **extra : Any
@@ -170,7 +175,8 @@ class BedrockGuardrails(BedrockAPI):
         Parameters
         ----------
         content : Multimodal
-            Content to check, text and png or jpeg images are sent to the service.
+            Content to check. Text, ``text/*`` resources and visible artifacts are sent to
+            the service as text, png and jpeg images as images.
         config : BedrockOutputGuardrailsConfig | None
             Guardrail configuration, the contextual one when not given.
         **extra : Any

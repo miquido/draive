@@ -492,3 +492,210 @@ async def test_bedrock_guardrails_keep_content_out_of_telemetry_and_logs(
 
     assert any(kwargs.get("event") == "guardrails.near_miss" for _, kwargs in recorded)
     assert marker not in repr(recorded)
+
+
+# response samples of the AWS documentation, ApplyGuardrail user guide:
+# https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-use-independent-api.html
+# "Guardrails blocks content" - enforced entries carry no `detected`
+_DOCUMENTED_BLOCKED: Mapping[str, Any] = {
+    "action": "GUARDRAIL_INTERVENED",
+    "outputs": [{"text": "Configured guardrail canned message (i.e., can't respond)"}],
+    "assessments": [
+        {
+            "topicPolicy": {"topics": [{"name": "Cars", "type": "DENY", "action": "BLOCKED"}]},
+            "sensitiveInformationPolicy": {
+                "piiEntities": [{"type": "NAME", "match": "ZAID", "action": "ANONYMIZED"}],
+                "regexes": [],
+            },
+        }
+    ],
+}
+# "Guardrails takes no action"
+_DOCUMENTED_NO_ACTION: Mapping[str, Any] = {
+    "action": "NONE",
+    "outputs": [],
+    "assessments": [{}],
+}
+# detect mode entry:
+# https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-harmful-content-handling-options.html
+_DOCUMENTED_DETECTED: Mapping[str, Any] = {
+    "action": "NONE",
+    "confidence": "LOW",
+    "detected": True,
+    "filterStrength": "HIGH",
+    "type": "VIOLENCE",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    (
+        (
+            _DOCUMENTED_BLOCKED,
+            {
+                "topic:Cars": GuardrailsViolation(score=None),
+                "pii:NAME": GuardrailsViolation(score=None),
+            },
+        ),
+        (_DOCUMENTED_NO_ACTION, {}),
+        (
+            {
+                "action": "NONE",
+                "assessments": [{"contentPolicy": {"filters": [_DOCUMENTED_DETECTED]}}],
+            },
+            {"VIOLENCE": GuardrailsNearMiss(score=None)},
+        ),
+        # the shapes below follow the API reference types of the FULL output scope:
+        # https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ApplyGuardrail.html
+        (
+            {
+                "action": "NONE",
+                "assessments": [
+                    {
+                        "contentPolicy": {
+                            "filters": [
+                                {
+                                    "type": "HATE",
+                                    "confidence": "NONE",
+                                    "action": "NONE",
+                                    "detected": False,
+                                },
+                                {"type": "INSULTS", "confidence": "LOW", "action": "NONE"},
+                                {"type": "SEXUAL", "confidence": "MEDIUM", "action": "NONE"},
+                                {"type": "VIOLENCE", "confidence": "HIGH", "action": "NONE"},
+                            ]
+                        }
+                    }
+                ],
+            },
+            {
+                "INSULTS": GuardrailsNearMiss(score=None),
+                "SEXUAL": GuardrailsNearMiss(score=None),
+                "VIOLENCE": GuardrailsNearMiss(score=None),
+            },
+        ),
+        (
+            {
+                "action": "GUARDRAIL_INTERVENED",
+                "assessments": [
+                    {
+                        "wordPolicy": {
+                            "customWords": [{"match": "word", "action": "BLOCKED"}],
+                            "managedWordLists": [
+                                {"match": "word", "type": "PROFANITY", "action": "BLOCKED"}
+                            ],
+                        }
+                    }
+                ],
+            },
+            {
+                "word:custom": GuardrailsViolation(score=None),
+                "word:managed": GuardrailsViolation(score=None),
+            },
+        ),
+        (
+            {
+                "action": "NONE",
+                "assessments": [
+                    {
+                        "contextualGroundingPolicy": {
+                            "filters": [
+                                {
+                                    "type": "RELEVANCE",
+                                    "threshold": 0.5,
+                                    "score": 0.2,
+                                    "action": "NONE",
+                                    "detected": True,
+                                }
+                            ]
+                        }
+                    }
+                ],
+            },
+            {"grounding:RELEVANCE": GuardrailsNearMiss(score=_grounding(0.2, 0.5))},
+        ),
+        # optional blocks and lists can be absent, policies not read are ignored
+        (
+            {
+                "action": "NONE",
+                "assessments": [
+                    {
+                        "contextualGroundingPolicy": {},
+                        "sensitiveInformationPolicy": {},
+                        "automatedReasoningPolicy": {"findings": [{"valid": {"id": "f"}}]},
+                        "invocationMetrics": {"guardrailProcessingLatency": 1},
+                        "appliedGuardrailDetails": {"guardrailId": "gid"},
+                    }
+                ],
+            },
+            {},
+        ),
+        # the name of a regex is optional, neither `match` nor `regex` names the rule
+        (
+            {
+                "action": "NONE",
+                "assessments": [
+                    {
+                        "sensitiveInformationPolicy": {
+                            "regexes": [
+                                {
+                                    "match": "ZAID",
+                                    "regex": "Z[A-Z]+",
+                                    "action": "NONE",
+                                    "detected": True,
+                                }
+                            ]
+                        }
+                    }
+                ],
+            },
+            {"regex": GuardrailsNearMiss(score=None)},
+        ),
+        (
+            {
+                "action": "GUARDRAIL_INTERVENED",
+                "assessments": [
+                    {"sensitiveInformationPolicy": {"regexes": [{"action": "ANONYMIZED"}]}}
+                ],
+            },
+            {"regex": GuardrailsViolation(score=None)},
+        ),
+    ),
+)
+async def test_bedrock_guardrails_documented_response_shapes(
+    response: Mapping[str, Any],
+    expected: Mapping[str, GuardrailsFinding],
+) -> None:
+    assert (await _assessed(response)).findings == expected
+
+
+@pytest.mark.asyncio
+async def test_bedrock_guardrails_keep_the_documented_match_out_of_findings_and_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded: list[Any] = []
+
+    def recording(*args: Any, **kwargs: Any) -> None:
+        recorded.append((args, kwargs))
+
+    for name in ("record_debug", "record_info", "record_warning", "record_error"):
+        monkeypatch.setattr(ctx, name, recording)
+
+    for name in ("log_debug", "log_info", "log_warning", "log_error"):
+        monkeypatch.setattr(ctx, name, recording)
+
+    guardrails, _ = _guardrails(_DOCUMENTED_BLOCKED)
+    moderation = GuardrailsModeration(
+        input_checking=guardrails.content_input_verification,
+        input_mode="recording",
+        output_checking=guardrails.content_output_verification,
+        output_mode="recording",
+    )
+    async with ctx.scope("test", moderation, _INPUT_CONFIG):
+        assessment = await GuardrailsModeration.check_input("hi")
+
+    assert set(assessment.violations) == {"topic:Cars", "pii:NAME"}
+    assert recorded
+    assert "ZAID" not in repr(assessment.findings)
+    assert "ZAID" not in repr(recorded)

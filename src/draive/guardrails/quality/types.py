@@ -17,6 +17,20 @@ __all__ = (
 
 
 class GuardrailsQualityException(GuardrailsException):
+    """Content did not meet the quality requirements of a blocking check.
+
+    Parameters
+    ----------
+    *args : object
+        Exception arguments, the message names the violated rules.
+    violations : Mapping[str, GuardrailsViolation]
+        Violations of the assessment, keyed by rule identifier.
+    content : MultimodalContent
+        The checked content.
+    meta : Meta | MetaValues | None
+        Metadata of the assessment.
+    """
+
     __slots__ = (
         "content",
         "violations",
@@ -36,6 +50,8 @@ class GuardrailsQualityException(GuardrailsException):
 
 @runtime_checkable
 class GuardrailsQualityVerifying(Protocol):
+    """Quality backend, reporting what it found by its assessment."""
+
     async def __call__(
         self,
         content: MultimodalContent,

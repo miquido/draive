@@ -1,5 +1,4 @@
-from collections.abc import Mapping, Sequence
-from operator import attrgetter
+from collections.abc import Sequence
 from typing import Any, Self, overload
 
 from haiway import Meta, State, statemethod
@@ -11,10 +10,12 @@ from draive.evaluation import (
     PreparedEvaluatorScenario,
 )
 from draive.guardrails._enforcement import enforced_assessment
+from draive.guardrails._findings import merged_finding
 from draive.guardrails.quality.types import GuardrailsQualityException, GuardrailsQualityVerifying
 from draive.guardrails.types import (
     GuardrailsAssessment,
     GuardrailsFailure,
+    GuardrailsFinding,
     GuardrailsMode,
     GuardrailsScore,
     GuardrailsViolation,
@@ -25,6 +26,17 @@ __all__ = ("GuardrailsQualityVerification",)
 
 
 class GuardrailsQualityVerification(State):
+    """Quality guardrails verifying content against quality requirements.
+
+    Parameters
+    ----------
+    verifying : GuardrailsQualityVerifying
+        Backend assessing the content; ``of`` creates one from an evaluator.
+    mode : GuardrailsMode
+        What a check does with the assessment: ``blocking`` raises on any violation,
+        ``recording`` returns the assessment and lets the content through.
+    """
+
     @classmethod
     def of(
         cls,
@@ -72,23 +84,23 @@ class GuardrailsQualityVerification(State):
             if result.passed:
                 return GuardrailsAssessment(findings={})
 
-            findings: Mapping[str, GuardrailsViolation]
+            findings: dict[str, GuardrailsFinding] = {}
             if isinstance(result, EvaluatorScenarioResult) and not result.results:
-                findings = {result.scenario: GuardrailsViolation(score=None)}
+                findings[result.scenario] = GuardrailsViolation(score=None)
 
             else:
-                # sorted so that the lowest score wins for a repeated evaluator
-                findings = {
-                    evaluated.evaluator: GuardrailsViolation(
-                        score=GuardrailsScore(
-                            value=evaluated.score,
-                            threshold=evaluated.threshold,
-                            worse="lower",
-                        ),
-                    )
-                    for evaluated in sorted(results, key=attrgetter("score"), reverse=True)
-                    if not evaluated.passed
-                }
+                for evaluated in results:
+                    if not evaluated.passed:
+                        findings[evaluated.evaluator] = merged_finding(
+                            findings.get(evaluated.evaluator),
+                            GuardrailsViolation(
+                                score=GuardrailsScore(
+                                    value=evaluated.score,
+                                    threshold=evaluated.threshold,
+                                    worse="lower",
+                                ),
+                            ),
+                        )
 
             return GuardrailsAssessment(
                 findings=findings,
@@ -149,6 +161,8 @@ class GuardrailsQualityVerification(State):
             When the content does not meet the quality requirements in blocking mode.
         GuardrailsFailure
             When the verification itself fails, i.e. the evaluator errors.
+        ContextStateMissing
+            When called on the class with no verification bound in the context.
         """
         content = MultimodalContent.of(content)
 

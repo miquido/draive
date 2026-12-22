@@ -9,6 +9,23 @@ __all__ = ("GuardrailsSafetyException",)
 
 
 class GuardrailsSafetyException(GuardrailsException):
+    """Content violated the safety rules of a check.
+
+    Raised in blocking mode on any violation, and in redacting mode on a violation the
+    sanitizer cannot redact.
+
+    Parameters
+    ----------
+    *args : object
+        Exception arguments, the message names the violated rules.
+    violations : Mapping[str, GuardrailsViolation]
+        Violations of the assessment, keyed by rule identifier.
+    content : MultimodalContent
+        The checked content.
+    meta : Meta | MetaValues | None
+        Metadata of the assessment.
+    """
+
     __slots__ = (
         "content",
         "violations",

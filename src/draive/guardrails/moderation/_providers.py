@@ -2,10 +2,15 @@ from typing import Any
 
 from haiway import Missing
 
-from draive.guardrails.types import GuardrailsFinding, GuardrailsViolation
+from draive.guardrails.types import (
+    GuardrailsFinding,
+    GuardrailsNearMiss,
+    GuardrailsScore,
+    GuardrailsViolation,
+)
 
 __all__ = (
-    "merged_finding",
+    "scored_finding",
     "verified_near_miss_floor",
 )
 
@@ -20,28 +25,25 @@ def verified_near_miss_floor(
     raise ValueError(f"Near miss floor has to be a value between 0 and 1, received: {value}")
 
 
-def merged_finding(
-    current: GuardrailsFinding | None,
-    candidate: GuardrailsFinding,
-    /,
-) -> GuardrailsFinding:
-    # one finding per rule across the results of a provider: a violation wins over a near
-    # miss, and among findings of the same kind the worst score wins
-    if current is None:
-        return candidate
+def scored_finding(
+    *,
+    score: float,
+    flagged: bool,
+    threshold: float | None,
+    floor: float | Missing,
+) -> GuardrailsFinding | None:
+    # a configured threshold replaces the provider flag, which decides
+    # only for rules without a threshold
+    violated: bool = flagged if threshold is None else score >= threshold
+    guardrails_score = GuardrailsScore(
+        value=score,
+        threshold=threshold,
+        worse="higher",
+    )
+    if violated:
+        return GuardrailsViolation(score=guardrails_score)
 
-    if isinstance(current, GuardrailsViolation) is not isinstance(candidate, GuardrailsViolation):
-        return current if isinstance(current, GuardrailsViolation) else candidate
+    if floor is not Missing and score >= floor:
+        return GuardrailsNearMiss(score=guardrails_score)
 
-    if candidate.score is None:
-        return current
-
-    if current.score is None:
-        return candidate
-
-    match candidate.score.worse:
-        case "higher":
-            return candidate if candidate.score.value > current.score.value else current
-
-        case "lower":
-            return candidate if candidate.score.value < current.score.value else current
+    return None
