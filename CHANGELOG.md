@@ -44,6 +44,10 @@
 ### Added
 
 - `ModelToolRequest.decoded` decodes the tool arguments received from a provider into a request.
+- `draive` re-exports haiway's `ConstantDefault`, `ComputedDefault`, `RequirementCondition` and its
+    records `RequirementEqual`, `RequirementNotEqual`, `RequirementTextMatch`,
+    `RequirementContains`, `RequirementContainsAny`, `RequirementContainedIn`, `RequirementAnd` and
+    `RequirementOr`.
 
 ### Changed
 
