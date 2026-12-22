@@ -192,12 +192,17 @@ async def test_npm_installs_a_package(stub: Stub, tmp_path: Path) -> None:
 
 
 async def test_uv_installs_a_package(stub: Stub, tmp_path: Path) -> None:
-    toolchains.require(str(toolchains.HOME / ".local" / "bin" / "uv"))
+    binaries = toolchains.HOME / ".local" / "bin"
+    toolchains.require(str(binaries / "uv"))
     output, status = await _run(
         stub,
         tmp_path,
         toolchains.UV,
-        sandbox=ClaudeCodeSandbox(allowed_domains=("pypi.org", "files.pythonhosted.org")),
+        # the home is hidden from commands, the directory of the installed tools is not
+        sandbox=ClaudeCodeSandbox(
+            allowed_reads=(str(binaries),),
+            allowed_domains=("pypi.org", "files.pythonhosted.org"),
+        ),
     )
     _succeeded(output, status, toolchains.EXPECTED["uv"])
 
