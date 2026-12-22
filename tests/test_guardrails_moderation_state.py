@@ -106,7 +106,6 @@ async def test_moderation_forwards_content_and_extra() -> None:
 
 @pytest.mark.asyncio
 async def test_moderation_applies_the_mode_of_each_direction(verdicts: _Verdicts) -> None:
-    # FR-3
     moderation = GuardrailsModeration(
         input_checking=_returning(_VIOLATING),
         input_mode="blocking",
@@ -146,7 +145,6 @@ async def test_blocking_moderation_raises_with_the_violations(
     expected: type[GuardrailsModerationException],
     label: str,
 ) -> None:
-    # FR-7, FR-13
     moderation = _moderation(_returning(_VIOLATING), mode="blocking")
     async with ctx.scope("test"):
         with pytest.raises(expected) as raised:
@@ -175,7 +173,6 @@ async def test_moderation_returns_the_assessment_when_not_blocking(
     mode: GuardrailsMode,
     assessment: GuardrailsAssessment,
 ) -> None:
-    # FR-8, FR-10, FR-11
     moderation = _moderation(_returning(assessment), mode=mode)
     async with ctx.scope("test"):
         assert await getattr(moderation, method)("x") is assessment
@@ -197,7 +194,7 @@ async def test_moderation_turns_backend_errors_into_failures(
     mode: GuardrailsMode,
     error: Exception,
 ) -> None:
-    # FR-65, also for another guardrails exception, which no longer blocks
+    # also for another guardrails exception, which no longer blocks
     moderation = _moderation(_raising(error), mode=mode)
     async with ctx.scope("test"):
         with pytest.raises(GuardrailsFailure) as raised:
@@ -215,7 +212,6 @@ async def test_moderation_reraises_backend_failure_unchanged(
     method: _Method,
     mode: GuardrailsMode,
 ) -> None:
-    # FR-6
     failure = GuardrailsFailure("provider down", cause=RuntimeError("network"))
     moderation = _moderation(_raising(failure), mode=mode)
     async with ctx.scope("test"):
@@ -239,7 +235,6 @@ async def test_unbound_moderation_raises_state_missing(
     method: _Method,
     verdicts: _Verdicts,
 ) -> None:
-    # FR-4
     async with ctx.scope("test"):
         with pytest.raises(ContextStateMissing):
             await getattr(GuardrailsModeration, method)("x")
@@ -259,7 +254,6 @@ async def test_unbound_moderation_raises_state_missing(
 async def test_provider_clients_register_no_moderation(
     client: Callable[[], Disposable],
 ) -> None:
-    # FR-35
     async with ctx.scope("test", disposables=(client(),)):
         with pytest.raises(ContextStateMissing):
             await GuardrailsModeration.check_input("x")
@@ -270,7 +264,6 @@ async def test_provider_clients_register_no_moderation(
     ("input_checking", "input_mode", "output_checking", "output_mode"),
 )
 def test_moderation_requires_every_argument(missing: str) -> None:
-    # FR-36
     arguments: dict[str, Any] = {
         "input_checking": _returning(_VIOLATING),
         "input_mode": "blocking",

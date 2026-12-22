@@ -113,7 +113,7 @@ async def sleeping_long() -> str:
     return "slept"
 
 
-# --- FR-7, FR-22: registration ---
+# --- registration ---
 
 
 @pytest.mark.asyncio
@@ -164,7 +164,7 @@ def test_task_job_has_haiway_defaults() -> None:
     assert _task_run._retry_limit == 0  # pyright: ignore[reportPrivateUsage]
 
 
-# --- FR-9, FR-10, FR-65: outcomes of a worker ---
+# --- outcomes of a worker ---
 
 
 @pytest.mark.asyncio
@@ -210,7 +210,7 @@ async def test_stored_result_decodes_into_the_variant_of_the_status() -> None:
     assert outcome.outcome.kind == "completed"
 
 
-# --- FR-6, FR-12, FR-21, FR-65: time limit ---
+# --- time limit ---
 
 
 @pytest.mark.asyncio
@@ -252,7 +252,7 @@ async def test_tasks_never_report_input_required(monkeypatch: pytest.MonkeyPatch
     assert {"completed", "failed", "cancelled"} <= seen
 
 
-# --- FR-10: core handler errors ---
+# --- core handler errors ---
 
 
 @pytest.mark.asyncio
@@ -267,7 +267,7 @@ async def test_core_protocol_error_fails_the_task_with_it() -> None:
     assert task["error"] == {"code": -32602, "message": "Unknown tool: x"}
 
 
-# --- FR-11: host states ---
+# --- host states ---
 
 
 @pytest.mark.asyncio
@@ -282,7 +282,7 @@ async def test_task_tool_reads_the_states_of_the_host() -> None:
     assert text_of(task["result"]) == "host"
 
 
-# --- FR-53, FR-68: hosts in one process ---
+# --- hosts in one process ---
 
 
 @pytest.mark.asyncio
@@ -308,7 +308,7 @@ async def test_same_name_servers_run_their_own_tools() -> None:
     assert text_of(second_task["result"]) == "2"
 
 
-# --- FR-23: workers ---
+# --- workers ---
 
 
 @pytest.mark.asyncio
@@ -337,7 +337,7 @@ async def test_worker_host_runs_the_tasks_of_a_spawning_host() -> None:
     assert ran == ["worker"]
 
 
-# --- FR-71: mismatched runs ---
+# --- mismatched runs ---
 
 
 @pytest.mark.asyncio
@@ -446,7 +446,7 @@ async def _get(url: str, task_id: str, authorized: bool) -> Mapping[str, Any]:
     return await get(url, task_id, token="a" if authorized else None)
 
 
-# --- FR-69: interrupted runs ---
+# --- interrupted runs ---
 
 
 @pytest.mark.asyncio
@@ -484,7 +484,7 @@ async def test_task_interrupted_by_the_host_exit_stays_working() -> None:
     assert task["status"] == "working"
 
 
-# --- FR-56: observability of task runs ---
+# --- observability of task runs ---
 
 
 @pytest.mark.parametrize("inside_scope", [False, True])

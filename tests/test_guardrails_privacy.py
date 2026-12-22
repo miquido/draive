@@ -1,7 +1,9 @@
 import asyncio
 import inspect
 import random
+import sys
 import time
+import tracemalloc
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -15,6 +17,7 @@ from draive.guardrails import (
     GuardrailsPrivacyException,
     guardrails_regex_pii_detector,
 )
+from draive.guardrails._normalization import NormalizedText
 from draive.guardrails.types import (
     GuardrailsAssessment,
     GuardrailsException,
@@ -474,12 +477,10 @@ async def test_regex_pii_restore_is_repeatable_concurrently(telemetry: _Telemetr
         ("4111 1111 1111 1111 110", {"pii:card": GuardrailsViolation}),
         # 11 digits are no card, only a phone number
         ("41111111111", {"pii:phone": GuardrailsViolation}),
-        # double separators split the run, leaving a 12 digit candidate failing Luhn, which
-        # frees those digits for the phone check
-        (
-            "4111  1111 1111 1111",
-            {"pii:card": GuardrailsNearMiss, "pii:phone": GuardrailsViolation},
-        ),
+        # runs of spaces count as one space
+        ("4111  1111 1111 1111", {"pii:card": GuardrailsViolation}),
+        # double dashes split the run, leaving a 12 digit candidate failing Luhn, which frees
+        # those digits for the phone check
         (
             "4111--1111-1111-1111",
             {"pii:card": GuardrailsNearMiss, "pii:phone": GuardrailsViolation},
@@ -727,6 +728,7 @@ async def test_regex_pii_not_emails(text: str) -> None:
         "+48 (22) 123 45 67",
         "(22)123.45.67",
         "600.700.800",
+        "600  700 800",
         # dots are no card separators, so 15 digits stay a phone number
         "123.456.789.012.345",
         "+123.456.789.012.345",
@@ -748,7 +750,6 @@ async def test_regex_pii_phones(text: str) -> None:
         "22.12.2026",
         "+4860070",
         "+1234567",
-        "600  700 800",
         "600 700 800x",
         "x600700800",
         "(1) (2) 3 4 5 6 7 8 9",
@@ -757,6 +758,191 @@ async def test_regex_pii_phones(text: str) -> None:
 )
 async def test_regex_pii_not_phones(text: str) -> None:
     assert await _findings(text) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    (
+        (
+            "card \uff14\uff11\uff11\uff11 \uff11\uff11\uff11\uff11 \uff11\uff11\uff11\uff11 "
+            "\uff11\uff11\uff11\uff11 end",
+            "card [CARD_1] end",
+        ),
+        ("4111\u00a01111\u00a01111\u00a01111", "[CARD_1]"),
+        ("4111\u202f1111\u20091111\u30001111", "[CARD_1]"),
+        # the only space separator NFKC leaves as it is
+        ("4111\u16801111\u16801111\u16801111", "[CARD_1]"),
+        ("4111  1111 \u00a0 1111\u00a0\u00a01111", "[CARD_1]"),
+        ("\uff24\uff25\uff18\uff19 3704 0044 0532 0130 00", "[IBAN_1]"),
+        ("+\uff14\uff18 600\u00a0700\u00a0800", "[PHONE_1]"),
+        (
+            "mail \uff4a\uff4f\uff48\uff4e\uff20\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45"
+            "\uff0e\uff43\uff4f\uff4d now",
+            "mail [EMAIL_1] now",
+        ),
+        # text outside the matches stays as written
+        (
+            "a\u00a0\u00a0b \uff14\uff12 \ufb01le: a@b.example \u00a0 x\u2474",
+            "a\u00a0\u00a0b \uff14\uff12 \ufb01le: [EMAIL_1] \u00a0 x\u2474",
+        ),
+        # a match covers the whole of a character expanding to several
+        ("\ufb01nance@example.com", "[EMAIL_1]"),
+        # U+0149 is "\u02bcn" and U+0140 "l\u00b7": the email starts or ends inside them
+        ("mail \u0149john@example.com now", "mail [EMAIL_1] now"),
+        ("mail john@example.co\u0140 now", "mail [EMAIL_1] now"),
+        # symbols that are not letters stay: U+2100 "a/c" and U+2474 "(1)" are not folded
+        ("a@b.example\u2100d@e.example", "[EMAIL_1]\u2100[EMAIL_2]"),
+        ("call \u2474 600 700 800", "call \u2474 [PHONE_1]"),
+        # format and other invisible characters are dropped
+        ("card 4111\u200b1111\u200b1111\u200b1111 x", "card [CARD_1] x"),
+        ("card 4\u200b111 1111 1111 1111", "card [CARD_1]"),
+        ("mail jo\u200bhn@exam\u200bple.com now", "mail [EMAIL_1] now"),
+        ("4111\u00ad1111\u00ad1111\u00ad1111", "[CARD_1]"),
+        ("4111\u20601111\ufeff1111\ufe0f1111", "[CARD_1]"),
+        ("a\U000e0041@b.example \U000e0100x", "[EMAIL_1] \U000e0100x"),
+        # decimal digits of other scripts
+        (
+            "card \u0664\u0661\u0661\u0661 \u0661\u0661\u0661\u0661 "
+            "\u0661\u0661\u0661\u0661 \u0661\u0661\u0661\u0661 x",
+            "card [CARD_1] x",
+        ),
+        ("call +\u096a\u096e 600 700 800", "call [PHONE_1]"),
+        # dashes and the minus sign
+        ("4111\u20131111\u20131111\u20131111", "[CARD_1]"),
+        ("4111\u20111111\u20111111\u20111111", "[CARD_1]"),
+        ("call 600\u2212700\u2212800", "call [PHONE_1]"),
+        # tabs are spaces
+        ("4111\t1111\t1111\t1111", "[CARD_1]"),
+        ("4111 \t1111\t\u00a01111\t\t1111", "[CARD_1]"),
+        # combining sequences are not composed across characters
+        ("e\u0301 a@b.example \u1100\u1161", "e\u0301 [EMAIL_1] \u1100\u1161"),
+    ),
+)
+async def test_regex_pii_matches_normalized_text(text: str, redacted: str) -> None:
+    result = await _detected(text)
+
+    assert result.content.to_str() == redacted
+    assert result.restore is not None
+    assert (await result.restore(result.content)).to_str() == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    (
+        # superscripts, subscripts, circled numbers, roman numerals and modifier letters are
+        # other characters than the letters and digits they show, they do not join a value
+        ("mail a@b.com\u00b9", "mail [EMAIL_1]\u00b9"),
+        ("mail a@b.com\u2460 x", "mail [EMAIL_1]\u2460 x"),
+        ("card 4111111111111111\u00b9 here", "card [CARD_1]\u00b9 here"),
+        ("card 4111 1111 1111 1111\u00b2 here", "card [CARD_1]\u00b2 here"),
+        ("card 4111 1111 1111 1111\u2460 here", "card [CARD_1]\u2460 here"),
+        ("card 4111 1111 1111 1111\u2081 here", "card [CARD_1]\u2081 here"),
+        ("card 4111 1111 1111 1111\u2163 here", "card [CARD_1]\u2163 here"),
+        ("IBAN DE89370400440532013000\u1d2c x", "IBAN [IBAN_1]\u1d2c x"),
+        ("IBAN DE89 3704 0044 0532 0130 00\u2460", "IBAN [IBAN_1]\u2460"),
+        ("call 600 700 800\u00b2", "call [PHONE_1]\u00b2"),
+        ("call \u207a48 600 700 800", "call \u207a[PHONE_1]"),
+    ),
+)
+async def test_regex_pii_unfolded_characters_stay_apart(text: str, redacted: str) -> None:
+    result = await _detected(text)
+
+    assert result.content.to_str() == redacted
+    assert result.restore is not None
+    assert (await result.restore(result.content)).to_str() == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    (
+        # a dash after the domain which does not continue it ends the address
+        ("mail john.doe@example.com\u2014I will reply", "mail [EMAIL_1]\u2014I will reply"),
+        ("john.doe@example.com\u2013 thanks", "[EMAIL_1]\u2013 thanks"),
+        ("john.doe@example.com\u2212x", "[EMAIL_1]\u2212x"),
+        ("john.doe@example.com- ascii", "[EMAIL_1]- ascii"),
+        ("john.doe@example.com-", "[EMAIL_1]-"),
+        # a dash continuing the domain keeps it whole
+        ("john.doe@example.com-mail.org", "[EMAIL_1]"),
+        ("john.doe@co-op.example", "[EMAIL_1]"),
+    ),
+)
+async def test_regex_pii_email_ends_before_a_dash(text: str, redacted: str) -> None:
+    result = await _detected(text)
+
+    assert result.content.to_str() == redacted
+    assert result.restore is not None
+    assert (await result.restore(result.content)).to_str() == text
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_does_not_join_lines() -> None:
+    text = "4111\n1111\u20281111\u20291111"
+
+    result = await _detected(text)
+
+    assert result.content.to_str() == text
+
+
+def test_normalized_text_is_read_only() -> None:
+    normalized = NormalizedText("a\u00a0b")
+
+    with pytest.raises(AttributeError):
+        setattr(normalized, "text", "x")  # noqa: B010
+
+    assert normalized.text == "a b"
+
+
+def test_normalized_text_merges_spans_sharing_a_character() -> None:
+    # U+FB01 is "fi": both spans take it, the merged span keeps the first payload
+    normalized = NormalizedText("x \ufb01 y")
+
+    assert normalized.text == "x fi y"
+    assert list(normalized.original_spans(((2, 3, "f"), (3, 4, "i"), (5, 6, "y")))) == [
+        (2, 3, "f"),
+        (4, 5, "y"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        "\ufdfa" * 200_000,
+        "\ufb01x" * 200_000,
+        "4111 1111 a@b.example " * 20_000,
+        "\u00a0\u200b" * 200_000,
+    ),
+)
+def test_normalized_text_memory_is_proportional_to_the_copy(text: str) -> None:
+    tracemalloc.start()
+    try:
+        normalized = NormalizedText(text)
+        _, peak = tracemalloc.get_traced_memory()
+
+    finally:
+        tracemalloc.stop()
+
+    # no bookkeeping per character of the copy, at most a segment and a piece per character
+    # of the text when every other one is folded
+    assert peak < 2 * (sys.getsizeof(normalized.text) + sys.getsizeof(text)) + 24 * len(text)
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_restores_original_spelling() -> None:
+    # 4111 1111 1111 1111 in full-width digits with no-break spaces
+    full_width = "\u00a0".join(("\uff14\uff11\uff11\uff11", *("\uff11" * 4,) * 3))
+    result = await _detected(f"{full_width} / 4111 1111 1111 1111 / {full_width}")
+
+    assert result.content.to_str() == "[CARD_1] / [CARD_2] / [CARD_1]"
+    assert result.assessment.findings == {"pii:card": GuardrailsViolation(score=None)}
+    assert result.restore is not None
+    restored = await result.restore(MultimodalContent.of("pay with [CARD_1]"))
+    assert restored.to_str() == f"pay with {full_width}"
+    assert (await result.restore(result.content)).to_str() == (
+        f"{full_width} / 4111 1111 1111 1111 / {full_width}"
+    )
 
 
 @pytest.mark.asyncio

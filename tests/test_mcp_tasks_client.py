@@ -260,7 +260,7 @@ async def hosting(
     *tools: Tool,
     poll_interval: float = 0.05,
 ) -> AsyncGenerator[tuple[str, Recorded, str]]:
-    # a real MCPServer with tasks, its name unique to the test (TDS-003 FR-50)
+    # a real MCPServer with tasks, its name unique to the test
     name: str = server_name()
     server = tasks_server(name, *tools, poll_interval=poll_interval)
     recorded = Recorded(
@@ -320,7 +320,7 @@ async def called(remote: Tool, **arguments: Any) -> str:
     return MultimodalContent.of(*chunks).to_str()
 
 
-# --- FR-30: declaration ---
+# --- declaration ---
 
 
 def test_extension_is_declared_with_empty_settings_and_falls_back_to_the_core() -> None:
@@ -354,7 +354,7 @@ async def test_client_stops_declaring_for_a_server_without_the_extension() -> No
     assert TASKS not in capabilities.get("extensions", {})
 
 
-# --- FR-72: the wrapper over a client without the extension ---
+# --- the wrapper over a client without the extension ---
 
 
 @pytest.mark.asyncio
@@ -376,7 +376,7 @@ def test_wrapper_over_a_client_with_the_extension_is_built() -> None:
     assert isinstance(MCPTasksClient(client), MCPTasksClient)
 
 
-# --- FR-31: the handle of a task result ---
+# --- the handle of a task result ---
 
 
 @pytest.mark.asyncio
@@ -444,7 +444,7 @@ async def test_task_answer_to_another_method_is_invalid() -> None:
     assert recorded.methods() == ["server/discover", "x/y"]
 
 
-# --- FR-73: start ---
+# --- start ---
 
 
 @pytest.mark.asyncio
@@ -663,7 +663,7 @@ async def test_members_of_a_client_not_entered_raise_mcp_exception(member: str) 
                     await tasks.cancel("T")
 
 
-# --- FR-40: the handle API ---
+# --- the handle API ---
 
 
 @pytest.mark.asyncio
@@ -716,7 +716,7 @@ async def test_unknown_task_raises_invalid_params(member: str) -> None:
     assert raised.value.code == -32602
 
 
-# --- FR-35: input-required tasks ---
+# --- input-required tasks ---
 
 
 @pytest.mark.asyncio
@@ -771,7 +771,7 @@ def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     return delays
 
 
-# --- FR-37: wait bound ---
+# --- wait bound ---
 
 
 @pytest.mark.asyncio
@@ -845,7 +845,7 @@ async def test_cancelling_a_wait_propagates_and_cancels_no_task(
     assert recorded.methods() == ["server/discover", "tasks/get"]
 
 
-# --- FR-38: failed reads ---
+# --- failed reads ---
 
 
 @pytest.mark.asyncio
@@ -873,7 +873,7 @@ async def test_wait_ends_at_a_read_answered_with_a_protocol_error() -> None:
     assert recorded.methods() == ["server/discover", "tasks/get"]
 
 
-# --- FR-39: poll cadence ---
+# --- poll cadence ---
 
 
 @pytest.mark.asyncio
@@ -900,7 +900,7 @@ async def test_wait_polls_every_second_without_a_usable_interval(
     assert sleeps == [1.0]
 
 
-# --- FR-62: wait outcomes ---
+# --- wait outcomes ---
 
 
 @pytest.mark.asyncio
@@ -992,7 +992,7 @@ async def test_wait_converts_an_error_result_into_a_tool_error() -> None:
     assert raised.value.message == "Remote tool failing_task failed: bad"
 
 
-# --- FR-64: wait arguments ---
+# --- wait arguments ---
 
 
 @pytest.mark.asyncio
@@ -1006,7 +1006,7 @@ async def test_wait_refuses_a_timeout_out_of_range_sending_nothing(timeout: floa
     assert recorded.methods() == ["server/discover"]
 
 
-# --- FR-41: no task ID in logs and messages ---
+# --- no task ID in logs and messages ---
 
 
 @pytest.mark.asyncio
@@ -1032,7 +1032,7 @@ async def test_client_failures_hold_no_task_id(caplog: pytest.LogCaptureFixture)
     assert task_id not in caplog.text
 
 
-# --- FR-52: public exports ---
+# --- public exports ---
 
 _EXPORTS = (
     "MCPServerTasks",

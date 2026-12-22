@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator, Mapping, MutableSequence, Mutabl
 from itertools import accumulate
 from typing import Any, NamedTuple
 
+from draive.guardrails._normalization import NormalizedText
 from draive.guardrails.types import (
     GuardrailsAssessment,
     GuardrailsFailure,
@@ -27,8 +28,9 @@ _ASCII_ALNUM: frozenset[str] = frozenset(string.ascii_letters + string.digits)
 _EMAIL: re.Pattern[str] = re.compile(
     r"(?<![A-Za-z0-9._%+-])"
     r"[A-Za-z0-9._%+-]++@[A-Za-z0-9-]++(?:\.[A-Za-z0-9-]++)*\.[A-Za-z]{2,}"
-    # a trailing dot ending a sentence is not a further character of the domain
-    r"(?![A-Za-z0-9-]|\.[A-Za-z0-9-])"
+    # a trailing dot ending a sentence, or a dash (a folded one included) which does not
+    # continue the domain, is not a further character of it
+    r"(?![A-Za-z0-9]|-[A-Za-z0-9-]*\.[A-Za-z0-9]|\.[A-Za-z0-9-])"
 )
 # cards and IBANs are found as maximal runs of groups, each run matched once and never
 # backtracked; candidates are the parts of a run from a group boundary to a group boundary
@@ -224,11 +226,13 @@ def _checked_spans(
 
 
 def _detected_spans(
-    text: str,
+    original: str,
     *,
     violated: MutableSet[str],
     missed: MutableSet[str],
 ) -> Sequence[tuple[int, int, _Matched | _Checked]]:
+    normalized: NormalizedText = NormalizedText(original)
+    text: str = normalized.text
     # only violations claim their span: text failing a check stays open to later categories
     claimed: bytearray = bytearray(len(text))
     spans: MutableSequence[tuple[int, int, _Matched | _Checked]] = []
@@ -249,7 +253,7 @@ def _detected_spans(
             violated.add(category.rule)
             spans.append((start, end, category))
 
-    return sorted(spans, key=lambda span: span[0])
+    return tuple(normalized.original_spans(sorted(spans, key=lambda span: span[0])))
 
 
 def _restoring(
@@ -376,10 +380,20 @@ def guardrails_regex_pii_detector() -> GuardrailsRedacting:
     miss, stays unredacted and is still checked by the later categories. Findings have no
     score.
 
+    Matching runs on a copy of each text with every character folded on its own: invisible
+    format and default-ignorable characters (zero-width spaces, joiners, soft hyphens, variation
+    selectors, tags) are dropped, space separators and tabs become a space, decimal digits of
+    every script ASCII digits, dashes and the minus sign a hyphen-minus, and other characters
+    their NFKC form (full-width letters and digits, ligatures and other compatibility forms),
+    except superscripts, subscripts and characters that are not letters but would become letters
+    or digits (circled numbers, fractions, roman numerals); runs of spaces collapse into one,
+    line breaks stay. A violation redacts the whole characters of the original text it came
+    from; spans sharing one character become one span. Text outside violations stays as written.
+
     Every violation is replaced by a numbered placeholder such as ``[EMAIL_1]``, counted per
     category in order of first occurrence and skipping placeholders the content already
-    holds; equal values share a placeholder. The returned restore puts the original values
-    back in place of its own placeholders and leaves everything else unchanged; it is
+    holds; values written the same share a placeholder. The returned restore puts the original
+    values back in place of its own placeholders and leaves everything else unchanged; it is
     ``None`` when nothing was redacted. The detector never logs or records content.
 
     Returns

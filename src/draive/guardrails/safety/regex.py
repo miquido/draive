@@ -1,12 +1,13 @@
 import base64
 import re
-from collections.abc import Callable, MutableSequence, MutableSet, Sequence
+from collections.abc import Callable, Iterator, MutableSequence, MutableSet, Sequence
 from contextlib import suppress
 from typing import Any, Final, final
 
 from haiway import ctx
 from haiway.types import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 
+from draive.guardrails._normalization import NormalizedText
 from draive.guardrails.types import (
     GuardrailsAssessment,
     GuardrailsFailure,
@@ -19,6 +20,7 @@ from draive.guardrails.types import (
 )
 from draive.multimodal import ArtifactContent, MultimodalContent, MultimodalContentPart, TextContent
 from draive.resources import ResourceContent, ResourceReference
+from draive.resources._mime import is_text_mime_type
 
 __all__ = (
     "RegexSanitizationRule",
@@ -41,8 +43,9 @@ class RegexSanitizationRule:
         Replacement text of an accepted match in the redaction, ``None`` when the rule
         cannot be redacted.
     validator : Callable[[re.Match[str], str], bool] or None, optional
-        Optional predicate invoked to confirm the match is a violation. A rejected match
-        makes the rule a near miss when no other match of the rule is accepted.
+        Optional predicate invoked with the match and the normalized text it was found in to
+        confirm the match is a violation. A rejected match makes the rule a near miss when no
+        other match of the rule is accepted.
     """
 
     __slots__ = (
@@ -349,6 +352,23 @@ DEFAULT_REGEX_RULES: Final[tuple[RegexSanitizationRule, ...]] = (
 )
 
 
+def _masked_spans(
+    text: str,
+    *,
+    rule: RegexSanitizationRule,
+    violated: MutableSet[str],
+    rejected: MutableSet[str],
+) -> Iterator[tuple[int, int, str]]:
+    for match in rule.pattern.finditer(text):
+        if rule.validator is not None and not rule.validator(match, text):
+            rejected.add(rule.identifier)
+            continue
+
+        violated.add(rule.identifier)
+        if rule.mask is not None:
+            yield match.start(), match.end(), rule.mask
+
+
 def _sanitized_text(
     text: str,
     *,
@@ -357,29 +377,27 @@ def _sanitized_text(
     rejected: MutableSet[str],
 ) -> str:
     sanitized_text: str = text
+    # each rule sees the text masked by the rules before it
+    normalized: NormalizedText = NormalizedText(sanitized_text)
     for rule in rules:
+        segments: MutableSequence[str] = []
+        position: int = 0
+        for start, end, mask in normalized.original_spans(
+            _masked_spans(
+                normalized.text,
+                rule=rule,
+                violated=violated,
+                rejected=rejected,
+            )
+        ):
+            segments.append(sanitized_text[position:start])
+            segments.append(mask)
+            position = end
 
-        def _replacement(
-            match: re.Match[str],
-            *,
-            current_rule: RegexSanitizationRule = rule,
-            working_text: str = sanitized_text,
-        ) -> str:
-            if current_rule.validator is not None and not current_rule.validator(
-                match,
-                working_text,
-            ):
-                rejected.add(current_rule.identifier)
-                return match.group(0)
-
-            violated.add(current_rule.identifier)
-            if current_rule.mask is None:
-                return match.group(0)
-
-            return current_rule.mask
-
-        # each rule sees the text masked by the rules before it
-        sanitized_text = rule.pattern.sub(_replacement, sanitized_text)
+        if segments:
+            segments.append(sanitized_text[position:])
+            sanitized_text = "".join(segments)
+            normalized = NormalizedText(sanitized_text)
 
     return sanitized_text
 
@@ -476,9 +494,7 @@ def _sanitized_content(
                 else:
                     sanitized_parts.append(part)
 
-            case ResourceContent() if (
-                part.mime_type.partition(";")[0].strip().lower().startswith("text/")
-            ):
+            case ResourceContent() if is_text_mime_type(part.mime_type):
                 sanitized_resource: ResourceContent = _sanitized_resource(
                     part,
                     rules=rules,
@@ -519,12 +535,21 @@ def guardrails_regex_sanitizer(
     Build a regex-based guardrail sanitizer for a specific rule set.
 
     The sanitizer applies every rule, in order, to every text part and to the text of every
-    ``ResourceContent`` with a ``text/*`` MIME type, decoded as UTF-8 the way the model
-    receives it, each rule to the text masked by the rules before it. A rule with an accepted match
-    is a violation, a rule whose matches were all rejected by its validator is a near miss;
-    neither has a score. Accepted matches of rules with a mask are replaced by the mask, a
-    masked text resource re-encoded as UTF-8 with the same MIME type and meta; other parts pass
-    unchecked and unchanged. It logs nothing.
+    ``ResourceContent`` with a ``text/*`` MIME type, decoded as UTF-8 the way the model receives
+    it, each rule to the text masked by the rules before it. Rules match against a copy of the
+    text with every character folded on its own: invisible format and default-ignorable
+    characters (zero-width spaces, joiners, soft hyphens, variation selectors, tags) are
+    dropped, space separators and tabs become a space, decimal digits of every script ASCII
+    digits, dashes and the minus sign a hyphen-minus, and other characters their NFKC form
+    (full-width letters and digits, ligatures and other compatibility forms), except
+    superscripts, subscripts and characters that are not letters but would become letters or
+    digits (circled numbers, fractions, roman numerals); runs of spaces collapse into one, line
+    breaks stay. A rule with an accepted match is a violation, a rule whose matches were all
+    rejected by its validator is a near miss; neither has a score. An accepted match of a rule
+    with a mask replaces the whole characters of the original text it came from, matches sharing
+    one character with one mask; the rest of the text stays as written. A masked text resource
+    is re-encoded as UTF-8 with the same MIME type and meta; other parts pass unchecked and
+    unchanged. It logs nothing.
 
     Parameters
     ----------

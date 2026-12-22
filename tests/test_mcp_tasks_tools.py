@@ -72,7 +72,7 @@ async def two_faked(
         yield recorded_a, recorded_b, await loaded(client_a, client_b)
 
 
-# --- FR-44: the tools provider ---
+# --- the tools provider ---
 
 
 @pytest.mark.asyncio
@@ -111,7 +111,7 @@ def test_provider_refuses_no_client_and_duplicate_identifiers(
         MCPTasksClient.tools(*clients)
 
 
-# --- FR-42: working tasks ---
+# --- working tasks ---
 
 
 @pytest.mark.asyncio
@@ -154,7 +154,7 @@ async def test_status_of_a_working_task_of_a_real_server() -> None:
     assert text == "Task is working. Check again in 2000 ms."
 
 
-# --- FR-32: completed tasks ---
+# --- completed tasks ---
 
 
 @pytest.mark.asyncio
@@ -217,7 +217,7 @@ async def test_status_converts_structured_content_without_checking_the_output_sc
     assert artifact.category == "t"
 
 
-# --- FR-33, FR-34, FR-66: failed, cancelled and input-required tasks ---
+# --- failed, cancelled and input-required tasks ---
 
 
 @pytest.mark.asyncio
@@ -267,7 +267,7 @@ async def test_status_of_an_input_required_task_sends_nothing_further() -> None:
     assert recorded.methods() == ["server/discover", "tasks/get"]
 
 
-# --- FR-47: failures of the tools ---
+# --- failures of the tools ---
 
 
 @pytest.mark.asyncio
@@ -316,7 +316,7 @@ async def test_tools_let_other_failures_propagate(name: str) -> None:
     assert raised.value.code == -32603
 
 
-# --- FR-43: the cancel tool ---
+# --- the cancel tool ---
 
 
 @pytest.mark.asyncio
@@ -329,7 +329,7 @@ async def test_cancel_tool_cancels_through_the_named_server_only() -> None:
     assert recorded_b.methods() == ["server/discover"]
 
 
-# --- FR-41: no task ID in logs and tool errors ---
+# --- no task ID in logs and tool errors ---
 
 
 @pytest.mark.asyncio
@@ -379,7 +379,7 @@ async def test_status_failures_through_a_toolbox_hold_no_task_id(
     assert all(task_id not in caplog.text for task_id in task_ids)
 
 
-# --- FR-45: tasks and the model ---
+# --- tasks and the model ---
 
 
 @pytest.mark.asyncio

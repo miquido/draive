@@ -473,7 +473,7 @@ class Recorder:
         return "\n".join(message for _, message in self.logs)
 
 
-# --- FR-2, FR-4: malformed input ---
+# --- malformed input ---
 
 
 @pytest.mark.asyncio
@@ -511,7 +511,7 @@ async def test_body_which_is_not_json_is_parse_error(body: bytes) -> None:
 )
 async def test_body_nested_too_deep_is_rejected(body: bytes) -> None:
     # the parser fails on the C stack it has left (-32700, unaddressed), or it parses and the
-    # request, which carries no metadata, is answered -32602 (FR-7): either way no 500 and no
+    # request, which carries no metadata, is answered -32602: either way no 500 and no
     # handler, whichever stack the parser has
     dispatcher = Dispatcher()
     async with _served(dispatcher) as url:
@@ -567,7 +567,7 @@ async def test_value_which_is_no_request_is_invalid_request(body: object) -> Non
     assert dispatcher.requests == []
 
 
-# --- FR-88: initialize from legacy clients ---
+# --- initialize from legacy clients ---
 
 
 @pytest.mark.asyncio
@@ -604,7 +604,7 @@ async def test_initialize_is_answered_with_supported_versions(
     assert dispatcher.requests == []
 
 
-# --- FR-40, FR-138 step 8: request headers ---
+# --- request headers ---
 
 
 @pytest.mark.asyncio
@@ -735,7 +735,7 @@ async def test_header_names_match_without_regard_to_case(
     assert result.status == 200
 
 
-# --- FR-7, FR-8: request metadata ---
+# --- request metadata ---
 
 
 @pytest.mark.asyncio
@@ -903,7 +903,7 @@ def test_mcp_request_checks_the_version_before_the_shape() -> None:
     assert raised.value.code == -32022
 
 
-# --- FR-40, FR-138 steps 1, 2 and 4: origin, method, body limit ---
+# --- origin, method, body limit ---
 
 
 @pytest.mark.asyncio
@@ -1148,7 +1148,7 @@ async def test_disconnect_while_reading_the_body_answers_nothing() -> None:
     assert dispatcher.requests == []
 
 
-# --- FR-23, FR-40: notifications ---
+# --- notifications ---
 
 
 @pytest.mark.asyncio
@@ -1172,7 +1172,7 @@ async def test_notification_is_accepted_without_body_and_leaves_handlers_running
     assert dispatcher.ids == [7]  # the notification reached no handler
 
 
-# --- FR-5, FR-10, FR-41, FR-147: dispatch and responses ---
+# --- dispatch and responses ---
 
 
 @pytest.mark.asyncio
@@ -1354,7 +1354,7 @@ async def test_session_headers_are_ignored() -> None:
     assert len(dispatcher.requests) == 1
 
 
-# --- FR-111: authorization ---
+# --- authorization ---
 
 
 @pytest.mark.asyncio
@@ -1507,7 +1507,7 @@ async def test_failing_authorizing_is_server_error_logged_by_type(
 async def test_principal_of_another_class_is_server_error_logged_by_type(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # bound by its own class, MCPServing.bound_principal would not find it (FR-162)
+    # bound by its own class, MCPServing.bound_principal would not find it
     caplog.set_level(logging.DEBUG)
     dispatcher = Dispatcher()
     async with _served(dispatcher, authorization=_authorization()) as url:
@@ -1553,7 +1553,7 @@ async def test_token_never_reaches_logs_or_responses(caplog: pytest.LogCaptureFi
     assert TOKEN not in caplog.text
 
 
-# --- FR-114, FR-138 acceptance 5: serving check ---
+# --- serving check ---
 
 
 @pytest.mark.asyncio
@@ -1630,7 +1630,7 @@ async def test_authorization_comes_before_the_serving_check() -> None:
     assert right.status == 503
 
 
-# --- FR-134: path-independent endpoint ---
+# --- path-independent endpoint ---
 
 
 def test_endpoint_is_neither_function_nor_method() -> None:
@@ -1680,7 +1680,7 @@ async def test_endpoint_serves_http_only() -> None:
         await endpoint({"type": "lifespan"}, receive, send)
 
 
-# --- FR-137: request scope ---
+# --- request scope ---
 
 
 @pytest.mark.asyncio
@@ -1724,7 +1724,7 @@ async def test_handler_records_through_the_host_without_server_observability() -
     ]
 
 
-# --- FR-174: observability scope ---
+# --- observability scope ---
 
 
 @pytest.mark.asyncio
@@ -1852,7 +1852,7 @@ async def test_logger_observability_receives_the_records() -> None:
     assert any("tool log record" in record.getMessage() for record in records)
 
 
-# --- FR-22: cancellation on disconnect ---
+# --- cancellation on disconnect ---
 
 
 @pytest.mark.asyncio

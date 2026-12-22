@@ -199,7 +199,7 @@ class Recording:
         )
 
 
-# --- FR-130, Settings: construction ---
+# --- settings: construction ---
 
 
 @pytest.mark.parametrize(
@@ -272,7 +272,7 @@ def test_settings_at_their_bounds_are_accepted() -> None:
     )
 
 
-# --- FR-62: identifier ---
+# --- identifier ---
 
 
 def test_identifier_is_the_given_name() -> None:
@@ -287,7 +287,7 @@ def test_identifier_defaults_to_a_uuid() -> None:
     assert first != second
 
 
-# --- FR-13, FR-58: entering against the real server ---
+# --- entering against the real server ---
 
 
 @pytest.mark.asyncio
@@ -456,7 +456,7 @@ async def test_failed_entering_leaves_an_injected_http_client_open() -> None:
     assert _methods(server) == ["server/discover", "server/discover"]
 
 
-# --- FR-71: unsupported operations ---
+# --- unsupported operations ---
 
 
 @pytest.mark.asyncio
@@ -473,7 +473,7 @@ async def test_resource_upload_and_delete_send_nothing() -> None:
         assert _methods(server) == ["server/discover"]
 
 
-# --- FR-172: single-use client ---
+# --- single-use client ---
 
 
 @pytest.mark.asyncio
@@ -618,7 +618,7 @@ async def test_exit_closes_an_open_subscription() -> None:
         await asyncio.wait_for(server.disconnected.wait(), 1.0)
 
 
-# --- FR-139: HTTP client of the client ---
+# --- HTTP client of the client ---
 
 
 @pytest.mark.asyncio
@@ -668,7 +668,7 @@ async def test_created_http_client_is_closed_on_exit(tracked: list[HTTPXClient])
         assert _closed(http_client)
 
 
-# --- FR-6, FR-78: request metadata ---
+# --- request metadata ---
 
 
 @pytest.mark.asyncio
@@ -687,7 +687,7 @@ async def test_every_request_carries_request_metadata() -> None:
     assert _sent_meta(server, 1) == {**expected, "x.example/k": 1}
 
 
-# --- FR-11: result types ---
+# --- result types ---
 
 
 @pytest.mark.asyncio
@@ -720,7 +720,7 @@ async def test_unrecognized_result_type_is_returned_by_the_raw_request() -> None
     assert result == {"resultType": "task", "task": {"taskId": "t1"}}
 
 
-# --- FR-28, FR-29: input-required results ---
+# --- input-required results ---
 
 
 @pytest.mark.parametrize("method", ["tools/call", "resources/read"])
@@ -827,7 +827,7 @@ async def test_input_required_of_a_method_without_request_state_is_invalid() -> 
     assert _methods(server) == ["server/discover", "tools/list"]
 
 
-# --- FR-27, FR-141, FR-142: subscriptions ---
+# --- subscriptions ---
 
 
 @pytest.mark.asyncio

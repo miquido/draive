@@ -177,7 +177,7 @@ async def linking() -> MultimodalContent:
     )
 
 
-# --- FR-59, FR-60, FR-61, FR-145: tools of a draive server ---
+# --- tools of a draive server ---
 
 
 @pytest.mark.asyncio
@@ -269,7 +269,7 @@ async def test_convert_multimodal_content_converts_references_to_links() -> None
 
     (link,) = content.parts
     assert isinstance(link, ResourceReference)
-    # scoped by the identifier, so MCPClients routes it back (FR-62)
+    # scoped by the identifier, so MCPClients routes it back
     assert link.uri == "https://srv.example.com/a.png"
     assert link.mime_type == "image/png"
 
@@ -503,7 +503,7 @@ async def test_annotations_shape_nothing() -> None:
         assert (await _called(remote)).to_str() == "ok"
 
 
-# --- FR-74, FR-75: untrusted schemas over the wire ---
+# --- untrusted schemas over the wire ---
 
 
 @pytest.mark.asyncio
@@ -567,7 +567,7 @@ async def test_tools_over_the_schema_limits_are_skipped(warnings: list[str]) -> 
     assert any("tool wide" in warning and "1024 subschemas" in warning for warning in warnings)
 
 
-# --- FR-38: x-mcp-header ---
+# --- x-mcp-header ---
 
 
 _REGION: Mapping[str, Any] = {
@@ -669,7 +669,7 @@ async def test_tools_with_invalid_header_annotations_are_skipped(warnings: list[
     assert any("tool t" in warning and "x-mcp-header" in warning for warning in warnings)
 
 
-# --- FR-17, FR-152: caching without subscriptions ---
+# --- caching without subscriptions ---
 
 
 @pytest.mark.asyncio
@@ -744,7 +744,7 @@ async def test_fetched_tools_open_no_subscription() -> None:
     assert "subscriptions/listen" not in _methods(server)
 
 
-# --- FR-166: result conversion for extensions ---
+# --- result conversion for extensions ---
 
 
 @pytest.mark.asyncio
@@ -797,7 +797,7 @@ def test_conversion_requires_an_entered_client() -> None:
         client.__mcp_tool_output__("t", {"content": []})
 
 
-# --- FR-63, MCPClients ---
+# --- MCPClients ---
 
 
 def _searching(origin: str) -> Tool:

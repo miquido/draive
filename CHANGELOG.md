@@ -64,6 +64,8 @@
     replaces `GuardrailsAnonymizedContent`, and `GuardrailsRestoring` replaces
     `GuardrailsContentDeanonymizing`.
 - `guardrails.verdicts` gains `guardrails.mode` and the outcomes `recorded` and `redacted`.
+- Custom `RegexSanitizationRule` validators receive the match and text of the folded copy the
+    sanitizer matches against (see Changed).
 - Bedrock word-policy findings are identified as `word:custom` and `word:managed` (were `word:`
     followed by the matched word), and a regex entry without a name as `regex` (it was not reported
     as a rule).
@@ -224,9 +226,33 @@
     attribute, as other agents do.
 - Sandboxed Claude Code commands on Linux may read `/etc/alternatives`, through which Debian links
     default tools such as `cc`; before, a `cargo` build failed to find its linker.
+- The regex PII detector and safety sanitizer match against a copy of the text folded character by
+    character: invisible format characters (zero-width spaces and joiners, soft hyphens, bidi
+    controls, variation selectors, tag characters) are dropped, space separators and tabs become a
+    space and runs of spaces collapse, decimal digits of every script become ASCII digits, dashes
+    and the minus sign become `-`, and other characters take their NFKC form (full-width forms,
+    ligatures). Superscripts, subscripts, circled numbers, fractions and similar symbols are not
+    folded, so a footnote mark next to a value doesn't hide it. Line breaks are not joined, and
+    look-alike letters of other scripts and combining marks are not mapped. Matches redact or mask
+    the whole original characters they cover, and restore returns the original text. A card number with a doubled space between groups is now a card,
+    and equal values share a placeholder only when written the same.
+- OpenAI moderation reports every category its API returns, including ones the SDK does not
+    declare; a category without a `<name>_threshold` in `OpenAIModerationConfig` follows the
+    provider flag.
+- `OpenAIRealtimeConfig.input_parameters` and `output_parameters` are optional, and the API
+    defaults apply to what is left out.
+- The design specifications (`specs/`) are removed.
 
 ### Fixed
 
+- The regex PII detector redacts an email address followed by a dash which does not continue its
+    domain (`john@example.com- ok`, `john@example.com—ok`); it was left unredacted.
+- OpenAI moderation of content with nothing to send, such as hidden artifacts only, makes no
+    request and returns an empty assessment, as Mistral does; it sent an empty input.
+- Mistral and Ollama treat a resource as text only for the `text/` MIME type, ignoring case and
+    parameters, as the safety sanitizer does; any type starting with `text` was inlined before, and
+    `Text/Plain` was not. Bedrock guardrails and the Postgres and SurrealDB vector indexes follow
+    the same rule.
 - `PostgresConversationMemory` no longer returns a pagination token, and so an empty next page,
     when the last page holds exactly `limit` turns.
 - `PostgresVectorIndex` search forwards its extra arguments to the query embedding, as the other

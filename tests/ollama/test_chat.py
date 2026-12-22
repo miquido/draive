@@ -12,6 +12,7 @@ from ollama._client import _copy_tools
 from ollama._types import ChatRequest
 
 from draive.models import (
+    ModelInput,
     ModelOutputFailed,
     ModelOutputLimit,
     ModelRateLimit,
@@ -295,3 +296,24 @@ print(len(caught))
         check=True,
     )
     assert result.stdout.strip() == "0"
+
+
+@pytest.mark.parametrize("mime_type", ["text/plain", "Text/Plain; charset=utf-8"])
+def test_text_resources_are_inlined_into_the_message(mime_type: str) -> None:
+    context = (
+        ModelInput.of(MultimodalContent.of(ResourceContent.of(b"plain", mime_type=mime_type))),
+    )
+    messages = list(_context_messages(instructions="", context=context))
+
+    assert [message.content for message in messages] == ["plain"]
+    assert messages[0].images is None
+
+
+def test_text_prefixed_media_type_is_rejected() -> None:
+    context = (
+        ModelInput.of(
+            MultimodalContent.of(ResourceContent.of(b"plain", mime_type="textual/plain"))
+        ),
+    )
+    with pytest.raises(ValueError, match="Unsupported"):
+        list(_context_messages(instructions="", context=context))

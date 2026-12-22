@@ -446,7 +446,7 @@ def test_mcp_tool_parameters_refuse_schemas_which_can_not_be_translated(
         tool_parameters("tool", schema)
 
 
-# --- FR-75: schema limits ---
+# --- schema limits ---
 
 
 @pytest.mark.parametrize(
@@ -739,7 +739,7 @@ def test_the_tool_parameters_keep_every_pattern() -> None:
     assert all(entry["pattern"] == long for entry in parameters["properties"].values())
 
 
-# --- FR-74: references ---
+# --- references ---
 
 
 @pytest.mark.parametrize(
@@ -950,7 +950,7 @@ def test_output_schemas_are_not_used(output_schema: dict[str, Any]) -> None:
     _schemas({"type": "object"}, output_schema)
 
 
-# --- FR-38: x-mcp-header ---
+# --- x-mcp-header ---
 
 
 def test_annotated_arguments_become_headers() -> None:

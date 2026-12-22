@@ -18,6 +18,7 @@ from draive.guardrails.types import (
 from draive.models import record_guardrails_invocation
 from draive.multimodal import Multimodal, MultimodalContent, TextContent
 from draive.resources import ResourceContent, ResourceReference
+from draive.resources._mime import is_text_mime_type
 
 __all__ = ("BedrockGuardrails",)
 
@@ -323,7 +324,7 @@ def _convert_resource(
             }
         }
 
-    if resource.mime_type.startswith("text/"):
+    if is_text_mime_type(resource.mime_type):
         text: str = resource.to_bytes().decode("utf-8", errors="replace")
         if not text.strip():
             return None

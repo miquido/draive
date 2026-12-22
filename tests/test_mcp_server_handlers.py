@@ -309,7 +309,7 @@ async def _echo(request: MCPRequest) -> Mapping[str, BasicValue]:
     return request.params
 
 
-# --- FR-10: result envelope ---
+# --- result envelope ---
 
 
 @pytest.mark.asyncio
@@ -321,7 +321,7 @@ async def test_result_carries_result_type_and_server_info() -> None:
     assert result["_meta"] == {MCP_META_SERVER_INFO: {"name": "s", "version": "1"}}
 
 
-# --- FR-48: tools/list ---
+# --- tools/list ---
 
 
 @pytest.mark.asyncio
@@ -341,7 +341,7 @@ async def test_tools_are_listed_sorted_by_name_with_their_schemas() -> None:
     assert "outputSchema" not in listed
 
 
-# --- FR-18: server pagination ---
+# --- server pagination ---
 
 
 @pytest.mark.asyncio
@@ -369,7 +369,7 @@ async def test_any_cursor_is_invalid(method: str) -> None:
     assert error["code"] == -32602
 
 
-# --- FR-16: cache fields ---
+# --- cache fields ---
 
 
 @pytest.mark.asyncio
@@ -395,7 +395,7 @@ async def test_cacheable_results_carry_constant_cache_fields(
     assert result["cacheScope"] == "private"
 
 
-# --- FR-49, FR-50, FR-51, FR-72: tools/call ---
+# --- tools/call ---
 
 
 @pytest.mark.asyncio
@@ -502,7 +502,7 @@ async def test_missing_required_arguments_are_an_error_result(
     assert _texts(result)[0].startswith("Invalid arguments of tool `add`")
 
 
-# --- FR-52: structured content and content conversion ---
+# --- structured content and content conversion ---
 
 
 @pytest.mark.asyncio
@@ -556,7 +556,7 @@ async def test_every_content_kind_is_converted() -> None:
     }
 
 
-# --- FR-144: progress ---
+# --- progress ---
 
 
 @pytest.mark.asyncio
@@ -573,7 +573,7 @@ async def test_progress_token_is_ignored() -> None:
     assert _texts(_result(response)) == ["3"]
 
 
-# --- FR-67, FR-137: request context ---
+# --- request context ---
 
 
 @pytest.mark.asyncio
@@ -594,7 +594,7 @@ async def test_tool_reads_the_request_of_its_call() -> None:
     }
 
 
-# --- FR-53, FR-54, FR-147: resources ---
+# --- resources ---
 
 
 @pytest.mark.asyncio
@@ -698,7 +698,7 @@ async def test_read_resource_text_or_blob_by_media_type_and_charset(
         assert "text" not in contents
 
 
-# --- FR-15: retired error codes ---
+# --- retired error codes ---
 
 
 @pytest.mark.asyncio
@@ -717,7 +717,7 @@ async def test_not_found_answers_carry_no_retired_code() -> None:
     assert {resource_error["code"], tool_error["code"]}.isdisjoint({-32002, -32042})
 
 
-# --- FR-5, FR-57: methods of features the server lacks ---
+# --- methods of features the server lacks ---
 
 
 @pytest.mark.asyncio
@@ -729,7 +729,7 @@ async def test_methods_of_absent_features_are_not_found(method: str) -> None:
     assert error["code"] == -32601
 
 
-# --- FR-25, FR-26: subscriptions/listen ---
+# --- subscriptions/listen ---
 
 
 @pytest.mark.asyncio
@@ -792,7 +792,7 @@ async def test_subscription_without_valid_filter_is_invalid(
     assert error["code"] == -32602
 
 
-# --- FR-14, FR-69, FR-70, FR-87, FR-167: extensions ---
+# --- extensions ---
 
 
 @pytest.mark.asyncio
@@ -1047,7 +1047,7 @@ async def test_extension_subscription_members(
         assert acknowledged["params"]["notifications"] == {}
 
 
-# --- FR-162, FR-163, FR-164: accessors for extension code ---
+# --- accessors for extension code ---
 
 
 async def _principal_reading(request: MCPRequest) -> Mapping[str, BasicValue]:
@@ -1111,7 +1111,7 @@ async def test_tool_lookup() -> None:
 
 
 def _call_request(name: str, arguments: Mapping[str, BasicValue]) -> MCPRequest:
-    # rebuilt as a job rebuilds it, through its JSON form (FR-159)
+    # rebuilt as a job rebuilds it, through its JSON form
     return MCPRequest.from_json(
         MCPRequest(
             method="tools/call",
@@ -1182,7 +1182,7 @@ async def test_core_tools_call_propagates_cancellation() -> None:
         await asyncio.wait_for(task, 1)
 
 
-# --- FR-131: serving state ---
+# --- serving state ---
 
 
 @pytest.mark.asyncio
@@ -1199,7 +1199,7 @@ async def test_each_entering_returns_a_new_serving_state() -> None:
     assert first.identity == second.identity
 
 
-# --- FR-73: metrics ---
+# --- metrics ---
 
 
 @pytest.mark.asyncio
@@ -1296,7 +1296,7 @@ async def test_request_cancelled_by_a_disconnect_is_recorded() -> None:
     assert attributes["mcp.outcome"] == "cancelled"
 
 
-# --- NFR-5: concurrent calls ---
+# --- concurrent calls ---
 
 
 @pytest.mark.asyncio

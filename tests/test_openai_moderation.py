@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 from haiway import Missing, ValidationError, ctx
+from openai.types.moderation import Categories, CategoryScores
 
 from draive.guardrails import (
     GuardrailsFailure,
@@ -22,21 +23,34 @@ from draive.openai.config import OpenAIModerationConfig
 from draive.openai.moderation import OpenAIContentModeration
 from draive.resources import ResourceContent, ResourceReference
 
+# wire names, as the api responds with them
 _CATEGORIES = (
     "harassment",
-    "harassment_threatening",
+    "harassment/threatening",
     "hate",
-    "hate_threatening",
-    "self_harm",
-    "self_harm_instructions",
-    "self_harm_intent",
+    "hate/threatening",
+    "self-harm",
+    "self-harm/instructions",
+    "self-harm/intent",
     "sexual",
-    "sexual_minors",
+    "sexual/minors",
     "violence",
-    "violence_graphic",
+    "violence/graphic",
     "illicit",
-    "illicit_violent",
+    "illicit/violent",
 )
+
+
+def _response_result(
+    *,
+    categories: Mapping[str, bool | None],
+    category_scores: Mapping[str, float],
+) -> SimpleNamespace:
+    # sdk models built the way responses are, keeping the keys they do not declare
+    return SimpleNamespace(
+        categories=Categories.construct(None, **categories),
+        category_scores=CategoryScores.construct(None, **category_scores),
+    )
 
 
 def _result(
@@ -44,11 +58,9 @@ def _result(
     flagged: Sequence[str] = (),
     scores: Mapping[str, float],
 ) -> SimpleNamespace:
-    return SimpleNamespace(
-        categories=SimpleNamespace(**{category: category in flagged for category in _CATEGORIES}),
-        category_scores=SimpleNamespace(
-            **{category: scores.get(category, 0.0) for category in _CATEGORIES}
-        ),
+    return _response_result(
+        categories={category: category in flagged for category in _CATEGORIES},
+        category_scores={category: scores.get(category, 0.0) for category in _CATEGORIES},
     )
 
 
@@ -99,7 +111,7 @@ def _score(value: float, threshold: float | None) -> GuardrailsScore:
 @pytest.mark.parametrize(
     ("flagged", "score", "config", "expected"),
     (
-        # FR-26: a configured threshold replaces the provider flag
+        # a configured threshold replaces the provider flag
         ((), 0.6, OpenAIModerationConfig(hate_threshold=0.5), {"hate": (True, 0.6, 0.5)}),
         (("hate",), 0.3, OpenAIModerationConfig(), {"hate": (True, 0.3, None)}),
         (("hate",), 0.4, OpenAIModerationConfig(hate_threshold=0.5), {}),
@@ -109,7 +121,7 @@ def _score(value: float, threshold: float | None) -> GuardrailsScore:
             OpenAIModerationConfig(violence_threshold=0.9),
             {"hate": (True, 0.1, None)},
         ),
-        # FR-27: near misses at or above the floor only, none without a floor
+        # near misses at or above the floor only, none without a floor
         ((), 0.55, OpenAIModerationConfig(near_miss_floor=0.5), {"hate": (False, 0.55, None)}),
         ((), 0.5, OpenAIModerationConfig(near_miss_floor=0.5), {"hate": (False, 0.5, None)}),
         ((), 0.49, OpenAIModerationConfig(near_miss_floor=0.5), {}),
@@ -140,7 +152,6 @@ async def test_openai_moderation_findings(
 
 @pytest.mark.asyncio
 async def test_openai_moderation_keeps_one_finding_per_rule_across_results() -> None:
-    # FR-25
     assessment = await _assessed(
         _result(scores={"hate": 0.7, "violence": 0.45}),
         _result(scores={"hate": 0.9, "violence": 0.42}),
@@ -154,8 +165,73 @@ async def test_openai_moderation_keeps_one_finding_per_rule_across_results() -> 
     }
 
 
+def _snake(category: str) -> str:
+    return category.replace("/", "_").replace("-", "_")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("category", _CATEGORIES)
+async def test_openai_moderation_names_categories_and_applies_their_thresholds(
+    category: str,
+) -> None:
+    name = _snake(category)
+    assessment = await _assessed(
+        _result(scores={category: 0.6}),
+        config=OpenAIModerationConfig(**{f"{name}_threshold": 0.5}),
+    )
+
+    assert assessment.findings == {name: GuardrailsViolation(score=_score(0.6, 0.5))}
+
+
+@pytest.mark.asyncio
+async def test_openai_moderation_reports_categories_the_sdk_does_not_declare() -> None:
+    assessment = await _assessed(
+        _response_result(
+            categories={"brand-new/flagged": True, "flag_only": True, "hate": False},
+            category_scores={"brand-new/flagged": 0.8, "score-only": 0.7, "hate": 0.1},
+        ),
+        config=OpenAIModerationConfig(near_miss_floor=0.5),
+    )
+
+    assert assessment.findings == {
+        "brand_new_flagged": GuardrailsViolation(score=_score(0.8, None)),
+        "flag_only": GuardrailsViolation(score=None),
+        "score_only": GuardrailsNearMiss(score=_score(0.7, None)),
+    }
+
+
+@pytest.mark.asyncio
+async def test_openai_moderation_ignores_categories_without_flag_and_score() -> None:
+    assessment = await _assessed(
+        _response_result(categories={"illicit": None}, category_scores={}),
+        config=OpenAIModerationConfig(near_miss_floor=0.0),
+    )
+
+    assert assessment.findings == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    (
+        MultimodalContent.empty,
+        MultimodalContent.of(
+            ArtifactContent.of({"key": "concealed"}, category="note", hidden=True)
+        ),
+    ),
+)
+async def test_openai_moderation_sends_nothing_when_nothing_is_left(
+    content: MultimodalContent,
+) -> None:
+    model, moderations = _moderation(_result(flagged=("hate",), scores={}))
+    async with ctx.scope("test"):
+        assessment = await model.content_moderation(content, config=OpenAIModerationConfig())
+
+    assert moderations.requests == []
+    assert assessment == GuardrailsAssessment(findings={})
+
+
 def test_openai_moderation_floor_defaults_to_missing_and_stays_within_unit_range() -> None:
-    # FR-28, FR-69
     assert OpenAIModerationConfig().near_miss_floor is Missing
     assert OpenAIModerationConfig(near_miss_floor=0.0).near_miss_floor == 0.0
     assert OpenAIModerationConfig(near_miss_floor=1.0).near_miss_floor == 1.0
@@ -166,7 +242,6 @@ def test_openai_moderation_floor_defaults_to_missing_and_stays_within_unit_range
 
 @pytest.mark.asyncio
 async def test_openai_moderation_sends_text_images_and_visible_artifacts() -> None:
-    # FR-78 acceptance 2
     model, moderations = _moderation(_result(scores={}))
     png = ResourceContent.of(b"png", mime_type="image/png")
     async with ctx.scope("test"):
@@ -209,7 +284,6 @@ async def test_openai_moderation_fails_on_parts_it_cannot_receive(
     mode: GuardrailsMode,
     part: ResourceContent | ResourceReference,
 ) -> None:
-    # FR-78 acceptance 1
     outcomes: list[str] = []
 
     def recording(**kwargs: Any) -> None:
@@ -229,7 +303,6 @@ async def test_openai_moderation_fails_on_parts_it_cannot_receive(
 
 @pytest.mark.asyncio
 async def test_openai_moderation_is_bound_by_the_application() -> None:
-    # FR-35 acceptance 2
     model, moderations = _moderation(_result(flagged=("hate",), scores={"hate": 0.9}))
     moderation = GuardrailsModeration(
         input_checking=model.content_moderation,
@@ -254,7 +327,6 @@ async def test_openai_moderation_keeps_content_out_of_telemetry_and_logs(
     monkeypatch: pytest.MonkeyPatch,
     mode: GuardrailsMode,
 ) -> None:
-    # FR-21, FR-67
     marker = "xyzzy-moderation-1"
     recorded: list[Any] = []
 

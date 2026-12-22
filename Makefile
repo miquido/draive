@@ -87,17 +87,17 @@ lint:
 	@uv run --frozen ruff check $(SOURCES_PATH) $(TESTS_PATH)
 	@uv run --frozen pyright --project ./
 
-# Format Markdown docs, specs and README
+# Format Markdown docs and README
 docs-format:
 	@echo '# Formatting Markdown...'
-	@uv run --frozen mdformat --wrap 100 README.md docs specs
+	@uv run --frozen mdformat --wrap 100 README.md docs
 	@echo '...finished!'
 
-# Lint Markdown docs, specs and README
+# Lint Markdown docs and README
 docs-lint:
 	@echo '# Linting Markdown...'
-	@uv run --frozen pymarkdown --config .pymarkdown.json scan README.md docs specs
-	@uv run --frozen mdformat --wrap 100 --check README.md docs specs
+	@uv run --frozen pymarkdown --config .pymarkdown.json scan README.md docs
+	@uv run --frozen mdformat --wrap 100 --check README.md docs
 	@echo '...finished!'
 
 # Run tests suite.

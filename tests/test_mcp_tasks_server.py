@@ -57,7 +57,7 @@ SECRET = "secret-value"
 
 
 def server_name() -> str:
-    # unique to each test (TDS-003 FR-50)
+    # unique to each test
     return f"s-{uuid4().hex[:12]}"
 
 
@@ -117,7 +117,7 @@ async def post(
         ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
         ("Mcp-Method", method),
     ]
-    match method, arguments:  # Mcp-Name of FR-40 and of the tasks extension's routing headers
+    match method, arguments:  # Mcp-Name of the core and the tasks extension's routing headers
         case ("tools/call", {"name": str() as name}) | (
             "tasks/get" | "tasks/update" | "tasks/cancel",
             {"taskId": str() as name},
@@ -333,7 +333,7 @@ def authorization(
     return MCPServerAuthorization(authorizing=authorizing, principal=principal)
 
 
-# --- FR-1: declaration ---
+# --- declaration ---
 
 
 @pytest.mark.asyncio
@@ -353,7 +353,7 @@ async def test_server_without_tasks_declares_no_extension() -> None:
     assert "extensions" not in capabilities
 
 
-# --- FR-27, FR-63: configuration ---
+# --- configuration ---
 
 
 def test_short_key_is_refused_without_the_key() -> None:
@@ -378,7 +378,7 @@ def test_poll_interval_out_of_range_is_refused(interval: float) -> None:
         MCPServer(name=server_name(), tasks=MCPServerTasks(key=KEY, poll_interval=interval))
 
 
-# --- FR-2, FR-3, FR-19, FR-20: task creation ---
+# --- task creation ---
 
 
 @pytest.mark.asyncio
@@ -387,7 +387,7 @@ async def test_task_tool_called_by_declaring_client_creates_a_task() -> None:
     store = InMemoryJobsStore()
     async with hosted(tasks_server(name, ok_task), store=store) as url:
         created = await create(url, "ok_task")
-        polled = await get(url, created["taskId"])  # resolves right after (FR-3)
+        polled = await get(url, created["taskId"])  # resolves right after
 
     assert created["status"] == "working"
     assert created["createdAt"] == created["lastUpdatedAt"]
@@ -470,7 +470,7 @@ async def test_smallest_poll_interval_is_one_millisecond() -> None:
     assert created["pollIntervalMs"] == 1
 
 
-# --- FR-4, FR-25: non-declaring clients ---
+# --- non-declaring clients ---
 
 
 @pytest.mark.asyncio
@@ -509,7 +509,7 @@ async def test_task_subscription_of_non_declaring_client_misses_the_capability()
     assert error["code"] == -32021
 
 
-# --- FR-59: subscriptions of declaring clients ---
+# --- subscriptions of declaring clients ---
 
 
 @pytest.mark.asyncio
@@ -550,7 +550,7 @@ async def test_task_subscription_is_acknowledged_with_nothing_and_ended() -> Non
     assert all(event.get("method") != "notifications/tasks" for event in events)
 
 
-# --- FR-5: legacy task parameter ---
+# --- legacy task parameter ---
 
 
 @pytest.mark.asyncio
@@ -573,7 +573,7 @@ async def test_legacy_task_parameter_is_ignored() -> None:
     assert task["resultType"] == "task"
 
 
-# --- FR-9, FR-10, FR-12, FR-65: outcomes ---
+# --- outcomes ---
 
 
 @pytest.mark.asyncio
@@ -615,7 +615,7 @@ async def test_arbitrary_tool_failure_completes_the_task_without_its_message(
     assert "secret" not in caplog.text
 
 
-# --- FR-11: request context of a task run ---
+# --- request context of a task run ---
 
 
 @pytest.mark.asyncio
@@ -645,7 +645,7 @@ async def test_task_tool_reads_the_principal_of_its_call() -> None:
     assert text_of(task["result"]) == "a"
 
 
-# --- FR-8, FR-29: job argument and principal ---
+# --- job argument and principal ---
 
 
 def recording_store(spawns: list[JobSpawn]) -> JobsStore:
@@ -691,8 +691,8 @@ async def test_job_argument_holds_the_principal_text() -> None:
 
 @pytest.mark.asyncio
 async def test_principal_of_another_class_stores_no_job(caplog: pytest.LogCaptureFixture) -> None:
-    # refused by the endpoint as an authorization failure before the wrapper runs (TDS-001
-    # FR-111), so the client gets HTTP 500 rather than the -32603 TDS-003 FR-29 names
+    # refused by the endpoint as an authorization failure before the wrapper runs, so the client
+    # gets HTTP 500 rather than -32603
     caplog.set_level(logging.DEBUG)
     store = InMemoryJobsStore()
     server = tasks_server(
@@ -807,7 +807,7 @@ async def test_principal_of_the_configured_class_creates_a_task() -> None:
     assert created["status"] == "working"
 
 
-# --- FR-13, FR-14: times and task IDs ---
+# --- times and task IDs ---
 
 
 @pytest.mark.asyncio
@@ -840,7 +840,7 @@ async def test_task_id_is_the_sealed_job_id() -> None:
     assert len(created["taskId"]) == 64
 
 
-# --- FR-15: task access ---
+# --- task access ---
 
 
 @pytest.mark.asyncio
@@ -859,7 +859,7 @@ async def test_any_authorized_principal_holding_the_task_id_reads_the_task() -> 
     assert unauthorized.status == 401
 
 
-# --- FR-16, FR-17: unknown tasks ---
+# --- unknown tasks ---
 
 
 def _altered(task_id: str) -> str:
@@ -1008,7 +1008,7 @@ async def test_update_of_a_working_task_is_acknowledged_and_changes_nothing() ->
     assert after["lastUpdatedAt"] == before["lastUpdatedAt"]
 
 
-# --- FR-18, FR-28, FR-60: cancellation ---
+# --- cancellation ---
 
 
 @pytest.mark.asyncio
@@ -1157,7 +1157,7 @@ async def test_cancel_requested_of_a_closed_runtime_is_true(
     assert text_of(task["result"]) == "True"
 
 
-# --- FR-26: logs ---
+# --- logs ---
 
 
 @pytest.mark.asyncio
@@ -1183,7 +1183,7 @@ async def test_logs_hold_no_task_id_argument_or_key(caplog: pytest.LogCaptureFix
         assert forbidden not in caplog.text
 
 
-# --- FR-55: creation failures ---
+# --- creation failures ---
 
 
 @pytest.mark.asyncio
