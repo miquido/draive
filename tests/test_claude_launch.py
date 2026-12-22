@@ -541,6 +541,21 @@ def test_builtin_plugins_unknown_to_the_settings_are_leaks() -> None:
     assert ClaudeCodeLaunch.enforced_plugins(config, plugins) == ("cc-plugin-tips",)
 
 
+def test_the_builtin_plugins_claude_code_registers_are_known_to_the_settings() -> None:
+    # the ones Claude Code 2.1.355 reports for a run without settings, on macOS and Linux
+    plugins = (
+        "cc-plugin-agents-md",
+        "cc-plugin-telemetry",
+        "cc-plugin-privacy",
+        "cc-plugin-plugin-authoring",
+        "cc-plugin-flag-gate",
+        "cc-plugin-flag",
+        "cc-plugin-verbs",
+    )
+
+    assert ClaudeCodeLaunch.leaked_plugins(ClaudeCodeConfig(), plugins) == ()
+
+
 def test_plugins_enabled_by_the_settings_are_neither_leaked_nor_enforced() -> None:
     plugins = ("cc-plugin-diff", "cc-plugin-tips", "cc-plugin-new")
     config = ClaudeCodeConfig(settings={"enabledPlugins": {"cc-plugin-diff@builtin": True}})

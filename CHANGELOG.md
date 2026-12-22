@@ -258,6 +258,9 @@
     plain ASCII only after case folding (`Straße`, `ﬁles`) is refused like other globs which may
     match the store of the login or the private directory of the runs. Before, the folded name was
     taken for ASCII and the pattern was allowed.
+- Claude Code runs disable the built-in plugins `cc-plugin-flag` and `cc-plugin-flag-gate` which
+    Claude Code 2.1.355 registers, and no longer warn that they are unknown to the isolating
+    settings.
 
 ## 0.127.3
 

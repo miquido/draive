@@ -73,6 +73,8 @@ _BUILTIN_PLUGINS: Final[Sequence[str]] = (
     "cc-plugin-claude-test",
     "cc-plugin-diff",
     "cc-plugin-easel",
+    "cc-plugin-flag",
+    "cc-plugin-flag-gate",
     "cc-plugin-mermaid",
     "cc-plugin-mods-guide",
     "cc-plugin-plugin-authoring",
