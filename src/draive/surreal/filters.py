@@ -3,7 +3,19 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
-from haiway import AttributePath, AttributeRequirement, State
+from haiway import (
+    AttributePath,
+    AttributeRequirement,
+    RequirementAnd,
+    RequirementContainedIn,
+    RequirementContains,
+    RequirementContainsAny,
+    RequirementEqual,
+    RequirementNotEqual,
+    RequirementOr,
+    RequirementTextMatch,
+    State,
+)
 
 from draive.surreal.types import SurrealValue
 from draive.surreal.utils import surreal_field_path, surreal_value
@@ -39,8 +51,6 @@ def prepare_filter[Model: State](
         If a condition uses a string instead of an AttributePath.
     ValueError
         If a collection operator receives an invalid operand.
-    NotImplementedError
-        If an operator is unsupported.
     """
     if requirements is None:
         return ("", {})
@@ -48,18 +58,18 @@ def prepare_filter[Model: State](
     return _convert(requirements, index=0, scoped=scoped)
 
 
-def _convert[Model: State](  # noqa: C901, PLR0911, PLR0912
+def _convert[Model: State](  # noqa: C901, PLR0911
     requirements: AttributeRequirement[Model],
     /,
     *,
     index: int,
     scoped: bool,
 ) -> tuple[str, Mapping[str, SurrealValue]]:
-    match requirements.operator:
-        case "and":
-            left_clause, left_values = _convert(requirements.lhs, index=index, scoped=scoped)
+    match requirements.condition:
+        case RequirementAnd(left=left, right=right):
+            left_clause, left_values = _convert(left, index=index, scoped=scoped)
             right_clause, right_values = _convert(
-                requirements.rhs,
+                right,
                 index=index + len(left_values),
                 scoped=scoped,
             )
@@ -68,10 +78,10 @@ def _convert[Model: State](  # noqa: C901, PLR0911, PLR0912
                 {**left_values, **right_values},
             )
 
-        case "or":
-            left_clause, left_values = _convert(requirements.lhs, index=index, scoped=scoped)
+        case RequirementOr(left=left, right=right):
+            left_clause, left_values = _convert(left, index=index, scoped=scoped)
             right_clause, right_values = _convert(
-                requirements.rhs,
+                right,
                 index=index + len(left_values),
                 scoped=scoped,
             )
@@ -80,59 +90,58 @@ def _convert[Model: State](  # noqa: C901, PLR0911, PLR0912
                 {**left_values, **right_values},
             )
 
-        case "equal":
+        case RequirementEqual(path=path, value=value):
             parameter: str = f"_f{index}"
             return (
-                _field_reference(requirements.lhs, scoped=scoped) + f" = ${parameter}",
-                {parameter: surreal_value(requirements.rhs)},
+                _field_reference(path, scoped=scoped) + f" = ${parameter}",
+                {parameter: surreal_value(value)},
             )
 
-        case "not_equal":
+        case RequirementNotEqual(path=path, value=value):
             parameter: str = f"_f{index}"
             return (
-                _field_reference(requirements.lhs, scoped=scoped) + f" != ${parameter}",
-                {parameter: surreal_value(requirements.rhs)},
+                _field_reference(path, scoped=scoped) + f" != ${parameter}",
+                {parameter: surreal_value(value)},
             )
 
-        case "contained_in":
-            # 'contained_in' is the only operator built with its operands swapped
+        case RequirementContainedIn(path=path, values=values):
             parameter: str = f"_f{index}"
-            values: SurrealValue = surreal_value(requirements.lhs)
-            if not isinstance(values, Sequence) or isinstance(values, str | bytes):
+            allowed: SurrealValue = surreal_value(values)
+            if not isinstance(allowed, Sequence) or isinstance(allowed, str | bytes):
                 raise ValueError("'contained_in' requires a sequence")
 
             return (
-                _field_reference(requirements.rhs, scoped=scoped) + f" INSIDE ${parameter}",
-                {parameter: values},
+                _field_reference(path, scoped=scoped) + f" INSIDE ${parameter}",
+                {parameter: allowed},
             )
 
-        case "contains_any":
+        case RequirementContainsAny(path=path, values=values):
             parameter: str = f"_f{index}"
-            values: SurrealValue = surreal_value(requirements.rhs)
-            if not isinstance(values, Sequence) or isinstance(values, str | bytes):
+            candidates: SurrealValue = surreal_value(values)
+            if not isinstance(candidates, Sequence) or isinstance(candidates, str | bytes):
                 raise ValueError("'contains_any' requires a sequence")
 
             return (
-                _field_reference(requirements.lhs, scoped=scoped) + f" CONTAINSANY ${parameter}",
-                {parameter: values},
+                _field_reference(path, scoped=scoped) + f" CONTAINSANY ${parameter}",
+                {parameter: candidates},
             )
 
-        case "contains":
+        case RequirementContains(path=path, value=value):
             parameter: str = f"_f{index}"
             return (
-                _field_reference(requirements.lhs, scoped=scoped) + f" CONTAINS ${parameter}",
-                {parameter: surreal_value(requirements.rhs)},
+                _field_reference(path, scoped=scoped) + f" CONTAINS ${parameter}",
+                {parameter: surreal_value(value)},
             )
 
-        case "text_match":
+        case RequirementTextMatch(path=path, value=value):
             # whole case insensitive tokens, the same way the in memory requirement check does
             tokens: Sequence[str] = _WORD_TOKEN_PATTERN.findall(
-                unicodedata.normalize("NFC", str(requirements.rhs)).casefold()
+                unicodedata.normalize("NFC", value).casefold()
             )
             if not tokens:
                 return "true", {}  # nothing to match, same as haiway checks
 
-            field: str = _field_reference(requirements.lhs, scoped=scoped)
+            field: str = _field_reference(path, scoped=scoped)
             clauses: list[str] = []
             variables: dict[str, SurrealValue] = {}
             for token_index, token in enumerate(tokens):
@@ -142,11 +151,6 @@ def _convert[Model: State](  # noqa: C901, PLR0911, PLR0912
                 variables[parameter] = f"(?i)\\b{token}\\b"
 
             return f"({' AND '.join(clauses)})", variables
-
-        case _:
-            raise NotImplementedError(
-                f"Unsupported SurrealDB requirement operator: {requirements.operator}"
-            )
 
 
 def _field_reference(

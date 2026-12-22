@@ -86,14 +86,11 @@ def test_non_string_values_are_compared_as_json() -> None:
         assert list(arguments)[1] == expected
 
 
-def test_contained_in_reads_swapped_operands() -> None:
-    # haiway builds `contained_in` with the collection as `lhs`
-    # and the attribute path as `rhs` - unlike every other operator
+def test_contained_in_binds_the_allowed_values() -> None:
     requirement: AttributeRequirement[_Document] = AttributeRequirement[_Document].contained_in(
         ["draive", "haiway"],
         _Document._.name,
     )
-    assert requirement.lhs == ["draive", "haiway"]
 
     where_clause: str
     arguments: Sequence[Sequence[PostgresValue] | PostgresValue]

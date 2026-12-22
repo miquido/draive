@@ -44,9 +44,18 @@
 ### Added
 
 - `ModelToolRequest.decoded` decodes the tool arguments received from a provider into a request.
+- `draive` re-exports haiway's `ConstantDefault`, `ComputedDefault`, `RequirementCondition` and its
+    records `RequirementEqual`, `RequirementNotEqual`, `RequirementTextMatch`,
+    `RequirementContains`, `RequirementContainsAny`, `RequirementContainedIn`, `RequirementAnd` and
+    `RequirementOr`.
 
 ### Changed
 
+- haiway 0.75.1. Its breaking changes reach the symbols draive re-exports: `DefaultValue` is the
+    union of `ConstantDefault` and `ComputedDefault`, `AttributeRequirement` exposes one typed
+    `condition` instead of `operator`, `lhs` and `rhs`, and `ctx.disposables`, `AttributePath`
+    and the jobs value types raise as described in the haiway changelog. The Postgres, Qdrant and
+    SurrealDB filters translate the new conditions and build the same queries as before.
 - `Surreal.transaction()` hands the failure of its scope exit, such as a task spawned within the
     transaction which fails, to the transaction exit, which rolls back instead of committing; a
     failed commit reaches the session exit instead of a later failure replacing it.

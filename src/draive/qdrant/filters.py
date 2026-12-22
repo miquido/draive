@@ -3,7 +3,19 @@ from datetime import date, datetime
 from typing import Any, cast, overload
 from uuid import UUID
 
-from haiway import AttributePath, AttributeRequirement, State
+from haiway import (
+    AttributePath,
+    AttributeRequirement,
+    RequirementAnd,
+    RequirementContainedIn,
+    RequirementContains,
+    RequirementContainsAny,
+    RequirementEqual,
+    RequirementNotEqual,
+    RequirementOr,
+    RequirementTextMatch,
+    State,
+)
 from qdrant_client.models import (
     Condition,
     DatetimeRange,
@@ -54,78 +66,39 @@ def _convert[Model: State](  # noqa: PLR0911
     requirements: AttributeRequirement[Model],
     /,
 ) -> Filter:
-    match requirements.operator:
-        case "equal":
-            return Filter(
-                must=[
-                    _match_condition(
-                        qdrant_payload_key(requirements.lhs),
-                        requirements.rhs,
-                    )
-                ]
-            )
+    match requirements.condition:
+        case RequirementEqual(path=path, value=value):
+            return Filter(must=[_match_condition(qdrant_payload_key(path), value)])
 
-        case "text_match":
+        case RequirementTextMatch(path=path, value=value):
             return Filter(
                 must=[
                     FieldCondition(
-                        key=qdrant_payload_key(requirements.lhs),
-                        match=MatchText(text=requirements.rhs),
+                        key=qdrant_payload_key(path),
+                        match=MatchText(text=value),
                     )
                 ]
             )
 
-        case "not_equal":
-            return Filter(
-                must_not=[
-                    _match_condition(
-                        qdrant_payload_key(requirements.lhs),
-                        requirements.rhs,
-                    )
-                ]
-            )
+        case RequirementNotEqual(path=path, value=value):
+            return Filter(must_not=[_match_condition(qdrant_payload_key(path), value)])
 
-        case "contained_in":
-            # 'contained_in' is the only operator built with its operands swapped -
-            # `lhs` holds the collection of allowed values, `rhs` holds the path
-            return _any_filter(
-                qdrant_payload_key(requirements.rhs),
-                cast(Iterable[Any], requirements.lhs),
-            )
+        case RequirementContainedIn(path=path, values=values):
+            return _any_filter(qdrant_payload_key(path), values)
 
-        case "contains_any":
-            return _any_filter(
-                qdrant_payload_key(requirements.lhs),
-                cast(Iterable[Any], requirements.rhs),
-            )
+        case RequirementContainsAny(path=path, values=values):
+            return _any_filter(qdrant_payload_key(path), values)
 
-        case "and":
-            return Filter(
-                must=[
-                    _convert(requirements.lhs),
-                    _convert(requirements.rhs),
-                ]
-            )
+        case RequirementAnd(left=left, right=right):
+            return Filter(must=[_convert(left), _convert(right)])
 
-        case "or":
-            return Filter(
-                should=[
-                    _convert(requirements.lhs),
-                    _convert(requirements.rhs),
-                ]
-            )
+        case RequirementOr(left=left, right=right):
+            return Filter(should=[_convert(left), _convert(right)])
 
-        case "contains":
+        case RequirementContains(path=path, value=value):
             # matching an array payload field against a single value
             # matches when any of its elements is equal to that value
-            return Filter(
-                must=[
-                    _match_condition(
-                        qdrant_payload_key(requirements.lhs),
-                        requirements.rhs,
-                    )
-                ]
-            )
+            return Filter(must=[_match_condition(qdrant_payload_key(path), value)])
 
 
 def qdrant_payload_key(
