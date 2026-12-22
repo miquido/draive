@@ -304,10 +304,13 @@ async with ctx.scope(
   unique. Masks apply only in redacting mode. `text/*` file parts are checked like text (and
   masked in redacting mode), read as UTF-8: a text file declaring another charset than UTF-8/ASCII
   or not valid UTF-8 fails the check; images, audio, other files,
-  links and artifacts pass unchecked.
+  links and artifacts pass unchecked. Rules match an NFKC-normalized copy (full-width forms,
+  Unicode spaces as spaces, space runs collapsed; validators get the copy) and masks replace the
+  original characters.
 - `guardrails_regex_pii_detector()` finds emails, phones, cards (12-19 digits, Luhn) and IBANs
   (mod-97) as `pii:email|phone|card|iban`, replaces them with `[EMAIL_1]`-style placeholders and
-  restores them. Any non-text part fails the check. A card or IBAN failing its check is a near miss
+  restores them, matching the same normalized copy as the safety rules. Any non-text part fails
+  the check. A card or IBAN failing its check is a near miss
   and doesn't stop the phone check (`+44 20 7946 0958` is redacted as a phone); a valid card or
   IBAN next to other digits or words is still found. Placeholders are numbered per call: restore
   only content derived from the same protected result, and not into automatically rendered or

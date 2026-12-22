@@ -206,6 +206,9 @@ async with ctx.scope(
 
 A check fails with `GuardrailsFailure` when the provider can't receive a part of the content, e.g. a
 file which is not an image for OpenAI, any file for Mistral, or a resource reference for Bedrock.
+OpenAI and Mistral don't send hidden artifacts; content with nothing else to send passes without a
+provider call. OpenAI reports every category its API returns; a category without a
+`<name>_threshold` in `OpenAIModerationConfig` follows the provider's flag.
 
 ### Quality
 
@@ -235,6 +238,11 @@ async with ctx.scope(
 `GuardrailsSafety` uses `guardrails_regex_sanitizer()` unless given another `sanitization`. Its
 rules target prompt injection. A `RegexSanitizationRule` with a `mask` is redacted by replacing the
 match, a rule with `mask=None` can't be redacted.
+
+Rules match a copy of the text in which every character is NFKC-normalized (full-width letters and
+digits, ligatures and other compatibility forms become their plain forms), every Unicode space
+becomes a space and runs of spaces collapse into one. A custom `validator` receives that copy. Masks
+replace the characters of the original text, and the rest of it stays as written.
 
 File parts with a `text/*` MIME type are read as UTF-8, the way the model receives them, checked
 like text, and masked in redacting mode. A text file declaring a charset other than UTF-8 or ASCII,
@@ -275,11 +283,13 @@ finds in text:
 
 A card number or IBAN failing its check is a near miss and doesn't stop the phone check, so
 `+44 20 7946 0958` is redacted as a phone number. A valid card number or IBAN next to other digits
-or words is still found.
+or words is still found. Matching runs on the same normalized copy of the text as the safety rules,
+so a card number in full-width digits or with non-breaking spaces is found, and the original
+characters are redacted.
 
-In redacting mode each value becomes a placeholder such as `[EMAIL_1]`, equal values share one, and
-`restore` puts the originals back (it is `None` when nothing was replaced). The detector checks text
-only: any other part of the content fails the check with `GuardrailsFailure`.
+In redacting mode each value becomes a placeholder such as `[EMAIL_1]`, values written the same
+share one, and `restore` puts the originals back (it is `None` when nothing was replaced). The
+detector checks text only: any other part of the content fails the check with `GuardrailsFailure`.
 
 Placeholders are numbered per call, so two calls can both produce `[EMAIL_1]`: restore only content
 derived from the same protected result. Restoring puts personal data back, so don't restore into
