@@ -1,6 +1,8 @@
+from collections.abc import Mapping, Sequence
+from operator import attrgetter
 from typing import Any, Self, overload
 
-from haiway import State, statemethod
+from haiway import Meta, State, statemethod
 
 from draive.evaluation import (
     EvaluatorResult,
@@ -8,21 +10,18 @@ from draive.evaluation import (
     PreparedEvaluator,
     PreparedEvaluatorScenario,
 )
-from draive.guardrails._translation import translated
-from draive.guardrails.metrics import guardrails_verdict
+from draive.guardrails._enforcement import enforced_assessment
 from draive.guardrails.quality.types import GuardrailsQualityException, GuardrailsQualityVerifying
-from draive.guardrails.types import GuardrailsException, GuardrailsFailure
+from draive.guardrails.types import (
+    GuardrailsAssessment,
+    GuardrailsFailure,
+    GuardrailsMode,
+    GuardrailsScore,
+    GuardrailsViolation,
+)
 from draive.multimodal import Multimodal, MultimodalContent
 
 __all__ = ("GuardrailsQualityVerification",)
-
-
-async def _no_verification(
-    content: MultimodalContent,
-    /,
-    **extra: Any,
-) -> None:
-    pass
 
 
 class GuardrailsQualityVerification(State):
@@ -31,18 +30,38 @@ class GuardrailsQualityVerification(State):
         cls,
         evaluator: PreparedEvaluatorScenario[MultimodalContent]
         | PreparedEvaluator[MultimodalContent],
+        *,
+        mode: GuardrailsMode,
     ) -> Self:
+        """Create a verification backed by an evaluator or an evaluator scenario.
+
+        Parameters
+        ----------
+        evaluator : PreparedEvaluatorScenario | PreparedEvaluator
+            Evaluation of the content. Each result which has not passed is a violation keyed
+            by the evaluator name; a scenario without results is a violation keyed by the
+            scenario name. No near misses are reported.
+        mode : GuardrailsMode
+            Whether violations raise or are only recorded.
+
+        Returns
+        -------
+        Self
+            The verification State.
+        """
+
         async def verifying(
             content: MultimodalContent,
             /,
             **extra: Any,
-        ) -> None:
+        ) -> GuardrailsAssessment:
             result: EvaluatorScenarioResult | EvaluatorResult = await evaluator(content)
-            if result.passed:
-                return  # verification passed
+            results: Sequence[EvaluatorResult] = (
+                (result,) if isinstance(result, EvaluatorResult) else result.results
+            )
 
             # an evaluation that errored is an infrastructure failure, not a quality verdict
-            for evaluated in (result,) if isinstance(result, EvaluatorResult) else result.results:
+            for evaluated in results:
                 if (error := evaluated.meta.error) is not None:
                     raise GuardrailsFailure(
                         f"Quality guardrails failed: {error}",
@@ -50,29 +69,41 @@ class GuardrailsQualityVerification(State):
                         meta={"error_type": error.__class__.__name__},
                     ) from error
 
-            if isinstance(result, EvaluatorResult):
-                raise GuardrailsQualityException(
-                    f"Quality guardrails triggered: {result.evaluator}",
-                    reason=result.evaluator,
-                    content=content,
-                    meta={
-                        "performance": result.performance,
-                        "report": result.report(detailed=True),
-                    },
-                )
+            if result.passed:
+                return GuardrailsAssessment(findings={})
+
+            findings: Mapping[str, GuardrailsViolation]
+            if isinstance(result, EvaluatorScenarioResult) and not result.results:
+                findings = {result.scenario: GuardrailsViolation(score=None)}
 
             else:
-                raise GuardrailsQualityException(
-                    f"Quality guardrails triggered: {result.scenario}",
-                    reason=result.scenario,
-                    content=content,
-                    meta={
+                # sorted so that the lowest score wins for a repeated evaluator
+                findings = {
+                    evaluated.evaluator: GuardrailsViolation(
+                        score=GuardrailsScore(
+                            value=evaluated.score,
+                            threshold=evaluated.threshold,
+                            worse="lower",
+                        ),
+                    )
+                    for evaluated in sorted(results, key=attrgetter("score"), reverse=True)
+                    if not evaluated.passed
+                }
+
+            return GuardrailsAssessment(
+                findings=findings,
+                meta=Meta.of(
+                    {
                         "performance": result.performance,
                         "report": result.report(detailed=True),
-                    },
-                )
+                    }
+                ),
+            )
 
-        return cls(verifying=verifying)
+        return cls(
+            verifying=verifying,
+            mode=mode,
+        )
 
     @overload
     @classmethod
@@ -81,7 +112,7 @@ class GuardrailsQualityVerification(State):
         content: Multimodal,
         /,
         **extra: Any,
-    ) -> None: ...
+    ) -> GuardrailsAssessment: ...
 
     @overload
     async def verify(
@@ -89,16 +120,15 @@ class GuardrailsQualityVerification(State):
         content: Multimodal,
         /,
         **extra: Any,
-    ) -> None: ...
+    ) -> GuardrailsAssessment: ...
 
     @statemethod
-    @guardrails_verdict("quality")
     async def verify(
         self,
         content: Multimodal,
         /,
         **extra: Any,
-    ) -> None:
+    ) -> GuardrailsAssessment:
         """Verify the quality of the content.
 
         Parameters
@@ -108,37 +138,44 @@ class GuardrailsQualityVerification(State):
         **extra : Any
             Additional options forwarded to the guardrails implementation.
 
+        Returns
+        -------
+        GuardrailsAssessment
+            What the verification found.
+
         Raises
         ------
         GuardrailsQualityException
-            When the content does not meet the quality requirements.
+            When the content does not meet the quality requirements in blocking mode.
         GuardrailsFailure
             When the verification itself fails, i.e. the evaluator errors.
         """
         content = MultimodalContent.of(content)
 
-        def blocked(exc: GuardrailsException) -> GuardrailsQualityException:
-            return GuardrailsQualityException(
-                f"Quality guardrails triggered: {exc}",
-                content=content,
-                reason=str(exc),
-                meta=exc.meta,
-            )
-
-        await translated(
-            self._verifying(
+        return await enforced_assessment(
+            lambda: self._verifying(
                 content,
                 **extra,
             ),
-            verdict=GuardrailsQualityException,
-            blocked=blocked,
-            failure="Quality guardrails failed",
+            kind="quality",
+            mode=self.mode,
+            blocked=lambda assessment: GuardrailsQualityException(
+                f"Quality guardrails triggered: {', '.join(sorted(assessment.violations))}",
+                violations=assessment.violations,
+                content=content,
+                meta=assessment.meta,
+            ),
         )
 
     _verifying: GuardrailsQualityVerifying
+    mode: GuardrailsMode
 
     def __init__(
         self,
-        verifying: GuardrailsQualityVerifying = _no_verification,
+        verifying: GuardrailsQualityVerifying,
+        mode: GuardrailsMode,
     ) -> None:
-        super().__init__(_verifying=verifying)
+        super().__init__(
+            _verifying=verifying,
+            mode=mode,
+        )

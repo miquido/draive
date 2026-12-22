@@ -1,8 +1,13 @@
+from collections.abc import Mapping
 from typing import Any, Protocol, runtime_checkable
 
 from haiway import Meta, MetaValues
 
-from draive.guardrails.types import GuardrailsException
+from draive.guardrails.types import (
+    GuardrailsAssessment,
+    GuardrailsException,
+    GuardrailsViolation,
+)
 from draive.multimodal import MultimodalContent
 
 __all__ = (
@@ -14,18 +19,18 @@ __all__ = (
 class GuardrailsQualityException(GuardrailsException):
     __slots__ = (
         "content",
-        "reason",
+        "violations",
     )
 
     def __init__(
         self,
         *args: object,
-        reason: str,
+        violations: Mapping[str, GuardrailsViolation],
         content: MultimodalContent,
         meta: Meta | MetaValues | None = None,
     ) -> None:
         super().__init__(*args, meta=meta)
-        self.reason: str = reason
+        self.violations: Mapping[str, GuardrailsViolation] = violations
         self.content: MultimodalContent = content
 
 
@@ -36,4 +41,4 @@ class GuardrailsQualityVerifying(Protocol):
         content: MultimodalContent,
         /,
         **extra: Any,
-    ) -> None: ...
+    ) -> GuardrailsAssessment: ...
