@@ -1,12 +1,10 @@
 # TDS-004 — Guardrails modes
 
-- Status: draft
-- Version: 0.3 (round 3: the answers of 2026-12-22 to OQ-15 and OQ-16 as D-28 and D-29; the review
-    of version 0.2 applied: statements split to one keyword each (FR-65 to FR-72), the regex
-    sanitizer's interface, the unredactable result, the score floor field, haiway's validation
-    error, the narrowed client `features`, logging (FR-67), PII candidate patterns (FR-73 to FR-77),
-    score direction; two new questions, OQ-17 and OQ-18; grounding moved to b05e3a17; round 2: the
-    answers to OQ-1 to OQ-14 as D-14 to D-27; round 1: first draft)
+- Status: accepted
+- Version: 0.4 (round 4: the answers of 2026-12-22 to OQ-17 and OQ-18 as D-30 and D-31, applied as
+    FR-78, FR-79 and FR-51; no question open, status `accepted`; round 3: the answers to OQ-15 and
+    OQ-16 as D-28 and D-29 and the review of version 0.2; round 2: the answers to OQ-1 to OQ-14 as
+    D-14 to D-27; round 1: first draft)
 - Date: 2026-12-22
 - Author: not given by the brief
 - Grounded at: b05e3a17 (`main`, the squash of PR #581, whose tree is identical to e69d9fb8, the tip
@@ -24,11 +22,8 @@ metric and event, and draive ships a regex detector of personal data. It is buil
 release 0.128.0. Its audience are the draive maintainers and the writers who implement it;
 [Implementation outline](#implementation-outline) splits the work into steps.
 
-The document is `draft`. Every question of rounds 1 and 2 is resolved (D-14 to D-29). Two questions
-raised by the review are open and each blocks one part of one step:
-[OQ-17](#oq-17--content-a-moderation-provider-cannot-receive) (moderation of parts a provider cannot
-receive) and [OQ-18](#oq-18--shortest-international-phone-number) (shortest international phone
-number).
+The document is `accepted`: every question is resolved (D-14 to D-31). One check remains before the
+Bedrock near misses are built: a live `ApplyGuardrail` call confirming A-1.
 
 ## Normative language
 
@@ -99,6 +94,8 @@ capitals.
 | D-27 | OQ-14, phone number formats                                 | "Also national": any run of 9 to 15 digits in phone-like groups, besides numbers starting with `+` and a country code.                                                                                                                                   | user (round 1 of this document)                    | 2026-12-22 |
 | D-28 | OQ-15, Bedrock content filters at higher confidence         | "Any confidence let through": every content-filter rating of low, medium or high that the guardrail did not act on is a near miss.                                                                                                                       | user (round 2 of this document)                    | 2026-12-22 |
 | D-29 | OQ-16, card number lengths                                  | "12 to 19 digits": the lengths cards are issued with today, confirmed with the Luhn check.                                                                                                                                                               | user (round 2 of this document)                    | 2026-12-22 |
+| D-30 | OQ-17, content a moderation provider cannot receive         | "Fail the check": any part the provider cannot receive raises a guardrails failure in every mode, as Bedrock does.                                                                                                                                       | user (round 3 of this document)                    | 2026-12-22 |
+| D-31 | OQ-18, shortest international phone number                  | "At least 8 digits": a number starting with `+` has at least 8 digits.                                                                                                                                                                                   | user (round 3 of this document)                    | 2026-12-22 |
 
 ## Context and scope
 
@@ -932,6 +929,44 @@ drops such values for Bedrock.
 
 **Source:** `mistral/moderation.py:78-106`; `tests/test_mistral_moderation.py:15-70`; D-14.
 
+### FR-78 — OpenAI parts it cannot receive
+
+**Statement:** The OpenAI moderation backend MUST raise `GuardrailsFailure`, without calling the
+provider, when the content has a `ResourceContent` or `ResourceReference` part whose MIME type is
+not an image.
+
+**Rationale:** D-30. Today such a resource is sent as its text placeholder and such a reference is
+skipped with a warning (`openai/moderation.py:112-130`); images, text and visible artifacts stay
+sent as today (`openai/moderation.py:98-140`).
+
+**Acceptance:**
+
+1. Given a recording moderation State with the OpenAI method and content holding text and an
+    `application/pdf` `ResourceContent`, then `check_input` raises `GuardrailsFailure`, the fake
+    client receives no request and outcome `failed` is recorded.
+1. Given text and a png `ResourceContent`, then the request carries both parts.
+
+**Source:** D-30; `openai/moderation.py:92-140`.
+
+### FR-79 — Mistral parts it cannot receive
+
+**Statement:** The Mistral moderation backend MUST raise `GuardrailsFailure`, without calling the
+provider, when the content has a `ResourceContent` or `ResourceReference` part.
+
+**Rationale:** D-30. The Mistral backend sends text only; today resources are sent as their text
+placeholder and references are skipped (`mistral/moderation.py:40-49`), and content left with
+nothing to send passes without a request (`mistral/moderation.py:58-59`).
+
+**Acceptance:**
+
+1. Given a recording moderation State with the Mistral method and content holding text and a
+    `ResourceReference`, then `check_input` raises `GuardrailsFailure` and the fake client receives
+    no request.
+1. Given only a hidden artifact, then no request is sent and the assessment is empty, as hidden
+    artifacts are skipped by design (`mistral/moderation.py:52-54`).
+
+**Source:** D-30; `mistral/moderation.py:34-59`.
+
 ### FR-30 — Mistral near misses
 
 **Statement:** The Mistral moderation backend MUST report as near misses exactly the reported
@@ -1400,21 +1435,20 @@ implementers match the same text.
 ### FR-51 — PII phone formats
 
 **Statement:** The regex PII detector MUST match as `pii:phone` either a run of 9 to 15 digits or
-`+` followed by a number of digits OQ-18 bounds from below and at most 15, in both cases with digit
-groups separated by at most one space, `-` or `.` each, at most one group in parentheses, and not
-adjacent to a further digit or letter.
+`+` followed by 8 to 15 digits, in both cases with digit groups separated by at most one space, `-`
+or `.` each, at most one group in parentheses, and not adjacent to a further digit or letter.
 
 **Rationale:** D-27: national numbers, and international numbers with `+` and a country code, at
-most 15 digits ([R-6](#references)); phone numbers have no check digit, so no near miss.
+most 15 digits ([R-6](#references)); D-31: at least 8 digits after `+`. Phone numbers have no check
+digit, so no near miss.
 
 **Acceptance:**
 
 1. Given `"+48 600 700 800"`, `"600-700-800"` and `"(22) 123 45 67"`, then each is `pii:phone`.
 1. Given `"12345678"` (8 digits) and `"2026-12-22"`, then neither is matched.
+1. Given `"+4860070"` (7 digits after `+`), then it is not matched; given `"+48600700"` (8), it is.
 
-**Source:** D-27; [R-6](#references).
-
-**Depends on:** OQ-18
+**Source:** D-27; D-31; [R-6](#references).
 
 ### FR-52 — PII detector and non-text parts
 
@@ -1625,8 +1659,6 @@ phone.
 
 **Source:** D-23; D-27.
 
-**Depends on:** OQ-16
-
 ### FR-64 — Bedrock word findings
 
 **Statement:** The Bedrock backend MUST NOT read the `match` field of any assessed entry.
@@ -1720,6 +1752,7 @@ Life-cycle dimensions).
 | Bedrock findings no longer carry the score 1.0; grounding findings carry the service's score and threshold                                                          | FR-33               |
 | The clients' `features` types exclude `GuardrailsModeration`                                                                                                        | FR-70               |
 | `RegexSanitizationRule.reason` removed; `guardrails_regex_sanitizer` returns `GuardrailsRedacting`                                                                  | FR-73               |
+| OpenAI moderation fails on non-image resources and references; Mistral moderation fails on any resource or reference                                                | FR-78, FR-79        |
 
 ### Implementation outline
 
@@ -1733,27 +1766,33 @@ tests together. Steps 2 to 5 can run one after another in any order once step 1 
     FR-4, FR-11, FR-13); tests `tests/test_guardrails_enforcement.py` covering FR-5 to FR-10, FR-12
     to FR-23, FR-65 to FR-68 and FR-75 with a fake backend and recorders of `ctx.record_*` and
     `ctx.log_*`. Keep `_translation.py` and `guardrails_verdict` until step 6.
+
 1. **Moderation** (SeniorCodeWriter). `guardrails/moderation/{types,state}.py` (required checkers
     and modes), `openai/{moderation,config,client}.py`, `mistral/{moderation,config,client}.py`
     (assessments, `near_miss_floor`, no registration, narrowed `features`),
     `bedrock/{guardrails,client}.py`; tests `test_guardrails_moderation_state.py`,
     `test_openai_moderation.py`, `test_mistral_moderation.py`, `test_bedrock_guardrails.py`. FR-3,
-    FR-24 to FR-33, FR-35, FR-36, FR-64, FR-69, FR-70. The part handling of OpenAI and Mistral
-    waits on OQ-17. The Bedrock near misses (FR-34, FR-62) wait on a live `ApplyGuardrail` call
-    confirming A-1; until then the Bedrock backend reports violations only.
+    FR-24 to FR-33, FR-35, FR-36, FR-64, FR-69, FR-70, FR-78, FR-79. The part handling of OpenAI
+    and Mistral is FR-78 and FR-79. The Bedrock near misses (FR-34, FR-62) wait on a live
+    `ApplyGuardrail` call confirming A-1; until then the Bedrock backend reports violations only.
+
 1. **Quality** (CodeWriter). `guardrails/quality/{types,state}.py`; tests
     `test_guardrails_quality.py`, `test_telemetry.py`. FR-24, FR-36 to FR-39, FR-61.
+
 1. **Safety** (SeniorCodeWriter). `guardrails/safety/{types,state,regex}.py`; tests
     `test_guardrails_safety_default.py`, `test_guardrails_safety_state.py`. FR-24, FR-40 to FR-45,
     FR-73.
+
 1. **Privacy and the regex PII detector** (SeniorCodeWriter, security-sensitive).
     `guardrails/privacy/{types,state}.py`, a new `guardrails/privacy/regex.py`; new
     `tests/test_guardrails_privacy.py`. FR-24, FR-46 to FR-54, FR-63, FR-71, FR-74, FR-76, FR-77.
-    The `+` phone numbers of FR-51 wait on OQ-18.
+
 1. **Cleanup** (CodeWriter). Remove `_translation.py` and `metrics.py` (FR-57), final exports in
     `guardrails/__init__.py` and `src/draive/__init__.py` (FR-56); check FR-55 with its search.
     `make format`, `make lint`, `make test` through Runner (FR-60, NFR-1).
+
 1. **Documentation and changelog** (DocsWriter). FR-58, FR-59, FR-72; `make docs-lint`, `make docs`.
+
 1. **Review** (CodeReviewer, security focus on content in telemetry, logs, exceptions and restores).
 
 ## Coverage
@@ -1766,15 +1805,15 @@ interruption; **St** states and modes; **Lim** limits; **Sec** security; **Cfg**
 | ----------------------- | ---------------- | ------------------------------------------------------------------------------------------- | -------------------------- | ------------------------------- | -------------------------------------- | --------------------------- | ------------------------------------------- | ------------------------------------- | -------------------- | --------------------------------- | ------------ | ------------------------- |
 | Enforcement helper      | FR-7, FR-8, FR-9 | FR-10 (near misses only)                                                                    | FR-6, FR-65                | NFR-2                           | FR-14                                  | FR-16, FR-66                | N/A: one call per check                     | FR-21, FR-67                          | FR-1                 | FR-15 to FR-23                    | FR-57        | N/A: holds nothing        |
 | Moderation State        | FR-3, FR-11      | FR-4 (unbound), FR-36 (missing checker)                                                     | FR-6                       | NFR-2                           | FR-14                                  | FR-3 (two modes)            | N/A: no limit of its own                    | FR-13                                 | FR-3, FR-36          | FR-15                             | FR-35, FR-36 | N/A: immutable State      |
-| OpenAI backend          | FR-26, FR-27     | FR-25, FR-26 (flag, threshold), FR-27 (no floor)                                            | FR-6 (provider), OQ-17     | NFR-2                           | FR-14                                  | N/A: stateless              | FR-69 (floor range)                         | FR-24                                 | FR-28                | FR-17 to FR-20                    | FR-28        | N/A: no resource          |
-| Mistral backend         | FR-29, FR-30     | FR-25 (several results), FR-30 (no floor)                                                   | FR-6, OQ-17                | NFR-2                           | FR-14                                  | N/A: stateless              | FR-69                                       | FR-24                                 | FR-28                | FR-17 to FR-20                    | FR-28        | N/A: no resource          |
+| OpenAI backend          | FR-26, FR-27     | FR-25, FR-26 (flag, threshold), FR-27 (no floor)                                            | FR-6 (provider), FR-78     | NFR-2                           | FR-14                                  | N/A: stateless              | FR-69 (floor range)                         | FR-24                                 | FR-28                | FR-17 to FR-20                    | FR-28        | N/A: no resource          |
+| Mistral backend         | FR-29, FR-30     | FR-25 (several results), FR-30 (no floor)                                                   | FR-6, FR-79                | NFR-2                           | FR-14                                  | N/A: stateless              | FR-69                                       | FR-24                                 | FR-28                | FR-17 to FR-20                    | FR-28        | N/A: no resource          |
 | Bedrock backend         | FR-31, FR-34     | FR-31 (no entries), FR-34 (confidence)                                                      | FR-6 (media)               | NFR-2                           | FR-14                                  | FR-31, FR-34 (`action`)     | N/A: service limits unchanged               | FR-32, FR-64                          | FR-62                | FR-33                             | FR-32, FR-62 | N/A: no resource          |
 | Provider clients        | FR-35            | N/A: no inputs; methods take content as before                                              | N/A: registers nothing     | N/A: built once at client entry | N/A: no I/O                            | N/A: no state               | N/A: one State per client                   | N/A: no content                       | FR-35, FR-70         | N/A: registration records nothing | FR-35, FR-70 | N/A: registers nothing    |
 | Quality verifier        | FR-37            | FR-37 (empty scenario)                                                                      | FR-38                      | NFR-2                           | FR-14                                  | FR-39                       | N/A: scores bounded to [0, 1]               | FR-13, FR-21                          | FR-36                | FR-17 to FR-20                    | FR-11, FR-61 | N/A: no resource          |
 | Safety State            | FR-12, FR-45     | FR-4                                                                                        | FR-6                       | NFR-2                           | FR-14                                  | FR-44, FR-9                 | N/A: no limit of its own                    | FR-13                                 | FR-1, FR-45          | FR-15                             | FR-12        | N/A: immutable            |
 | Regex safety sanitizer  | FR-40, FR-42     | FR-41 (validator), FR-42 (non-text)                                                         | N/A: pure function         | NFR-2                           | N/A: no await                          | FR-43, FR-75 (unredactable) | N/A: text size unbounded today, unchanged   | FR-22                                 | FR-45, FR-73 (rules) | FR-68                             | FR-40, FR-73 | N/A: no resource          |
 | Privacy State           | FR-46, FR-12     | FR-4, FR-53                                                                                 | FR-6, FR-46                | NFR-2                           | FR-14                                  | FR-47                       | N/A: no limit of its own                    | FR-13                                 | FR-53                | FR-15                             | FR-46        | FR-54                     |
-| Regex PII detector      | FR-48            | FR-48 (none), FR-49 (placeholder in input), FR-50, FR-51, FR-63, FR-71, FR-74, FR-76, FR-77 | FR-52                      | NFR-2                           | N/A: no await                          | N/A: stateless              | FR-74, FR-76, FR-51, OQ-18                  | FR-21, FR-67                          | N/A: no parameters   | FR-22                             | N/A: new     | FR-54                     |
+| Regex PII detector      | FR-48            | FR-48 (none), FR-49 (placeholder in input), FR-50, FR-51, FR-63, FR-71, FR-74, FR-76, FR-77 | FR-52                      | NFR-2                           | N/A: no await                          | N/A: stateless              | FR-74, FR-76, FR-51                         | FR-21, FR-67                          | N/A: no parameters   | FR-22                             | N/A: new     | FR-54                     |
 | Restore                 | FR-49            | FR-49 (unknown placeholder)                                                                 | N/A: pure text replacement | FR-54                           | N/A: no I/O                            | N/A: stateless              | N/A: one entry per redacted value           | FR-54                                 | N/A: no parameters   | FR-54                             | FR-46        | FR-54                     |
 | Telemetry               | FR-15 to FR-20   | FR-19 (no score)                                                                            | FR-16 (`failed`)           | NFR-2                           | FR-14                                  | FR-16                       | N/A: cardinality bounded by rule sets (A-3) | FR-21, FR-24                          | N/A: no settings     | FR-15 to FR-20                    | FR-15        | N/A: records only         |
 | Exceptions              | FR-13            | FR-13 (privacy)                                                                             | FR-6                       | N/A: immutable values           | N/A: raised after the backend returned | N/A: no state               | N/A: hold one assessment                    | FR-13                                 | N/A: no settings     | N/A: not recorded                 | FR-13        | N/A: owned by the catcher |
@@ -1784,11 +1823,13 @@ interruption; **St** states and modes; **Lim** limits; **Sec** security; **Cfg**
 
 ## Open questions
 
-Two questions are open, raised by the review of version 0.2; each blocks one part of one step. OQ-1
-to OQ-16 are resolved by D-14 to D-29 (2026-12-22) and kept below as asked, as the record of the
-decisions; their "Why it matters" lines name the requirements and steps as they stood when asked.
+No question is open. OQ-1 to OQ-18 are resolved by D-14 to D-31 (2026-12-22) and kept below as
+asked, as the record of the decisions; their "Why it matters" lines name the requirements and steps
+as they stood when asked.
 
 ### OQ-17 — Content a moderation provider cannot receive
+
+**Resolved:** [D-30](#decisions).
 
 - **Header:** Unsent parts
 - **Why it matters:** Blocking: no. Blocks: the part handling of the OpenAI and Mistral backends in
@@ -1811,6 +1852,8 @@ decisions; their "Why it matters" lines name the requirements and steps as they 
     for the personal-data detector.
 
 ### OQ-18 — Shortest international phone number
+
+**Resolved:** [D-31](#decisions).
 
 - **Header:** Phone min
 - **Why it matters:** Blocking: no. Blocks: the phone pattern of step 5; FR-51.
@@ -2208,7 +2251,7 @@ decisions; their "Why it matters" lines name the requirements and steps as they 
 | FR-48       | D-9                                                                                       | 2                   | FR-49, FR-50, FR-51, FR-63 |
 | FR-49       | D-19; D-8                                                                                 | 4                   |                            |
 | FR-50       | D-23; R-4; R-5                                                                            | 2                   | FR-74, FR-76               |
-| FR-51       | D-27; R-6                                                                                 | 2                   | OQ-18                      |
+| FR-51       | D-27; D-31; R-6                                                                           | 3                   |                            |
 | FR-52       | D-24                                                                                      | 1                   |                            |
 | FR-53       | D-25                                                                                      | 1                   |                            |
 | FR-54       | D-8; D-11; D-19; code rule 5                                                              | 2                   |                            |
@@ -2220,7 +2263,7 @@ decisions; their "Why it matters" lines name the requirements and steps as they 
 | FR-60       | AGENTS.md, Testing & CI                                                                   | 3                   |                            |
 | FR-61       | D-26; `guardrails/quality/state.py:53-73`                                                 | 1                   |                            |
 | FR-62       | D-22; R-3                                                                                 | 1                   | A-1                        |
-| FR-63       | D-23; D-27                                                                                | 2                   | OQ-16                      |
+| FR-63       | D-23; D-27                                                                                | 2                   |                            |
 | FR-64       | D-11                                                                                      | 1                   |                            |
 | FR-65       | D-5; D-7; `guardrails/_translation.py:27-32`                                              | 2                   |                            |
 | FR-66       | D-18                                                                                      | 1                   | FR-43                      |
@@ -2235,13 +2278,15 @@ decisions; their "Why it matters" lines name the requirements and steps as they 
 | FR-75       | code rule 1; D-18                                                                         | 1                   |                            |
 | FR-76       | R-4; D-9                                                                                  | 1                   |                            |
 | FR-77       | D-9                                                                                       | 2                   |                            |
+| FR-78       | D-30; `openai/moderation.py:92-140`                                                       | 2                   |                            |
+| FR-79       | D-30; `mistral/moderation.py:34-59`                                                       | 2                   |                            |
 | NFR-1       | AGENTS.md                                                                                 | 1                   |                            |
 | NFR-2       | code rule 5; AGENTS.md, Concurrency                                                       | 1                   |                            |
 
 "draft" is the architect's draft of 2026-12-21 in the brief's source file, section B; "code rule n"
 is rule n of the user's code rules (`~/.claude/agent-rules/code-rules.md`). D-1 to D-11 trace to the
-user's decisions of 2026-12-21 and the brief, D-12 and D-13 to the brief, D-14 to D-29 to the user's
-answers of 2026-12-22 to OQ-1 to OQ-16.
+user's decisions of 2026-12-21 and the brief, D-12 and D-13 to the brief, D-14 to D-31 to the user's
+answers of 2026-12-22 to OQ-1 to OQ-18.
 
 ## References
 
