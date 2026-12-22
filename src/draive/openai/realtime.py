@@ -15,6 +15,7 @@ from openai.resources.realtime.realtime import (
     AsyncRealtimeConnectionManager,
 )
 from openai.types.realtime import (
+    RealtimeAudioConfigParam,
     RealtimeFunctionToolParam,
     RealtimeServerEvent,
     RealtimeSessionCreateRequestParam,
@@ -926,16 +927,21 @@ def _prepare_session_config(
     else:
         session_tools = Missing
 
+    audio: RealtimeAudioConfigParam = without_missing(
+        {
+            "input": config.input_parameters,
+            "output": config.output_parameters,
+        },
+        typed=RealtimeAudioConfigParam,
+    )
+
     return without_missing(
         {
             "type": "realtime",
             "model": config.model,
             # an empty string would override the model's own default instructions
             "instructions": instructions or Missing,
-            "audio": {
-                "input": config.input_parameters,
-                "output": config.output_parameters,
-            },
+            "audio": audio or Missing,
             "output_modalities": modalities,
             "tools": session_tools,
             "tool_choice": tool_choice if session_tools is not Missing else Missing,

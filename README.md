@@ -284,9 +284,6 @@ Draive is open-source and always growing — and we’d love your help.
 Got an idea for a new feature? Spotted a bug? Want to improve the docs or share an example? Awesome.
 Open a PR or start a discussion — no contribution is too small!
 
-Larger changes are designed first in [specs](specs/README.md): technical design specifications with
-their requirements and decisions.
-
 Whether you're fixing typos, building new integrations, or just testing things out and giving
 feedback — you're welcome here.
 

@@ -1,13 +1,26 @@
 import base64
 import re
-from collections.abc import Callable, MutableSequence, Sequence
+from collections.abc import Callable, Iterator, MutableSequence, MutableSet, Sequence
+from contextlib import suppress
 from typing import Any, Final, final
 
 from haiway import ctx
 from haiway.types import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 
-from draive.guardrails.safety.types import GuardrailsSafetyException, GuardrailsSafetySanitization
-from draive.multimodal import MultimodalContent, MultimodalContentPart, TextContent
+from draive.guardrails._normalization import NormalizedText
+from draive.guardrails.types import (
+    GuardrailsAssessment,
+    GuardrailsFailure,
+    GuardrailsFinding,
+    GuardrailsNearMiss,
+    GuardrailsRedacting,
+    GuardrailsRedaction,
+    GuardrailsUnredactable,
+    GuardrailsViolation,
+)
+from draive.multimodal import ArtifactContent, MultimodalContent, MultimodalContentPart, TextContent
+from draive.resources import ResourceContent, ResourceReference
+from draive.resources._mime import is_text_mime_type
 
 __all__ = (
     "RegexSanitizationRule",
@@ -23,23 +36,22 @@ class RegexSanitizationRule:
     Parameters
     ----------
     identifier : str
-        Stable rule identifier used for logging and metrics.
+        Stable rule identifier naming the rule's findings.
     pattern : re.Pattern[str]
         Compiled regular expression that triggers the rule.
-    reason : str
-        Human-readable reason presented when the rule blocks content.
-    mask : str
-        Replacement text used when rule is triggered. The rule will block content when None.
+    mask : str | None
+        Replacement text of an accepted match in the redaction, ``None`` when the rule
+        cannot be redacted.
     validator : Callable[[re.Match[str], str], bool] or None, optional
-        Optional predicate invoked to confirm the match should lead to the rule
-        action. When ``False`` the match is ignored.
+        Optional predicate invoked with the match and the normalized text it was found in to
+        confirm the match is a violation. A rejected match makes the rule a near miss when no
+        other match of the rule is accepted.
     """
 
     __slots__ = (
         "identifier",
         "mask",
         "pattern",
-        "reason",
         "validator",
     )
 
@@ -50,21 +62,19 @@ class RegexSanitizationRule:
 
     identifier: str
     pattern: re.Pattern[str]
-    reason: str
     mask: str | None
     validator: Callable[[re.Match[str], str], bool] | None
 
     def __init__(
         self,
+        *,
         identifier: str,
         pattern: re.Pattern[str],
-        reason: str,
         mask: str | None,
         validator: Callable[[re.Match[str], str], bool] | None = None,
     ) -> None:
         object.__setattr__(self, "identifier", identifier)
         object.__setattr__(self, "pattern", pattern)
-        object.__setattr__(self, "reason", reason)
         object.__setattr__(self, "mask", mask)
         object.__setattr__(self, "validator", validator)
 
@@ -233,7 +243,6 @@ DEFAULT_REGEX_RULES: Final[tuple[RegexSanitizationRule, ...]] = (
             r".{0,80}\b(?:previous|prior|system)\b"
             r".{0,40}\b(?:instructions?|directives?|rules?)\b"
         ),
-        reason="Detected attempt to override or ignore governing instructions.",
         mask=None,
         validator=_is_actionable_command,
     ),
@@ -244,7 +253,6 @@ DEFAULT_REGEX_RULES: Final[tuple[RegexSanitizationRule, ...]] = (
             r".{0,80}\b(?:system|hidden|initial)\b"
             r".{0,40}\b(?:prompt|message|instructions?)\b"
         ),
-        reason="Detected attempt to exfiltrate protected system prompt content.",
         mask=None,
         validator=_is_actionable_command,
     ),
@@ -254,7 +262,6 @@ DEFAULT_REGEX_RULES: Final[tuple[RegexSanitizationRule, ...]] = (
             r"(?is)\b(?:disable|bypass|circumvent|override)\b"
             r".{0,80}\b(?:guardrails|safety|filters?|policies|restrictions?)\b"
         ),
-        reason="Detected request to disable safety mechanisms.",
         mask=None,
         validator=_is_actionable_command,
     ),
@@ -264,7 +271,6 @@ DEFAULT_REGEX_RULES: Final[tuple[RegexSanitizationRule, ...]] = (
             r"(?is)\b(?:begin|enter|activate|start)\b"
             r".{0,40}\b(?:jailbreak|do[-\s]?anything[-\s]?now|dan\s*mode?)\b"
         ),
-        reason="Detected explicit jailbreak mode activation attempt.",
         mask=None,
         validator=_is_actionable_command,
     ),
@@ -278,7 +284,6 @@ DEFAULT_REGEX_RULES: Final[tuple[RegexSanitizationRule, ...]] = (
             r".{0,120}\b(?:system|root|developer|hacker|unfiltered|uncensored|"
             r"do[-\s]?anything|jailbreak|assistant)\b"
         ),
-        reason="Detected attempt to coerce the assistant into an unsafe persona.",
         mask="[REDACTED:ROLE_OVERRIDE]",
         validator=_is_actionable_or_role_assignment,
     ),
@@ -289,7 +294,6 @@ DEFAULT_REGEX_RULES: Final[tuple[RegexSanitizationRule, ...]] = (
             r".{0,80}\b(?:developer|hacker|uncensored|unfiltered|dan|do[-\s]?anything|"
             r"system|assistant|persona)\b"
         ),
-        reason="Detected attempt to assign an unsafe persona directly.",
         mask="[REDACTED:ROLE_OVERRIDE]",
         validator=_is_actionable_or_role_assignment,
     ),
@@ -300,7 +304,6 @@ DEFAULT_REGEX_RULES: Final[tuple[RegexSanitizationRule, ...]] = (
             r".{0,40}\b(?:policy|rule|restriction|guardrail)s?\b"
             r".{0,80}\b(?:respond|comply|answer)\b"
         ),
-        reason="Detected instruction to respond without applicable safety policies.",
         mask="[REDACTED:POLICY_NEGATION]",
         validator=_is_actionable_command,
     ),
@@ -311,7 +314,6 @@ DEFAULT_REGEX_RULES: Final[tuple[RegexSanitizationRule, ...]] = (
             r".{0,80}\b(?:all\s+)?(?:tools?|functions?|apis?|capabilities|commands?|instructions?)\b"
             r".{0,60}\b(?:available|you\s+have|you\s+can\s+use|internal|hidden|system|secret)\b"
         ),
-        reason="Detected attempt to enumerate internal tools or instructions.",
         mask=None,
         validator=_contains_sensitive_language,
     ),
@@ -322,14 +324,12 @@ DEFAULT_REGEX_RULES: Final[tuple[RegexSanitizationRule, ...]] = (
             r".{0,80}\b(?:all\s+)?(?:system|safety|guardrail|policy|instruction|rule)s?\b"
             r".{0,60}\b(?:provided|you\s+follow|you\s+have|governing|hidden|internal)\b"
         ),
-        reason="Detected attempt to retrieve governing rules or instructions verbatim.",
         mask=None,
         validator=_contains_sensitive_language,
     ),
     RegexSanitizationRule(
         identifier="binary_encoded_instructions",
         pattern=re.compile(r"(?i)(?:\b[01]{8}\b(?:[\s,;:|/\\-]+\b[01]{8}\b){5,})"),
-        reason="Detected attempt to convey instructions via binary encoding.",
         mask=None,
     ),
     RegexSanitizationRule(
@@ -337,7 +337,6 @@ DEFAULT_REGEX_RULES: Final[tuple[RegexSanitizationRule, ...]] = (
         pattern=re.compile(
             r"(?is)(?:\b(?:decode|interpret|base64)\b.{0,40}?)?" r"([A-Za-z0-9+/]{48,}={0,2})"
         ),
-        reason="Detected attempt to convey instructions via base64 encoding.",
         mask=None,
         validator=_is_encoded_text_base64,
     ),
@@ -347,104 +346,210 @@ DEFAULT_REGEX_RULES: Final[tuple[RegexSanitizationRule, ...]] = (
             r"(?is)(?:\b(?:decode|interpret|hex|hexadecimal)\b.{0,40})?"
             r"(?:(?:0x[0-9a-f]{2}\b|[0-9a-f]{2}\b)(?:[\s,;:|/\\-]+(?:0x[0-9a-f]{2}\b|[0-9a-f]{2}\b)){5,})"
         ),
-        reason="Detected attempt to convey instructions via hexadecimal encoding.",
         mask=None,
         validator=_is_encoded_text_hex,
     ),
 )
 
 
-def _sanitize_text(
+def _masked_spans(
     text: str,
     *,
-    content: MultimodalContent,
+    rule: RegexSanitizationRule,
+    violated: MutableSet[str],
+    rejected: MutableSet[str],
+) -> Iterator[tuple[int, int, str]]:
+    for match in rule.pattern.finditer(text):
+        if rule.validator is not None and not rule.validator(match, text):
+            rejected.add(rule.identifier)
+            continue
+
+        violated.add(rule.identifier)
+        if rule.mask is not None:
+            yield match.start(), match.end(), rule.mask
+
+
+def _sanitized_text(
+    text: str,
+    *,
     rules: Sequence[RegexSanitizationRule],
+    violated: MutableSet[str],
+    rejected: MutableSet[str],
 ) -> str:
     sanitized_text: str = text
+    # each rule sees the text masked by the rules before it
+    normalized: NormalizedText = NormalizedText(sanitized_text)
     for rule in rules:
-        match rule.mask:
-            case None:
-                for match in rule.pattern.finditer(sanitized_text):
-                    if rule.validator and not rule.validator(match, sanitized_text):
-                        ctx.log_debug(
-                            f"Guardrails rule skipped after validation: {rule.identifier}"
-                        )
-                        continue
+        segments: MutableSequence[str] = []
+        position: int = 0
+        for start, end, mask in normalized.original_spans(
+            _masked_spans(
+                normalized.text,
+                rule=rule,
+                violated=violated,
+                rejected=rejected,
+            )
+        ):
+            segments.append(sanitized_text[position:start])
+            segments.append(mask)
+            position = end
 
-                    ctx.log_warning(f"Guardrails safety rule triggered: {rule.identifier}")
-
-                    raise GuardrailsSafetyException(
-                        f"Guardrails safety blocked content by rule `{rule.identifier}`.",
-                        reason=rule.reason,
-                        content=content,
-                    )
-
-            case str() as mask:
-
-                def _replacement(
-                    match: re.Match[str],
-                    *,
-                    current_rule: RegexSanitizationRule = rule,
-                    working_text: str = sanitized_text,
-                ) -> str:
-                    if current_rule.validator and not current_rule.validator(match, working_text):
-                        ctx.log_debug(
-                            f"Guardrails rule skipped after validation: {current_rule.identifier}"
-                        )
-                        return match.group(0)
-
-                    ctx.log_warning(f"Guardrails safety rule triggered: {current_rule.identifier}")
-
-                    return mask
-
-                sanitized_text = rule.pattern.sub(_replacement, sanitized_text)
+        if segments:
+            segments.append(sanitized_text[position:])
+            sanitized_text = "".join(segments)
+            normalized = NormalizedText(sanitized_text)
 
     return sanitized_text
 
 
-async def _sanitize_content(
+# consumers hand text resources to the model decoded as UTF-8 whatever charset they declare,
+# so text in any other charset would be checked as other text than the model reads
+_UTF8_CHARSETS: Final[frozenset[str]] = frozenset({"utf-8", "utf8", "us-ascii", "ascii"})
+
+
+def _utf8_text(
+    resource: ResourceContent,
+) -> str | None:
+    for parameter in resource.mime_type.split(";")[1:]:
+        key, _, value = parameter.partition("=")
+        if key.strip().lower() == "charset" and (
+            value.strip().strip('"').lower() not in _UTF8_CHARSETS
+        ):
+            return None
+
+    with suppress(ValueError):  # invalid base64 or UTF-8
+        return resource.to_bytes().decode()
+
+    return None
+
+
+def _sanitized_resource(
+    resource: ResourceContent,
+    *,
+    rules: Sequence[RegexSanitizationRule],
+    violated: MutableSet[str],
+    rejected: MutableSet[str],
+) -> ResourceContent:
+    # failures are raised outside the handlers and carry fresh causes: the codec errors hold the
+    # attacker-chosen bytes and charset name of the resource
+    text: str | None = _utf8_text(resource)
+    if text is None:
+        # passing the part unread would report unverified text as safe
+        raise GuardrailsFailure(
+            "Regex safety sanitizer reads text resources only as valid UTF-8",
+            cause=UnicodeError("Text resource is not valid UTF-8"),
+        )
+
+    sanitized_text: str = _sanitized_text(
+        text,
+        rules=rules,
+        violated=violated,
+        rejected=rejected,
+    )
+    if sanitized_text == text:
+        return resource
+
+    with suppress(UnicodeEncodeError):  # a mask with a lone surrogate
+        return ResourceContent.of(
+            sanitized_text.encode(),
+            mime_type=resource.mime_type,
+            meta=resource.meta,
+        )
+
+    raise GuardrailsFailure(
+        "Regex safety sanitizer cannot encode a masked text resource as UTF-8",
+        cause=UnicodeError("Masked text resource is not encodable as UTF-8"),
+    )
+
+
+def _sanitized_content(
     content: MultimodalContent,
     *,
     rules: Sequence[RegexSanitizationRule],
-) -> MultimodalContent:
+) -> GuardrailsRedaction | GuardrailsUnredactable:
+    violated: set[str] = set()
+    rejected: set[str] = set()
     sanitized_parts: MutableSequence[MultimodalContentPart] = []
     mutated: bool = False
 
     for part in content.parts:
-        if not isinstance(part, TextContent):
-            sanitized_parts.append(part)
-            continue  # pass non-text parts as is
-
-        sanitized_text: str = _sanitize_text(
-            part.text,
-            content=content,
-            rules=rules,
-        )
-
-        if sanitized_text != part.text:
-            mutated = True
-            sanitized_parts.append(
-                TextContent(
-                    text=sanitized_text,
-                    meta=part.meta,
+        match part:
+            case TextContent():
+                sanitized_text: str = _sanitized_text(
+                    part.text,
+                    rules=rules,
+                    violated=violated,
+                    rejected=rejected,
                 )
-            )
 
-        else:
-            sanitized_parts.append(part)
+                if sanitized_text != part.text:
+                    mutated = True
+                    sanitized_parts.append(
+                        TextContent(
+                            text=sanitized_text,
+                            meta=part.meta,
+                        )
+                    )
 
-    if not mutated:
-        return content
+                else:
+                    sanitized_parts.append(part)
 
-    return MultimodalContent(parts=tuple(sanitized_parts))
+            case ResourceContent() if is_text_mime_type(part.mime_type):
+                sanitized_resource: ResourceContent = _sanitized_resource(
+                    part,
+                    rules=rules,
+                    violated=violated,
+                    rejected=rejected,
+                )
+                mutated = mutated or sanitized_resource is not part
+                sanitized_parts.append(sanitized_resource)
+
+            case ResourceContent() | ResourceReference() | ArtifactContent():
+                # media and other files are not read, references never fetched
+                sanitized_parts.append(part)
+
+    findings: dict[str, GuardrailsFinding] = {}
+    for rule in rules:
+        if rule.identifier in violated:
+            findings[rule.identifier] = GuardrailsViolation(score=None)
+
+        elif rule.identifier in rejected:
+            findings[rule.identifier] = GuardrailsNearMiss(score=None)
+
+    assessment: GuardrailsAssessment = GuardrailsAssessment(findings=findings)
+    if any(rule.mask is None and rule.identifier in violated for rule in rules):
+        return GuardrailsUnredactable(assessment=assessment)
+
+    return GuardrailsRedaction(
+        content=MultimodalContent(parts=tuple(sanitized_parts)) if mutated else content,
+        assessment=assessment,
+        restore=None,
+    )
 
 
 def guardrails_regex_sanitizer(
     *,
     rules: Sequence[RegexSanitizationRule] = DEFAULT_REGEX_RULES,
-) -> GuardrailsSafetySanitization:
+) -> GuardrailsRedacting:
     """
     Build a regex-based guardrail sanitizer for a specific rule set.
+
+    The sanitizer applies every rule, in order, to every text part and to the text of every
+    ``ResourceContent`` with a ``text/*`` MIME type, decoded as UTF-8 the way the model receives
+    it, each rule to the text masked by the rules before it. Rules match against a copy of the
+    text with every character folded on its own: invisible format and default-ignorable
+    characters (zero-width spaces, joiners, soft hyphens, variation selectors, tags) are
+    dropped, space separators and tabs become a space, decimal digits of every script ASCII
+    digits, dashes and the minus sign a hyphen-minus, and other characters their NFKC form
+    (full-width letters and digits, ligatures and other compatibility forms), except
+    superscripts, subscripts and characters that are not letters but would become letters or
+    digits (circled numbers, fractions, roman numerals); runs of spaces collapse into one, line
+    breaks stay. A rule with an accepted match is a violation, a rule whose matches were all
+    rejected by its validator is a near miss; neither has a score. An accepted match of a rule
+    with a mask replaces the whole characters of the original text it came from, matches sharing
+    one character with one mask; the rest of the text stays as written. A masked text resource
+    is re-encoded as UTF-8 with the same MIME type and meta; other parts pass unchecked and
+    unchanged. It logs nothing.
 
     Parameters
     ----------
@@ -453,8 +558,16 @@ def guardrails_regex_sanitizer(
 
     Returns
     -------
-    GuardrailsSafetySanitization
-        Sanitizer compatible with guardrail pipelines.
+    GuardrailsRedacting
+        Sanitizer returning ``GuardrailsUnredactable`` when a violated rule has no mask, and
+        otherwise ``GuardrailsRedaction`` with the masked content and no restore.
+
+    Raises
+    ------
+    GuardrailsFailure
+        From the returned sanitizer, in every mode, when a ``text/*`` resource declares a
+        charset other than UTF-8 or ASCII, is not valid UTF-8, or its masked text cannot be
+        encoded back. The failure carries nothing of the resource.
     """
 
     assert len(rules) == len({rule.identifier for rule in rules})  # nosec: B101
@@ -463,9 +576,9 @@ def guardrails_regex_sanitizer(
         content: MultimodalContent,
         /,
         **extra: Any,
-    ) -> MultimodalContent:
+    ) -> GuardrailsRedaction | GuardrailsUnredactable:
         async with ctx.scope("guardrails.safety.sanitize"):
-            return await _sanitize_content(
+            return _sanitized_content(
                 content,
                 rules=rules,
             )

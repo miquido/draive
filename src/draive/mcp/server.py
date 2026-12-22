@@ -40,7 +40,7 @@ from draive.mcp.extensions import (
     check_no_cursor,
     record_request,
 )
-from draive.mcp.http import MCPEndpoint, MCPEndpointEvent, MCPEndpointReply, media_type
+from draive.mcp.http import MCPEndpoint, MCPEndpointEvent, MCPEndpointReply
 from draive.mcp.skills.server import (
     SKILLS_EXTENSION,
     prepared_skills,
@@ -84,12 +84,13 @@ from draive.mcp.types import (
 from draive.models import ModelToolParametersSpecification
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.resources import Resource, ResourceContent, ResourceReference, ResourceTemplate
+from draive.resources._mime import is_text_mime_type, media_type
 from draive.skills import Skill
 from draive.tools import Tool, Toolbox, ToolException
 
 __all__ = ("MCPServer",)
 
-# the input schema of a tool without parameters (FR-48)
+# the input schema of a tool without parameters
 _NO_PARAMETERS: Final[Mapping[str, BasicValue]] = {
     "type": "object",
     "additionalProperties": False,
@@ -104,8 +105,8 @@ class MCPServer:
     """An MCP server exposing draive tools and resources over the Streamable HTTP transport.
 
     The server is a haiway ``Disposable`` of its host: the host's ``ServerContext`` enters
-    it and binds the serving state its ``endpoint`` serves with (FR-131, FR-114). One
-    ``MCPServer`` serves per host context (D-76).
+    it and binds the serving state its ``endpoint`` serves with. One
+    ``MCPServer`` serves per host context.
 
     Parameters
     ----------
@@ -133,7 +134,7 @@ class MCPServer:
         runs as a task on the host's jobs runtime, any other client's runs in the request.
         ``None`` serves no tasks.
     authorization
-        Authorization of the requests (FR-111), ``None`` to serve without authorization.
+        Authorization of the requests, ``None`` to serve without authorization.
     allowed_hosts
         The ``Host`` values accepted, loopback only by default (``localhost``, ``127.0.0.1``
         and ``[::1]``); a server reached under any other name has to list it. Each is a host
@@ -146,15 +147,15 @@ class MCPServer:
     message_limit
         Largest accepted request body, in bytes, at least 1024.
     observability
-        Observability the mounted endpoint records each request through (FR-174) and the
-        ``ServerContext`` of ``asgi()`` uses (FR-133), ``None`` to record through the host.
+        Observability the mounted endpoint records each request through and the
+        ``ServerContext`` of ``asgi()`` uses, ``None`` to record through the host.
 
     Raises
     ------
     ValueError
         When ``message_limit`` is below 1024, an ``allowed_hosts`` entry is no host with an
         optional port (a port from 0 to 65535), a ``challenge`` parameter of ``authorization``
-        is invalid (FR-111), a ``Resource`` holds content other than ``ResourceContent``,
+        is invalid, a ``Resource`` holds content other than ``ResourceContent``,
         two skills share a name, a skill description holds a control character other than
         whitespace, a skill file URI (``skill://<name>/<path>``) is the URI of a resource or
         holds a control, space or bidirectional character, a skill is dynamic, the
@@ -223,7 +224,7 @@ class MCPServer:
             )
             for tool in sorted(self._toolbox.tools.values(), key=lambda tool: tool.name)
         )
-        # exact URIs: resources and templates without arguments, read before templates (FR-53)
+        # exact URIs: resources and templates without arguments, read before templates
         self._resources: Mapping[str, Resource | ResourceTemplate[...]]
         self._resources_listing: Sequence[MCPResource]
         self._templates: Sequence[ResourceTemplate[...]]
@@ -234,12 +235,12 @@ class MCPServer:
             self._templates,
             self._templates_listing,
         ) = _prepared_resources(resources)
-        # skill files are exact URIs too, read before templates and never listed (FR-53)
+        # skill files are exact URIs too, read before templates and never listed
         self._skill_files: Mapping[str, tuple[Skill, str]] = skill_files(
             skills,
             resource_uris=self._resources.keys(),
         )
-        # core methods by name, only those of the configured features (FR-57); any other
+        # core methods by name, only those of the configured features; any other
         # method is an extension's or unknown
         self._core: Mapping[str, _CoreHandler] = {
             "server/discover": MCPServer._discover,
@@ -258,7 +259,7 @@ class MCPServer:
                 else {}
             ),
         }
-        # the derived extensions (FR-153, FR-156, D-72)
+        # the derived extensions
         self._extensions: Sequence[MCPServerExtension] = (
             *((SKILLS_EXTENSION,) if self._skill_files else ()),
             *((tasks_extension(tasks),) if tasks is not None else ()),
@@ -273,10 +274,10 @@ class MCPServer:
         self._endpoint: MCPEndpoint = self._prepared_endpoint(observability=observability)
 
     async def __aenter__(self) -> State:
-        """Enter the server as a haiway ``Disposable`` of its host (FR-131).
+        """Enter the server as a haiway ``Disposable`` of its host.
 
         Reads every file of every skill once to prepare the skill entries the serving
-        state holds (TDS-002 FR-17).
+        state holds.
 
         Returns
         -------
@@ -310,9 +311,9 @@ class MCPServer:
 
     @property
     def endpoint(self) -> ASGIApp:
-        """The ASGI endpoint of the server, answering every path and method (FR-134).
+        """The ASGI endpoint of the server, answering every path and method.
 
-        It serves inside a host context holding the serving state of this server (FR-114),
+        It serves inside a host context holding the serving state of this server,
         such as a request of ``haiway.starlette.application`` whose ``ServerContext`` lists
         the server among its disposables, mounted with an exact
         ``Route("/mcp", endpoint=server.endpoint)``.
@@ -325,7 +326,7 @@ class MCPServer:
         disposables: Collection[Disposable] = (),
         jobs_store: JobsStore | None = None,
     ) -> ASGIApp:
-        """Prepare an application serving the server at every path (FR-133).
+        """Prepare an application serving the server at every path.
 
         Its ``ServerContext`` enters ``disposables`` and the server, keeps its jobs on
         ``jobs_store`` and records through the server's ``observability``, haiway's default
@@ -353,7 +354,7 @@ class MCPServer:
             )
         )
         # the request scope of the application records through the server's observability
-        # already, so its endpoint enters no scope of its own (FR-133)
+        # already, so its endpoint enters no scope of its own
         return application(
             context,
             routes=[Route("/{path:path}", endpoint=self._prepared_endpoint(observability=None))],
@@ -408,7 +409,7 @@ class MCPServer:
         method: str,
         /,
     ) -> str:
-        # clients name any method they like, metrics label only those served (FR-73)
+        # clients name any method they like, metrics label only those served
         if (
             method == "subscriptions/listen"
             or method in self._core
@@ -432,7 +433,7 @@ class MCPServer:
             return await self._extension_method(request)
 
         # wrappers of the extensions the request declares, the first registered outermost;
-        # a request not declaring an extension runs without its wrapper (FR-70, FR-87)
+        # a request not declaring an extension runs without its wrapper
         handling: Callable[[], Awaitable[Mapping[str, BasicValue]]] = partial(core, self, request)
         for extension in reversed(self._extensions):
             wrapping = extension.wrapping.get(request.method)
@@ -454,10 +455,10 @@ class MCPServer:
                 return await method(request)
 
             match extension.unsupported:
-                case "reject":  # FR-14, FR-87
+                case "reject":
                     raise self._missing_capability(extension)
 
-                case "core":  # answered as if no extension served it (FR-87)
+                case "core":  # answered as if no extension served it
                     break
 
         raise MCPProtocolError(METHOD_NOT_FOUND, "Method not found", server=self._info.name)
@@ -512,7 +513,7 @@ class MCPServer:
                 server=self._info.name,
             ) from exc
 
-        # members an undeclared extension owns are refused when it rejects (FR-167)
+        # members an undeclared extension owns are refused when it rejects
         for extension in self._extensions:
             if (
                 extension.unsupported == "reject"
@@ -542,7 +543,7 @@ class MCPServer:
         if not isinstance(name, str) or not (arguments is None or isinstance(arguments, Mapping)):
             raise MCPProtocolError(INVALID_PARAMS, "Invalid params", server=self._info.name)
 
-        # an unknown tool is a protocol error, not a failure of a tool (FR-50)
+        # an unknown tool is a protocol error, not a failure of a tool
         if name not in self._toolbox.tools:
             raise MCPProtocolError(
                 INVALID_PARAMS,
@@ -555,7 +556,7 @@ class MCPServer:
             result = _tool_result(await self._toolbox.call(name, arguments))
 
         # the toolbox reduces every failure of the tool to a ToolException whose text is
-        # meant for the model, with arbitrary failures named by their type only (FR-49, FR-51)
+        # meant for the model, with arbitrary failures named by their type only
         except ToolException as exc:
             ctx.log_error(
                 "MCP server %s tool %s call failed: %s",
@@ -623,7 +624,7 @@ class MCPServer:
                         resource = await template.resolve_from_uri(uri)
                         break
 
-                else:  # not -32002, retired (FR-15)
+                else:  # not -32002, retired
                     raise MCPProtocolError(
                         INVALID_PARAMS,
                         "Resource not found",
@@ -653,7 +654,7 @@ async def _acknowledged_and_ended(
     /,
 ) -> AsyncGenerator[MCPEndpointEvent]:
     # a draive server emits no notification on a subscription, so it acknowledges none and
-    # ends it at once, each message tagged with the subscription (FR-25, FR-26, D-71)
+    # ends it at once, each message tagged with the subscription
     tag: Mapping[str, BasicValue] = {MCP_META_SUBSCRIPTION_ID: request_id}
     yield MCPNotificationMessage(
         method="notifications/subscriptions/acknowledged",
@@ -733,14 +734,12 @@ def _or_missing(
 
 
 def _input_schema(
-    parameters: ModelToolParametersSpecification | None,
+    parameters: ModelToolParametersSpecification,
     /,
 ) -> Mapping[str, BasicValue]:
-    # a tool without parameters is listed in the recommended form (FR-48), also when its
+    # a tool without parameters is listed in the recommended form, also when its
     # specification spells the empty object out
-    if not parameters or (
-        not parameters.get("properties") and parameters.get("additionalProperties") is False
-    ):
+    if not parameters.get("properties") and parameters.get("additionalProperties") is False:
         return _NO_PARAMETERS
 
     # specifications hold haiway collections (tuples, Map), sent as plain JSON objects
@@ -757,7 +756,7 @@ def _tool_result(
     )
     return MCPCallToolResult(
         content=tuple(_content_block(part) for part in content.parts),
-        # only a single artifact is structured content (FR-52, D-31)
+        # only a single artifact is structured content
         structured_content=artifacts[0].artifact if len(artifacts) == 1 else Missing,
         is_error=False,
     )
@@ -771,7 +770,7 @@ def _content_block(
         case TextContent():
             return MCPTextContent(type="text", text=part.text)
 
-        case ArtifactContent():  # its compact JSON, never a blob (FR-52)
+        case ArtifactContent():  # its compact JSON, never a blob
             return MCPTextContent(
                 type="text",
                 text=json.dumps(part.artifact, separators=(",", ":"), ensure_ascii=False),
@@ -800,7 +799,7 @@ def _resource_block(
     if content.mime_type.startswith("audio"):
         return MCPAudioContent(type="audio", data=content.data, mime_type=content.mime_type)
 
-    if media_type(content.mime_type).startswith("text/"):
+    if is_text_mime_type(content.mime_type):
         text: str | None = _decoded_text(content.data, mime_type=content.mime_type)
         if text is not None:
             return MCPTextContent(type="text", text=text)
@@ -832,7 +831,7 @@ def _resource_contents(
             if text is not None:
                 return MCPTextResourceContents(uri=uri, mime_type=content.mime_type, text=text)
 
-            # blob carries the base64 payload, which is what the content holds (FR-54)
+            # blob carries the base64 payload, which is what the content holds
             return MCPBlobResourceContents(uri=uri, mime_type=content.mime_type, blob=content.data)
 
         case _:  # a template resolving to references, kept from the SDK-based server.py
@@ -844,7 +843,7 @@ def _is_text_mime_type(
     /,
 ) -> bool:
     media: str = media_type(mime_type)
-    return media.startswith("text/") or media == "application/json" or media.endswith("+json")
+    return is_text_mime_type(media) or media == "application/json" or media.endswith("+json")
 
 
 def _decoded_text(

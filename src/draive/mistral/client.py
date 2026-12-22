@@ -5,7 +5,6 @@ from typing import Any, final
 from haiway import State
 
 from draive.embedding import TextEmbedding
-from draive.guardrails import GuardrailsModeration
 from draive.mistral.api import MistralAPI
 from draive.mistral.completions import MistralCompletions
 from draive.mistral.embedding import MistralEmbedding
@@ -33,8 +32,7 @@ class Mistral(
         server_url: str | None = None,
         api_key: str | None = None,
         timeout: float | None = None,
-        features: Collection[type[GenerativeModel | TextEmbedding | GuardrailsModeration]]
-        | None = None,
+        features: Collection[type[GenerativeModel | TextEmbedding]] | None = None,
         **extra: Any,
     ) -> None:
         super().__init__(
@@ -47,7 +45,7 @@ class Mistral(
         self._features: frozenset[type[State]] = (
             frozenset(features)
             if features is not None
-            else frozenset((GenerativeModel, TextEmbedding, GuardrailsModeration))
+            else frozenset((GenerativeModel, TextEmbedding))
         )
 
     async def __aenter__(self) -> Iterable[State]:
@@ -59,9 +57,6 @@ class Mistral(
 
         if TextEmbedding in self._features:
             state.append(TextEmbedding(embedding=self.create_texts_embedding))
-
-        if GuardrailsModeration in self._features:
-            state.append(GuardrailsModeration(input_checking=self.content_verification))
 
         return state
 

@@ -15,7 +15,9 @@ from draive.claude._storage import (
     unavailable_on_os_error,
 )
 from draive.claude.config import ClaudeCodeConfig
+from draive.claude.credentials import ClaudeCodeLocalLogin
 from draive.claude.exceptions import ClaudeCodeUnavailable
+from draive.claude.login import ClaudeCodeLoginStore, login_links, login_protected, login_store
 from draive.utils._files import private_directory
 from draive.utils._tasks import completed
 
@@ -25,8 +27,8 @@ __all__ = (
     "ClaudeCodeWorkspace",
 )
 
-# the file Claude Code reads its login from within its configuration directory - a run with a
-# local login links it to the file of the same name within its launch directory
+# the file Claude Code keeps a login in within its configuration directory when nothing points
+# it elsewhere - never one of the run, a local login is reached in its own store
 CREDENTIALS_FILE: Final[str] = ".credentials.json"
 # name prefix of the launch directories, all of them within the private directory of the user
 LAUNCH_PREFIX: Final[str] = "launch-"
@@ -60,8 +62,7 @@ class ClaudeCodeWorkspace(State):
     directory
         Working directory of the process.
     launch
-        Directory of the files handed to the process - the files of the launch and the
-        credentials file of a local login - and their only owner, removed with the scope of
+        Directory of the files handed to the process and their only owner, removed with the scope of
         ``prepare``. It is private to the run, within the private directory of the user which
         the sandbox hides and never allows, outside of the root.
     runs
@@ -73,9 +74,9 @@ class ClaudeCodeWorkspace(State):
         The temporary directory of a session run, within the private directory of the user which
         the sandbox hides - short, as the sockets of the sandbox are created within it. The
         ``tmp`` directory of the root when not set.
-    protected
-        Directories of the user the run never reads, i.e. the configuration directory of a
-        local login - denied to the sandbox of ``Bash`` and to the file tools.
+    login
+        Store of the local login of the run, its home links what Claude Code needs of it while
+        the scope of ``prepare`` lasts, see ``ClaudeCodeLocalLogin``.
     """
 
     @classmethod
@@ -86,7 +87,7 @@ class ClaudeCodeWorkspace(State):
         session: ClaudeCodeSessionRoot | None,
         /,
         *,
-        protected: Sequence[str] = (),
+        login: ClaudeCodeLocalLogin | None = None,
     ) -> AsyncGenerator[ClaudeCodeWorkspace]:
         """Prepare the directories of a run.
 
@@ -94,7 +95,9 @@ class ClaudeCodeWorkspace(State):
         of the user shared by all of them, runs with a session live within its root in the state
         directory of the sessions and are kept. Every run gets a launch directory of its own,
         removed after it - a workspace is meant for one run. Every session gets
-        directories of its own, nothing is shared with other threads or agents.
+        directories of its own, nothing is shared with other threads or agents. The home of the
+        run gets the links of the login, removed on exit while they point where they were put -
+        a home without a login keeps none, also none an earlier run of the session left.
 
         Parameters
         ----------
@@ -103,8 +106,8 @@ class ClaudeCodeWorkspace(State):
         session
             Place of the session of the run within the state directory, when it is a part of
             sessions.
-        protected
-            Directories of the user the run never reads, see ``ClaudeCodeWorkspace``.
+        login
+            Local login of the run, its store is resolved once - see ``ClaudeCodeLocalLogin``.
 
         Yields
         ------
@@ -114,10 +117,12 @@ class ClaudeCodeWorkspace(State):
         Raises
         ------
         ClaudeCodeUnavailable
-            When the directories can not be created.
+            When the directories or the links of the login can not be created, or the store of
+            the login is not an absolute path - ``CLAUDE_CONFIG_DIR`` of the environment.
         ValueError
             When the configured working directory does not exist.
         """
+        store: ClaudeCodeLoginStore | None = None if login is None else login_store(login)
         if session is not None:
             async with private_temporary(LAUNCH_PREFIX, _PREPARATION_FAILED) as launch:
                 prepared_session: ClaudeCodeWorkspace = await _prepared(
@@ -126,9 +131,10 @@ class ClaudeCodeWorkspace(State):
                 async with (
                     private_temporary("tmp-", _PREPARATION_FAILED) as temporary,
                     _sandbox_temporary(config) as short,
+                    login_links(store, prepared_session.home),
                 ):
                     yield prepared_session.updating(
-                        protected=protected,
+                        login=store,
                         sandbox_temporary=short,
                         run_directories=ClaudeCodeRunDirectories(temporary=str(temporary.path)),
                     )
@@ -156,8 +162,11 @@ class ClaudeCodeWorkspace(State):
                     )
                 )
 
-            async with _sandbox_temporary(config) as short:
-                yield prepared.updating(protected=protected, sandbox_temporary=short)
+            async with (
+                _sandbox_temporary(config) as short,
+                login_links(store, prepared.home),
+            ):
+                yield prepared.updating(login=store, sandbox_temporary=short)
 
     root: str
     directory: str
@@ -165,12 +174,37 @@ class ClaudeCodeWorkspace(State):
     runs: str
     sandbox_temporary: str | Missing = Missing
     run_directories: ClaudeCodeRunDirectories | Missing = Missing
-    protected: Sequence[str] = ()
+    login: ClaudeCodeLoginStore | None = None
+
+    @property
+    def protected(self) -> Sequence[str]:
+        """Directories of the user the run never reads, the ones of its login - denied to the
+        sandbox of ``Bash`` and to the file tools."""
+        return () if self.login is None else login_protected(self.login)
 
     @property
     def home(self) -> str:
         """Private home of the process."""
-        return str(Path(self.root) / "home")
+        return str(ClaudeCodeWorkspace.home_of(Path(self.root)))
+
+    @staticmethod
+    def home_of(
+        root: Path,
+        /,
+    ) -> Path:
+        """Private home of the process within the root of a run.
+
+        Parameters
+        ----------
+        root
+            Directory holding the private ones.
+
+        Returns
+        -------
+        Path
+            Home of the process, the links of a local login are within it.
+        """
+        return root / "home"
 
     @property
     def shell_home(self) -> str:

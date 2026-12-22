@@ -63,6 +63,7 @@ from draive.multimodal import (
     TextContent,
 )
 from draive.resources import ResourceContent, ResourceReference
+from draive.resources._mime import is_text_mime_type
 
 __all__ = ("MistralCompletions",)
 
@@ -493,7 +494,7 @@ def _content_chunks(  # noqa: C901
                 }
                 continue
 
-            if element.mime_type.startswith("text"):
+            if is_text_mime_type(element.mime_type):
                 # there is no plain text document chunk, inlining keeps the content
                 yield {
                     "type": "text",

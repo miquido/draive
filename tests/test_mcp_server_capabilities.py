@@ -78,7 +78,7 @@ def _extension(identifier: str, settings: Mapping[str, BasicValue]) -> MCPServer
     )
 
 
-# --- FR-12, FR-16: server/discover ---
+# --- server/discover ---
 
 
 @pytest.mark.asyncio
@@ -106,7 +106,7 @@ async def test_discover_without_instructions_or_version() -> None:
     assert result["_meta"] == {MCP_META_SERVER_INFO: {"name": "s", "version": ""}}
 
 
-# --- FR-57, FR-148, FR-26: declared capabilities ---
+# --- declared capabilities ---
 
 
 @pytest.mark.asyncio
@@ -138,7 +138,7 @@ async def test_capabilities_follow_the_configured_features(
     assert result["capabilities"] == expected
 
 
-# --- FR-66: advertised extensions ---
+# --- advertised extensions ---
 
 
 @pytest.mark.asyncio

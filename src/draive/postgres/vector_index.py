@@ -6,7 +6,20 @@ from collections.abc import Callable, Collection, Iterable, MutableSequence, Seq
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, NoReturn, cast, final
 
-from haiway import AttributePath, AttributeRequirement, State, ctx
+from haiway import (
+    AttributePath,
+    AttributeRequirement,
+    RequirementAnd,
+    RequirementContainedIn,
+    RequirementContains,
+    RequirementContainsAny,
+    RequirementEqual,
+    RequirementNotEqual,
+    RequirementOr,
+    RequirementTextMatch,
+    State,
+    ctx,
+)
 from haiway.postgres import Postgres, PostgresRow, PostgresValue
 from haiway.types.basic import basic_value
 
@@ -20,6 +33,7 @@ from draive.embedding import (
 from draive.multimodal import TextContent
 from draive.postgres._transaction import postgres_transaction
 from draive.resources import ResourceContent
+from draive.resources._mime import is_text_mime_type
 
 __all__ = (
     "PostgresVectorIndex",
@@ -253,7 +267,7 @@ class PostgresVectorIndex:
                 case ResourceContent() if query.mime_type.startswith("image"):
                     query_vector = (await ImageEmbedding.embed(query.to_bytes(), **extra)).vector
 
-                case ResourceContent() if query.mime_type.startswith("text"):
+                case ResourceContent() if is_text_mime_type(query.mime_type):
                     query_vector = (
                         await TextEmbedding.embed(b64decode(query.data).decode(), **extra)
                     ).vector
@@ -375,65 +389,57 @@ def _resolve_requirement(  # noqa: C901, PLR0911
     arguments: Sequence[Sequence[PostgresValue] | PostgresValue],
 ) -> tuple[str, Sequence[Sequence[PostgresValue] | PostgresValue]]:
     resolved_arguments: Sequence[Sequence[PostgresValue] | PostgresValue]
-    match requirement.operator:
-        case "and":
+    match requirement.condition:
+        case RequirementAnd(left=left, right=right):
             left_sql, partial_arguments = _resolve_requirement(
-                requirement.lhs,
+                left,
                 arguments=arguments,
             )
             right_sql, resolved_arguments = _resolve_requirement(
-                requirement.rhs,
+                right,
                 arguments=partial_arguments,
             )
             return f"({left_sql} AND {right_sql})", resolved_arguments
 
-        case "or":
+        case RequirementOr(left=left, right=right):
             left_sql, partial_arguments = _resolve_requirement(
-                requirement.lhs,
+                left,
                 arguments=arguments,
             )
             right_sql, resolved_arguments = _resolve_requirement(
-                requirement.rhs,
+                right,
                 arguments=partial_arguments,
             )
             return f"({left_sql} OR {right_sql})", resolved_arguments
 
-        case "equal":
-            accessor, resolved_arguments = _json_accessor(requirement.lhs, arguments)
-            resolved_arguments = [*resolved_arguments, _json_value(requirement.rhs)]
+        case RequirementEqual(path=path, value=value):
+            accessor, resolved_arguments = _json_accessor(path, arguments)
+            resolved_arguments = [*resolved_arguments, _json_value(value)]
             return (
                 f"{accessor} = ${len(resolved_arguments)}::JSONB",
                 resolved_arguments,
             )
 
-        case "not_equal":
-            accessor, resolved_arguments = _json_accessor(requirement.lhs, arguments)
-            resolved_arguments = [*resolved_arguments, _json_value(requirement.rhs)]
+        case RequirementNotEqual(path=path, value=value):
+            accessor, resolved_arguments = _json_accessor(path, arguments)
+            resolved_arguments = [*resolved_arguments, _json_value(value)]
             return (
                 f"({accessor} IS DISTINCT FROM ${len(resolved_arguments)}::JSONB)",
                 resolved_arguments,
             )
 
-        case "contained_in":
-            # haiway builds this operator with operands swapped - `lhs` holds the
-            # collection of allowed values while `rhs` holds the attribute path
-            accessor, resolved_arguments = _json_accessor(requirement.rhs, arguments)
-            resolved_arguments = [
-                *resolved_arguments,
-                _json_values(cast(Iterable[Any], requirement.lhs)),
-            ]
+        case RequirementContainedIn(path=path, values=values):
+            accessor, resolved_arguments = _json_accessor(path, arguments)
+            resolved_arguments = [*resolved_arguments, _json_values(values)]
             return (
                 f"{accessor} = ANY(${len(resolved_arguments)}::JSONB[])",
                 resolved_arguments,
             )
 
-        case "contains_any":
-            accessor, resolved_arguments = _json_accessor(requirement.lhs, arguments)
+        case RequirementContainsAny(path=path, values=values):
+            accessor, resolved_arguments = _json_accessor(path, arguments)
             elements: str = _array_or_empty(accessor)
-            resolved_arguments = [
-                *resolved_arguments,
-                _json_values(cast(Iterable[Any], requirement.rhs)),
-            ]
+            resolved_arguments = [*resolved_arguments, _json_values(values)]
             return (
                 # the interpolated accessor is fully parameterized
                 f"EXISTS (SELECT 1 FROM jsonb_array_elements({elements}) AS element"  # nosec: B608
@@ -441,10 +447,10 @@ def _resolve_requirement(  # noqa: C901, PLR0911
                 resolved_arguments,
             )
 
-        case "contains":
-            accessor, resolved_arguments = _json_accessor(requirement.lhs, arguments)
+        case RequirementContains(path=path, value=value):
+            accessor, resolved_arguments = _json_accessor(path, arguments)
             elements = _array_or_empty(accessor)
-            resolved_arguments = [*resolved_arguments, _json_value(requirement.rhs)]
+            resolved_arguments = [*resolved_arguments, _json_value(value)]
             return (
                 # the interpolated accessor is fully parameterized
                 f"EXISTS (SELECT 1 FROM jsonb_array_elements({elements}) AS element"  # nosec: B608
@@ -452,12 +458,12 @@ def _resolve_requirement(  # noqa: C901, PLR0911
                 resolved_arguments,
             )
 
-        case "text_match":
-            tokens: Sequence[str] = _text_tokens(str(requirement.rhs))
+        case RequirementTextMatch(path=path, value=value):
+            tokens: Sequence[str] = _text_tokens(value)
             if not tokens:
                 return "TRUE", arguments  # nothing to match, same as haiway checks
 
-            accessor, resolved_arguments = _json_text_accessor(requirement.lhs, arguments)
+            accessor, resolved_arguments = _json_text_accessor(path, arguments)
             clauses: MutableSequence[str] = []
             for token in tokens:
                 resolved_arguments = [*resolved_arguments, token]

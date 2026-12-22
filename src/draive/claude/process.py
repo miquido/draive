@@ -1,10 +1,8 @@
 import asyncio
-import errno
 import json
 import os
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from functools import partial
-from pathlib import Path
 from typing import Final, NamedTuple, final
 from uuid import uuid4
 
@@ -13,6 +11,7 @@ from haiway import BasicObject, BasicValue, Missing, State, Subprocess, ctx
 from draive.claude._settings import json_value
 from draive.claude._storage import unavailable_on_os_error
 from draive.claude._wire import (
+    WireAssistant,
     WireCanUseTool,
     WireControlCancel,
     WireControlRequest,
@@ -29,12 +28,12 @@ from draive.claude._wire import (
     WireOther,
     WireSuccessResult,
     WireSuggestion,
+    WireText,
     WireUnrecognized,
     WireUnsupportedControl,
     decode_message,
 )
 from draive.claude.credentials import (
-    ClaudeCodeAccessToken,
     ClaudeCodeApiKey,
     ClaudeCodeOAuthToken,
 )
@@ -60,18 +59,20 @@ from draive.claude.types import (
     ClaudeCodeEnded,
     ClaudeCodeFailed,
     ClaudeCodeHandlerFailed,
+    ClaudeCodeLoginUnusable,
     ClaudeCodeOutputTooLarge,
     ClaudeCodeTimedOut,
     ClaudeCodeUnavailable,
     ClaudeCodeUnfinished,
 )
-from draive.claude.workspace import CREDENTIALS_FILE, ClaudeCodeWorkspace
+from draive.utils._deadline import Deadline
 from draive.utils._pipes import Lines, OutputOverLimit
 from draive.utils._processes import (
     OUTPUT_DRAIN,
     ProcessHold,
     ProcessStartFailed,
     ProcessStopFailed,
+    TurnStop,
     held_process,
 )
 from draive.utils._redaction import redacted
@@ -87,7 +88,11 @@ _SANDBOX_FAILURES: Final[tuple[str, ...]] = (
     "Sandbox is required but failed to initialize",
     "Sandbox is enabled but failed to initialize",
 )
-_SANDBOX_REASON_LIMIT: Final[int] = 300
+_REASON_LIMIT: Final[int] = 300
+# the error of the synthetic assistant message describing a login Claude Code can not use - the
+# result of such a run is reported as a success with ``is_error`` set (verified with 2.1.353)
+_LOGIN_FAILED: Final[str] = "authentication_failed"
+_LOGIN_UNDESCRIBED: Final[str] = "the login could not be used, with no description"
 
 
 def _drained_within(
@@ -106,6 +111,7 @@ class _Observed(State):
     started: str | None = None
     result: ClaudeCodeResult | None = None
     commands: Sequence[str] = ()  # identifiers of the uses of `Bash`
+    login_failure: str | None = None  # what Claude Code reported of a login it can not use
 
     @property
     def session_id(self) -> str | None:
@@ -484,99 +490,9 @@ class _Handlers:
         await abandon(tuple(self._tasks.values()), grace=self._grace)
 
 
-@final
-class _Stopper:
-    """Limit of the duration of a run and the way to stop it.
-
-    The turn is interrupted first - the session stays resumable - and the process released to
-    its hold after the grace period, which closes its input, terminates and kills it. A result
-    arriving ends the escalation, the run ends on its own then. The release does not wait for
-    whoever consumes the run, a paused consumer included.
-    """
-
-    __slots__ = (
-        "_escalation",
-        "_grace",
-        "_hold",
-        "_input",
-        "_on_stop",
-        "_timer",
-        "expired",
-        "settled",
-    )
-
-    def __init__(
-        self,
-        hold: ProcessHold,
-        input: _Input,  # noqa: A002
-        /,
-        *,
-        timeout: float,
-        grace: float,
-        on_stop: Callable[[], None],
-    ) -> None:
-        self._hold: ProcessHold = hold
-        self._input: _Input = input
-        self._grace: float = grace
-        self._on_stop: Callable[[], None] = on_stop
-        self.expired: bool = False
-        self.settled: bool = False
-        self._escalation: asyncio.Task[None] | None = None
-        self._timer: asyncio.TimerHandle = asyncio.get_running_loop().call_later(
-            timeout, self._expire
-        )
-
-    def _expire(self) -> None:
-        self.expired = True
-        self.stop()
-
-    def stop(self) -> None:
-        """Begin stopping the turn, once."""
-        if self._escalation is not None or self.settled:
-            return
-
-        self._on_stop()
-        self._escalation = asyncio.create_task(self._escalate())
-
-    async def _escalate(self) -> None:
-        try:
-            # taken while the process is the parent of what its tools run - the interrupt stops
-            # them, which can leave what they detached without a parent
-            await self._hold.process.snapshot()
-            await self._input.interrupt()
-            await asyncio.sleep(self._grace)
-
-        finally:
-            if not self.settled:  # a result ended the escalation, the run ends on its own
-                self.release()
-
-    def settle(self) -> None:
-        """The result is there, nothing is to be stopped anymore."""
-        self.settled = True
-        self._timer.cancel()
-        if self._escalation is not None:
-            self._escalation.cancel()
-
-    def release(self) -> None:
-        """Let the hold stop the process now."""
-        self._hold.release()
-
-    async def released(self) -> None:
-        """Wait until the turn was interrupted and the process released after the grace."""
-        if self._escalation is not None:
-            await asyncio.wait((self._escalation,))
-
-    async def ended(self) -> None:
-        """The cleanup takes over, nothing is stopped by the deadline anymore."""
-        self._timer.cancel()
-        if self._escalation is not None:
-            self._escalation.cancel()
-            await asyncio.gather(self._escalation, return_exceptions=True)
-
-
 async def _ended(
     launch: ClaudeCodeLaunch,
-    stopper: _Stopper,
+    stop: TurnStop,
     handlers: _Handlers,
     observed: _Observed,
     exit_code: int | None,
@@ -586,7 +502,7 @@ async def _ended(
     if handlers.failure is not None:
         return ClaudeCodeHandlerFailed(error=handlers.failure, session_id=observed.session_id)
 
-    if stopper.expired:
+    if stop.expired:
         return ClaudeCodeTimedOut(timeout=launch.timeout, session_id=observed.session_id)
 
     if exit_code is None:  # the output was closed but the process kept running
@@ -608,7 +524,7 @@ async def _begun(
     input: _Input,  # noqa: A002
     lines: Lines,
     observed: _Observed,
-    stopper: _Stopper,
+    stop: TurnStop,
     handlers: _Handlers,
     hold: ProcessHold,
     /,
@@ -616,9 +532,9 @@ async def _begun(
     # initialization first, the prompt only when its settings were applied - the messages the
     # process wrote meanwhile are returned last first
     initialized: _Initialized = await _initialized(
-        launch, input, lines, observed, stopper, handlers, hold
+        launch, input, lines, observed, stop, handlers, hold
     )
-    _check_initialization_timeout(launch, stopper, observed)
+    _check_initialization_timeout(launch, stop, observed)
     if initialized.confirmed:  # otherwise the run ended already, with no prompt to answer
         await input.line(launch.prompt)  # the user message of the turn
 
@@ -647,17 +563,17 @@ def _unconfirmed(
 ) -> ClaudeCodeUnavailable:
     return ClaudeCodeUnavailable(
         "Claude Code did not confirm it applied the initialization settings of the run, "
-        f"the prompt was not sent: {detail[:_SANDBOX_REASON_LIMIT]}"
+        f"the prompt was not sent: {detail[:_REASON_LIMIT]}"
     )
 
 
 def _check_initialization_timeout(
     launch: ClaudeCodeLaunch,
-    stopper: _Stopper,
+    stop: TurnStop,
     observed: _Observed,
     /,
 ) -> None:
-    if stopper.expired:
+    if stop.expired:
         raise ClaudeCodeTimedOut(timeout=launch.timeout, session_id=observed.session_id)
 
 
@@ -698,7 +614,7 @@ async def _initialized(
     input: _Input,  # noqa: A002
     lines: Lines,
     observed: _Observed,
-    stopper: _Stopper,
+    stop: TurnStop,
     handlers: _Handlers,
     hold: ProcessHold,
     /,
@@ -717,7 +633,7 @@ async def _initialized(
         }
     )
     while line := await _next_line(lines, observed):
-        _check_initialization_timeout(launch, stopper, observed)
+        _check_initialization_timeout(launch, stop, observed)
         message: WireMessage | None = decode_message(line)
         _check_initialization_message(message)
         match message:
@@ -772,7 +688,7 @@ async def _initialized(
     # the output ended before the answer
     exit_code: int | None = await _exit_code(hold.process, _drained_within(launch.grace))
     failure: ClaudeCodeFailed | ClaudeCodeUnavailable = await _ended(
-        launch, stopper, handlers, observed, exit_code, hold
+        launch, stop, handlers, observed, exit_code, hold
     )
     if isinstance(failure, ClaudeCodeEnded | ClaudeCodeUnfinished):
         raise _unconfirmed("the process ended before confirming initialization") from None
@@ -780,7 +696,7 @@ async def _initialized(
     raise failure
 
 
-def _verify_sandbox(
+def _verify_sandbox_started(
     event: ClaudeCodeEvent,
     observed: _Observed,
     /,
@@ -797,7 +713,7 @@ def _verify_sandbox(
     content: str = event.content.strip()
     if any(content.startswith(failure) for failure in _SANDBOX_FAILURES):
         raise ClaudeCodeUnavailable(
-            f"the sandbox of Claude Code failed to start: {content[:_SANDBOX_REASON_LIMIT]}"
+            f"the sandbox of Claude Code failed to start: {content[:_REASON_LIMIT]}"
         )
 
 
@@ -836,24 +752,43 @@ async def _control(
             await input.respond(message.request_id, error="Unsupported control request")
 
 
+def _login_failure(
+    message: WireAssistant,
+    secrets: Sequence[str],
+    /,
+) -> str:
+    text: str = next(
+        (block.text for block in message.message.content if isinstance(block, WireText)),
+        _LOGIN_UNDESCRIBED,
+    )
+    return redacted(text, secrets, mask="***")[:_REASON_LIMIT]
+
+
 def _concluded(
     result: ClaudeCodeResult,
     launch: ClaudeCodeLaunch,
-    stopper: _Stopper,
+    observed: _Observed,
+    stop: TurnStop,
     handlers: _Handlers,
+    hold: ProcessHold,
     /,
 ) -> None:
-    stopper.settle()
+    stop.settle()
     handlers.cancel()  # nothing is asked anymore, the turn is over
     if handlers.failure is not None:
         raise ClaudeCodeHandlerFailed(error=handlers.failure, session_id=result.session_id)
 
-    if stopper.expired and _interrupted(result):
+    if stop.expired and _interrupted(result):
         raise ClaudeCodeTimedOut(timeout=launch.timeout, session_id=result.session_id)
+
+    # a login is used by Claude Code alone, only its report tells it is unusable - with other
+    # credentials the result reports the failure as it is
+    if result.failed and observed.login_failure is not None and launch.workspace.login is not None:
+        raise ClaudeCodeLoginUnusable(f"Claude Code reported: {observed.login_failure}")
 
     # nothing follows the turn - its input ends and the process exits, also while the consumer
     # holds the result, what its tools left behind is taken before
-    stopper.release()
+    hold.release()
 
 
 def _controls(
@@ -861,23 +796,21 @@ def _controls(
     hold: ProcessHold,
     input: _Input,  # noqa: A002
     /,
-) -> tuple[_Stopper, _Handlers]:
+) -> tuple[TurnStop, _Handlers]:
     # a stopping run stops its handlers and a failing handler stops the run, each is given what
     # stops the other when it is made
-    def stop_handlers() -> None:
+    def stop_handlers(_expired: bool) -> None:
         handlers.stop()
 
-    stopper: _Stopper = _Stopper(
+    stop: TurnStop = TurnStop(
         hold,
-        input,
-        timeout=launch.budget,
+        deadline=Deadline.after(launch.budget),
         grace=launch.grace,
+        interrupt=lambda: input.interrupt,  # the turn runs until its result settles the stop
         on_stop=stop_handlers,
     )
-    handlers: _Handlers = _Handlers(
-        launch.handling, input, grace=launch.grace, stop_run=stopper.stop
-    )
-    return stopper, handlers
+    handlers: _Handlers = _Handlers(launch.handling, input, grace=launch.grace, stop_run=stop.stop)
+    return stop, handlers
 
 
 async def run_process(
@@ -887,12 +820,12 @@ async def run_process(
     """Run the Claude Code process and stream the events of its output.
 
     The process runs in its own session with a key or a token handed over through a file
-    descriptor only, the access token of a login through the credentials file the agent
-    prepared. The prompt is sent as a message of the ``stream-json`` input, which stays
-    open for the single turn and carries the control channel: approvals of tool uses are decided
-    by the permission handler of the launch - denied without one - and requests the integration
-    does not know are answered with an error. The output is read line by line and the error
-    output kept as a bounded tail.
+    descriptor only, a local login is reached by the process in its own store through the
+    workspace prepared with it - see ``ClaudeCodeLocalLogin``. The prompt is sent as a message
+    of the ``stream-json`` input, which stays open for the single turn and carries the control
+    channel: approvals of tool uses are decided by the permission handler of the launch - denied
+    without one - and requests the integration does not know are answered with an error. The
+    output is read line by line and the error output kept as a bounded tail.
 
     Stopping the run - closing the stream, cancellation, the deadline or a failing handler -
     interrupts the turn, which keeps the session resumable, and waits for its result for up to
@@ -921,10 +854,11 @@ async def run_process(
         failure to stop a run which failed, also by its result, or was stopped otherwise is
         logged only. Also when its files can not be
         written to the launch directory of the workspace - a workspace is meant for one run, the
-        launch files are written exclusively and those of an earlier run refuse the next. Also,
-        before anything is written or started, when the credential is the access token of a login
-        and the configuration directory does not link the credentials file of this run - only
-        runs of ``claude_code_agent`` prepare it, a launch of its own takes a key or a token.
+        launch files are written exclusively and those of an earlier run refuse the next.
+    ClaudeCodeLoginUnusable
+        When the workspace was prepared with a local login and Claude Code reported for the
+        run itself, not for a subagent, that it can not use it - not
+        logged in, expired and not renewed, or rejected - and the run failed.
     ClaudeCodeTimedOut
         When the budget of the run expired, also while initialization was not confirmed yet.
     ClaudeCodeOutputTooLarge
@@ -938,7 +872,6 @@ async def run_process(
     A process which ends the run before it reads the request of the denied tools, i.e. it refuses
     to start, reports a result - which is yielded as the result of the run, no prompt is sent.
     """
-    await _verify_login_linked(launch)
     with unavailable_on_os_error("Claude Code could not prepare the files of its launch"):
         for name, content in launch.files.items():
             # exclusively, readable by the user only and never through a link - the directory
@@ -949,7 +882,7 @@ async def run_process(
     credential: int | None = None  # the descriptor until the process has its own copy
     result: ClaudeCodeResult | None = None  # once yielded, the last event of the run
     try:
-        # the access token of a login is in the credentials file of the run, it has no descriptor
+        # a login is in its own store, it has no descriptor
         if isinstance(launch.credential, ClaudeCodeApiKey | ClaudeCodeOAuthToken):
             credential = _credential_pipe(launch.credential.value)
             environment[launch.credential.descriptor] = str(credential)
@@ -995,43 +928,6 @@ async def run_process(
             os.close(credential)
 
 
-async def _verify_login_linked(
-    launch: ClaudeCodeLaunch,
-    /,
-) -> None:
-    if not isinstance(launch.credential, ClaudeCodeAccessToken):
-        return  # a key or a token goes through a descriptor, a run without one needs nothing
-
-    # policy: the access token of a login is never handed over by the run, only the credentials
-    # file ``claude_code_agent`` links for it delivers the token - without that link, also with
-    # one an earlier run left behind, the process would start with no credential at all
-    with unavailable_on_os_error("Claude Code could not read the credentials link of its run"):
-        linked: bool = await asyncio.to_thread(_login_linked, launch.workspace)
-
-    if not linked:
-        raise ClaudeCodeUnavailable(
-            "the access token of a login reaches Claude Code only through the credentials file"
-            " a run of claude_code_agent prepares, a launch of its own takes an API key or an"
-            " OAuth token"
-        )
-
-
-def _login_linked(
-    workspace: ClaudeCodeWorkspace,
-    /,
-) -> bool:
-    try:
-        return os.readlink(Path(workspace.config_directory) / CREDENTIALS_FILE) == str(
-            workspace.launch.path / CREDENTIALS_FILE
-        )
-
-    except OSError as exc:
-        if exc.errno in (errno.ENOENT, errno.EINVAL):  # missing, or not a link
-            return False
-
-        raise
-
-
 async def _streamed(
     launch: ClaudeCodeLaunch,
     hold: ProcessHold,
@@ -1040,11 +936,11 @@ async def _streamed(
     process: Subprocess = hold.process
     lines: Lines = hold.lines
     input: _Input = _Input(process.stdin, grace=launch.grace)  # noqa: A001
-    stopper, handlers = _controls(launch, hold, input)
+    stop, handlers = _controls(launch, hold, input)
     observed: _Observed = _Observed()
     try:
         pending: list[WireMessage] = await _begun(
-            launch, input, lines, observed, stopper, handlers, hold
+            launch, input, lines, observed, stop, handlers, hold
         )
         while (message := await _next_message(pending, lines, observed)) is not Missing:
             match message:
@@ -1060,15 +956,22 @@ async def _streamed(
                     await _control(message, input, handlers)
                     continue
 
+                case WireAssistant(error=error, parent_tool_use_id=None) if error == _LOGIN_FAILED:
+                    # reported by no event, the result of the run follows - of the run itself
+                    # only, never of a subagent
+                    observed = observed.updating(
+                        login_failure=_login_failure(message, launch.redactions)
+                    )
+
                 case _:
                     pass
 
             for reported in events_of(message):
                 event: ClaudeCodeEvent = _redacted(reported, launch.redactions)
                 observed = observed.after(event)
-                _verify_sandbox(event, observed)
+                _verify_sandbox_started(event, observed)
                 if isinstance(event, ClaudeCodeResult):
-                    _concluded(event, launch, stopper, handlers)
+                    _concluded(event, launch, observed, stop, handlers, hold)
 
                 yield event
 
@@ -1078,11 +981,11 @@ async def _streamed(
         # a process which closed its output exits right after, unless it is stuck - which is not
         # to hold the run back until its deadline. The cleanup stops what did not exit
         exit_code: int | None = await _exit_code(process, _drained_within(launch.grace))
-        raise await _ended(launch, stopper, handlers, observed, exit_code, hold)
+        raise await _ended(launch, stop, handlers, observed, exit_code, hold)
 
     finally:
         # cleanup has to complete however the run ended, cancellation included
-        await completed(asyncio.create_task(_dispose(process, lines, stopper, handlers)))
+        await completed(asyncio.create_task(_dispose(process, lines, stop, handlers)))
 
 
 def _redacted(
@@ -1146,21 +1049,30 @@ async def _result_seen(
 async def _dispose(
     process: Subprocess,
     lines: Lines,
-    stopper: _Stopper,
+    stop: TurnStop,
     handlers: _Handlers,
     /,
 ) -> None:
     handlers.cancel()
     await handlers.abandon()
-    if not stopper.settled and process.returncode is None:
-        # the turn is still running, ended gracefully the session stays resumable - the stop
-        # releases the process after the grace, which ends the reading
-        stopper.stop()
-        try:
+    try:
+        if not stop.settled and process.returncode is None:
+            # the turn is still running, ended gracefully the session stays resumable - the stop
+            # releases the process after the grace, which ends the reading
+            stop.stop()
             if await _result_seen(lines):
-                stopper.settle()
+                stop.settle()
 
-        except OutputOverLimit:  # the result can not be read, the turn is given the whole grace
-            await stopper.released()
+        # the output or the process ended, nothing is left to wait for
+        stop.turn_ended()
 
-    await stopper.ended()
+    except OutputOverLimit:  # the result can not be read, the turn is given the whole grace
+        pass
+
+    try:
+        await stop.stopped()
+
+    except Exception as exc:
+        # the run keeps how it ended, the hold stops what is left of it nonetheless - the message
+        # can carry sensitive data, the type only
+        ctx.log_error(f"Stopping the turn of Claude Code failed with {type(exc).__name__}")

@@ -41,7 +41,7 @@ __all__ = (
 
 # dot-separated labels (a letter first, a letter or digit last, letters, digits and `-`
 # inside), a `/`, and a name of alphanumerics, `-`, `_` and `.` with an alphanumeric at both
-# ends (FR-65)
+# ends
 _EXTENSION_IDENTIFIER: Final[re.Pattern[str]] = re.compile(
     r"[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*"
     r"/[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
@@ -57,9 +57,9 @@ def _checked_identifier(identifier: str) -> str:
 
 @final
 class MCPRequest(State):
-    """The request a server handles, bound as context state for its handler (FR-67).
+    """The request a server handles, bound as context state for its handler.
 
-    It round-trips through ``to_json`` and ``from_json`` (FR-159).
+    It round-trips through ``to_json`` and ``from_json``.
 
     Attributes
     ----------
@@ -99,22 +99,22 @@ class MCPServerExtension(State):
     Attributes
     ----------
     identifier
-        Extension identifier (FR-65).
+        Extension identifier.
     settings
-        Settings advertised under ``capabilities.extensions`` (FR-66).
+        Settings advertised under ``capabilities.extensions``.
     unsupported
-        Behavior for a request not declaring the extension (FR-87).
+        Behavior for a request not declaring the extension.
     methods
-        Methods the extension serves, by method name (FR-69).
+        Methods the extension serves, by method name.
     wrapping
-        Wrappers of core methods, by core method name (FR-70).
+        Wrappers of core methods, by core method name.
     subscription_members
-        Members of ``params.notifications`` the extension owns (FR-167).
+        Members of ``params.notifications`` the extension owns.
 
     Raises
     ------
     ValueError
-        When constructed with an invalid ``identifier`` (FR-65).
+        When constructed with an invalid ``identifier``.
     """
 
     identifier: str
@@ -146,10 +146,10 @@ class MCPServerExtension(State):
 
 @final
 class MCPServing(State):
-    """The serving state an entered ``MCPServer`` binds in its host context (FR-131).
+    """The serving state an entered ``MCPServer`` binds in its host context.
 
     Private to ``draive.mcp``. Its endpoint serves only while its host context holds the
-    serving state of its own server (FR-114). Extension code reads it with
+    serving state of its own server. Extension code reads it with
     ``ctx.state(MCPServing)``.
 
     Attributes
@@ -162,13 +162,13 @@ class MCPServing(State):
         The class of every principal of the server (``MCPServerAuthorization.principal``),
         ``None`` for a server without authorization.
     skills
-        The skill entries prepared when the server was entered (FR-131, TDS-002 FR-17),
+        The skill entries prepared when the server was entered,
         empty for a server without skills.
     tool
-        The tool of the server with a given name, ``None`` when it has none (FR-163).
+        The tool of the server with a given name, ``None`` when it has none.
     tools_call
         Runs the core ``tools/call`` handler for a given request in the current scope and
-        returns its result object, raising its ``MCPProtocolError`` (FR-164); it catches
+        returns its result object, raising its ``MCPProtocolError``; it catches
         only ``Exception``, so a cancellation propagates.
     """
 
@@ -180,11 +180,10 @@ class MCPServing(State):
     tools_call: Callable[[MCPRequest], Awaitable[Mapping[str, BasicValue]]]
 
     def bound_principal(self) -> State | None:
-        """Read the principal bound for the current request, whatever its class (FR-162).
+        """Read the principal bound for the current request, whatever its class.
 
-        The endpoint binds the principal ``authorizing`` returned in the request scope
-        (FR-111, FR-137); it is found by ``principal``, the class every principal of the
-        server has.
+        The endpoint binds the principal ``authorizing`` returned in the request scope; it is found
+        by ``principal``, the class every principal of the server has.
 
         Returns
         -------
@@ -211,12 +210,12 @@ class MCPClientSession(Protocol):
 
     @property
     def identifier(self) -> str:
-        """Equal to ``MCPClient.identifier`` (FR-165)."""
+        """Equal to ``MCPClient.identifier``."""
         ...
 
     @property
     def request_timeout(self) -> float:
-        """The client's ``request_timeout``, also the deadline of a whole listing (FR-19)."""
+        """The client's ``request_timeout``, also the deadline of a whole listing."""
         ...
 
     async def request(
@@ -239,8 +238,8 @@ class MCPClientSession(Protocol):
         timeout: float | None = None,
         headers: Mapping[str, str] = ...,
     ) -> Mapping[str, BasicValue]:
-        """Send a request and return its result object as received, calling no completion
-        (FR-171); ``headers`` go with the request and its retries, none by default."""
+        """Send a request and return its result object as received, calling no completion;
+        ``headers`` go with the request and its retries, none by default."""
         ...
 
     async def tool_headers(
@@ -249,7 +248,7 @@ class MCPClientSession(Protocol):
         arguments: Mapping[str, BasicValue],
         /,
     ) -> Mapping[str, str]:
-        """The headers a remote tool call of ``tool`` sends for ``arguments`` (FR-38), read
+        """The headers a remote tool call of ``tool`` sends for ``arguments``, read
         from the tool listing as ``MCPClient.tools_fetch`` lists it, none for a tool not
         listed."""
         ...
@@ -268,18 +267,18 @@ class MCPClientExtension(State):
     Attributes
     ----------
     identifier
-        Extension identifier (FR-65).
+        Extension identifier.
     settings
-        Settings declared in ``clientCapabilities.extensions`` (FR-68).
+        Settings declared in ``clientCapabilities.extensions``.
     unsupported
-        Behavior when the server does not declare the extension (FR-150).
+        Behavior when the server does not declare the extension.
     result_types
-        Completions of the result types the extension adds, by ``resultType`` (FR-86).
+        Completions of the result types the extension adds, by ``resultType``.
 
     Raises
     ------
     ValueError
-        When constructed with an invalid ``identifier`` (FR-65).
+        When constructed with an invalid ``identifier``.
     """
 
     identifier: str
@@ -307,7 +306,7 @@ class MCPExtensionClient(Protocol):
     """A client wrapper class carrying its client extension, such as ``MCPTasksClient``.
 
     ``MCPClient.streamable_http(extensions=...)`` takes such classes and declares the
-    extension each carries (FR-173); the wrapper checks with ``MCPClient.__mcp_carries__``
+    extension each carries; the wrapper checks with ``MCPClient.__mcp_carries__``
     that a client was built with it. The class attribute is spelled as a dunder name to keep
     it out of the public names of the wrapper while ``draive.mcp`` reads it across modules.
     """
@@ -323,7 +322,7 @@ class _ResultCache(TypedDict):
     cache_scope: ReadOnly[Literal["private"]]
 
 
-# cache fields of every cacheable result a server sends, splatted into each (FR-16, D-15)
+# cache fields of every cacheable result a server sends, splatted into each
 RESULT_CACHE: Final[_ResultCache] = {"ttl_ms": 0, "cache_scope": "private"}
 # characters of a received text a log line holds at most
 _LOGGED_TEXT_LIMIT: Final[int] = 128
@@ -333,7 +332,7 @@ def check_no_cursor(
     request: MCPRequest,
     /,
 ) -> None:
-    """Refuse a cursor: every list a server sends is one page, so it issued none (FR-18)."""
+    """Refuse a cursor: every list a server sends is one page, so it issued none."""
     if request.params.get("cursor") is not None:
         raise MCPProtocolError(INVALID_PARAMS, "Invalid cursor")
 
@@ -351,7 +350,7 @@ def record_request(
     *,
     server: str,
 ) -> None:
-    """Record the metrics of a completed request (FR-73), ``started`` being its ``monotonic``."""
+    """Record the metrics of a completed request, ``started`` being its ``monotonic``."""
     attributes: Mapping[str, str] = {
         "mcp.method": method,
         "mcp.server": server,
@@ -390,8 +389,8 @@ async def overall_deadline(
     server: str,
 ) -> AsyncGenerator[None]:
     """Bound a sequence of requests by one deadline of ``limit`` seconds, raising
-    ``MCPTimeout`` with ``method`` when it passes: every page of one listing (FR-19, D-103),
-    every read and sleep of a task wait (TDS-003 FR-37)."""
+    ``MCPTimeout`` with ``method`` when it passes: every page of one listing,
+    every read and sleep of a task wait."""
     # one deadline over the whole sequence, as a server can issue a fresh cursor or keep a task
     # working forever; each request keeps its own timeout, which never ends later than this one
     deadline: Timeout = timeout(limit)
@@ -422,7 +421,7 @@ def routed[Client](
     /,
 ) -> Client:
     # the server a model names, refused visibly to the model when unknown, its name escaped
-    # as the text of a tool error is logged (TDS-002 FR-36, TDS-003 FR-47)
+    # as the text of a tool error is logged
     client: Client | None = clients.get(server)
     if client is None:
         raise ToolError(f"Unknown MCP server: {loggable(server)}")
@@ -454,7 +453,7 @@ def decoded[Result: _Decodable](
     try:
         return kind.from_mapping(result, ignore_extra=True)
 
-    # not chained: the exception may quote the received data, a task ID included (TDS-003 FR-41)
+    # not chained: the exception may quote the received data, a task ID included
     except TypeError, ValueError, ValidationError:
         raise MCPInvalidMessage(
             f"MCP server answered {method} with an invalid result",
@@ -470,9 +469,8 @@ async def paged[Page: _Page](
     each: Callable[[Page], None],
     /,
 ) -> int:
-    # every page of a listing within one deadline (FR-19, D-103), handed to ``each``; the
-    # listing is as fresh as its stalest page (FR-17), each counted from its receipt
-    # (TDS-002 FR-24)
+    # every page of a listing within one deadline, handed to ``each``; the
+    # listing is as fresh as its stalest page, each counted from its receipt
     expiries: list[int] = []
     cursor: str | None = None
     requested: set[str | None] = {cursor}
@@ -488,7 +486,7 @@ async def paged[Page: _Page](
             )
             expiries.append(expiry(page.ttl_ms))
             each(page)
-            # a cursor requested before means the server cycles (FR-19, TDS-002 FR-23, FR-64)
+            # a cursor requested before means the server cycles
             if page.next_cursor is Missing or page.next_cursor in requested:
                 return min(expiries)
 

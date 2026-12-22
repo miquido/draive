@@ -20,7 +20,7 @@ from draive.mcp.types import (
 
 __all__ = ("MCPPeer",)
 
-# The read timeout of a subscription in keep-alive intervals (FR-141)
+# The read timeout of a subscription in keep-alive intervals
 _KEEP_ALIVE_INTERVALS: Final[int] = 3
 NO_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 """No additional headers of a request, private to ``draive.mcp``."""
@@ -30,10 +30,10 @@ NO_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 class MCPPeer:
     """The request engine of one entering of an MCP client, private to ``draive.mcp``.
 
-    Numbers the requests of the entering from 1 (FR-3), runs each request with its own
-    response, independent of the others (NFR-5), bounds it by a total deadline (FR-20),
-    releases its response when its caller is cancelled (FR-21) and records its metrics
-    (FR-73). It is the single owner of the requests in flight, which ``close`` fails.
+    Numbers the requests of the entering from 1, runs each request with its own response,
+    independent of the others, bounds it by a total deadline, releases its response when its caller
+    is cancelled and records its metrics. It is the single owner of the requests in flight, which
+    ``close`` fails.
 
     Parameters
     ----------
@@ -45,7 +45,7 @@ class MCPPeer:
         Default total timeout of a request, in seconds.
     keep_alive_interval
         Keep-alive interval of subscriptions, in seconds; a subscription stream silent for
-        three of them ends (FR-141).
+        three of them ends.
     """
 
     __slots__ = (
@@ -93,7 +93,7 @@ class MCPPeer:
         timeout
             Total timeout of the request in seconds, ``None`` for the default of the peer.
         headers
-            Additional headers of the request, encoded per FR-37.
+            Additional headers of the request, encoded as their values require.
 
         Returns
         -------
@@ -103,7 +103,7 @@ class MCPPeer:
         Raises
         ------
         MCPTimeout
-            When the request has no response within ``timeout`` (FR-20).
+            When the request has no response within ``timeout``.
         MCPConnectionError
             When the peer is closed, or closes while the request is in flight.
         MCPException
@@ -146,8 +146,8 @@ class MCPPeer:
         """Send a ``subscriptions/listen`` request and iterate the notifications of its stream.
 
         The request has no total deadline; a stream on which no byte arrives for three
-        keep-alive intervals ends (FR-141). Leaving the context closes the stream before it
-        exits (NFR-6).
+        keep-alive intervals ends. Leaving the context closes the stream before it
+        exits.
 
         Parameters
         ----------
@@ -158,7 +158,7 @@ class MCPPeer:
         -------
         AsyncGenerator[AsyncIterator[MCPNotificationMessage]]
             The notifications in receiving order; the iteration ends when the result of the
-            request arrives, which ends the subscription (FR-142).
+            request arrives, which ends the subscription.
 
         Raises
         ------
@@ -199,7 +199,7 @@ class MCPPeer:
             ended: bool = exchange.done()  # before the cancellation below, which ends it
             exchange.cancel()
             try:
-                await _finished((exchange,))  # the stream is closed before leaving (NFR-6)
+                await _finished((exchange,))  # the stream is closed before leaving
 
             finally:
                 if not ended and not exchange.cancelled():
@@ -257,7 +257,7 @@ class MCPPeer:
         except CancelledError:
             exchange.cancel()
             try:
-                # the response is closed before the cancellation propagates (FR-21)
+                # the response is closed before the cancellation propagates
                 await _finished((exchange,))
 
             finally:
@@ -285,7 +285,7 @@ class MCPPeer:
         timeout: float,
         headers: Mapping[str, str],
     ) -> Mapping[str, BasicValue]:
-        # total, over every phase of every POST (FR-20); the transport bounds each phase
+        # total, over every phase of every POST; the transport bounds each phase
         deadline: asyncio.Timeout = asyncio.timeout(timeout)
         try:
             async with deadline:
@@ -348,7 +348,7 @@ async def _notifications(
 
     match exchange.exception():
         case None:
-            return  # the result ends the subscription (FR-142)
+            return  # the result ends the subscription
 
         case MCPTimeout() as exc:
             raise MCPConnectionError(
@@ -364,7 +364,7 @@ async def _dropped(
     notification: MCPNotificationMessage,
     /,
 ) -> None:
-    pass  # a request asks for no notifications (FR-24)
+    pass  # a request asks for no notifications
 
 
 async def _finished(
@@ -372,7 +372,7 @@ async def _finished(
     /,
 ) -> None:
     # waits until every task ended, also when cancelled meanwhile, any number of times; the
-    # last cancellation is raised once they ended, so no response outlives its caller (FR-21)
+    # last cancellation is raised once they ended, so no response outlives its caller
     cancelled: CancelledError | None = None
     while pending := [task for task in tasks if not task.done()]:
         try:

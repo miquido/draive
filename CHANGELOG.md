@@ -40,13 +40,122 @@
 - A generative agent step run without an `AgentThread` in the context raises `AgentException` (was
     `ValueError`), as the agent memory operations do; the missing context state is chained as its
     cause.
+- Every guardrails State requires a mode; `GuardrailsModeration` takes one per direction
+    (`input_mode`, `output_mode`). See [Guardrails](docs/guides/Basics.md#guardrails).
+- A guardrails check called on the class with no State bound raises `ContextStateMissing`. Before,
+    moderation and quality checks passed and safety applied the default regex rules (the privacy
+    check already raised).
+- Guardrails backends return a `GuardrailsAssessment`, or a `GuardrailsRedaction` /
+    `GuardrailsUnredactable` for safety and privacy; a backend raising to signal a violation now
+    fails the check. Custom quality backends supply the evaluator report through
+    `GuardrailsAssessment.meta`, which the exception keeps in `meta`.
+- `check_input`, `check_output` and `verify` return a `GuardrailsAssessment`; `sanitize` returns
+    `GuardrailsProtectedContent`, and a failing sanitizer raises `GuardrailsFailure` instead of
+    being reported as blocked content with a `GuardrailsSafetyException`.
+- The exceptions of every guardrails kind carry `violations`, a
+    `Mapping[str, GuardrailsViolation]` (on the moderation exceptions it was
+    `Mapping[str, float]`); `reason` and `replacement` are removed.
+- The message of those exceptions is `<Kind> guardrails triggered: <rules>`, where the kind
+    is `Input moderation`, `Output moderation`, `Safety`, `Privacy` or `Quality`; the Bedrock
+    output message no longer quotes AWS's `actionReason`.
+- `GuardrailsPrivacy` and `protect` replace `GuardrailsAnonymization` and `anonymize`, and the
+    backend parameter `anonymizing` is now `detecting`. `GuardrailsRedacting` replaces
+    `GuardrailsSafetySanitization` and `GuardrailsContentAnonymizing`, `GuardrailsProtectedContent`
+    replaces `GuardrailsAnonymizedContent`, and `GuardrailsRestoring` replaces
+    `GuardrailsContentDeanonymizing`.
+- `guardrails.verdicts` gains `guardrails.mode` and the outcomes `recorded` and `redacted`.
+- Custom `RegexSanitizationRule` validators receive the match and text of the folded copy the
+    sanitizer matches against (see Changed).
+- Bedrock word-policy findings are identified as `word:custom` and `word:managed` (were `word:`
+    followed by the matched word), and a regex entry without a name as `regex` (it was not reported
+    as a rule).
+- The OpenAI, Mistral and Bedrock clients no longer register `GuardrailsModeration`, and their
+    `features` types exclude it; applications bind the moderation methods. The OpenAI `features`
+    type is now a collection of `GenerativeModel`, `RealtimeGenerativeModel`, `TextEmbedding` and
+    `ImageGeneration` (was of any `State` type).
+- The pass-everything defaults of moderation and quality guardrails are removed.
+- Bedrock guardrail requests send `outputScope="FULL"` in both directions.
+- The regex safety sanitizer no longer raises on a violation; its 3 masking rules block in blocking
+    mode and mask only in redacting mode. It now checks `text/*` resources like text, read as UTF-8,
+    and fails with `GuardrailsFailure` on one declaring a charset other than UTF-8 or ASCII or which
+    is not valid UTF-8.
+- Bedrock findings no longer carry the score 1.0; grounding findings carry the service's score and
+    threshold.
+- `RegexSanitizationRule.reason` is removed, which moves `mask` to the third position, and the
+    constructor is now keyword-only, so rules have to be built with keywords.
+    `guardrails_regex_sanitizer` returns `GuardrailsRedacting`.
+- OpenAI moderation fails on non-image resources and references, Mistral moderation on any resource
+    or reference.
+- `ClaudeCodeLocalLogin` passes the login of the user through instead of copying a token to a file.
+    draive never reads, validates, copies or watches the login: each run points Claude Code at the
+    store of the login with `CLAUDE_SECURESTORAGE_CONFIG_DIR` (in the environment of the run only,
+    the run keeps its private home and configuration directory), and Claude Code reads, renews and
+    locks the login itself, so runs near expiry renew it and concurrent runs share one refresh
+    (verified with Claude Code 2.1.353). On macOS the home of the run links the keychains of the
+    user, and `~/.claude` for the default store, until the run ends, and the run gets `USER`, the
+    account of the keychain item. The `config_directory` string is passed as spelled, so on macOS it
+    has to be the one the Claude Code of the user gets as `CLAUDE_CONFIG_DIR`.
+- Entering the `ClaudeCode` scope no longer checks a `ClaudeCodeLocalLogin`, and account connectors
+    are no longer refused before the run for want of the `user:mcp_servers` scope - connectors the
+    account can not use are reported by Claude Code once the run started. `ClaudeCodeLoginUnusable`
+    is raised from the report of Claude Code (its `authentication_failed` message, as the reason)
+    when a run's login is not logged in, expired and not renewable, or rejected.
+- `ClaudeCodeAccessToken` and `ClaudeCodeResolvedCredential` are removed,
+    `ClaudeCodeLaunch.credential` is a `ClaudeCodeCredential | Missing`, and
+    `ClaudeCodeWorkspace.prepare` takes `login=` (the `ClaudeCodeLocalLogin` of the run, or `None`)
+    instead of `protected=`. A launch with a local login uses the store its workspace was prepared
+    with, and fails with `ClaudeCodeUnavailable` when the workspace was prepared without one, as a
+    launch with another credential does on a workspace prepared with a login.
+    `ClaudeCodeWorkspace.protected` is now a read-only property derived from its `login`, so it can
+    no longer be passed to the constructor or to `.updating()`.
+- The configuration directory of a `ClaudeCodeLocalLogin` has to be absolute once `~` is expanded: a
+    relative `config_directory` fails validation, a relative `CLAUDE_CONFIG_DIR` fails the run with
+    `ClaudeCodeUnavailable`.
+- The static helpers of `ClaudeCodeLaunch` used only to build a launch - `prepare_settings`,
+    `prepare_files`, `prepare_arguments`, `prepare_environment`, `inherited_environment`,
+    `verify_connectors`, `verify_sandbox`, `verify_claude_md` and `verify_allowed_servers` - are
+    removed from it; build a launch with `ClaudeCodeLaunch.of`.
+- `Tool.parameters` is a `ModelToolParametersSpecification`, no longer optional, as
+    `ModelToolFunctionSpecification.parameters` is.
+- A Claude Code agent call without a bound `AgentThread` fails with the `AgentException` the other
+    agents raise instead of `ClaudeCodeException`, and no longer reports `claude_code.failed` for
+    it.
+- A Codex agent call without a bound `AgentThread` fails with `AgentException` instead of haiway's
+    `ContextStateMissing`.
+- With `ClaudeCodeSandbox` and a local login, a path the configuration allows the run (allowed reads
+    or writes, additional or plugin directories, the working directory, in any spelling, case or
+    matching pattern) at or within the store of the login, or the keychains of the user on macOS,
+    fails the run with `ClaudeCodeUnavailable`, as one reaching the private directory of the runs
+    does. Before, such a path opened the login to the file tools and `Bash`. On macOS paths are
+    compared ignoring case and unicode form and through the `/System/Volumes/Data` firmlink, and the
+    store is denied in that canonical spelling as well; on Linux they are compared exactly, so the
+    private directory check no longer refuses a path which differs from it in case only.
 
 ### Added
 
+- Guardrails modes `blocking`, `recording` and, for safety and privacy, `redacting`, and an
+    assessment of violations and near misses returned by every check.
+- `guardrails_regex_pii_detector()` detects emails, phone numbers, card numbers and IBANs, redacts
+    them with placeholders and restores them.
+- Guardrails telemetry of violations and near misses: the `guardrails.violations` and
+    `guardrails.near_misses` counters and the `guardrails.violation` and `guardrails.near_miss`
+    events.
+- `OpenAIModerationConfig` and `MistralModerationConfig` have an optional score floor for near
+    misses, `near_miss_floor`, unset by default.
 - `ModelToolRequest.decoded` decodes the tool arguments received from a provider into a request.
+- `ClaudeCodeWorkspace.home_of` returns the private home of the process within the root of a run.
+- `draive` re-exports haiway's `ConstantDefault`, `ComputedDefault`, `RequirementCondition` and its
+    records `RequirementEqual`, `RequirementNotEqual`, `RequirementTextMatch`,
+    `RequirementContains`, `RequirementContainsAny`, `RequirementContainedIn`, `RequirementAnd` and
+    `RequirementOr`.
 
 ### Changed
 
+- haiway 0.75.1. Its breaking changes reach the symbols draive re-exports: `DefaultValue` is the
+    union of `ConstantDefault` and `ComputedDefault`, `AttributeRequirement` exposes one typed
+    `condition` instead of `operator`, `lhs` and `rhs`, and `ctx.disposables`, `AttributePath`
+    and the jobs value types raise as described in the haiway changelog. The Postgres, Qdrant and
+    SurrealDB filters translate the new conditions and build the same queries as before.
 - `Surreal.transaction()` hands the failure of its scope exit, such as a task spawned within the
     transaction which fails, to the transaction exit, which rolls back instead of committing; a
     failed commit reaches the session exit instead of a later failure replacing it.
@@ -88,14 +197,62 @@
 - Directories a Codex run creates for its session, the missing parents of
     `CodexSessions.state_directory` included, are created readable by their owner only, as Claude
     Code sessions are; before, missing parents got the default permissions.
+- Stopping a Claude Code run gives writing the interrupt of the turn and waiting for its result one
+    `stop_grace` together, as Codex runs do; before, the interrupt had its own flush first, bounded
+    by the greater of `stop_grace` and one second. When Claude Code does not take its input within
+    the grace the process is stopped with the interrupt late or not written, so that session may
+    not be resumable. The worst case of a
+    stop is about 10 × `stop_grace`.
+- A Claude Code run whose stop fails - recording the child processes of the process or
+    interrupting the turn - logs the type of the error instead of dropping it; the run still ends
+    as it did and the process is stopped as before.
 - `CodexConfig` and `CodexHTTPMCPServer` refuse a time which is not finite and positive with
     `Value has to be a finite positive number`, and `max_output_bytes` below one with `Value has to
     be at least 1`, as `ClaudeCodeConfig` does.
+- `ClaudeCodeConfig` and `CodexConfig` refuse an output schema which is not one of an object with
+    `Value has to be a JSON Schema of an object`, and a path which is not absolute with `Path
+    '<path>' has to be absolute`; the wording of these errors differed between the two before.
+- With a local login the sandboxed `Bash` and the file tools are denied `~/Library/Keychains` on
+    macOS as well as the login directory, and commands do not see `CLAUDE_SECURESTORAGE_CONFIG_DIR`;
+    commands excluded from the sandbox, like those of `ClaudeCodeNoSandbox`, can reach the login.
+- With a local login on macOS every run creates or keeps a `Claude Code-write-check` item in the
+    login keychain of the user, and sandboxed runs create empty directories (`bridge-spawn`,
+    `daemon`, `debug`, `telemetry` and others) in the `.claude` of the run home, the `~/.claude` of
+    the user with the default store.
+- A Claude Code call whose session state directory is accessible by its group or others records
+    the `claude_code.state_directory_open` attribute on every such call instead of logging a
+    warning once a process.
+- Template instructions of Claude Code and Codex agents record the `instructions.template`
+    attribute, as other agents do.
+- Sandboxed Claude Code commands on Linux may read `/etc/alternatives`, through which Debian links
+    default tools such as `cc`; before, a `cargo` build failed to find its linker.
+- The regex PII detector and safety sanitizer match against a copy of the text folded character by
+    character: invisible format characters (zero-width spaces and joiners, soft hyphens, bidi
+    controls, variation selectors, tag characters) are dropped, space separators and tabs become a
+    space and runs of spaces collapse, decimal digits of every script become ASCII digits, dashes
+    and the minus sign become `-`, and other characters take their NFKC form (full-width forms,
+    ligatures). Superscripts, subscripts, circled numbers, fractions and similar symbols are not
+    folded, so a footnote mark next to a value doesn't hide it. Line breaks are not joined, and
+    look-alike letters of other scripts and combining marks are not mapped. Matches redact or mask
+    the whole original characters they cover, and restore returns the original text. A card number with a doubled space between groups is now a card,
+    and equal values share a placeholder only when written the same.
+- OpenAI moderation reports every category its API returns, including ones the SDK does not
+    declare; a category without a `<name>_threshold` in `OpenAIModerationConfig` follows the
+    provider flag.
+- `OpenAIRealtimeConfig.input_parameters` and `output_parameters` are optional, and the API
+    defaults apply to what is left out.
+- The design specifications (`specs/`) are removed.
 
 ### Fixed
 
-- `GuardrailsSafety.sanitize` passes a `GuardrailsFailure` of the sanitizer through instead of
-    reporting it as a blocked content `GuardrailsSafetyException`.
+- The regex PII detector redacts an email address followed by a dash which does not continue its
+    domain (`john@example.com- ok`, `john@example.com—ok`); it was left unredacted.
+- OpenAI moderation of content with nothing to send, such as hidden artifacts only, makes no
+    request and returns an empty assessment, as Mistral does; it sent an empty input.
+- Mistral and Ollama treat a resource as text only for the `text/` MIME type, ignoring case and
+    parameters, as the safety sanitizer does; any type starting with `text` was inlined before, and
+    `Text/Plain` was not. Bedrock guardrails and the Postgres and SurrealDB vector indexes follow
+    the same rule.
 - `PostgresConversationMemory` no longer returns a pagination token, and so an empty next page,
     when the last page holds exactly `limit` turns.
 - `PostgresVectorIndex` search forwards its extra arguments to the query embedding, as the other
@@ -115,14 +272,21 @@
     fails with `CodexProtocolError` (`Codex final message is not valid JSON`, `Invalid Codex model
     catalog`) instead of escaping as `RecursionError`.
 - A Codex run of a session whose time runs out, or which is cancelled, while it prepares the
-    directories of the run waits for that file work before it releases its session, and still
-    fails with `CodexTimedOut`; the timeout is now reported once that work ended. Before, the
-    abandoned work could create directories in the session after the lock was released. Staging
-    the configuration is still given up at the deadline.
+    directories of the session or of the run waits for that file work before it releases its
+    session, and still fails with `CodexTimedOut`; the timeout is now reported once that work
+    ended. Before, the abandoned work could create directories in the session after the lock was
+    released. Staging the configuration is still given up at the deadline.
 - A Claude Code output line nested deeper than the JSON parser can follow is skipped as malformed,
     as other lines which are not messages are, instead of ending the run with `RecursionError`.
 - A ChatGPT access token refreshed during a Codex run is redacted from the `codex.mcp_server` event
     of a server which failed to start afterwards, as the token the run started with is.
+- On macOS a Claude Code configuration allowing a `?` glob aimed at a protected name which is
+    plain ASCII only after case folding (`Straße`, `ﬁles`) is refused like other globs which may
+    match the store of the login or the private directory of the runs. Before, the folded name was
+    taken for ASCII and the pattern was allowed.
+- Claude Code runs disable the built-in plugins `cc-plugin-flag` and `cc-plugin-flag-gate` which
+    Claude Code 2.1.355 registers, and no longer warn that they are unknown to the isolating
+    settings.
 
 ## 0.127.3
 

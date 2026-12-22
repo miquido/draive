@@ -28,7 +28,6 @@ from draive.claude import (
     ClaudeCode,
     ClaudeCodeApiKey,
     ClaudeCodeConfig,
-    ClaudeCodeLocalLogin,
     ClaudeCodePermissionAllow,
     ClaudeCodePermissionDecision,
     ClaudeCodePermissionRequest,
@@ -39,7 +38,7 @@ from draive.claude import (
     ClaudeCodeUnavailable,
     claude_code_agent,
 )
-from tests._claude_live_stub import Run, Stub, call, outputs
+from tests._claude_live_stub import Run, Stub, call, fake_login, outputs
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("DRAIVE_CLAUDE_SMOKE") != "1" or shutil.which("claude") is None,
@@ -372,27 +371,14 @@ async def test_the_directory_of_a_login_is_not_readable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # the login of the test directory - on macOS it would be looked up in the keychain
-    monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: False)
+    # a login of fake tokens, never the one of the user
     login = tmp_path / "login"
-    login.mkdir()
-    (login / ".credentials.json").write_text(
-        json.dumps(
-            {
-                "claudeAiOauth": {
-                    "accessToken": "access-token-of-the-login",
-                    "refreshToken": "refresh-token-of-the-login",
-                    "scopes": ["user:inference"],
-                    "expiresAt": 4_102_444_800_000,
-                }
-            }
-        )
-    )
     run = stub.add(
         Run("RUN-LOGIN", (lambda _: f"cat {login}/.credentials.json 2>&1; echo status=$?",))
     )
 
-    await call(stub, "RUN-LOGIN", login=ClaudeCodeLocalLogin(config_directory=str(login)))
+    with fake_login(login, tmp_path / "user", monkeypatch) as local:
+        await call(stub, "RUN-LOGIN", login=local)
 
     assert "refresh-token-of-the-login" not in run.results[0]
     assert any(message in run.results[0] for message in _DENIED), run.results[0]
@@ -450,56 +436,43 @@ async def test_sessions_resume_with_file_instructions_and_file_tools_never_read_
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # the login of the test directory - on macOS it would be looked up in the keychain
-    monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: False)
+    # a login of fake tokens, never the one of the user
     login = tmp_path / "login"
-    login.mkdir()
-    (login / ".credentials.json").write_text(
-        json.dumps(
-            {
-                "claudeAiOauth": {
-                    "accessToken": "access-token-of-the-login",
-                    "refreshToken": "refresh-token-of-the-login",
-                    "scopes": ["user:inference"],
-                    "expiresAt": 4_102_444_800_000,
-                }
-            }
-        )
-    )
     run = stub.add(
         Run("RUN-SESSION", (lambda _: ("Read", {"file_path": str(login / ".credentials.json")}),))
     )
     state = tmp_path / "state"
     thread = uuid.uuid4()
 
-    async with ctx.scope(
-        "live",
-        # a bare `Read` is allowed, only the protection of the login stands in the way
-        ClaudeCodeConfig(
-            model="sonnet",
-            tools=("Read", "Bash"),
-            allowed_tools=("Read", "Bash"),
-            system_prompt="replace",
-            timeout=120,
-            stop_grace=5,
-        ),
-        disposables=(
-            ClaudeCode(
-                credential=ClaudeCodeLocalLogin(config_directory=str(login)),
-                base_url=stub.url,
-            ),
-        ),
-    ):
-        agent = claude_code_agent(
+    with fake_login(login, tmp_path / "user", monkeypatch) as local:
+        async with ctx.scope(
             "live",
-            instructions="LIVE-REPLACED-PROMPT",
-            sessions=ClaudeCodeSessions(state_directory=str(state)),
-        )
-        _ = [chunk async for chunk in agent.call(input="RUN-SESSION first", thread=thread)]
-        launches = list(state.glob("runs/*/launch"))
-        main_requests = [request for request in stub.requests if request.get("tools")]
-        first_messages = len(main_requests[-1]["messages"])
-        _ = [chunk async for chunk in agent.call(input="RUN-SESSION second", thread=thread)]
+            # a bare `Read` is allowed, only the protection of the login stands in the way
+            ClaudeCodeConfig(
+                model="sonnet",
+                tools=("Read", "Bash"),
+                allowed_tools=("Read", "Bash"),
+                system_prompt="replace",
+                timeout=120,
+                stop_grace=5,
+            ),
+            disposables=(
+                ClaudeCode(
+                    credential=local,
+                    base_url=stub.url,
+                ),
+            ),
+        ):
+            agent = claude_code_agent(
+                "live",
+                instructions="LIVE-REPLACED-PROMPT",
+                sessions=ClaudeCodeSessions(state_directory=str(state)),
+            )
+            _ = [chunk async for chunk in agent.call(input="RUN-SESSION first", thread=thread)]
+            launches = list(state.glob("runs/*/launch"))
+            main_requests = [request for request in stub.requests if request.get("tools")]
+            first_messages = len(main_requests[-1]["messages"])
+            _ = [chunk async for chunk in agent.call(input="RUN-SESSION second", thread=thread)]
 
     assert "refresh-token-of-the-login" not in run.results[0]
     assert "access-token-of-the-login" not in run.results[0]

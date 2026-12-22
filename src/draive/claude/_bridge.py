@@ -79,7 +79,7 @@ async def bridged(
         name=TOOLS_SERVER_KEY,
         tools=toolbox,
         skills=skills,
-        # a new key per run, the task IDs of a run are refused by every other (TDS-003 D-28)
+        # a new key per run, the task IDs of a run are refused by every other
         tasks=MCPServerTasks(key=secrets.token_bytes(32)),
         authorization=MCPServerAuthorization(
             authorizing=authorizing,

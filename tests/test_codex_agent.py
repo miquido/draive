@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from haiway import State, ctx
 
+from draive.agents import AgentException, AgentMessage
 from draive.codex.agent import codex_agent
 from draive.codex.client import Codex
 from draive.codex.config import CodexConfig, CodexWorkspaceSandbox
@@ -19,11 +20,12 @@ from draive.codex.types import (
     CodexApprovalDecision,
     CodexApprovalRequest,
     CodexCommandApproval,
+    CodexException,
     CodexFailed,
     CodexProtocolError,
     CodexUnavailable,
 )
-from draive.multimodal import TextContent
+from draive.multimodal import Template, TemplatesRepository, TextContent
 from draive.tools import tool
 from tests._codex_agent_cli import write_fake_agent_codex
 
@@ -234,6 +236,49 @@ async def test_missing_dependencies(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     with pytest.raises(CodexUnavailable):
         async with Codex(binary=write_fake_agent_codex(tmp_path)):
             pass
+
+
+@pytest.mark.asyncio
+async def test_template_instructions_are_resolved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records: list[dict[str, Any]] = []
+
+    def recording(**kwargs: Any) -> None:
+        records.append(kwargs)
+
+    monkeypatch.setattr(ctx, "record_info", recording)
+    binary = write_fake_agent_codex(tmp_path)
+    agent = codex_agent("coder", instructions=Template.of("coder_rules"), config=_config(tmp_path))
+
+    async with ctx.scope(
+        "test",
+        TemplatesRepository.volatile(coder_rules="templated rules"),
+        disposables=(Codex(binary=binary, credential=CodexApiKey(value="key")),),
+    ):
+        _ = [chunk async for chunk in agent.call(input="hi")]
+
+    startup = _params(_events(tmp_path), "thread/start")
+    assert startup["developerInstructions"] == "templated rules"
+    assert {"attributes": {"instructions.template": "coder_rules"}} in records
+
+
+@pytest.mark.asyncio
+async def test_a_call_without_a_thread_is_refused(tmp_path: Path) -> None:
+    binary = write_fake_agent_codex(tmp_path)
+    agent = codex_agent("coder", config=_config(tmp_path))
+
+    async with ctx.scope(
+        "test", disposables=(Codex(binary=binary, credential=CodexApiKey(value="key")),)
+    ):
+        # ``Agent`` binds the thread of every call, only its executor runs without one
+        stream = agent._executing(AgentMessage.of("hello"))  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(AgentException, match="AgentThread is not available") as failure:
+            await anext(stream)
+
+    # the failure every agent raises, not one of a Codex run
+    assert not isinstance(failure.value, CodexException)
 
 
 @pytest.mark.asyncio

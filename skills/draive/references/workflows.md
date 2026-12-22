@@ -249,39 +249,83 @@ parameters are refused - use it as the guard before fetching. A failing resolver
 ## Guardrails
 
 Four State-backed checks, each a `statemethod` (call on the class with the instance in scope, or
-on an instance), all accept `Multimodal` and `**extra`, and report a verdict metric:
+on an instance), all accept `Multimodal` and `**extra`. Every State requires a mode (moderation one
+per direction): `blocking` raises on a violation, `recording` only records it, `redacting` (safety,
+privacy) hands onward redacted content and raises on a violation it cannot redact. A class call with
+no State bound raises `ContextStateMissing`.
 
-| State | Call | Raises |
+| State | Call | Raises when enforcing |
 | --- | --- | --- |
-| `GuardrailsModeration(input_checking=, output_checking=)` | `check_input(c)`, `check_output(c)` | `GuardrailsInputModerationException` / `GuardrailsOutputModerationException` (`.violations: Mapping[str, float]`, `.content`, `.replacement`) |
-| `GuardrailsSafety(sanitization=)` | `sanitize(c) -> MultimodalContent` | `GuardrailsSafetyException` (`.reason`, `.content`) |
-| `GuardrailsAnonymization(anonymizing)` | `anonymize(c) -> GuardrailsAnonymizedContent` (`.content`, optional `await .deanonymize(c)`) | - |
-| `GuardrailsQualityVerification.of(evaluator)` | `verify(c)` | `GuardrailsQualityException` (`.reason`, `.content`) |
+| `GuardrailsModeration(input_checking=, input_mode=, output_checking=, output_mode=)` | `check_input(c)`, `check_output(c)` -> `GuardrailsAssessment` | `GuardrailsInputModerationException` / `GuardrailsOutputModerationException` |
+| `GuardrailsQualityVerification.of(evaluator, mode=)` | `verify(c)` -> `GuardrailsAssessment` | `GuardrailsQualityException` |
+| `GuardrailsSafety(mode=, sanitization=)` | `sanitize(c)` -> `GuardrailsProtectedContent` | `GuardrailsSafetyException` |
+| `GuardrailsPrivacy(mode=, detecting=)` | `protect(c)` -> `GuardrailsProtectedContent` | `GuardrailsPrivacyException` |
+
+- `GuardrailsAssessment`: `findings` by rule id, `.violations` / `.near_misses` (each with
+  `score: GuardrailsScore | None` - `value`, `threshold`, `worse`), `meta`.
+  `GuardrailsProtectedContent`: `.content` (use this onward), `.assessment`, `.restore`
+  (`await restore(content)`; `None` outside redacting mode or with nothing to restore).
+- Exceptions carry `.violations` (by rule id), `.meta` and `.content` (no content on
+  `GuardrailsPrivacyException`). A broken backend raises `GuardrailsFailure` (`.cause`) in every
+  mode. All derive `GuardrailsException`.
+- A backend never raises to signal a violation - it returns it. Moderation and quality backends
+  return a `GuardrailsAssessment`; safety and privacy backends (`GuardrailsRedacting`) return
+  `GuardrailsRedaction` or `GuardrailsUnredactable`.
 
 ```python
-async def no_bad_words(content: MultimodalContent, /, **extra: Any) -> None:
+async def no_bad_words(content: MultimodalContent, /, **extra: Any) -> GuardrailsAssessment:
     if "bad" in content.to_str():
-        raise GuardrailsModerationException(
-            "blocked", violations={"harm": 0.9}, content=content,
-            replacement=MultimodalContent.of("[removed]"),
-        )
+        return GuardrailsAssessment(findings={"bad_word": GuardrailsViolation(score=None)})
 
-with ctx.updating(GuardrailsModeration(input_checking=no_bad_words)):
-    await GuardrailsModeration.check_input(user_text)     # catches -> handle / use .replacement
+    return GuardrailsAssessment(findings={})
+
+async with ctx.scope(
+    "moderation",
+    GuardrailsModeration(
+        input_checking=no_bad_words,
+        input_mode="blocking",
+        output_checking=no_bad_words,
+        output_mode="recording",
+    ),
+):
+    await GuardrailsModeration.check_input(user_text)  # raises on a violation
 ```
 
-- A checker signals a violation by raising the base `GuardrailsModerationException` (it is re-raised
-  as the input/output subtype); any other exception becomes `GuardrailsFailure` (`.cause`) - the
-  check itself failed, distinct from "content rejected". Both derive `GuardrailsException`
-  (`.meta`). An unconfigured `GuardrailsModeration` allows everything.
-- `GuardrailsSafety()` defaults to `guardrails_regex_sanitizer()` whose rules target prompt
+- Provider clients register no guardrails State: bind `OpenAI.content_moderation`,
+  `Mistral.content_verification` or `Bedrock.content_input_verification` /
+  `content_output_verification` of a client entered as a disposable. The Bedrock methods need
+  `BedrockInputGuardrailsConfig` / `BedrockOutputGuardrailsConfig` (`guardrail_identifier`,
+  `guardrail_version`) bound in the scope or passed as `config=`.
+- `GuardrailsSafety(mode=...)` defaults to `guardrails_regex_sanitizer()` whose rules target prompt
   injection (ignore-instructions, system-prompt exfiltration, role override, encoded instructions),
   not generic PII/secrets. Custom rules:
   `guardrails_regex_sanitizer(rules=(RegexSanitizationRule(identifier=, pattern=re.compile(..),
-  reason=, mask="***" | None, validator=None),))` - `mask=None` blocks (raises) instead of masking;
-  identifiers must be unique.
+  mask="***" | None, validator=None),))` - `mask=None` cannot be redacted; identifiers must be
+  unique. Masks apply only in redacting mode. `text/*` file parts are checked like text (and
+  masked in redacting mode), read as UTF-8: a text file declaring another charset than UTF-8/ASCII
+  or not valid UTF-8 fails the check; images, audio, other files, links and artifacts pass
+  unchecked. Rules match a folded copy (invisible format characters dropped, space separators
+  and tabs as one space, digits of every script as ASCII, dashes as `-`, other characters NFKC;
+  superscripts, circled numbers and fractions kept; line breaks, look-alike letters of other
+  scripts and combining marks not mapped). Validators get the copy; masks replace the whole
+  original characters.
+- `guardrails_regex_pii_detector()` finds emails, phones, cards (12-19 digits, Luhn) and IBANs
+  (mod-97) as `pii:email|phone|card|iban`, replaces them with `[EMAIL_1]`-style placeholders and
+  restores them, matching the same folded copy as the safety rules. Any non-text part fails the
+  check. A card or IBAN failing its check is a near miss and doesn't stop the phone check (`+44 20 7946 0958` is redacted as a phone); a valid card or
+  IBAN next to other digits or words is still found. Placeholders are numbered per call: restore
+  only content derived from the same protected result, and not into automatically rendered or
+  fetched output (e.g. links) unless intended, as restoring puts personal data back.
+- Near misses are recorded, never enforced: OpenAI/Mistral scores at or above `near_miss_floor` on
+  their moderation configs (off unless set), validator-rejected safety matches, cards/IBANs
+  failing their check, and Bedrock entries with action `NONE` which are `detected` (detect mode) or
+  content filters rated LOW/MEDIUM/HIGH confidence and let through by the filter strength. Bedrock
+  violations are `BLOCKED`/`ANONYMIZED` entries (or the guardrail, when it intervened with none).
+  Requests use `outputScope="FULL"`, which per AWS does not apply to word filters and regexes, so
+  those are near misses only in detect mode. Matched text is never read.
+- Telemetry: `guardrails.verdicts`, `guardrails.violations`, `guardrails.near_misses` counters and
+  `guardrails.violation`, `guardrails.near_miss` events - rule ids and scores, never content.
 - `GuardrailsQualityVerification.of(...)` takes a prepared evaluator or evaluator scenario
   (`providers-and-data.md`); an errored evaluation is a `GuardrailsFailure`, not a quality verdict.
 - Guardrails are explicit calls - nothing in steps/agents/conversation invokes them. Call
-  `check_input` before and `check_output` after the model. Provider-backed moderation is the
-  `GuardrailsModeration` installed by the `OpenAI()`, `Mistral()` and `Bedrock()` adapters.
+  `check_input` before and `check_output` after the model.

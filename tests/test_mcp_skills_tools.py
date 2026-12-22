@@ -148,7 +148,7 @@ def _dynamic_server(files: Mapping[str, bytes], *, directories: bool = False) ->
 
 _A = "skill://a/SKILL.md"
 
-# --- FR-25: no retrieval ahead of need ---
+# --- no retrieval ahead of need ---
 
 
 @pytest.mark.asyncio
@@ -165,7 +165,7 @@ async def test_building_and_loading_tools_reads_no_file() -> None:
     assert not server.sent("resources/directory/read")
 
 
-# --- FR-35: catalog tool ---
+# --- catalog tool ---
 
 
 @pytest.mark.asyncio
@@ -279,7 +279,7 @@ async def test_tools_refuse_no_client_two_clients_of_one_identifier_and_a_low_li
             MCPSkillsClient.tools(docs, docs)
 
 
-# --- FR-30: identity and name collisions ---
+# --- identity and name collisions ---
 
 
 @pytest.mark.asyncio
@@ -327,7 +327,7 @@ async def test_a_name_repeated_on_one_server_is_not_prefixed() -> None:
     assert "- docs_a" not in description
 
 
-# --- FR-33: untrusted skill content ---
+# --- untrusted skill content ---
 
 
 @pytest.mark.asyncio
@@ -348,7 +348,7 @@ async def test_skill_body_reaches_the_model_only_as_a_tool_response() -> None:
     assert descriptions(after) == descriptions(tuple(before.values()))
 
 
-# --- FR-36: model-visible failures ---
+# --- model-visible failures ---
 
 
 @pytest.mark.asyncio
@@ -495,7 +495,7 @@ async def test_failure_of_a_file_names_the_uri_and_holds_no_content() -> None:
     assert secret.decode() not in message
 
 
-# --- FR-47, FR-44: the read tool ---
+# --- the read tool ---
 
 
 @pytest.mark.asyncio
@@ -618,7 +618,7 @@ async def test_read_skill_resource_of_a_missing_file_says_it_is_missing() -> Non
     assert "missing" in message
 
 
-# --- FR-31: directory reads of a skill with a file list ---
+# --- directory reads of a skill with a file list ---
 
 
 def _children(*names: str) -> list[Mapping[str, str]]:
@@ -655,7 +655,7 @@ async def test_directory_on_a_server_without_directory_reads_is_not_available() 
     assert not server.sent("resources/directory/read")
 
 
-# --- FR-56, FR-57: the search tool ---
+# --- the search tool ---
 
 
 @pytest.mark.asyncio
@@ -726,7 +726,7 @@ async def test_search_with_a_blank_query_asks_for_one() -> None:
     assert "query" in message
 
 
-# --- FR-62: activation registry ---
+# --- activation registry ---
 
 
 @pytest.mark.asyncio
@@ -798,7 +798,7 @@ async def test_a_failed_read_skill_keeps_the_activation() -> None:
     assert response == "g"
 
 
-# --- FR-54: concurrent use ---
+# --- concurrent use ---
 
 
 @pytest.mark.asyncio
@@ -821,7 +821,7 @@ async def test_concurrent_tool_calls_give_the_results_of_single_calls() -> None:
     assert responses == ["guide", "guide"]
 
 
-# --- FR-65, FR-39: clients skipped by the tools ---
+# --- clients skipped by the tools ---
 
 
 @pytest.mark.asyncio
@@ -901,7 +901,7 @@ async def test_search_skips_a_failing_client_on_every_call(
     assert len(_warnings(caplog, "skipped client")) == 2
 
 
-# --- FR-67, FR-69: dynamic skills ---
+# --- dynamic skills ---
 
 
 @pytest.mark.asyncio
@@ -1056,7 +1056,7 @@ async def test_directory_listing_adds_nothing_to_the_read_count() -> None:
     assert len(content) == _LIMIT - 1000
 
 
-# --- FR-42, NFR-2, NFR-3 ---
+# --- public exports ---
 
 
 def test_only_the_skills_client_of_the_extension_is_exported_from_draive_mcp() -> None:

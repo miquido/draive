@@ -1,8 +1,10 @@
-from typing import Literal
+from typing import Annotated, Literal
 
-from haiway import Configuration, Missing
+from haiway import Configuration, Missing, Validator
 from openai.types.realtime.realtime_audio_config_input_param import RealtimeAudioConfigInputParam
 from openai.types.realtime.realtime_audio_config_output_param import RealtimeAudioConfigOutputParam
+
+from draive.guardrails.moderation._providers import verified_near_miss_floor
 
 __all__ = (
     "OpenAIEmbeddingConfig",
@@ -66,8 +68,9 @@ class OpenAIRealtimeConfig(Configuration):
         ]
         | str
     ) = "gpt-realtime-2.1"
-    input_parameters: RealtimeAudioConfigInputParam
-    output_parameters: RealtimeAudioConfigOutputParam
+    # the api defaults apply to the parameters left out
+    input_parameters: RealtimeAudioConfigInputParam | Missing = Missing
+    output_parameters: RealtimeAudioConfigOutputParam | Missing = Missing
 
 
 class OpenAIEmbeddingConfig(Configuration):
@@ -113,3 +116,5 @@ class OpenAIModerationConfig(Configuration):
     violence_graphic_threshold: float | Missing = Missing
     illicit_threshold: float | Missing = Missing
     illicit_violent_threshold: float | Missing = Missing
+    # categories which are not violated but score at or above it are near misses
+    near_miss_floor: Annotated[float | Missing, Validator(verified_near_miss_floor)] = Missing

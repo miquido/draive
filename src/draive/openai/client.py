@@ -6,7 +6,6 @@ from haiway import State
 
 from draive.embedding import TextEmbedding
 from draive.generation import ImageGeneration
-from draive.guardrails import GuardrailsModeration
 from draive.models import GenerativeModel, RealtimeGenerativeModel
 from draive.openai.api import OpenAIAPI
 from draive.openai.embedding import OpenAIEmbedding
@@ -42,7 +41,10 @@ class OpenAI(
         azure_api_version: str | None = None,
         azure_deployment: str | None = None,
         timeout: float | None = None,
-        features: Collection[type[State]] | None = None,
+        features: Collection[
+            type[GenerativeModel | RealtimeGenerativeModel | TextEmbedding | ImageGeneration]
+        ]
+        | None = None,
         **extra: Any,
     ) -> None:
         super().__init__(
@@ -65,7 +67,6 @@ class OpenAI(
                     RealtimeGenerativeModel,
                     TextEmbedding,
                     ImageGeneration,
-                    GuardrailsModeration,
                 )
             )
         )
@@ -84,9 +85,6 @@ class OpenAI(
 
         if ImageGeneration in self._features:
             state.append(ImageGeneration(generating=self.generate_image))
-
-        if GuardrailsModeration in self._features:
-            state.append(GuardrailsModeration(input_checking=self.content_moderation))
 
         return state
 

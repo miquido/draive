@@ -104,8 +104,8 @@ class Tool(Protocol):
         ...
 
     @property
-    def parameters(self) -> ModelToolParametersSpecification | None:
-        """Parameter schema accepted by this tool, when declared."""
+    def parameters(self) -> ModelToolParametersSpecification:
+        """Parameter schema accepted by this tool."""
         ...
 
     @property

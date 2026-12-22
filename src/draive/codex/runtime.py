@@ -80,7 +80,8 @@ from draive.codex.process import (
 )
 from draive.codex.sessions import (
     SessionRecord,
-    bounded_mkdir,
+    bounded_missing_private_levels,
+    bounded_private_directory,
     read_session,
     save_session,
     session_lock,
@@ -124,13 +125,13 @@ async def _workspace(
         identifier = str(request.session.identifier)
         async with AsyncExitStack() as stack:
             try:
-                await bounded_mkdir(base, deadline=deadline, private=False)
+                await bounded_missing_private_levels(base, deadline=deadline)
                 mapping = await stack.enter_async_context(
                     session_lock(base, identifier, deadline=deadline)
                 )
                 root = session_place(base, identifier).root
-                await bounded_mkdir(root.parent, deadline=deadline)
-                await bounded_mkdir(root, deadline=deadline)
+                await bounded_private_directory(root.parent, deadline=deadline)
+                await bounded_private_directory(root, deadline=deadline)
             except TimeoutError:
                 raise CodexTimedOut("Codex timed out preparing its session lock") from None
             except OSError:

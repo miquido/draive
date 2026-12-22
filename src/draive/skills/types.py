@@ -24,6 +24,7 @@ from haiway import (
 
 from draive.models import ModelInstructions
 from draive.resources import ResourceContent
+from draive.resources._mime import is_text_mime_type, media_type
 from draive.tools.function import tool
 from draive.tools.types import Tool, ToolError
 
@@ -647,7 +648,7 @@ class Skill(State):
         tool : Tool
             Tool reading skill files.
         """
-        # owned by this tool alone, counts its reads of a dynamic skill (TDS-002 FR-68)
+        # owned by this tool alone, counts its reads of a dynamic skill
         reads: SkillReads = SkillReads()
 
         @tool(
@@ -698,8 +699,8 @@ class SkillReads:
     """The bytes one reader read of a dynamic skill and the rule turning a read file into a
     tool result; private to draive.
 
-    A reader is a tool of ``Skill.resources_tool`` (TDS-002 FR-68) or an activation of the MCP
-    skills tools (TDS-002 FR-67); each owns its own count.
+    A reader is a tool of ``Skill.resources_tool`` or an activation of the MCP
+    skills tools; each owns its own count.
     """
 
     __slots__ = ("_read",)
@@ -715,7 +716,7 @@ class SkillReads:
     ) -> bytes:
         """Count the bytes of ``content`` when ``skill`` is dynamic and return them."""
         data: bytes = content.to_bytes()
-        # a skill with a file list is verified against it instead (TDS-002 FR-26)
+        # a skill with a file list is verified against it instead
         if skill.resources == "dynamic":
             self._read += len(data)
 
@@ -839,7 +840,7 @@ class ParsedFrontmatter(State):
     ) -> Mapping[str, str]:
         """The values of a frontmatter a skill keeps in its meta: the string entries of
         ``metadata``, then the string values of the optional keys; any other value is left out,
-        which keeps a remote entry valid whatever these hold (TDS-002 FR-52)."""
+        which keeps a remote entry valid whatever these hold."""
         metadata: BasicValue = frontmatter.get("metadata")
         return {
             **(
@@ -880,7 +881,7 @@ class ParsedSkillFile(State):
         /,
     ) -> tuple[Mapping[str, BasicValue], ParsedSkillFile]:
         """Parse a UTF-8 ``SKILL.md`` as ``from_file`` does, parsing its YAML once, and map its
-        frontmatter, with every key, to JSON values (TDS-002 D-30, FR-10, FR-27).
+        frontmatter, with every key, to JSON values.
 
         Raises ``ValueError`` as ``from_file`` does, for content that is no UTF-8, for a
         frontmatter larger than 64 KiB, which is no mapping, nests nodes deeper than 8 or
@@ -888,9 +889,9 @@ class ParsedSkillFile(State):
         alias. The closing line is searched only within the characters a frontmatter of 64 KiB
         can take, and the body is normalized only once the frontmatter was parsed.
         """
-        # refused before parsing: YAML parses at about 2 s per MB on the event loop (TDS-002
-        # FR-10, FR-27); the closing line is searched as far as a frontmatter of the limit
-        # reaches: two characters a byte at most (`\r\n`), its last break, a closing line of five
+        # refused before parsing: YAML parses at about 2 s per MB on the event loop; the closing
+        # line is searched as far as a frontmatter of the limit reaches: two characters a byte at
+        # most (`\r\n`), its last break, a closing line of five
         source, body = _split_skill_file(
             content.decode("utf-8"),
             window=2 * _FRONTMATTER_LIMIT + 7,
@@ -956,15 +957,14 @@ _FRONTMATTER_LIMIT: Final[int] = 65_536  # 64 KiB
 
 # nodes a frontmatter ``ParsedSkillFile.with_values`` parses nests at most, its root mapping
 # the first: Agent Skills take 3, a string of the `metadata` map; PyYAML takes seconds for
-# flow collections nested hundreds deep within the size limit (TDS-002 FR-10, FR-27)
+# flow collections nested hundreds deep within the size limit
 _FRONTMATTER_DEPTH: Final[int] = 8
 
 
 class _UnaliasedLoader(yaml.SafeLoader):
     """A ``SafeLoader`` refusing every anchor and alias while composing, before any value is
-    constructed: nested aliases expand exponentially once mapped to JSON values (TDS-002
-    FR-10, FR-27); and refusing a node nested deeper than ``_FRONTMATTER_DEPTH`` before it is
-    read."""
+    constructed: nested aliases expand exponentially once mapped to JSON values; and refusing a node
+    nested deeper than ``_FRONTMATTER_DEPTH`` before it is read."""
 
     def __init__(
         self,
@@ -1141,7 +1141,7 @@ def _normalize_path(path: str) -> str:
 
 def _unterminated(text: str) -> str:
     # line breaks of any form become `\n`, the break ending the last line is no part of the
-    # text (TDS-002 FR-49); `\r\n` first, as one break
+    # text; `\r\n` first, as one break
     text = text.replace("\r\n", "\n")
     for line_break in _LINE_BREAKS:
         text = text.replace(line_break, "\n")
@@ -1150,9 +1150,9 @@ def _unterminated(text: str) -> str:
 
 
 def _is_textual_mime_type(mime_type: str) -> bool:
-    normalized: str = mime_type.partition(";")[0].lower()
+    normalized: str = media_type(mime_type)
     return (
-        normalized.startswith("text/")
+        is_text_mime_type(normalized)
         or normalized
         in {
             "application/javascript",

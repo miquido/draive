@@ -8,17 +8,21 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
-from haiway import Missing, TemporaryDirectory
+from haiway import BasicValue, Missing, TemporaryDirectory
 
 from draive.claude import (
     ClaudeCodeApiKey,
     ClaudeCodeConfig,
+    ClaudeCodeCredential,
     ClaudeCodeLaunch,
     ClaudeCodeNoSession,
-    ClaudeCodeResolvedCredential,
     ClaudeCodeSession,
 )
-from draive.claude._settings import file_tool_denials
+from draive.claude._settings import file_tool_denials, settings_value
+from draive.claude.launch import (
+    _prepare_arguments,  # pyright: ignore[reportPrivateUsage]
+    _prepare_files,  # pyright: ignore[reportPrivateUsage]
+)
 from draive.claude.workspace import ClaudeCodeWorkspace
 
 SECRET = "sk-ant-api03-secret-credential"
@@ -44,10 +48,13 @@ variable = next(
     None,
 )
 key = os.read(int(os.environ[variable]), 4096).decode() if variable else None
-# a local login is handed over as the credentials file of the configuration directory
-credentials_path = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR", "."), ".credentials.json")
-credentials_link = os.readlink(credentials_path) if os.path.islink(credentials_path) else None
-credentials = open(credentials_path).read() if os.path.exists(credentials_path) else None
+# a local login is reached in its own store, on macOS through links of the home
+login_links = {{
+    name: os.readlink(os.path.join(os.environ["HOME"], name))
+    if os.path.islink(os.path.join(os.environ["HOME"], name))
+    else None
+    for name in (".claude", "Library/Keychains")
+}}
 arguments = sys.argv[1:]
 initialize = None
 if "--await-initialize" in arguments:
@@ -242,8 +249,7 @@ if record:
                 "line": line,
                 "key": key,
                 "variable": variable,
-                "credentials_link": credentials_link,
-                "credentials": credentials,
+                "login_links": login_links,
                 "directory": os.getcwd(),
                 "text": text,
             }},
@@ -515,6 +521,23 @@ emit(
 if scenario == "echo":
     assistant({{"type": "text", "text": "echo: " + text}})
     result(result="echo: " + text)
+
+elif scenario == "login":
+    # as Claude Code reports a login it can not use, FAKE_CLAUDE_LOGIN selects what of it
+    reported = os.environ.get("FAKE_CLAUDE_LOGIN", "synthetic,failed").split(",")
+    reason = "Not logged in · Please run /login " + (key or "")
+    if "synthetic" in reported:
+        assistant({{"type": "text", "text": reason}}, error="authentication_failed")
+    if "subagent" in reported:  # of a subagent, not of the run
+        assistant(
+            {{"type": "text", "text": reason}},
+            error="authentication_failed",
+            parent_tool_use_id="toolu_subagent",
+        )
+    if "failed" in reported:
+        result(result=reason, is_error=True, terminal_reason="api_error")
+    else:
+        result(result="done")
 
 elif scenario == "bridge":
     # calls the draive tool FAKE_CLAUDE_BRIDGE_TOOL, answers with its text
@@ -888,7 +911,7 @@ def launch_for(
     *,
     prompt: str = "hello",
     instructions: str = "",
-    credential: ClaudeCodeResolvedCredential | Missing = ClaudeCodeApiKey(value=SECRET),  # noqa: B008
+    credential: ClaudeCodeCredential | Missing = ClaudeCodeApiKey(value=SECRET),  # noqa: B008
     session: ClaudeCodeSession = ClaudeCodeNoSession(),  # noqa: B008
     timeout: float = 30.0,
     grace: float = 2.0,
@@ -987,7 +1010,7 @@ def prepare_arguments(
     **arguments: Any,
 ) -> Sequence[str]:
     """Arguments of a launch."""
-    return ClaudeCodeLaunch.prepare_arguments(config, **arguments)
+    return _prepare_arguments(config, **arguments)
 
 
 def launch_files(
@@ -997,7 +1020,7 @@ def launch_files(
     workspace: ClaudeCodeWorkspace = WORKSPACE,
 ) -> Mapping[str, str]:
     """Contents of the files of a launch by their names."""
-    return ClaudeCodeLaunch.prepare_files(config, workspace=workspace)
+    return _prepare_files(config, workspace=workspace)
 
 
 def denials_of(
@@ -1016,10 +1039,14 @@ def rules_of(
     /,
     *,
     workspace: ClaudeCodeWorkspace = WORKSPACE,
-    **arguments: Any,
+    tools_server: Mapping[str, BasicValue] | None = None,
 ) -> list[str]:
     """Permission rules (``allow`` or ``deny``) of the settings of a launch."""
-    return settings_of(config, workspace=workspace, **arguments).get("permissions", {}).get(key, [])
+    return (
+        settings_of(config, workspace=workspace, tools_server=tools_server)
+        .get("permissions", {})
+        .get(key, [])
+    )
 
 
 def settings_of(
@@ -1027,10 +1054,10 @@ def settings_of(
     /,
     *,
     workspace: ClaudeCodeWorkspace = WORKSPACE,
-    **arguments: Any,
+    tools_server: Mapping[str, BasicValue] | None = None,
 ) -> Any:
     """Settings of a launch."""
-    return ClaudeCodeLaunch.prepare_settings(config, workspace=workspace, **arguments)
+    return settings_value(config, workspace, tools_server)
 
 
 def mcp_servers_of(

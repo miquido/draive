@@ -167,7 +167,7 @@ async def _entry(skill: Skill) -> Mapping[str, Any]:
         return _result(await _post(url, "skills/get", {"uri": uri}))["skill"]
 
 
-# --- FR-1, FR-2, FR-12 (3): declaration ---
+# --- declaration ---
 
 
 @pytest.mark.asyncio
@@ -187,7 +187,7 @@ async def test_server_without_skills_declares_no_extension() -> None:
     assert "resources" not in capabilities
 
 
-# --- FR-3, FR-6, FR-14: URIs and manifests ---
+# --- URIs and manifests ---
 
 
 @pytest.mark.asyncio
@@ -228,7 +228,7 @@ def test_dynamic_skill_is_refused_by_the_constructor() -> None:
         MCPServer(name="s", skills=[dynamic])
 
 
-# --- FR-7: digests and sizes ---
+# --- digests and sizes ---
 
 
 @pytest.mark.asyncio
@@ -243,7 +243,7 @@ async def test_file_entry_carries_size_and_sha256_digest_of_its_bytes() -> None:
     }
 
 
-# --- FR-4, FR-8: skills/list ---
+# --- skills/list ---
 
 
 @pytest.mark.asyncio
@@ -270,7 +270,7 @@ async def test_skills_list_refuses_a_cursor() -> None:
     assert error["code"] == -32602
 
 
-# --- FR-5, FR-8: skills/get ---
+# --- skills/get ---
 
 
 @pytest.mark.asyncio
@@ -305,7 +305,7 @@ async def test_skills_get_refuses_other_uris(params: Mapping[str, BasicValue]) -
     assert error["code"] == -32602
 
 
-# --- FR-9: skill files through resources/read ---
+# --- skill files through resources/read ---
 
 
 @pytest.mark.asyncio
@@ -389,7 +389,7 @@ async def test_skill_files_are_read_through_the_loader_per_request() -> None:
         entry = _result(await _post(url, "skills/get", {"uri": "skill://n/SKILL.md"}))["skill"]
 
     assert [first["contents"][0]["text"], second["contents"][0]["text"]] == ["one", "two"]
-    # the entry keeps the digest of the bytes read on entering (FR-17)
+    # the entry keeps the digest of the bytes read on entering
     [file] = [file for file in entry["resources"] if file["uri"] == "skill://n/a.md"]
     assert file["size"] == 3
 
@@ -411,7 +411,7 @@ async def test_directory_skill_is_prepared_and_read_by_an_application(tmp_path: 
     assert result["contents"][0]["text"] == "# A"
 
 
-# --- FR-10: frontmatter ---
+# --- frontmatter ---
 
 
 @pytest.mark.asyncio
@@ -606,7 +606,7 @@ def test_frontmatter_nesting_nine_nodes_is_refused() -> None:
 @pytest.mark.parametrize(
     "skill_file",
     [
-        _skill_file("other"),  # FR-49: the name differs from the skill's
+        _skill_file("other"),  # the name differs from the skill's
         b"---\nname: n\ndescription: Another description.\n---\nBody.\n",
         b"no frontmatter",
         b"---\nname: n\ndescription: The n skill.\n---\n\xe9",  # no UTF-8
@@ -683,7 +683,7 @@ def test_skill_file_with_a_malformed_tagged_value_is_refused(source: str) -> Non
         ParsedSkillFile.from_file(f"---\nname: a\ndescription: A.\n{source}\n---\nbody\n")
 
 
-# --- FR-11: clients not declaring the extension ---
+# --- clients not declaring the extension ---
 
 
 @pytest.mark.asyncio
@@ -709,7 +709,7 @@ async def test_client_not_declaring_the_extension_gets_method_not_found(
     assert skill_file["contents"][0]["uri"] == "skill://n/SKILL.md"
 
 
-# --- FR-12, FR-8: directory reads ---
+# --- directory reads ---
 
 
 @pytest.mark.asyncio
@@ -757,7 +757,7 @@ async def test_directory_read_refuses_other_uris_and_cursors(
     assert error["code"] == -32602
 
 
-# --- FR-13: size limits ---
+# --- size limits ---
 
 
 @pytest.mark.asyncio
@@ -807,7 +807,7 @@ async def test_skill_beyond_the_byte_limit_is_served_with_one_warning(
     assert "16777216 bytes" in warnings[0]
 
 
-# --- FR-15: configuration errors ---
+# --- configuration errors ---
 
 
 def test_two_skills_with_one_name_are_refused() -> None:
@@ -824,14 +824,14 @@ def test_skill_file_at_the_uri_of_a_resource_is_refused() -> None:
 
 @pytest.mark.parametrize("path", ["my file.md", "a\u00a0b.md", "x\u202e.md", "a\nb.md"])
 def test_skill_file_with_a_character_no_skill_uri_holds_is_refused(path: str) -> None:
-    # its clients would refuse the whole entry (FR-52)
+    # its clients would refuse the whole entry
     with pytest.raises(ValueError, match="Skill a has a file path"):
         MCPServer(name="s", skills=[_skill("a", files={path: b"x"})])
 
 
 @pytest.mark.parametrize("description", ["x\x1b[2J", "a\x00b", "a\x7fb", "a\x9bb", "a\x1b"])
 def test_skill_with_a_control_character_in_its_description_is_refused(description: str) -> None:
-    # its clients would refuse the whole entry (FR-52, D-72)
+    # its clients would refuse the whole entry
     skill: Skill = Skill.of("a", description=description, instructions="Use a.")
     with pytest.raises(ValueError, match="Skill a has a description with a control character"):
         MCPServer(name="s", skills=[skill])
@@ -864,7 +864,7 @@ async def test_frontmatter_nested_too_deeply_fails_entering() -> None:
             await server.__aenter__()
 
 
-# --- FR-16: failures while serving ---
+# --- failures while serving ---
 
 
 @pytest.mark.asyncio
@@ -888,7 +888,7 @@ async def test_loader_failure_while_reading_is_an_internal_error(
     )
 
 
-# --- FR-17: entry preparation ---
+# --- entry preparation ---
 
 
 @pytest.mark.asyncio
@@ -931,7 +931,7 @@ async def test_each_entering_prepares_a_new_serving_state() -> None:
     assert loader.calls == ["SKILL.md", "SKILL.md"]
 
 
-# --- FR-52: entry validation (the wire types the client decodes) ---
+# --- entry validation (the wire types the client decodes) ---
 
 
 def _file(uri: str) -> dict[str, BasicValue]:
@@ -1059,7 +1059,7 @@ def test_skill_uris_refuse_controls_spaces_separators_and_bidirectional_controls
     ]
 
 
-# --- FR-42 (2): wire types stay private ---
+# --- wire types stay private ---
 
 
 def test_wire_types_are_not_exported_from_draive_mcp() -> None:

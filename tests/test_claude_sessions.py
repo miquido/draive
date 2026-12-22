@@ -36,7 +36,7 @@ from draive.claude._storage import session_lock
 from draive.claude.workspace import ClaudeCodeWorkspace
 from draive.utils import ProcessingEvent
 from draive.utils._files import remove_tree
-from tests.test_claude_agent import _call, _Setup  # pyright: ignore[reportPrivateUsage]
+from tests.test_claude_agent import _call, _record_infos, _Setup  # pyright: ignore[reportPrivateUsage]
 
 _ISOLATED = ("directory", "HOME", "TMPDIR", "CLAUDE_CONFIG_DIR")
 # kept with the session, the temporary directory is a short one of the run
@@ -407,8 +407,10 @@ def test_a_session_root_needs_a_uuid(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_the_state_directory_open_to_others_is_reported_not_changed(
     tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    records: list[dict[str, Any]] = []
+    _record_infos(monkeypatch, records)
     state = tmp_path / "state"
     state.mkdir()
     state.chmod(0o755)
@@ -416,11 +418,13 @@ async def test_the_state_directory_open_to_others_is_reported_not_changed(
     (state / "runs").chmod(0o777)  # the one which is ours is always closed
     setup = _Setup(tmp_path, sessions=ClaudeCodeSessions(state_directory=str(state)))
 
-    with caplog.at_level("WARNING"):
-        async with setup.scope():
-            await _call(setup.agent("coder"), "hello", uuid4())
+    async with setup.scope():
+        await _call(setup.agent("coder"), "hello", uuid4())
 
-    assert "accessible by its group or others" in caplog.text
+    assert any(
+        record.get("attributes", {}).get("claude_code.state_directory_open") is True
+        for record in records
+    )
     assert stat.S_IMODE(state.stat().st_mode) == 0o755
     assert stat.S_IMODE((state / "runs").stat().st_mode) == 0o700
 

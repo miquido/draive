@@ -38,12 +38,13 @@ from draive.claude.config import (
     ClaudeCodeTelemetry,
 )
 from draive.claude.credentials import (
-    ClaudeCodeAccessToken,
     ClaudeCodeApiKey,
+    ClaudeCodeCredential,
+    ClaudeCodeLocalLogin,
     ClaudeCodeOAuthToken,
-    ClaudeCodeResolvedCredential,
 )
 from draive.claude.exceptions import ClaudeCodeUnavailable
+from draive.claude.login import login_environment
 from draive.claude.permissions import ClaudeCodePermissionHandling
 from draive.claude.sessions import (
     ClaudeCodeNewSession,
@@ -151,8 +152,8 @@ class ClaudeCodeLaunch(State):
         JSON Schema of the structured output, sent within the same message.
     credential
         The only credential of the run. A key or a token is handed over through a file
-        descriptor, the access token of a login is read by the process from the credentials file
-        the run prepared within its configuration directory - this is its value at the start.
+        descriptor, a local login is reached by the process in its own store - see
+        ``ClaudeCodeLocalLogin`` - in the store the workspace was prepared with.
     timeout
         Configured limit of the call in seconds, the one reported when it is exceeded.
     budget
@@ -183,7 +184,7 @@ class ClaudeCodeLaunch(State):
     additional_directories: Sequence[str]
     plugin_directories: Sequence[str]
     output_schema: Mapping[str, BasicValue] | Missing
-    credential: ClaudeCodeResolvedCredential | Missing
+    credential: ClaudeCodeCredential | Missing
     timeout: float
     budget: float
     grace: float
@@ -238,7 +239,11 @@ class ClaudeCodeLaunch(State):
     @property
     def redactions(self) -> Sequence[str]:
         """Values redacted from anything reported out of the process output."""
-        values: list[str] = [] if self.credential is Missing else [self.credential.value]
+        values: list[str] = (
+            [self.credential.value]
+            if isinstance(self.credential, ClaudeCodeApiKey | ClaudeCodeOAuthToken)
+            else []  # nothing of a login is known
+        )
         values.extend(
             self.environment[name]
             for name in _SENSITIVE_ENV
@@ -267,7 +272,7 @@ class ClaudeCodeLaunch(State):
         workspace: ClaudeCodeWorkspace,
         instructions: str = "",
         session: ClaudeCodeSession = _NO_SESSION,
-        credential: ClaudeCodeResolvedCredential | Missing = Missing,
+        credential: ClaudeCodeCredential | Missing = Missing,
         base_url: str | None = None,
         trace_context: Mapping[str, str] | None = None,
         resource_attributes: Mapping[str, str] | None = None,
@@ -291,7 +296,8 @@ class ClaudeCodeLaunch(State):
         session
             Persistence of the run within Claude Code sessions.
         credential
-            The only credential of the run.
+            The only credential of the run, a local login is reached in the store of the login
+            the workspace was prepared with.
         base_url
             Custom API endpoint.
         trace_context
@@ -320,29 +326,36 @@ class ClaudeCodeLaunch(State):
         Raises
         ------
         ClaudeCodeUnavailable
-            When account connectors are enabled and the credential can not use them, the
-            configuration of connectors or ``CLAUDE.md`` can not work, or the sandbox can not
-            start for its tools missing, or the initialize request exceeds the limit of Claude
-            Code, or with ``ClaudeCodeSandbox`` a path the configuration allows the run lies
-            within the private directory of the runs - see ``prepare_settings``.
+            When account connectors are enabled and the credential is not a local login, the
+            credential is a local login and the workspace was not prepared with one, or the
+            workspace was prepared with a local login and the credential is not one, the
+            configuration of connectors or ``CLAUDE.md`` can not work, or the
+            sandbox can not start for its tools missing, or the initialize request exceeds the
+            limit of Claude Code, or with ``ClaudeCodeSandbox`` a path the configuration allows
+            the run lies within the private directory of the runs, which holds the launch
+            directories and the roots of the other runs, or within the store of a local login.
         ValueError
             When ``tools_server`` is given and the configured MCP servers use the ``draive`` name.
         """
-        cls.verify_connectors(config, credential)
-        cls.verify_allowed_servers(config)
-        cls.verify_claude_md(config)
-        environment: Mapping[str, str] = cls.prepare_environment(
+        _verify_connectors(config, credential)
+        # policy: the store of the login is the one of the workspace, resolved once when it was
+        # prepared - a local login needs one, a run with other credentials gets nothing of it
+        if isinstance(credential, ClaudeCodeLocalLogin) != (workspace.login is not None):
+            raise ClaudeCodeUnavailable(
+                "a run with a local login needs a workspace prepared with a local login, a run"
+                " with other credentials one prepared without"
+            )
+
+        _verify_allowed_servers(config)
+        _verify_claude_md(config)
+        environment: Mapping[str, str] = _prepare_environment(
             config,
             workspace=workspace,
             base_url=base_url,
             trace_context=trace_context,
             resource_attributes=resource_attributes,
         )
-        settings: Mapping[str, BasicValue] = cls.prepare_settings(
-            config,
-            workspace=workspace,
-            tools_server=tools_server,
-        )
+        settings: Mapping[str, BasicValue] = settings_value(config, workspace, tools_server)
         if tools_server is not None:
             settings = _bridge_settings(settings, environment)
             environment = {**environment, **_bridge_environment(environment)}
@@ -351,11 +364,11 @@ class ClaudeCodeLaunch(State):
             # a default only, the inherited and configured environment of the run may undo it
             environment = {**_NEGOTIATION, **environment}
 
-        cls.verify_sandbox(config, environment)
+        _verify_sandbox_tools(config, environment)
         launch: Self = cls(
             binary=binary,
-            arguments=cls.prepare_arguments(config, session=session),
-            files=cls.prepare_files(config, workspace=workspace),
+            arguments=_prepare_arguments(config, session=session),
+            files=_prepare_files(config, workspace=workspace),
             environment=environment,
             workspace=workspace,
             prompt=json.dumps(
@@ -444,424 +457,231 @@ class ClaudeCodeLaunch(State):
         enabled: Mapping[str, bool] = enabled_plugins(config)
         return tuple(name for name in plugins if enabled.get(builtin_key(name)) is False)
 
-    @staticmethod
-    def prepare_settings(
-        config: ClaudeCodeConfig,
-        /,
-        *,
-        workspace: ClaudeCodeWorkspace,
-        tools_server: Mapping[str, BasicValue] | None = None,
-    ) -> Mapping[str, BasicValue]:
-        """Prepare the isolating settings, configured settings are merged over it.
 
-        The lists ``claudeMdExcludes``, ``allowedMcpServers`` and ``deniedMcpServers`` derived
-        from ``claude_md`` and ``connectors`` are not replaced by the configured settings, the
-        entries of the configured ones are added to them instead. ``claudeMdExcludes`` always
-        starts with the ``CLAUDE.md`` of the user. ``permissions.allow`` and ``permissions.deny``
-        start with the ``allowed_tools`` (the default ones when not set, and the draive tools)
-        and ``disallowed_tools`` of the configuration, followed by the configured ones, the
-        other ``permissions`` keys are kept as configured, ``defaultMode`` is the
-        ``permission_mode`` of the configuration and the settings can not give another. The
-        rules refusing the file tools what the sandbox hides are not among them, Claude Code
-        would apply them to the commands of the sandbox as well - see ``denied_tools`` of the
-        launch. The ``sandbox`` derived from ``sandbox`` of the configuration, when ``Bash`` is
-        among the tools, is merged with the configured one key by key, the configured keys win -
-        except lists within its ``filesystem`` and ``network``, which the configured entries are
-        added to. Reads of the home of the user, of the protected directories and of the
-        directories of the other runs are denied by it, except for the directories of this run -
-        the working and the additional ones, the private ones of ``workspace`` and the
-        ``allowed_reads`` of the configuration. Writes to the protected directories are denied
-        as well.
+def _prepare_files(
+    config: ClaudeCodeConfig,
+    /,
+    *,
+    workspace: ClaudeCodeWorkspace,
+) -> Mapping[str, str]:
+    if "Bash" not in config.tools:
+        return {}
 
-        Parameters
-        ----------
-        config
-            Configuration of the run.
-        workspace
-            Directories of the run, the working one among them. The sandbox of ``Bash`` denies
-            reading the ones holding the roots of all runs except for the root of this one, and
-            the protected ones.
-        tools_server
-            MCP server entry of the draive tools, allowed next to the configured servers when
-            connectors are allowed by an allowlist.
+    return {_SHELL_ENVIRONMENT_FILE: _shell_environment(config, workspace)}
 
-        Returns
-        -------
-        Mapping[str, BasicValue]
-            The settings, ``verbose`` is always set.
 
-        Raises
-        ------
-        ClaudeCodeUnavailable
-            When the commands of ``Bash`` are sandboxed and the configured working directory or
-            a path the configuration allows - the additional, plugin, ``allowed_reads`` and
-            ``allowed_writes`` ones and those of ``permissions`` and ``sandbox.filesystem`` of the
-            settings - is the private directory of the runs or lies within it in any spelling.
-            It holds the launch directories with the credentials of local logins.
-        """
-        return settings_value(config, workspace, tools_server)
+def _prepare_arguments(
+    config: ClaudeCodeConfig,
+    /,
+    *,
+    session: ClaudeCodeSession = _NO_SESSION,
+) -> Sequence[str]:
+    arguments: list[str] = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--setting-sources",
+        ",".join(config.setting_sources),
+        # the first line carries initialization settings which the process must confirm
+        "--await-initialize",
+        "--initialize-fields=settings,disallowedTools,additionalDirectories",
+        *derived_connectors(config, None).arguments,
+        "--no-chrome",
+        # the host answers what the rules do not decide, see ``ClaudeCodePermissionHandling``
+        "--permission-prompt-tool",
+        "stdio",
+        # an argument wins over ``ANTHROPIC_MODEL`` of the environment and of the loaded
+        # settings, a setting does not
+        "--model",
+        config.model,
+        "--tools",
+        ",".join(config.tools),
+        *_plugin_arguments(config),
+        *_session_arguments(session),
+        # also without the deltas, the API requests of the main agent report their usage
+        # only within the stream
+        "--include-partial-messages",
+    ]
+    # Only what has no setting nor a field of the initialize request is an argument, none of
+    # them grows with the configuration - the session and turn limits, the model, which wins
+    # over ``ANTHROPIC_MODEL`` only as an argument, ``--tools``, a short list of names, and
+    # the flags selecting the sources and the initialization. The settings (``verbose`` among
+    # them), MCP servers, subagents, instructions, rules, directories, plugins and the output
+    # schema are sent within the initialize request, see ``run_process``
+    if config.max_turns is not Missing:
+        arguments.extend(("--max-turns", str(config.max_turns)))
 
-    @staticmethod
-    def prepare_files(
-        config: ClaudeCodeConfig,
-        /,
-        *,
-        workspace: ClaudeCodeWorkspace,
-    ) -> Mapping[str, str]:
-        """Prepare the contents of the files the process reads.
+    if config.max_budget_usd is not Missing:
+        arguments.extend(("--max-budget-usd", str(config.max_budget_usd)))
 
-        Only the shell environment file is among them, when ``Bash`` is among the tools - the
-        settings, MCP servers, subagents and instructions are sent within the initialize request.
+    return tuple(arguments)
 
-        Parameters
-        ----------
-        config
-            Configuration of the run.
-        workspace
-            Directories of the run, see ``prepare_settings``.
 
-        Returns
-        -------
-        Mapping[str, str]
-            Contents of the files by their names.
-        """
-        if "Bash" not in config.tools:
-            return {}
+def _prepare_environment(
+    config: ClaudeCodeConfig,
+    /,
+    *,
+    workspace: ClaudeCodeWorkspace,
+    base_url: str | None = None,
+    trace_context: Mapping[str, str] | None = None,
+    resource_attributes: Mapping[str, str] | None = None,
+) -> Mapping[str, str]:
+    environment: dict[str, str] = {
+        name: os.environ[name]
+        for name in (*_INHERITED_ENV, *config.inherit_env)
+        if name in os.environ
+    }
+    environment.update(
+        {
+            "HOME": workspace.home,
+            "TMPDIR": workspace.temporary_directory,
+            "CLAUDE_CONFIG_DIR": workspace.config_directory,
+            # sandboxed `Bash` takes its temporary directory from here, a short one
+            # when it is sandboxed - the process itself keeps the private one
+            "CLAUDE_CODE_TMPDIR": workspace.temporary_directory
+            if workspace.sandbox_temporary is Missing
+            else workspace.sandbox_temporary,
+            "DISABLE_AUTOUPDATER": "1",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS": "1",
+            "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS": "1",
+            "CLAUDE_CODE_MCP_ALLOWLIST_ENV": "1",
+        }
+    )
+    # ``CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`` is never set - Claude Code forces the permission mode
+    # to ``default`` with it. The shell environment file hides the process variables from
+    # every Bash command, see ``credential_variables``.
+    if base_url:
+        environment["ANTHROPIC_BASE_URL"] = base_url
 
-        return {_SHELL_ENVIRONMENT_FILE: _shell_environment(config, workspace)}
+    if workspace.login is not None:
+        environment.update(login_environment(workspace.login, os.environ))
 
-    @staticmethod
-    def prepare_arguments(
-        config: ClaudeCodeConfig,
-        /,
-        *,
-        session: ClaudeCodeSession = _NO_SESSION,
-    ) -> Sequence[str]:
-        """Prepare the arguments running Claude Code headless within the given configuration.
+    environment.update(derived_connectors(config, None).environment)
+    environment.update(derived_claude_md(config, workspace).environment)
 
-        Parameters
-        ----------
-        config
-            Configuration of the run.
-        session
-            Persistence of the run within Claude Code sessions.
+    match config.compaction:
+        case ClaudeCodeAutoCompaction(percent=percent, window=window):
+            if percent is not Missing:
+                environment["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = str(percent)
 
-        Returns
-        -------
-        Sequence[str]
-            Arguments of the executable. The prompt is not among them, it is sent to the input.
-        """
-        arguments: list[str] = [
-            "-p",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--setting-sources",
-            ",".join(config.setting_sources),
-            # the first line carries initialization settings which the process must confirm
-            "--await-initialize",
-            "--initialize-fields=settings,disallowedTools,additionalDirectories",
-            *derived_connectors(config, None).arguments,
-            "--no-chrome",
-            # the host answers what the rules do not decide, see ``ClaudeCodePermissionHandling``
-            "--permission-prompt-tool",
-            "stdio",
-            # an argument wins over ``ANTHROPIC_MODEL`` of the environment and of the loaded
-            # settings, a setting does not
-            "--model",
-            config.model,
-            "--tools",
-            ",".join(config.tools),
-            *_plugin_arguments(config),
-            *_session_arguments(session),
-            # also without the deltas, the API requests of the main agent report their usage
-            # only within the stream
-            "--include-partial-messages",
-        ]
-        # Only what has no setting nor a field of the initialize request is an argument, none of
-        # them grows with the configuration - the session and turn limits, the model, which wins
-        # over ``ANTHROPIC_MODEL`` only as an argument, ``--tools``, a short list of names, and
-        # the flags selecting the sources and the initialization. The settings (``verbose`` among
-        # them), MCP servers, subagents, instructions, rules, directories, plugins and the output
-        # schema are sent within the initialize request, see ``run_process``
-        if config.max_turns is not Missing:
-            arguments.extend(("--max-turns", str(config.max_turns)))
+            if window is not Missing:
+                environment["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(window)
 
-        if config.max_budget_usd is not Missing:
-            arguments.extend(("--max-budget-usd", str(config.max_budget_usd)))
+        case ClaudeCodeNoCompaction():
+            pass  # disabled by the settings
 
-        return tuple(arguments)
-
-    @staticmethod
-    def prepare_environment(
-        config: ClaudeCodeConfig,
-        /,
-        *,
-        workspace: ClaudeCodeWorkspace,
-        base_url: str | None = None,
-        trace_context: Mapping[str, str] | None = None,
-        resource_attributes: Mapping[str, str] | None = None,
-        parent: Mapping[str, str] | None = None,
-    ) -> Mapping[str, str]:
-        """Prepare the environment of the process, nothing is taken from the parent besides a few
-        connectivity variables.
-
-        Parameters
-        ----------
-        config
-            Configuration of the run.
-        workspace
-            Directories of the run, the process gets its private ones.
-        base_url
-            Custom API endpoint, i.e. a gateway.
-        trace_context
-            Trace context of the executing agent, ``traceparent`` and ``tracestate``.
-        resource_attributes
-            Resource attributes of the exported telemetry in addition to the configured ones.
-        parent
-            Environment inherited from, the one of the process by default.
-
-        Returns
-        -------
-        Mapping[str, str]
-            Environment of the process, without the credential descriptor.
-        """
-        environment: dict[str, str] = dict(
-            ClaudeCodeLaunch.inherited_environment(parent, extra=config.inherit_env),
-        )
+    if config.telemetry is not Missing:
         environment.update(
-            {
-                "HOME": workspace.home,
-                "TMPDIR": workspace.temporary_directory,
-                "CLAUDE_CONFIG_DIR": workspace.config_directory,
-                # sandboxed `Bash` takes its temporary directory from here, a short one
-                # when it is sandboxed - the process itself keeps the private one
-                "CLAUDE_CODE_TMPDIR": workspace.temporary_directory
-                if workspace.sandbox_temporary is Missing
-                else workspace.sandbox_temporary,
-                "DISABLE_AUTOUPDATER": "1",
-                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
-                "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS": "1",
-                "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS": "1",
-                "CLAUDE_CODE_MCP_ALLOWLIST_ENV": "1",
-            }
+            _telemetry_environment(config.telemetry, trace_context, resource_attributes)
         )
-        # ``CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`` is never set - Claude Code forces the permission mode
-        # to ``default`` with it. The shell environment file hides the process variables from
-        # every Bash command, see ``credential_variables``.
-        if base_url:
-            environment["ANTHROPIC_BASE_URL"] = base_url
 
-        environment.update(derived_connectors(config, None).environment)
-        environment.update(derived_claude_md(config, workspace).environment)
+    if "Bash" in config.tools:
+        # the process reads the file into every command, including excluded ones
+        environment["CLAUDE_ENV_FILE"] = join(workspace.launch_directory, _SHELL_ENVIRONMENT_FILE)
 
-        match config.compaction:
-            case ClaudeCodeAutoCompaction(percent=percent, window=window):
-                if percent is not Missing:
-                    environment["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = str(percent)
+    environment.update(config.env)
+    return environment
 
-                if window is not Missing:
-                    environment["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(window)
 
-            case ClaudeCodeNoCompaction():
-                pass  # disabled by the settings
-
-        if config.telemetry is not Missing:
-            environment.update(
-                _telemetry_environment(config.telemetry, trace_context, resource_attributes)
-            )
-
-        if "Bash" in config.tools:
-            # the process reads the file into every command, including excluded ones
-            environment["CLAUDE_ENV_FILE"] = join(
-                workspace.launch_directory, _SHELL_ENVIRONMENT_FILE
-            )
-
-        environment.update(config.env)
-        return environment
-
-    @staticmethod
-    def inherited_environment(
-        parent: Mapping[str, str] | None = None,
-        /,
-        *,
-        extra: Sequence[str] = (),
-    ) -> Mapping[str, str]:
-        """Pick the variables a process inherits - connectivity ones and the given extra names.
-
-        Parameters
-        ----------
-        parent
-            Environment inherited from, the one of the process by default.
-        extra
-            Names of additional variables to take.
-
-        Returns
-        -------
-        Mapping[str, str]
-            The inherited variables which are set.
-        """
-        source: Mapping[str, str] = os.environ if parent is None else parent
-        return {name: source[name] for name in (*_INHERITED_ENV, *extra) if name in source}
-
-    @staticmethod
-    def verify_connectors(
-        config: ClaudeCodeConfig,
-        credential: ClaudeCodeResolvedCredential | Missing,
-        /,
-    ) -> None:
-        """Refuse account connectors with a credential which can not use them.
-
-        Parameters
-        ----------
-        config
-            Configuration of the run.
-        credential
-            The resolved credential of the run.
-
-        Raises
-        ------
-        ClaudeCodeUnavailable
-            When connectors are enabled and the credential does not declare ``user:mcp_servers``.
-        """
-        match config.connectors:
-            case ClaudeCodeNoConnectors():
-                return
-
-            case ClaudeCodeAccountConnectors():
-                pass
-
-        if credential is Missing:
-            raise ClaudeCodeUnavailable("account connectors need a ClaudeCodeLocalLogin credential")
-
-        match credential:
-            case ClaudeCodeAccessToken(scopes=scopes) if _CONNECTORS_SCOPE in scopes:
-                return
-
-            case ClaudeCodeAccessToken():
-                raise ClaudeCodeUnavailable(
-                    f"the login has no '{_CONNECTORS_SCOPE}' scope, log in again with"
-                    " `claude /login` on a claude.ai account"
-                )
-
-            case ClaudeCodeApiKey() | ClaudeCodeOAuthToken():
-                raise ClaudeCodeUnavailable(
-                    "account connectors need a ClaudeCodeLocalLogin, an API key or a token of"
-                    f" `claude setup-token` has no '{_CONNECTORS_SCOPE}' scope"
-                )
-
-    @staticmethod
-    def verify_sandbox(
-        config: ClaudeCodeConfig,
-        environment: Mapping[str, str],
-        /,
-    ) -> None:
-        """Refuse a sandbox which can not start for its tools missing.
-
-        Claude Code builds its sandbox of bubblewrap and relays the network of its commands with
-        socat on Linux, and it fails every command - or itself - without either of them.
-
-        Parameters
-        ----------
-        config
-            Configuration of the run.
-        environment
-            Environment of the process, its ``PATH`` is where the tools are looked up.
-
-        Raises
-        ------
-        ClaudeCodeUnavailable
-            When the commands of ``Bash`` are sandboxed, on Linux, and ``bwrap`` or ``socat`` is
-            not found within the ``PATH`` of the process.
-        """
-        if not is_linux() or not config.sandboxes_bash:
+def _verify_connectors(
+    config: ClaudeCodeConfig,
+    credential: ClaudeCodeCredential | Missing,
+    /,
+) -> None:
+    # only a local login can use them - whether its account allows them is reported by
+    # Claude Code after the run started, as connectors it could not use
+    match config.connectors:
+        case ClaudeCodeNoConnectors():
             return
 
-        path: str = environment.get("PATH", os.defpath)
-        for tool, package in _SANDBOX_TOOLS:
-            if shutil.which(tool, path=path) is None:
+        case ClaudeCodeAccountConnectors():
+            pass
+
+    if credential is Missing:
+        raise ClaudeCodeUnavailable("account connectors need a ClaudeCodeLocalLogin credential")
+
+    match credential:
+        case ClaudeCodeLocalLogin():
+            return
+
+        case ClaudeCodeApiKey() | ClaudeCodeOAuthToken():
+            raise ClaudeCodeUnavailable(
+                "account connectors need a ClaudeCodeLocalLogin, an API key or a token of"
+                f" `claude setup-token` has no '{_CONNECTORS_SCOPE}' scope"
+            )
+
+
+def _verify_sandbox_tools(
+    config: ClaudeCodeConfig,
+    environment: Mapping[str, str],
+    /,
+) -> None:
+    # Claude Code builds its sandbox of bubblewrap and relays the network of its commands
+    # with socat on Linux, and it fails every command - or itself - without either of them
+    if not is_linux() or not config.sandboxes_bash:
+        return
+
+    path: str = environment.get("PATH", os.defpath)
+    for tool, package in _SANDBOX_TOOLS:
+        if shutil.which(tool, path=path) is None:
+            raise ClaudeCodeUnavailable(
+                f"the sandbox of Claude Code needs '{tool}' (package '{package}') within the"
+                " PATH of the process, install it or use ClaudeCodeNoSandbox()"
+            )
+
+
+def _verify_claude_md(
+    config: ClaudeCodeConfig,
+    /,
+) -> None:
+    match config.claude_md:
+        case ClaudeCodeNoClaudeMd():
+            return
+
+        case ClaudeCodeProjectClaudeMd(additional_directories=additional):
+            if config.directory is Missing:
                 raise ClaudeCodeUnavailable(
-                    f"the sandbox of Claude Code needs '{tool}' (package '{package}') within the"
-                    " PATH of the process, install it or use ClaudeCodeNoSandbox()"
+                    "loading CLAUDE.md of the working directory needs the directory of the"
+                    " configuration"
                 )
 
-    @staticmethod
-    def verify_claude_md(
-        config: ClaudeCodeConfig,
-        /,
-    ) -> None:
-        """Refuse loading ``CLAUDE.md`` which can not work with the rest of the configuration.
+            match additional:
+                case ClaudeCodeLoadAdditionalClaudeMd():
+                    return
 
-        Parameters
-        ----------
-        config
-            Configuration of the run.
+                case ClaudeCodeSkipAdditionalClaudeMd():
+                    for other in config.additional_directories:
+                        if any(char in other for char in _GLOB_CHARACTERS):
+                            raise ClaudeCodeUnavailable(
+                                f"additional directory '{other}' has glob characters, its"
+                                " CLAUDE.md can not be excluded"
+                            )
 
-        Raises
-        ------
-        ClaudeCodeUnavailable
-            When ``CLAUDE.md`` of the working directory is loaded without the ``directory`` of the
-            configuration, or the additional directories are excluded and one has glob characters.
-        """
-        match config.claude_md:
-            case ClaudeCodeNoClaudeMd():
-                return
 
-            case ClaudeCodeProjectClaudeMd(additional_directories=additional):
-                if config.directory is Missing:
-                    raise ClaudeCodeUnavailable(
-                        "loading CLAUDE.md of the working directory needs the directory of the"
-                        " configuration"
-                    )
+def _verify_allowed_servers(
+    config: ClaudeCodeConfig,
+    /,
+) -> None:
+    match config.connectors:
+        case ClaudeCodeNoConnectors():
+            return
 
-                match additional:
-                    case ClaudeCodeLoadAdditionalClaudeMd():
-                        return
+        case ClaudeCodeAccountConnectors(allowed=allowed):
+            match allowed:
+                case ClaudeCodeAllConnectors():
+                    return
 
-                    case ClaudeCodeSkipAdditionalClaudeMd():
-                        for other in config.additional_directories:
-                            if any(char in other for char in _GLOB_CHARACTERS):
-                                raise ClaudeCodeUnavailable(
-                                    f"additional directory '{other}' has glob characters, its"
-                                    " CLAUDE.md can not be excluded"
-                                )
-
-    @staticmethod
-    def verify_allowed_servers(
-        config: ClaudeCodeConfig,
-        /,
-    ) -> None:
-        """Refuse an allowlist of connectors which can not allow the configured MCP servers.
-
-        Parameters
-        ----------
-        config
-            Configuration of the run.
-
-        Raises
-        ------
-        ClaudeCodeUnavailable
-            When connectors are allowed by URLs and a configured MCP server has a name which an
-            allowlist can not match.
-        """
-        match config.connectors:
-            case ClaudeCodeNoConnectors():
-                return
-
-            case ClaudeCodeAccountConnectors(allowed=allowed):
-                match allowed:
-                    case ClaudeCodeAllConnectors():
-                        return
-
-                    case ClaudeCodeConnectorsAt():
-                        for name in config.mcp_servers:
-                            if _ALLOWED_SERVER_NAME.fullmatch(name) is None:
-                                raise ClaudeCodeUnavailable(
-                                    f"MCP server '{name}' can not be allowed next to the allowed"
-                                    " connectors, its name has to be made of letters, digits,"
-                                    " '_' and '-'"
-                                )
+                case ClaudeCodeConnectorsAt():
+                    for name in config.mcp_servers:
+                        if _ALLOWED_SERVER_NAME.fullmatch(name) is None:
+                            raise ClaudeCodeUnavailable(
+                                f"MCP server '{name}' can not be allowed next to the allowed"
+                                " connectors, its name has to be made of letters, digits,"
+                                " '_' and '-'"
+                            )
 
 
 def _plugin_arguments(
@@ -869,7 +689,7 @@ def _plugin_arguments(
     /,
 ) -> Sequence[str]:
     # runs with skills get it as every run does: Claude Code 2.1.348 reaches no skills of the
-    # bridge with or without it (TDS-002 FR-60, D-58)
+    # bridge with or without it
     if not config.plugin_directories:
         return ("--disable-slash-commands",)  # plugins bring their own
 

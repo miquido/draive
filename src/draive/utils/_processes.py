@@ -1,19 +1,21 @@
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from functools import partial
 from typing import Final, final
 
 from haiway import Subprocess, SubprocessException, SubprocessMarker, ctx
 
+from draive.utils._deadline import Deadline
 from draive.utils._pipes import Lines, StderrTail, discarding
-from draive.utils._tasks import completed, supervised
+from draive.utils._tasks import completed, supervised, unwound
 
 __all__ = (
     "OUTPUT_DRAIN",
     "ProcessHold",
     "ProcessStartFailed",
     "ProcessStopFailed",
+    "TurnStop",
     "held_process",
 )
 
@@ -89,6 +91,132 @@ class ProcessHold:
         kept for them.
         """
         self._released.set()
+
+
+@final
+class TurnStop:
+    """The deadline of a turn of a held process and the one way to stop the turn.
+
+    The stop begins once, by the deadline or by `stop`: the descendants of the process are
+    recorded, the turn is interrupted - which keeps its session resumable - and its end is waited
+    for, the interrupt and the wait bounded by the grace together. Then the process is released to
+    its hold, also when any of it failed. Nothing is recorded or interrupted when no turn runs or
+    the turn ended already. Settling ends the stop without the release, the process ends on its
+    own then. The deadline stops the process also while whoever consumes the turn is suspended.
+    """
+
+    __slots__ = (
+        "_ended",
+        "_escalation",
+        "_expired",
+        "_grace",
+        "_hold",
+        "_interrupt",
+        "_on_stop",
+        "_settled",
+        "_timer",
+    )
+
+    def __init__(
+        self,
+        hold: ProcessHold,
+        /,
+        *,
+        deadline: Deadline,
+        grace: float,
+        interrupt: Callable[[], Callable[[], Awaitable[None]] | None],
+        on_stop: Callable[[bool], None],
+    ) -> None:
+        self._hold: ProcessHold = hold
+        self._grace: float = grace
+        # gives the interrupt of the turn which runs, None when nothing runs which it would stop
+        self._interrupt: Callable[[], Callable[[], Awaitable[None]] | None] = interrupt
+        # told whether the deadline began the stop, once it begins
+        self._on_stop: Callable[[bool], None] = on_stop
+        self._ended: asyncio.Event = asyncio.Event()
+        self._expired: bool = False
+        self._settled: bool = False
+        self._escalation: asyncio.Task[None] | None = None
+        self._timer: asyncio.TimerHandle = asyncio.get_running_loop().call_at(
+            deadline.at, self._expire
+        )
+
+    @property
+    def expired(self) -> bool:
+        return self._expired
+
+    @property
+    def settled(self) -> bool:
+        return self._settled
+
+    def _expire(self) -> None:
+        self._expired = True
+        self.stop()
+
+    def stop(self) -> None:
+        """Begin stopping the turn, once - nothing is stopped once settled."""
+        if self._escalation is not None or self._settled:
+            return
+
+        self._on_stop(self._expired)
+        self._escalation = asyncio.create_task(self._escalate())
+
+    async def _escalate(self) -> None:
+        try:
+            if not self._ended.is_set() and (interrupt := self._interrupt()) is not None:
+                # taken while the process is the parent of what its tools run - the interrupt
+                # stops them, which can leave what they detached without a parent
+                await self._hold.process.snapshot()
+                try:
+                    async with asyncio.timeout(self._grace):
+                        await interrupt()
+                        await self._ended.wait()
+
+                except TimeoutError, OSError, ValueError:
+                    pass  # the process is released next
+
+        finally:
+            if not self._settled:  # settling ended the stop, the run ends on its own
+                self._hold.release()
+
+    def turn_ended(self) -> None:
+        """The turn ended or nothing else will arrive, the stop waits no longer for it."""
+        self._ended.set()
+
+    def settle(self) -> None:
+        """The run ends on its own, nothing is to be stopped or released anymore."""
+        self._settled = True
+        self._timer.cancel()
+        if self._escalation is not None:
+            self._escalation.cancel()
+
+    async def stopped(self) -> None:
+        """Wait until the stop which began is done, also when the caller is cancelled - which is
+        propagated then. Nothing is stopped by the deadline anymore.
+
+        Raises
+        ------
+        Exception
+            What the stop failed with, other than writing the interrupt - the process was
+            released nonetheless.
+        """
+        self._timer.cancel()
+        if (escalation := self._escalation) is None:
+            return
+
+        try:
+            await unwound(escalation)
+
+        except asyncio.CancelledError:
+            if not escalation.cancelled() and (error := escalation.exception()) is not None:
+                # the cancellation wins, the failure is not dropped silently - its message can
+                # carry sensitive data, the type only
+                ctx.log_error(f"Stopping a turn failed with {type(error).__name__}")
+
+            raise
+
+        if not escalation.cancelled():  # cancelled only by settling, the run ended on its own
+            escalation.result()
 
 
 async def _owned(

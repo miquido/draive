@@ -36,11 +36,11 @@ async with ctx.scope(
 Runs authenticate with the key or the token you give - never with the login of the user, unless you
 give a `ClaudeCodeLocalLogin` (see
 [Account connectors and local login](#account-connectors-and-local-login)). A key or a token is
-passed through a file descriptor, and the access token of a local login through a credentials file
-of the run, so neither is part of the arguments or the environment of the process, and the process
-has its own private home, so the sessions, keychain and settings of a logged in Claude Code are out
-of its reach. When Claude Code reports to authenticate in any other way the run is stopped, and
-entering the scope without a credential fails.
+passed through a file descriptor, so it is not part of the arguments or the environment of the
+process, and the process has its own private home, so the sessions, keychain and settings of a
+logged in Claude Code are out of its reach - a local login is the one exception, its store is
+reached on purpose. When Claude Code reports to authenticate in any other way the run is stopped,
+and entering the scope without a credential fails.
 
 The built-in plugins of Claude Code are disabled. A plugin which the organization of the account
 enforces can not be disabled by any setting - it is logged as enforced, not as a leak of the
@@ -55,7 +55,7 @@ isolation. A built-in plugin which the isolating settings do not know is logged 
 
 A credential is exactly one of the kinds - there is no pair of keys to choose between. Keys and
 tokens can not be empty or larger than 4096 bytes, so they fit the pipe they are handed over
-through; the access token read from a login has the same bounds.
+through.
 
 The `claude` executable is resolved from `binary=`, `CLAUDE_CODE_BINARY` and the `PATH`.
 
@@ -78,8 +78,9 @@ Nothing allows the tools of connectors for you - add them to `allowed_tools`, i.
 Connectors need a token with the `user:mcp_servers` scope. API keys and `claude setup-token` tokens
 never have it, so a run which asks for connectors with them fails with `ClaudeCodeUnavailable`
 instead of silently seeing no tools. A `claude /login` login of a claude.ai account does have it,
-`ClaudeCodeLocalLogin` uses it - a login without the scope fails with `ClaudeCodeUnavailable` when
-connectors are requested:
+`ClaudeCodeLocalLogin` uses it. Nothing about the login is checked before the run - connectors which
+the account can not use (a login without the scope included) are reported by Claude Code once the
+run has started, as unavailable connectors (see below):
 
 ```python
 from draive import ctx
@@ -110,49 +111,76 @@ async with ctx.scope(
 `allowed_tools` replaces the allowed set derived from `tools`, list the configured tools there too
 if they are wanted.
 
-The login has to be made on this machine, as the user the process runs as. Every run reads the login
-from where Claude Code stores it - the keychain on macOS (through `/usr/bin/security`),
-`<config directory>/.credentials.json` elsewhere - and keeps only its access token (valid for a few
-hours), the expiry and the scopes of it, never the refresh token. It writes them to a credentials
-file in its private launch directory (mode `0600`). The configuration directory of the run links
-that file as its `.credentials.json`, so the run still has its private home and configuration and
-never gets the directory of the login, which the file tools and the sandboxed `Bash` can not read -
-`Bash` under `ClaudeCodeNoSandbox` runs unconfined and can reach the stored login, the keychain on
-macOS too, wherever the permissions of the user allow it. The file tools `Read` and `Edit` are
-denied on the `.credentials.json` of the run, forked sessions never copy the link, and the link is
-removed when the run ends.
-
-While the run lasts, the stored login is read again every 15 seconds, and at once when the API
-rejects the token (a retry with HTTP 401). The file is rewritten atomically when the token, its
-expiry or its scopes changed, and Claude Code reads it before every request (as verified with Claude
-Code 2.1.346), so a login renewed meanwhile is picked up without restarting the run. Claude Code
-gives up about 1.5 seconds after the first 401, and the immediate read happens when the stream of
-the run reaches its retry event - a consumer which stops reading the stream for longer than that
-relies on the 15 second read, so a login renewed within the last 15 seconds before the rejection may
-not reach the run in time. A failure of reading or rewriting is logged and the run keeps the file as
-it is.
+The login has to be made on this machine, as the user the process runs as. draive never reads,
+validates, copies or watches it - no token of it is ever within draive. Each run points its Claude
+Code at the store of the login with `CLAUDE_SECURESTORAGE_CONFIG_DIR`, set in the environment of
+that run only, while the run keeps its private home and its own configuration directory. Claude Code
+itself reads the login there, renews it (the refresh) and locks it, so a run which starts near the
+expiry of the token renews the login for everyone, and concurrent runs share one refresh (verified
+with Claude Code 2.1.353 on macOS and Linux: two or three runs on a token about to expire sent
+exactly one refresh request). The Claude Code of the user works on the same store and lock.
 
 `config_directory` is `None` by default, the directory the Claude Code of the user uses -
-`CLAUDE_CONFIG_DIR` of the environment, `~/.claude` otherwise. On macOS it also selects the keychain
-item the way Claude Code names it: `Claude Code-credentials` without a directory and without
-`CLAUDE_CONFIG_DIR`, otherwise `Claude Code-credentials-<suffix>`, where the suffix is the first 8
-hexadecimal digits of the SHA-256 of the directory string - `config_directory` after `~` expansion,
-`CLAUDE_CONFIG_DIR` exactly as it is set. The string has to be the same one the Claude Code of the
-user gets as `CLAUDE_CONFIG_DIR`, so an explicit `"~/.claude"` does not select the default item. An
-empty `CLAUDE_CONFIG_DIR` counts as unset, as it does for Claude Code, and an empty
-`config_directory` is refused. The account of the item is `USER`, or the login name when it is not
-set.
+`CLAUDE_CONFIG_DIR` of the environment, `~/.claude` otherwise. An empty `CLAUDE_CONFIG_DIR` counts
+as unset, as it does for Claude Code, and an empty `config_directory` is refused. The directory has
+to be absolute once `~` is expanded - Claude Code would resolve a relative one against the working
+directory of the run, which is not where draive protects it: a relative `config_directory` fails the
+validation of the state, a relative `CLAUDE_CONFIG_DIR` fails the run with `ClaudeCodeUnavailable`.
+Only `~` of `config_directory` is expanded, the directory is passed exactly as spelled - on macOS
+Claude Code derives the name of the keychain item from the exact string
+(`Claude Code-credentials-<suffix>`, where the suffix is the first 8 hexadecimal digits of the
+SHA-256 of it), so the string has to be the same one the Claude Code of the user gets as
+`CLAUDE_CONFIG_DIR`. A different spelling of the same directory, `/var/...` for `/private/var/...`
+or an explicit `"~/.claude"` for the default, selects another item and the run is not logged in
+(verified with Claude Code 2.1.353).
 
-draive never renews the login - only the Claude Code of the user does, with `claude /login` or on
-its own when it is used. A login which is missing, unreadable, malformed or whose token has expired
-fails with `ClaudeCodeLoginUnusable`, when entering the `ClaudeCode` scope and again when a run
-starts. A run whose token expires and is not renewed in time fails with
-`ClaudeCodeAuthenticationFailed`, so keep the login renewed for as long as your longest run lasts
-(`timeout` of the configuration is its upper bound, and a run may take longer while it is being
-stopped, see [Stopping runs](#stopping-runs)). Only runs of `claude_code_agent` prepare the
-credentials file, a launch of your own (`ClaudeCodeLaunch` with `runner.running`) takes a key or a
-token only: it fails with `ClaudeCodeUnavailable` before the process starts when given the access
-token of a login, unless the configuration directory of the run links its own credentials file.
+On macOS the home of the run gets a link `Library/Keychains` to the keychains of the user, and for
+the default store a link `.claude` to `~/.claude`, where Claude Code keeps the lock of the default
+item, and the run gets `USER` of the environment, the account Claude Code looks the item up for
+(without it the run is not logged in, verified with Claude Code 2.1.353). On Linux the login lives
+in the store directory (the absolute `~/.claude` by default), so no link is made. The links are
+removed when the run ends - only while they still point where they were put, the targets are never
+touched. A home of a session which outlives its run loses the stale links of an earlier run, and
+forked sessions never copy them. A `.claude` directory an earlier sandboxed run of the session left
+in its home, where the link of the default store belongs, is removed and replaced by the link
+
+- only that directory of the run home, never followed into a link.
+
+**Protection.** The directory of the login, and on macOS `~/Library/Keychains` (and `~/.claude` for
+the default store), are denied to the sandboxed `Bash` and to the file tools, under their real paths
+and their spellings within the home of the run. With `ClaudeCodeSandbox` a path the configuration
+allows the run (see [Sandboxing](#sandboxing)) which is one of them, lies within one or is a glob
+pattern which may match a path there fails with `ClaudeCodeUnavailable` before Claude Code starts -
+an allowed path at or within a denied one would open it to commands. An allowed ancestor, such as
+the home of the user, keeps them denied. On macOS paths are compared ignoring their case and unicode
+form, as its file systems do; on Linux they are compared exactly as written, so keep the store on a
+case-sensitive file system there. On a case-insensitive one - Windows drives under WSL (drvfs),
+vfat, CIFS shares, ext4 directories with casefold - an allowed path naming the store in another
+letter case or unicode form is not refused and opens the store to commands. Commands which are not
+sandboxed - `Bash` under `ClaudeCodeNoSandbox`, and the commands excluded from the sandbox - are
+allowed with a local login and **can reach the login, its long-lived refresh token included**,
+wherever the permissions of the user allow it. Do not give them to a run with a local login unless
+the model and its commands are trusted with the account.
+
+Two side effects of Claude Code on the store are not prevented. On macOS every run creates or keeps
+an item `Claude Code-write-check` (its value is `not a secret`) in the login keychain of the user.
+And a sandboxed run creates empty directories (`bridge-spawn`, `cache/model-catalog`, `child-logs`,
+`daemon`, `debug`, `file-history`, `ssh` and `telemetry`) in the `.claude` of its home, which with
+the default store on macOS is the `~/.claude` of the user (observed with Claude Code 2.1.353 after
+short runs, only their creation was checked).
+
+Entering the `ClaudeCode` scope does not check the login. A run whose Claude Code reports that it
+can not use the login fails with `ClaudeCodeLoginUnusable`, detected from the
+`authentication_failed` message of Claude Code (of the run itself, not of a subagent), which gives
+its text as the reason - Claude Code 2.1.353 sends it for a store without a login, a login which
+expired and could not be renewed, and a token the API rejects - see [Output](#output). Nothing is
+renewed by draive: log in again with `claude /login`, as the user of the login and with the same
+configuration directory. `timeout` of the configuration bounds a run, and a run may take longer
+while it is being stopped, see [Stopping runs](#stopping-runs). A launch of your own
+(`ClaudeCodeLaunch` with `runner.running`) works with a local login when the workspace was prepared
+with a login (`ClaudeCodeWorkspace.prepare(..., login=...)`), whose store the run then uses: a local
+login with a workspace prepared without one, or another credential with a workspace prepared with
+one, fails with `ClaudeCodeUnavailable` before the process starts.
 
 ### Filtering connectors
 
@@ -312,25 +340,25 @@ host or take the credentials over: `hooks`, `statusLine`, `fileSuggestion`, `api
 `forceLoginMethod` and `forceLoginOrgUUID`. `settings["env"]` reaches the process like `env` does,
 so it has to be a mapping of names to strings and is validated like `env`:
 
-| Field                                                        | Default                    |                                                                                                                                                                                                                                 |
-| ------------------------------------------------------------ | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`, `effort`                                            | `sonnet`, model default    | model alias or name, reasoning effort                                                                                                                                                                                           |
-| `permission_mode`                                            | `dontAsk`                  | `default`, `dontAsk`, `acceptEdits`, `plan`, `bypassPermissions`, `auto` (a model classifier decides what the rules do not)                                                                                                     |
-| `tools`, `allowed_tools`, `disallowed_tools`                 | none                       | available tools, allowed ones (the available when not set, file tools within the directories of the run only), denied rules (settings, see above)                                                                               |
-| `max_turns`, `max_budget_usd`                                | none                       | limits of a run                                                                                                                                                                                                                 |
-| `fallback_model`                                             | none                       | model Claude Code falls back to when the main one is busy or unavailable                                                                                                                                                        |
-| `output_schema`                                              | none                       | JSON Schema of the structured output of a run, see [Structured output](#structured-output)                                                                                                                                      |
-| `timeout`, `stop_grace`                                      | 30 min, 10 s               | the call is stopped after the deadline, preparation included, the stop of a process takes several steps, each bounded by the grace - the flush of its input by the greater of the grace and one second - which must be positive |
-| `directory`, `additional_directories`                        | temporary directory        | working directory (removed after the run when temporary) and more accessible directories                                                                                                                                        |
-| `mcp_servers`, `subagents`, `plugin_directories`, `settings` | none                       | what Claude Code is given, nothing else is loaded (unless account connectors are on)                                                                                                                                            |
-| `connectors`                                                 | `ClaudeCodeNoConnectors()` | account connectors, see [Account connectors and local login](#account-connectors-and-local-login)                                                                                                                               |
-| `setting_sources`                                            | none                       | `project` loads the `CLAUDE.md` and `.claude` settings of the working directory                                                                                                                                                 |
-| `claude_md`                                                  | `ClaudeCodeNoClaudeMd`     | `ClaudeCodeProjectClaudeMd` loads the `CLAUDE.md` of the working directory without its settings                                                                                                                                 |
-| `env`, `inherit_env`                                         | none                       | extra variables, `CLAUDE*`, `ANTHROPIC_*`, `OTEL_*`, `HAIWAY_SUBPROCESS` and similar are reserved, also within `settings["env"]`                                                                                                |
-| `sandbox`                                                    | `ClaudeCodeSandbox()`      | `ClaudeCodeSandbox(...)` tunes it, `ClaudeCodeNoSandbox()` runs `Bash` unsandboxed, see [Sandboxing](#sandboxing)                                                                                                               |
-| `max_output_bytes`                                           | 64 MiB                     | limit of the standard output of a run as a whole and of each of its lines (tool results come as one line), `ClaudeCodeOutputTooLarge` beyond it - the error output is not counted, only its tail is kept                        |
-| `stream_deltas`                                              | `False`                    | stream the text and the reasoning while they are generated - a run streams them always for the usage of its requests, the setting decides only whether they reach the caller                                                    |
-| `system_prompt`                                              | `append`                   | whether instructions append to the system prompt (it keeps the tool guidance) or replace it                                                                                                                                     |
+| Field                                                        | Default                    |                                                                                                                                                                                                          |
+| ------------------------------------------------------------ | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`, `effort`                                            | `sonnet`, model default    | model alias or name, reasoning effort                                                                                                                                                                    |
+| `permission_mode`                                            | `dontAsk`                  | `default`, `dontAsk`, `acceptEdits`, `plan`, `bypassPermissions`, `auto` (a model classifier decides what the rules do not)                                                                              |
+| `tools`, `allowed_tools`, `disallowed_tools`                 | none                       | available tools, allowed ones (the available when not set, file tools within the directories of the run only), denied rules (settings, see above)                                                        |
+| `max_turns`, `max_budget_usd`                                | none                       | limits of a run                                                                                                                                                                                          |
+| `fallback_model`                                             | none                       | model Claude Code falls back to when the main one is busy or unavailable                                                                                                                                 |
+| `output_schema`                                              | none                       | JSON Schema of the structured output of a run, see [Structured output](#structured-output)                                                                                                               |
+| `timeout`, `stop_grace`                                      | 30 min, 10 s               | the call is stopped after the deadline, preparation included, the stop of a process takes several steps, each bounded by the grace, which must be positive                                               |
+| `directory`, `additional_directories`                        | temporary directory        | working directory (removed after the run when temporary) and more accessible directories                                                                                                                 |
+| `mcp_servers`, `subagents`, `plugin_directories`, `settings` | none                       | what Claude Code is given, nothing else is loaded (unless account connectors are on)                                                                                                                     |
+| `connectors`                                                 | `ClaudeCodeNoConnectors()` | account connectors, see [Account connectors and local login](#account-connectors-and-local-login)                                                                                                        |
+| `setting_sources`                                            | none                       | `project` loads the `CLAUDE.md` and `.claude` settings of the working directory                                                                                                                          |
+| `claude_md`                                                  | `ClaudeCodeNoClaudeMd`     | `ClaudeCodeProjectClaudeMd` loads the `CLAUDE.md` of the working directory without its settings                                                                                                          |
+| `env`, `inherit_env`                                         | none                       | extra variables, `CLAUDE*`, `ANTHROPIC_*`, `OTEL_*`, `HAIWAY_SUBPROCESS` and similar are reserved, also within `settings["env"]`                                                                         |
+| `sandbox`                                                    | `ClaudeCodeSandbox()`      | `ClaudeCodeSandbox(...)` tunes it, `ClaudeCodeNoSandbox()` runs `Bash` unsandboxed, see [Sandboxing](#sandboxing)                                                                                        |
+| `max_output_bytes`                                           | 64 MiB                     | limit of the standard output of a run as a whole and of each of its lines (tool results come as one line), `ClaudeCodeOutputTooLarge` beyond it - the error output is not counted, only its tail is kept |
+| `stream_deltas`                                              | `False`                    | stream the text and the reasoning while they are generated - a run streams them always for the usage of its requests, the setting decides only whether they reach the caller                             |
+| `system_prompt`                                              | `append`                   | whether instructions append to the system prompt (it keeps the tool guidance) or replace it                                                                                                              |
 
 With `setting_sources=("project",)` Claude Code loads the `CLAUDE.md` and the `.claude/rules` of the
 working directory and of each of its parents, like it does for a monorepo - the ones of the user
@@ -465,23 +493,25 @@ directories, plugin directories, `allowed_reads` and `allowed_writes`. Absolute 
 allowed. None of them, nor the configured working directory, may be the private directory of the
 runs (`/tmp/drv-<uid>`) or lie within it, in any spelling, nor be a glob pattern which may match a
 path there (such as `/tmp/drv-*` or `/tmp/**`, any glob syntax but `*` and `?` is taken to match):
-it holds the launch directories with the credentials files of local logins, and such a configuration
-fails with `ClaudeCodeUnavailable` before Claude Code starts - the spelling through the data volume
-of macOS (`/System/Volumes/Data/private/tmp/drv-<uid>`) included, and so does a path with a NUL
-byte. An allowed ancestor such as `/`, `/tmp` or the parent of the home keeps the private directory
-and the home hidden within it, from the commands and from the file tools, which refuse the
-`/System/Volumes/Data` spelling of a denied path as well (verified with Claude Code 2.1.346 on macOS
-and Linux). Other host files are not readable by default. On macOS commands may also read the time
-zone database and the developer tools - `/usr/bin/git`, `python3`, `make` and similar are `xcrun`
-shims reading the selected developer directory through `/var/select`, so the selected Xcode or
-Command Line Tools are readable (`xcrun` still warns it can not write its cache within the temporary
-directory of the user, the commands run). The links of the root (`/etc`, `/var`, `/tmp`) are
-readable as links only, `/var` does not make `/private/var` readable, and every allowed path is
-spelled through them as well. Toolchains outside the runtime roots, such as `/opt/homebrew`, need an
-explicit `allowed_reads` entry. The default rules of `Read`, `Grep` and `Glob` cover plugin
-directories and `allowed_reads` as well; editing tools stay scoped to the working and additional
-directories. Use `denied_reads` to narrow access or a container for additional isolation.
-`ClaudeCodeSandbox` opens up or narrows the defaults, every field is empty by default:
+it holds the launch directories and the homes of the runs, and such a configuration fails with
+`ClaudeCodeUnavailable` before Claude Code starts - the spelling through the data volume of macOS
+(`/System/Volumes/Data/private/tmp/drv-<uid>`) included, and so does a path with a NUL byte. The
+same holds for the store of a local login, see
+[Account connectors and local login](#account-connectors-and-local-login). An allowed ancestor such
+as `/`, `/tmp` or the parent of the home keeps the private directory and the home hidden within it,
+from the commands and from the file tools, which refuse the `/System/Volumes/Data` spelling of a
+denied path as well (verified with Claude Code 2.1.346 on macOS and Linux). Other host files are not
+readable by default. On macOS commands may also read the time zone database and the developer tools
+\- `/usr/bin/git`, `python3`, `make` and similar are `xcrun` shims reading the selected developer
+directory through `/var/select`, so the selected Xcode or Command Line Tools are readable (`xcrun`
+still warns it can not write its cache within the temporary directory of the user, the commands
+run). The links of the root (`/etc`, `/var`, `/tmp`) are readable as links only, `/var` does not
+make `/private/var` readable, and every allowed path is spelled through them as well. Toolchains
+outside the runtime roots, such as `/opt/homebrew`, need an explicit `allowed_reads` entry. The
+default rules of `Read`, `Grep` and `Glob` cover plugin directories and `allowed_reads` as well;
+editing tools stay scoped to the working and additional directories. Use `denied_reads` to narrow
+access or a container for additional isolation. `ClaudeCodeSandbox` opens up or narrows the
+defaults, every field is empty by default:
 
 ```python
 ClaudeCodeConfig(
@@ -508,9 +538,12 @@ you would allow to run unsandboxed.
 
 The sandbox is strict: a blocked command is never rerun outside of it (`allowUnsandboxedCommands` is
 `False`) and a run fails when the sandbox can not start (`failIfUnavailable`) instead of running the
-commands unsandboxed. The draive tools keep working - Claude Code connects to the bridge of
-[draive tools](#draive-tools) itself, not through a command, and the sandbox confines the commands
-of `Bash` only.
+commands unsandboxed. Configured `settings` win over these: with
+`settings={"sandbox": {"allowUnsandboxedCommands": True}}` Claude Code may rerun a blocked command
+outside of the sandbox, where it runs without any filesystem or network restriction and can reach
+the store of a local login, as an excluded command can. The draive tools keep working - Claude Code
+connects to the bridge of [draive tools](#draive-tools) itself, not through a command, and the
+sandbox confines the commands of `Bash` only.
 
 Linux needs `bubblewrap` and `socat` (Claude Code uses it for the network proxy of the sandbox)
 installed, and unprivileged user namespaces. `bwrap` and `socat` must be found within the `PATH` of
@@ -602,13 +635,13 @@ Linux). A working directory managed by draive is removed with the run.
 
 ## Developer tools in the sandbox
 
-The recipes below were verified before the current read restrictions and may need explicit
-`allowed_reads` for toolchains outside the runtime roots, such as `/opt/homebrew`. They were
-verified live on macOS with Claude Code 2.1.335 (`tests/test_claude_toolchains_live.py`, see
-[Live tests](#live-tests)), and on Linux (Debian 13 arm64, bubblewrap 0.12.0): all of them pass
-there except swift (not installed) and gh and glab (not run, no credentials). Every recipe needs
-`Bash` in `tools`; `allowed_tools` defaults to all of `tools`, so no permission rule is required.
-Linux differs in a few points:
+The recipes below were verified live on macOS with Claude Code 2.1.355
+(`tests/test_claude_toolchains_live.py`, see [Live tests](#live-tests)), except glab (not run).
+Toolchains outside the runtime roots, such as the ones of Homebrew under `/opt/homebrew`, need an
+explicit `allowed_reads`. On Linux (Debian 13 arm64, bubblewrap 0.12.0) they were verified before
+the current read restrictions: all of them passed there except swift (not installed) and gh and glab
+(not run, no credentials). Every recipe needs `Bash` in `tools`; `allowed_tools` defaults to all of
+`tools`, so no permission rule is required. Linux differs in a few points:
 
 - go needs no `enableWeakerNetworkIsolation` (gh and glab were not tried there).
 - Chromium works without `--single-process`.
@@ -639,17 +672,26 @@ only run the recipes with the setting). `enableWeakerNetworkIsolation` lets comm
 trust service (`com.apple.trustd.agent`) - a weaker isolation, enable it only for the tools which
 need it:
 
+A `gh` installed with Homebrew needs `allowed_reads` of the directory holding its link and of the
+one holding the binary:
+
 ```python
+from pathlib import Path
+
+gh = Path("/opt/homebrew/bin/gh")  # as `which gh` reports it
 ClaudeCodeConfig(
     tools=("Bash",),
     env={"GH_TOKEN": github_token},
-    sandbox=ClaudeCodeSandbox(allowed_domains=("api.github.com",)),  # add "github.com" if needed
+    sandbox=ClaudeCodeSandbox(
+        allowed_reads=(str(gh.parent), str(gh.resolve().parent)),
+        allowed_domains=("api.github.com",),  # add "github.com" if needed
+    ),
     settings={"sandbox": {"enableWeakerNetworkIsolation": True}},
 )
 ```
 
 For `glab` allow the host of the GitLab instance and pass the token, naming the host for `glab`
-inline in the command:
+inline in the command, and add `allowed_reads` of its install when it is outside the runtime roots:
 
 ```python
 ClaudeCodeConfig(
@@ -681,8 +723,8 @@ Only `https` remotes are covered, ssh remotes are not.
 
 ### Package managers
 
-When the tool is installed outside the home, each needs the registry domains and nothing else, the
-caches go to the home of the commands:
+Each needs the registry domains, the caches go to the home of the commands. A tool installed outside
+the runtime roots or under the home needs `allowed_reads` as well:
 
 | Tool                                      | `allowed_domains`                    |
 | ----------------------------------------- | ------------------------------------ |
@@ -694,6 +736,35 @@ caches go to the home of the commands:
 ClaudeCodeConfig(
     tools=("Bash",),
     sandbox=ClaudeCodeSandbox(allowed_domains=("pypi.org", "files.pythonhosted.org")),
+)
+```
+
+`node` of Homebrew links libraries of other packages, so `npm` needs the whole prefix. This makes
+everything under it readable, the configuration and data of its services (`etc`, `var`) included:
+
+```python
+ClaudeCodeConfig(
+    tools=("Bash",),
+    sandbox=ClaudeCodeSandbox(
+        allowed_reads=("/opt/homebrew",),
+        allowed_domains=("registry.npmjs.org",),
+    ),
+)
+```
+
+`uv` fails to verify certificates through the system trust service of macOS, which the sandbox
+blocks, so make it use its bundled ones. The example reads a `uv` installed in `~/.local/bin`:
+
+```python
+from pathlib import Path
+
+ClaudeCodeConfig(
+    tools=("Bash",),
+    env={"UV_TLS_CA_STORE": "bundled"},
+    sandbox=ClaudeCodeSandbox(
+        allowed_reads=(str(Path.home() / ".local" / "bin"),),
+        allowed_domains=("pypi.org", "files.pythonhosted.org"),
+    ),
 )
 ```
 
@@ -734,7 +805,9 @@ ClaudeCodeConfig(
     SwiftPM can not nest (`sandbox-exec: sandbox_apply: Operation not permitted`), and
     `allowed_writes=(<output of getconf DARWIN_USER_TEMP_DIR>,)`, as it writes to the per-user
     temporary directory. Mind that this opens the whole per-user temporary directory of the user to
-    every command of the run.
+    every command of the run. The default module cache of the compiler is in the per-user cache
+    directory, which commands can not use, so start the command with
+    `export CLANG_MODULE_CACHE_PATH="$PWD/.modules"`.
 
 ### Local servers and browsers
 
@@ -753,9 +826,10 @@ mode the browser dies with
 `bootstrap_check_in org.chromium.Chromium.MachPortRendezvousServer...: Permission denied (1100)`
 (the live test asserts this). On Linux the normal multi-process mode works. It needs:
 
-- `allowed_reads` of the browser cache (`~/Library/Caches/ms-playwright`, the live test reads only
-    that), and of the global `node_modules` only when it lives under the home (i.e. nvm), with
-    `NODE_PATH` and `PLAYWRIGHT_BROWSERS_PATH` in `env`,
+- `allowed_reads` of the browser cache (`~/Library/Caches/ms-playwright`) and of the `node` install
+    with its global `node_modules` when they are outside the runtime roots (`/opt/homebrew` for
+    Homebrew, as for `npm` above) or under the home (i.e. nvm), with `NODE_PATH` and
+    `PLAYWRIGHT_BROWSERS_PATH` in `env`,
 - `allowLocalBinding` for local pages,
 - for external sites, the site in `allowed_domains` and the proxy passed to `launch`, because
     Chromium ignores the proxy variables. Split the credentials out of `HTTPS_PROXY`:
@@ -889,11 +963,10 @@ tools with longer ones.
 `timeout` limits the whole call, not only the process: it starts with the call and covers resolving
 the instructions template, waiting for the session of the thread, preparing the directories, serving
 the draive tools and resolving the credential. The process gets what is left, so the call takes
-`timeout`, plus the time of stopping the process - up to about 10 × `stop_grace` plus twice the
-greater of `stop_grace` and one second, in the worst case derived below -, up to `stop_grace` for
-the cleanup of the tool calls in flight and a brief local cleanup. A step which does not finish in
-time raises `ClaudeCodeTimedOut` before the process is started. A loader or a resolution which
-blocks the event loop can not be interrupted.
+`timeout`, plus the time of stopping the process - up to about 10 × `stop_grace` in the worst case
+derived below -, up to `stop_grace` for the cleanup of the tool calls in flight and a brief local
+cleanup. A step which does not finish in time raises `ClaudeCodeTimedOut` before the process is
+started. A loader or a resolution which blocks the event loop can not be interrupted.
 
 A run ends with its result. Everything else - the deadline, abandoning the call, cancelling the
 task, a failure of the consumer, a failing permission handler - stops the process. The deadline does
@@ -907,24 +980,23 @@ its start time before the signal. See the Shutdown section of the haiway documen
 for the details; the `grace` of haiway is `stop_grace`.
 
 A stop therefore takes longer than one `stop_grace` in the worst case. Each of these steps is
-bounded by it, a flush of the input by at least one second, and the worst case is their sum:
+bounded by it, and the worst case is their sum:
 
-- draive records the children of the process (a read of the process table), writes the interrupt (a
-    flush of its input, bounded by the greater of `stop_grace` and one second) and waits for the
-    result of the turn: 3 steps. The interrupt first waits for the input to be free: a reply to a
-    control request which draive does not know, or to a malformed permission request, is written by
-    the stream itself and is not cancelled by the stop, so its own flush, bounded the same way, can
-    come first,
+- draive records the children of the process (a read of the process table), then writes the
+    interrupt and waits for the result of the turn, both within one `stop_grace`: 2 steps. The
+    interrupt first waits for the input to be free - a reply to a control request which draive does
+    not know, to a malformed permission request, or of a permission handler which still returns a
+    decision after the stop cancelled it can be written first - and that wait counts against the
+    same `stop_grace`. When the input stays taken within it, the interrupt is not written; when the
+    process does not read its input, the interrupt may arrive late or not at all. The process is
+    released either way, and its session may then not be resumable,
 - haiway snapshots the descendants, waits for the process to exit after its input is closed,
     snapshots again, waits for the process group after `SIGTERM`, snapshots once more when it
     survived, finds the processes carrying the marker, kills the recorded and the discovered
     descendants, and waits for the process to exit: 8 steps.
 
-That is up to about 10 × `stop_grace` plus twice the greater of `stop_grace` and one second. It is a
-ceiling: each wait ends as soon as what it waits for happens. Permission handlers which still return
-a decision after the stop cancelled them send their replies before the interrupt, each with a flush
-bounded the same way, so every such reply can add the greater of `stop_grace` and one second while
-the process does not read its input.
+That is up to about 10 × `stop_grace`. It is a ceiling: each wait ends as soon as what it waits for
+happens.
 
 The result of the turn, when it arrives, ends the stopping. An interrupted or timed out run leaves
 its session resumable, the next call of the thread continues it. The output is read until the
@@ -996,24 +1068,23 @@ configuration which failed to load, the credential and the other secrets of the 
 from them.
 
 A failed run raises a variant of `ClaudeCodeFailed`, while a run which can not start -
-authentication, connectors, a local login, a missing `ClaudeCode` disposable - raises
-`ClaudeCodeUnavailable` instead, and its variant `ClaudeCodeLoginUnusable` when a
-`ClaudeCodeLocalLogin` gives no valid token - its stored login is missing, unreadable or malformed,
-or its token has expired - so logging in again (`claude /login` as the user of the login, or opening
-its Claude Code so it renews the login) is what helps. Each variant of `ClaudeCodeFailed` carries
-only what is known of its kind: `ClaudeCodeErrored` for an error the run reported - an API failure,
-an exhausted limit - with its `failure` (`reason`, `kind`, `subtype`, `api_error_status`,
+authentication, connectors, a missing `ClaudeCode` disposable - raises `ClaudeCodeUnavailable`
+instead. Its variant `ClaudeCodeLoginUnusable` is raised for a run with a `ClaudeCodeLocalLogin`
+once Claude Code reports it can not use the login - it is not logged in, the login expired and could
+not be renewed, or the API rejected it - with the text of Claude Code as its reason, so logging in
+again (`claude /login` as the user of the login) is what helps. Each variant of `ClaudeCodeFailed`
+carries only what is known of its kind: `ClaudeCodeErrored` for an error the run reported - an API
+failure, an exhausted limit - with its `failure` (`reason`, `kind`, `subtype`, `api_error_status`,
 `api_error_type`, `terminal_reason`) and its variant `ClaudeCodeAuthenticationFailed` when the API
-rejected the credential (HTTP 401 or `authentication_error`) - a `ClaudeCodeLocalLogin` token which
-expired or was revoked while the run lasted, and was not renewed in time, fails like that, and
-renewing the login and running again may help, `ClaudeCodeTimedOut`, `ClaudeCodeEnded` for a process
-which ended without a result (`exit_code` and a redacted tail of the error output),
-`ClaudeCodeUnfinished` for an output which ended without a result while no exit of the process is
-known - it kept running, or a custom runner ended its stream (a redacted tail of the error output),
-`ClaudeCodeHandlerFailed` when the permission handler failed (`error` is the type of its exception,
-see [Permission handling](#permission-handling)), `ClaudeCodeStructuredOutputMissing` when a run
-with an `output_schema` succeeded without its output (it is not a `ClaudeCodeErrored`, but the
-failure event reports its `kind` as `structured_output` all the same)
+rejected the credential (HTTP 401 or `authentication_error`) - an API key or a token which was
+revoked fails like that, `ClaudeCodeTimedOut`, `ClaudeCodeEnded` for a process which ended without a
+result (`exit_code` and a redacted tail of the error output), `ClaudeCodeUnfinished` for an output
+which ended without a result while no exit of the process is known - it kept running, or a custom
+runner ended its stream (a redacted tail of the error output), `ClaudeCodeHandlerFailed` when the
+permission handler failed (`error` is the type of its exception, see
+[Permission handling](#permission-handling)), `ClaudeCodeStructuredOutputMissing` when a run with an
+`output_schema` succeeded without its output (it is not a `ClaudeCodeErrored`, but the failure event
+reports its `kind` as `structured_output` all the same)
 
 - and `ClaudeCodeOutputTooLarge` (the standard output of the run exceeded `max_output_bytes`, as a
     whole or in a single line). All have the `session_id` when the run reported one. See
@@ -1121,9 +1192,9 @@ another state directory - do not deny it: a state directory within the home is h
 `Bash` with the home, one outside of it, and the transcripts of its sessions with it, stays readable
 to them unless it is listed in their `denied_reads`. With `ClaudeCodeNoSandbox` a `Bash` command can
 read every session of the state directory. A configured `directory` is yours and shared by every run
-which uses it. The state directory itself is not changed by draive, a call warns when it is
-accessible by its group or others. The session key is
-`ClaudeCodeSessions.identifier(agent_uri, thread)`.
+which uses it. The state directory itself is not changed by draive, a call records the
+`claude_code.state_directory_open` attribute when it is accessible by its group or others. The
+session key is `ClaudeCodeSessions.identifier(agent_uri, thread)`.
 
 Calls of the same session wait for each other - an exclusive `flock` of
 `<state_directory>/runs/<session key>.lock` is held for the whole call, the wait counts into
@@ -1254,14 +1325,14 @@ async def run(identifier: str, text: str) -> None:
     async with ctx.scope("session", disposables=(ClaudeCode(),)):
         runner = ctx.state(ClaudeCodeRunner)
         credential = runner.credential
-        # a key or a token only - a local login needs the credentials file which
-        # `claude_code_agent` prepares for each of its runs
-        if isinstance(credential, ClaudeCodeLocalLogin):
-            raise ValueError("Use claude_code_agent with a local login")
-
         async with (
             sessions.opened(identifier, timeout=30) as root,
-            ClaudeCodeWorkspace.prepare(config, root) as workspace,
+            # a local login is reached in its own store, so the workspace is prepared with it
+            ClaudeCodeWorkspace.prepare(
+                config,
+                root,
+                login=credential if isinstance(credential, ClaudeCodeLocalLogin) else None,
+            ) as workspace,
         ):
             launch = ClaudeCodeLaunch.of(
                 config,
@@ -1314,8 +1385,8 @@ itself - the token usage as the usual `model.*` metrics (provider `claude_code`)
 ## Testing
 
 `ClaudeCodeRunner` is the installed capability, replace its `running` to fake the process (a runner
-made with a `ClaudeCodeLocalLogin` credential still reads the stored login for each run of
-`claude_code_agent`, so leave the credential out in tests):
+made with a `ClaudeCodeLocalLogin` credential still points each run of `claude_code_agent` at the
+login of the user, so leave the credential out in tests):
 
 ```python
 from draive.claude import ClaudeCodeResult, ClaudeCodeRunner, ClaudeCodeSuccess, ClaudeCodeText
@@ -1338,12 +1409,14 @@ sandbox:
 DRAIVE_CLAUDE_SMOKE=1 uv run --frozen pytest -q tests/test_claude_sandbox_live.py
 ```
 
-`tests/test_claude_sandbox_live.py` also covers the home of commands and the private home of the
-process. `tests/test_claude_sessions_live.py` forks and deletes sessions of real runs, and checks
-that the forks share their history until they diverge. `tests/test_claude_toolchains_live.py` runs
-the recipes of [Developer tools in the sandbox](#developer-tools-in-the-sandbox) against real
-registries and GitHub, so it needs `DRAIVE_TOOLCHAINS_SMOKE=1` as well.
-`DRAIVE_TOOLCHAINS_GITLAB_HOST=<host>` adds the `glab` check against that host:
+`tests/test_claude_local_login_live.py` runs fake local logins (a throwaway keychain on macOS) with
+connections to anything but the stub refused. `tests/test_claude_sandbox_live.py` also covers the
+home of commands and the private home of the process. `tests/test_claude_sessions_live.py` forks and
+deletes sessions of real runs, and checks that the forks share their history until they diverge.
+`tests/test_claude_toolchains_live.py` runs the recipes of
+[Developer tools in the sandbox](#developer-tools-in-the-sandbox) against real registries and
+GitHub, so it needs `DRAIVE_TOOLCHAINS_SMOKE=1` as well. `DRAIVE_TOOLCHAINS_GITLAB_HOST=<host>` adds
+the `glab` check against that host:
 
 ```bash
 DRAIVE_CLAUDE_SMOKE=1 DRAIVE_TOOLCHAINS_SMOKE=1 uv run --frozen pytest -q tests/test_claude_toolchains_live.py

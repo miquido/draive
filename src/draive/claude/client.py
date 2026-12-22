@@ -12,7 +12,6 @@ from draive.claude.credentials import (
     ClaudeCodeLocalLogin,
     ClaudeCodeOAuthToken,
 )
-from draive.claude.login import ClaudeCodeLoginFile
 from draive.claude.permissions import ClaudeCodePermissionHandling
 from draive.claude.process import run_process
 from draive.claude.types import ClaudeCodeRunner, ClaudeCodeUnavailable
@@ -34,10 +33,10 @@ class ClaudeCode:
     Runs always authenticate with the credential, and are stopped if Claude Code reports to
     authenticate in any other way. By default they never use the login of the user - its
     session, keychain and configuration are out of reach of the isolated process. With
-    ``ClaudeCodeLocalLogin`` every run reads only the short-lived access token of the login and
-    gets it within a credentials file of its own, rewritten while the run lasts when the login
-    is renewed - never the directory of the login nor its refresh token. draive never renews
-    the login itself. Without a credential entering the scope fails.
+    ``ClaudeCodeLocalLogin`` every run points its Claude Code at the store of the login, which
+    uses and renews it there - draive never reads, validates nor copies the login, a login
+    which can not be used fails the run, not the scope. Without a credential entering the scope
+    fails.
 
     Parameters
     ----------
@@ -73,8 +72,7 @@ class ClaudeCode:
     ValueError
         When the kind of the credential does not match its value.
     ClaudeCodeUnavailable
-        When entering the scope and the executable or the credential is missing -
-        ``ClaudeCodeLoginUnusable`` when a local login is missing, unreadable or expired.
+        When entering the scope and the executable or the credential is missing.
     """
 
     __slots__ = (
@@ -106,10 +104,6 @@ class ClaudeCode:
     async def __aenter__(self) -> Iterable[State]:
         credential: ClaudeCodeCredential = self._credential or _environment_credential()
         _verify_kind(credential, custom_endpoint=bool(self._base_url))
-        if isinstance(credential, ClaudeCodeLocalLogin):
-            # fails at startup, the token is read again for each run
-            await ClaudeCodeLoginFile.verify(credential)
-
         binary: str = _resolved_binary(self._binary)
         return (
             ClaudeCodeRunner(
@@ -127,7 +121,7 @@ class ClaudeCode:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        pass  # runs release their processes and credentials files on their own
+        pass  # runs release their processes and the links of a login on their own
 
 
 def _environment_credential() -> ClaudeCodeCredential:

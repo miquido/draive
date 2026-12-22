@@ -1,9 +1,10 @@
 import asyncio
 import fnmatch
 import json
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime
+from functools import partial
 from math import isfinite
 from pathlib import Path
 from typing import Annotated, Any, NamedTuple, final
@@ -33,7 +34,7 @@ from draive.utils._sessions import (
     session_identifier,
     temporary_prefix,
 )
-from draive.utils._tasks import completed
+from draive.utils._tasks import completed, unwound
 from draive.utils._validation import nonempty
 
 __all__ = ("CodexSession", "CodexSessionInfo", "CodexSessions")
@@ -311,7 +312,7 @@ class CodexSessions(State):
 @asynccontextmanager
 async def session_lock(root: Path, key: str, *, deadline: Deadline) -> AsyncGenerator[Path]:
     place = session_place(root, key)
-    await bounded_mkdir(place.record.parent, deadline=deadline)
+    await bounded_private_directory(place.record.parent, deadline=deadline)
     timeout = _remaining(deadline)  # before opening, so an expired deadline owns no descriptor
     async with locked(
         place.lock,
@@ -337,16 +338,31 @@ def _remaining(deadline: Deadline) -> float:
     return deadline.remaining()
 
 
-async def bounded_mkdir(directory: Path, *, deadline: Deadline, private: bool = True) -> None:
-    # worker threads cannot be interrupted; an abandoned mkdir finishes on its own
-    timeout = _remaining(deadline)
-    await asyncio.wait_for(asyncio.to_thread(_mkdir, directory, private), timeout=timeout)
+async def bounded_private_directory(directory: Path, *, deadline: Deadline) -> None:
+    # directories owned by Draive stay private even when they already existed
+    await _bounded(partial(_private_leaf, directory), deadline=deadline)
 
 
-def _mkdir(directory: Path, private: bool) -> None:
+async def bounded_missing_private_levels(directory: Path, *, deadline: Deadline) -> None:
+    await _bounded(partial(private_directory, directory), deadline=deadline)
+
+
+def _private_leaf(directory: Path) -> None:
     private_directory(directory)
-    if private:  # directories owned by Draive stay private even when they already existed
-        directory.chmod(0o700)
+    directory.chmod(0o700)
+
+
+async def _bounded(work: Callable[[], None], *, deadline: Deadline) -> None:
+    # worker threads cannot be interrupted and nothing guards a late write, the work is
+    # waited for past the deadline and when cancelled too, the timeout is reported after it
+    timeout = _remaining(deadline)
+    working: asyncio.Task[None] = asyncio.create_task(asyncio.to_thread(work))
+    # what fails past the deadline is of no concern, the timeout is reported
+    working.add_done_callback(discard_outcome)
+    try:
+        await asyncio.wait_for(asyncio.shield(working), timeout=timeout)
+    finally:
+        await unwound(working)
 
 
 @final

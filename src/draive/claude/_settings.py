@@ -2,6 +2,7 @@ import json
 import os
 import pwd
 import sys
+import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from fnmatch import fnmatchcase
 from functools import cache
@@ -27,6 +28,7 @@ from draive.claude.config import (
     ClaudeCodeSkipAdditionalClaudeMd,
 )
 from draive.claude.exceptions import ClaudeCodeUnavailable
+from draive.claude.login import LOGIN_VARIABLE, login_linked
 from draive.claude.tools import TOOLS_SERVER_KEY, TOOLS_SERVER_RULE
 from draive.claude.workspace import CREDENTIALS_FILE, LAUNCH_PREFIX, ClaudeCodeWorkspace
 
@@ -71,6 +73,8 @@ _BUILTIN_PLUGINS: Final[Sequence[str]] = (
     "cc-plugin-claude-test",
     "cc-plugin-diff",
     "cc-plugin-easel",
+    "cc-plugin-flag",
+    "cc-plugin-flag-gate",
     "cc-plugin-mermaid",
     "cc-plugin-mods-guide",
     "cc-plugin-plugin-authoring",
@@ -269,6 +273,49 @@ def _root_links() -> tuple[tuple[str, str], ...]:
     )
 
 
+def _canonical(
+    path: str,
+    /,
+) -> str:
+    # the one spelling of a path the protections compare and deny. Names of Linux are exact. The
+    # file systems of macOS ignore the unicode form of a name - decomposed here, the form canonical
+    # caseless matching of unicode compares - and its sandbox resolves the firmlinks of the data
+    # volume, ignoring a denial spelled through them: `/System/Volumes/Data/Users` is `/Users`
+    normalized: str = normpath(path)
+    if is_linux():
+        return normalized
+
+    decomposed: str = unicodedata.normalize("NFD", normalized)
+    prefix: str = decomposed[: len(_DATA_VOLUME)]
+    rest: str = decomposed[len(_DATA_VOLUME) :]
+    if prefix.casefold() == _DATA_VOLUME and (not rest or rest.startswith(os.sep)):
+        return rest or os.sep
+
+    return decomposed
+
+
+def _folded(
+    name: str,
+    /,
+) -> str:
+    # macOS ignores the case of names too - the canonical caseless form of unicode
+    return name if is_linux() else unicodedata.normalize("NFD", name.casefold())
+
+
+def _canonical_spellings(
+    paths: Iterable[str],
+    /,
+) -> tuple[str, ...]:
+    # the spellings of the paths as given and in the canonical form of each
+    return _unique(
+        tuple(
+            spelling
+            for path in paths
+            for spelling in (*spellings(path), *map(_canonical, spellings(_canonical(path))))
+        )
+    )
+
+
 def _unique(
     paths: Sequence[str],
     /,
@@ -348,6 +395,7 @@ def runtime_reads() -> tuple[str, ...]:
         "/etc/localtime",
         "/etc/ssl",
         "/etc/ld.so.cache",
+        "/etc/alternatives",  # Debian links default tools through it, `cc` among them
         "/etc/zshenv",
         "/etc/zprofile",
         "/etc/zshrc",
@@ -435,16 +483,16 @@ def read_scopes(
         *sandbox.allowed_writes,
         *config.plugin_directories,  # read only, nothing makes them writable
     )
-    # the private directory of the user holds the launch directories with the credentials files
-    # of local logins, an allowed path at or within it would open them to the run - it is never
-    # given by the configuration, in any spelling or case, which the rules of the file tools and
-    # the file systems of macOS ignore. Only the own directories of the run lie within it
+    # the private directory of the user holds the launch directories and the roots of the other
+    # runs, an allowed path at or within it would open them to the run - it is never
+    # given by the configuration, in any spelling, case or unicode form the file systems ignore.
+    # Only the own directories of the run lie within it. Nor is the store of a login - an allowed
+    # read at or within a denied path opens it to commands
     private: tuple[str, ...] = tuple(
-        normpath(spelling).casefold() for spelling in spellings(str(parent_path()))
+        map(_canonical, _canonical_spellings((str(parent_path()), *workspace.protected)))
     )
     if not is_linux():
-        # the data volume of macOS spells the system a second way, no link resolves it -
-        # `/System/Volumes/Data/private/tmp` is `/private/tmp`
+        # a glob may match the data volume without spelling it, `/System/*/Data/Users`
         private = (*private, *(_DATA_VOLUME + root for root in private))
 
     for path in (
@@ -452,12 +500,12 @@ def read_scopes(
         *sandbox.allowed_reads,
         *(() if config.directory is Missing else (config.directory,)),
     ):
-        for spelling in spellings(path):
-            folded: str = normpath(spelling).casefold()
-            if any(_reaches(folded, root) for root in private):
+        for spelling in _canonical_spellings((path,)):
+            canonical: str = _canonical(spelling)
+            if any(_reaches(canonical, root) for root in private):
                 raise ClaudeCodeUnavailable(
                     f"allowed path '{path}' is or may match a path within the private directory"
-                    " of the runs, which holds their credentials and is never readable by a run"
+                    " of the runs or the store of the login, which are never readable by a run"
                 )
 
     own: list[str] = [
@@ -469,7 +517,7 @@ def read_scopes(
         workspace.temporary_directory,
     ]
     runs: Sequence[str] = all_spellings((workspace.runs, str(parent_path())))
-    protected: Sequence[str] = all_spellings(workspace.protected)
+    protected: Sequence[str] = _canonical_spellings(workspace.protected)
     short_temporary: str | None = None
     if workspace.sandbox_temporary is not Missing:
         short_temporary = workspace.sandbox_temporary
@@ -504,17 +552,24 @@ def _reaches(
     # whether a path the pattern matches can be the root or lie within it - the sandbox expands
     # glob patterns of allowed paths, and a match is allowed within a denied root. Only `*` and
     # `?` are matched here, any other syntax - `**`, classes, escapes, braces, extended globs -
-    # may match anything, a class even a separator
+    # may match anything, a class even a separator. A `?` stands for one character of a name which
+    # is not plain ASCII in one unicode form, or in a sandbox counting bytes, and more in another -
+    # decided before case folding, which turns `ß` into `ss`. Both are canonical, names are
+    # compared folded
     segments: list[str] = pattern.split(os.sep)
     for index, name in enumerate(root.split(os.sep)):
         if index == len(segments):
             return False  # an ancestor of the root
 
         segment: str = segments[index]
-        if "**" in segment or any(char in segment for char in _OTHER_GLOB_SYNTAX):
+        if (
+            "**" in segment
+            or any(char in segment for char in _OTHER_GLOB_SYNTAX)
+            or ("?" in segment and not name.isascii())
+        ):
             return True
 
-        if not fnmatchcase(name, segment):
+        if not fnmatchcase(_folded(name), _folded(segment)):
             return False
 
     return True
@@ -533,6 +588,7 @@ def credential_variables(
                 *(name for name in config.inherit_env if name not in config.env),
                 "CLAUDE_CODE_MESSAGING_TOKEN",
                 "CLAUDE_CONFIG_DIR",
+                LOGIN_VARIABLE,
                 # set by the launch for the process: headers of telemetry carry its credentials
                 # and an endpoint of a gateway may carry them too
                 "OTEL_EXPORTER_OTLP_HEADERS",
@@ -549,7 +605,7 @@ def write_scopes(
     # what commands never write, however a rule allows the file tools to: the protected
     # directories, plain roots which hold nothing of the run. The roots of the runs are not here,
     # the own one is within them and denied writes win over the allowed ones
-    return all_spellings(workspace.protected)
+    return _canonical_spellings(workspace.protected)
 
 
 def _sandbox_settings(
@@ -715,10 +771,10 @@ def file_tool_denials(
             launches = ()  # within the private directory of the user, which is denied
 
         case ClaudeCodeNoSandbox():  # only what is never for the run
-            denied = all_spellings(workspace.protected)
+            denied = _canonical_spellings(workspace.protected)
             allowed = ()
-            # the launch directories of every run, which hold the credentials files of local
-            # logins - the private directory of the user holds the readable roots of the runs too
+            # the launch directories of every run, which hold their private files - the private
+            # directory of the user holds the readable roots of the runs too
             launches = tuple(
                 f"{file_pattern(spelling)}/{LAUNCH_PREFIX}*"
                 for spelling in all_spellings((str(parent_path()),))
@@ -743,8 +799,16 @@ def file_tool_denials(
             f"Edit({file_pattern(spelling)})"
             for spelling in all_spellings(project_settings(config, workspace))
         ),
-        # the credentials of the run within its own configuration directory, which is readable -
-        # a link to its launch directory with a local login, which is denied already
+        # the links of a login within the readable home, Claude Code checks the real paths too
+        *(
+            f"{tool}({pattern})"
+            for link in (() if workspace.login is None else login_linked(workspace.home))
+            for spelling in spellings(link)
+            for pattern in hidden_patterns(normpath(spelling), ())
+            for tool in _FILE_TOOL_RULES
+        ),
+        # the store Claude Code falls back to within its own configuration directory, which is
+        # readable - never one of a login, which is reached in its own store
         *(
             f"{tool}({file_pattern(join(spelling, CREDENTIALS_FILE))})"
             # of the directory, the link itself is never followed

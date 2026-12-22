@@ -1,5 +1,6 @@
 import os
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from haiway import Missing, ValidationError
@@ -14,8 +15,13 @@ from draive.claude import (
     ClaudeCodeSkipAdditionalClaudeMd,
     ClaudeCodeUnavailable,
 )
-from draive.claude._settings import additional_directories
-from draive.claude.launch import ClaudeCodeLaunch
+from draive.claude._settings import additional_directories, settings_value
+from draive.claude.launch import (
+    ClaudeCodeLaunch,
+    _prepare_arguments,  # pyright: ignore[reportPrivateUsage]
+    _prepare_environment,  # pyright: ignore[reportPrivateUsage]
+    _verify_claude_md,  # pyright: ignore[reportPrivateUsage]
+)
 from tests._claude_cli import WORKSPACE, rules_of, settings_of, workspace_at
 
 VARIABLE = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
@@ -30,7 +36,8 @@ USER_EXCLUDES = [
 
 
 def _environment(config: ClaudeCodeConfig) -> Any:
-    return ClaudeCodeLaunch.prepare_environment(config, workspace=WORKSPACE, parent={})
+    with patch.dict(os.environ, {}, clear=True):
+        return _prepare_environment(config, workspace=WORKSPACE)
 
 
 @pytest.mark.parametrize(
@@ -44,14 +51,12 @@ def test_no_claude_md_is_the_default_and_changes_nothing(credential: Any) -> Non
     launch = ClaudeCodeLaunch.of(
         config, binary="/bin/claude", prompt=[], workspace=WORKSPACE, credential=credential
     )
-    assert launch.arguments == ClaudeCodeLaunch.prepare_arguments(explicit)
+    assert launch.arguments == _prepare_arguments(explicit)
     assert "--mcp-config" not in launch.arguments
     assert list(launch.additional_directories) == ["/data"]
     assert VARIABLE not in launch.environment
     # the settings are the same in full, with nothing of `CLAUDE.md` but the exclusion of the user's
-    assert ClaudeCodeLaunch.prepare_settings(
-        config, workspace=WORKSPACE
-    ) == ClaudeCodeLaunch.prepare_settings(explicit, workspace=WORKSPACE)
+    assert settings_value(config, WORKSPACE, None) == settings_value(explicit, WORKSPACE, None)
     assert settings_of(config)["claudeMdExcludes"] == USER_EXCLUDES
 
 
@@ -176,14 +181,14 @@ def test_the_working_directory_is_required_to_run_with_its_claude_md() -> None:
     config = ClaudeCodeConfig(claude_md=ClaudeCodeProjectClaudeMd())
 
     with pytest.raises(ClaudeCodeUnavailable, match="directory of the configuration"):
-        ClaudeCodeLaunch.verify_claude_md(config)
+        _verify_claude_md(config)
 
     with pytest.raises(ClaudeCodeUnavailable, match="directory of the configuration"):
         ClaudeCodeLaunch.of(config, binary="/bin/claude", prompt=[], workspace=WORKSPACE)
 
     # also what is completed after the creation, nothing of it is checked before a run
     completed = config.updating(directory="/project")
-    ClaudeCodeLaunch.verify_claude_md(completed)
+    _verify_claude_md(completed)
     assert list(additional_directories(completed, workspace_at("/project"))) == ["/project"]
 
 
@@ -209,7 +214,7 @@ def test_additional_directories_with_glob_characters_are_refused_when_skipped(
         ),
         config.updating(claude_md=ClaudeCodeNoClaudeMd()),
     ):
-        ClaudeCodeLaunch.verify_claude_md(allowed)
+        _verify_claude_md(allowed)
 
 
 def test_directories_are_compared_as_given() -> None:

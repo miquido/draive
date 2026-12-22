@@ -5,7 +5,7 @@ import pytest
 from haiway import ctx
 
 from draive.evaluation import evaluator, evaluator_suite
-from draive.guardrails import GuardrailsQualityVerification
+from draive.guardrails import GuardrailsFailure, GuardrailsQualityVerification
 from draive.guardrails.quality.types import GuardrailsQualityException
 from draive.models import ModelToolRequest
 from draive.multimodal import MultimodalContent
@@ -73,16 +73,40 @@ async def _broken_evaluator(value: MultimodalContent) -> float:
 async def test_guardrails_record_verdicts(recorder: _Recorder) -> None:
     async with ctx.scope("test"):
         with pytest.raises(GuardrailsQualityException):
-            await GuardrailsQualityVerification.of(_low_evaluator.prepared()).verify("text")
+            await GuardrailsQualityVerification.of(
+                _low_evaluator.prepared(),
+                mode="blocking",
+            ).verify("text")
 
-        with pytest.raises(Exception):  # noqa: B017
-            await GuardrailsQualityVerification.of(_broken_evaluator.prepared()).verify("text")
+        await GuardrailsQualityVerification.of(
+            _low_evaluator.prepared(),
+            mode="recording",
+        ).verify("text")
+
+        with pytest.raises(GuardrailsFailure):
+            await GuardrailsQualityVerification.of(
+                _broken_evaluator.prepared(),
+                mode="blocking",
+            ).verify("text")
 
     outcomes = [
-        (record["attributes"]["guardrails.kind"], record["attributes"]["guardrails.outcome"])
+        (
+            record["attributes"]["guardrails.kind"],
+            record["attributes"]["guardrails.mode"],
+            record["attributes"]["guardrails.outcome"],
+        )
         for record in recorder.metric("guardrails.verdicts")
     ]
-    assert outcomes == [("quality", "blocked"), ("quality", "failed")]
+    assert outcomes == [
+        ("quality", "blocking", "blocked"),
+        ("quality", "recording", "recorded"),
+        ("quality", "blocking", "failed"),
+    ]
+    violations = [record["attributes"] for record in recorder.metric("guardrails.violations")]
+    assert violations == [
+        {"guardrails.kind": "quality", "guardrails.mode": mode, "guardrails.rule": "low"}
+        for mode in ("blocking", "recording")
+    ]
 
 
 @pytest.mark.asyncio

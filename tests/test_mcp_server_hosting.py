@@ -162,7 +162,7 @@ async def _mounted(
         yield url
 
 
-# --- FR-133: convenience application ---
+# --- convenience application ---
 
 
 @pytest.mark.asyncio
@@ -258,7 +258,7 @@ async def test_application_enters_as_many_scopes_as_a_mounted_endpoint() -> None
     assert "draive.mcp.endpoint" not in through_asgi
 
 
-# --- FR-131, FR-134, FR-137: mounted endpoint ---
+# --- mounted endpoint ---
 
 
 @pytest.mark.asyncio
@@ -289,7 +289,7 @@ async def test_mounted_endpoint_tools_read_host_disposables() -> None:
     assert _text(result) == "host"
 
 
-# --- FR-114: endpoint without its serving state ---
+# --- endpoint without its serving state ---
 
 
 @pytest.mark.asyncio

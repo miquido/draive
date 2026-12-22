@@ -1,17 +1,14 @@
-from collections.abc import Sequence
-from datetime import datetime
+import os
 from typing import Annotated, Final, final
 
 from haiway import Sensitive, State, Verifier
 
 __all__ = (
     "MAX_CREDENTIAL_BYTES",
-    "ClaudeCodeAccessToken",
     "ClaudeCodeApiKey",
     "ClaudeCodeCredential",
     "ClaudeCodeLocalLogin",
     "ClaudeCodeOAuthToken",
-    "ClaudeCodeResolvedCredential",
 )
 
 # a credential is written to a pipe before the process which reads it exists, it has to fit the
@@ -37,14 +34,10 @@ def _directory(
     if value == "":
         raise ValueError("A configuration directory can not be empty, None is the default one")
 
-    return value
-
-
-def _aware(
-    value: datetime,
-) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError("A moment has to carry its timezone")
+    # policy: Claude Code would resolve a relative directory against the working directory of
+    # the run, not the one draive protects - the spelling is kept as it is
+    if value is not None and not os.path.isabs(os.path.expanduser(value)):
+        raise ValueError("A configuration directory has to be absolute after `~` expansion")
 
     return value
 
@@ -104,73 +97,50 @@ class ClaudeCodeOAuthToken(State):
 
 
 @final
-class ClaudeCodeAccessToken(State):
-    """Short-lived OAuth access token of a ``ClaudeCodeLocalLogin``, as read when a run starts.
-
-    The run reads it from the credentials file draive writes into its private launch directory,
-    never from a file descriptor, and its configuration directory links that file. The file is
-    rewritten whenever the stored login of the user changes, so the token the run uses can differ
-    from this one later on.
-
-    Attributes
-    ----------
-    value
-        Value of the token, never a part of the representation of the state.
-    scopes
-        Scopes the token was granted, i.e. ``user:inference`` and ``user:mcp_servers``.
-    expires_at
-        Moment the token expires, timezone-aware.
-    """
-
-    value: Annotated[str, Sensitive(), Verifier(_credential)]
-    scopes: Sequence[str]
-    expires_at: Annotated[datetime, Verifier(_aware)]
-
-    @property
-    def reported_source(self) -> str:
-        """Authentication source Claude Code reports when this token is the only credential."""
-        return _OAUTH_REPORTED_SOURCE
-
-    @property
-    def label(self) -> str:
-        return "access token of a login"
-
-
-@final
 class ClaudeCodeLocalLogin(State):
     """Credential of a local Claude Code login - a claude.ai account logged in with
     ``claude /login`` on this machine, as the user the process runs as.
 
-    It is a source of credentials, not a value. Every run reads the access token of the login
-    from where Claude Code stores it - the keychain on macOS,
-    ``<config directory>/.credentials.json`` elsewhere - and writes only the access token, its
-    expiry and its scopes, never the refresh token, to a credentials file in its private launch
-    directory (mode ``0600``), which the configuration directory of the run links. While the run
-    lasts the stored login is read again every 15 seconds, and at once when the API rejects the
-    token, and the file is rewritten when the token changed - the running Claude Code reads the
-    file before every request, so a login renewed meanwhile is picked up without restarting the
-    run.
+    It is a pointer to the login, not a value: draive never reads, validates, copies nor watches
+    it, no token of it is ever within draive. Every run points its Claude Code at the store of
+    the login with ``CLAUDE_SECURESTORAGE_CONFIG_DIR``, while it keeps its own home and
+    configuration directory, and Claude Code uses and renews the login there as the one of the
+    user does - under the refresh lock of the store, which concurrent runs share. On macOS the
+    home of the run gets links to ``~/Library/Keychains`` of the user, and to ``~/.claude`` for
+    the default store, removed after the run, and the run gets ``USER``, the account of the
+    keychain item. The directory of the login, and the keychains on
+    macOS, are denied to the sandbox of ``Bash`` and to the file tools, under their real paths
+    and the links alike - unsandboxed commands, the excluded ones as well, run as the user and
+    can reach the login.
 
-    draive never renews the login itself: a run which starts with an expired token fails with
-    ``ClaudeCodeLoginUnusable``, log in again with ``claude /login`` or open Claude Code so it
-    renews the login. A run whose token expires while it lasts fails once the API rejects it,
-    unless the login is renewed in time. It is the only credential with the ``user:mcp_servers``
-    scope the connectors of the account need, ``claude setup-token`` tokens are inference only.
+    A login which is missing, expired and not renewable, or rejected fails the run with
+    ``ClaudeCodeLoginUnusable`` once Claude Code reports it, log in again with ``claude /login``.
+    It is the only credential which can use the connectors of the account, Claude Code reports
+    those it can not use after the run started.
 
     Attributes
     ----------
     config_directory
         Configuration directory of the login, ``None`` for the one the Claude Code of the user
-        uses by default - ``CLAUDE_CONFIG_DIR`` of the environment when it is set, ``~/.claude``
-        otherwise. On macOS it selects the keychain item: without a directory and without
-        ``CLAUDE_CONFIG_DIR`` the default item of Claude Code, otherwise the item of the given
-        directory, which has to be the same string (after ``~`` expansion) the Claude Code of
-        the user gets as ``CLAUDE_CONFIG_DIR`` - an explicit ``~/.claude`` does not select the
-        default item. The directory is never readable by the run.
+        uses by default - ``CLAUDE_CONFIG_DIR`` of the environment when it is set and not empty,
+        ``~/.claude`` otherwise. Only ``~`` is expanded, the path is used exactly as spelled: on
+        macOS it selects the keychain item by its spelling, which has to be the one the Claude
+        Code of the user gets as ``CLAUDE_CONFIG_DIR`` - an explicit ``~/.claude`` does not
+        select the default item. It has to be absolute once ``~`` is expanded, a relative one
+        fails the validation of the state; a relative ``CLAUDE_CONFIG_DIR`` fails the run with
+        ``ClaudeCodeUnavailable`` before it starts.
     """
 
     config_directory: Annotated[str | None, Verifier(_directory)] = None
 
+    @property
+    def reported_source(self) -> str:
+        """Authentication source Claude Code reports when this login is the only credential."""
+        return _OAUTH_REPORTED_SOURCE
+
+    @property
+    def label(self) -> str:
+        return "local login"
+
 
 type ClaudeCodeCredential = ClaudeCodeApiKey | ClaudeCodeOAuthToken | ClaudeCodeLocalLogin
-type ClaudeCodeResolvedCredential = ClaudeCodeApiKey | ClaudeCodeOAuthToken | ClaudeCodeAccessToken

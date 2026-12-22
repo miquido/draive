@@ -8,7 +8,6 @@ import sys
 import time
 from collections.abc import AsyncGenerator, Generator
 from contextlib import aclosing, asynccontextmanager, suppress
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +17,6 @@ from haiway.attributes import ValidationError
 from haiway.helpers import processes as haiway_processes
 
 from draive.claude import (
-    ClaudeCodeAccessToken,
     ClaudeCodeConfig,
     ClaudeCodeEnded,
     ClaudeCodeFailure,
@@ -47,7 +45,7 @@ from draive.claude import events as events_module
 from draive.claude import process as process_module
 from draive.claude.permissions import DENIED_WITHOUT_HANDLER
 from draive.claude.process import run_process
-from draive.claude.workspace import CREDENTIALS_FILE, ClaudeCodeWorkspace
+from draive.claude.workspace import ClaudeCodeWorkspace
 from tests._claude_cli import (
     SECRET,
     alive,
@@ -94,7 +92,10 @@ def _no_run_outlives_its_test(tmp_path: Path) -> Generator[None]:
         if alive(pid)
         and str(tmp_path)
         in subprocess.run(
-            ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, check=False
+            ["ps", "-ww", "-o", "command=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
         ).stdout
     ]
     for pid in left:
@@ -226,85 +227,6 @@ async def test_oauth_tokens_use_their_own_descriptor(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_runs_without_a_credential_have_no_descriptor(tmp_path: Path) -> None:
     await _events(launch_for(write_fake_claude(tmp_path), tmp_path, credential=Missing))
-
-    recorded = _recorded(tmp_path)
-    assert recorded["key"] is None
-    assert recorded["variable"] is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("link", [None, "elsewhere"])
-async def test_an_access_token_without_the_credentials_link_of_the_run_never_starts(
-    tmp_path: Path,
-    link: str | None,
-) -> None:
-    token = ClaudeCodeAccessToken(
-        value="sk-ant-oat01-access",
-        scopes=("user:inference",),
-        expires_at=datetime.now(UTC) + timedelta(hours=1),
-    )
-    async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace:
-        configuration = Path(workspace.config_directory)
-        configuration.mkdir(parents=True, exist_ok=True)
-        if link is not None:  # i.e. left by an earlier run, or the file of the user
-            (configuration / CREDENTIALS_FILE).symlink_to(tmp_path / link)
-
-        with pytest.raises(ClaudeCodeUnavailable) as raised:
-            await _events(
-                launch_for(
-                    write_fake_claude(tmp_path), tmp_path, credential=token, workspace=workspace
-                )
-            )
-
-        assert list(workspace.launch.path.iterdir()) == []  # nothing of the launch is written
-
-    assert "claude_code_agent" in str(raised.value)
-    assert token.value not in str(raised.value)
-    assert not (tmp_path / "record.json").exists()
-    assert _runs(tmp_path) == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
-async def test_an_unreadable_credentials_link_never_starts(tmp_path: Path) -> None:
-    token = ClaudeCodeAccessToken(
-        value="sk-ant-oat01-access",
-        scopes=("user:inference",),
-        expires_at=datetime.now(UTC) + timedelta(hours=1),
-    )
-    async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace:
-        configuration = Path(workspace.config_directory)
-        configuration.mkdir(parents=True, exist_ok=True)
-        configuration.chmod(0)
-        try:
-            with pytest.raises(ClaudeCodeUnavailable, match="credentials link") as raised:
-                await _events(
-                    launch_for(
-                        write_fake_claude(tmp_path), tmp_path, credential=token, workspace=workspace
-                    )
-                )
-
-        finally:
-            configuration.chmod(0o700)
-
-    assert str(configuration) not in str(raised.value)
-    assert not (tmp_path / "record.json").exists()
-
-
-@pytest.mark.asyncio
-async def test_an_access_token_with_the_credentials_link_of_the_run_starts(tmp_path: Path) -> None:
-    token = ClaudeCodeAccessToken(
-        value="sk-ant-oat01-access",
-        scopes=("user:inference",),
-        expires_at=datetime.now(UTC) + timedelta(hours=1),
-    )
-    async with ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace:
-        configuration = Path(workspace.config_directory)
-        configuration.mkdir(parents=True, exist_ok=True)
-        (configuration / CREDENTIALS_FILE).symlink_to(workspace.launch.path / CREDENTIALS_FILE)
-        await _events(
-            launch_for(write_fake_claude(tmp_path), tmp_path, credential=token, workspace=workspace)
-        )
 
     recorded = _recorded(tmp_path)
     assert recorded["key"] is None
@@ -1563,6 +1485,193 @@ async def test_an_output_over_its_limit_interrupts_the_turn_before_releasing_the
         ("release", ["user", "control_request"]),
         ("release", ["user", "control_request"]),
     ]
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_interrupt_releases_the_process_after_the_grace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    steps = _record_stops(monkeypatch, tmp_path)
+    # the process reads no input, the interrupt is never answered
+    launch = _permission_launch(tmp_path, scenario="hang", grace=1.0)
+    stream = run_process(launch)
+    try:
+        async for event in stream:
+            if isinstance(event, ClaudeCodeText):
+                break
+
+    finally:
+        started = time.monotonic()
+        await stream.aclose()
+
+    # the whole grace after the interrupt, then the input is closed for another one
+    assert time.monotonic() - started >= 1.8
+    # released by the stop after the grace, then the hold is left
+    assert [step for step, _ in steps] == ["snapshot", "interrupt", "release", "release"]
+
+
+@pytest.mark.asyncio
+async def test_a_stop_begun_by_the_deadline_is_not_begun_again_by_closing_the_stream(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    steps = _record_stops(monkeypatch, tmp_path)
+    # the deadline leaves the start time to initialize, also under load
+    launch = _permission_launch(tmp_path, scenario="interruptible", timeout=1.5, grace=5.0)
+
+    started = time.monotonic()
+    async with aclosing(run_process(launch)) as stream:
+        async for event in stream:
+            if isinstance(event, ClaudeCodeText):
+                # the deadline interrupts the turn while the consumer pauses, the result of the
+                # interrupt waits unread
+                assert await _eventually(lambda: len(_received(tmp_path)) == 2)
+                break
+
+    # the result read by the cleanup ends the grace, the process is not released by the stop
+    assert time.monotonic() - started < 5
+    assert steps == [
+        ("snapshot", ["user"]),
+        ("interrupt", ["user"]),
+        ("release", ["user", "control_request"]),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_again_during_the_stop_lets_it_complete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    steps = _record_stops(monkeypatch, tmp_path)
+    reading = asyncio.Event()
+    launch = _permission_launch(tmp_path, scenario="hang", grace=1.0)
+
+    async def consume() -> None:
+        async for event in run_process(launch):
+            if isinstance(event, ClaudeCodeText):
+                reading.set()
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(reading.wait(), timeout=10)
+    started = time.monotonic()
+    task.cancel()
+    await asyncio.sleep(0.3)  # the turn is interrupted, its grace runs
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert time.monotonic() - started >= 1.8  # the grace and the close, neither cut short
+    assert [step for step, _ in steps] == ["snapshot", "interrupt", "release", "release"]
+    (child,) = _children(tmp_path)
+    assert await _eventually(lambda: not alive(child))
+
+
+@pytest.mark.asyncio
+async def test_a_failing_interrupt_releases_the_process_at_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def failing(self: Any) -> None:
+        raise RuntimeError("interrupt failed")
+
+    monkeypatch.setattr(vars(process_module)["_Input"], "interrupt", failing)
+    launch = launch_for(write_fake_claude(tmp_path), tmp_path, "hang", timeout=0.5, grace=1.5)
+
+    started = time.monotonic()
+    with pytest.raises(ClaudeCodeTimedOut):
+        await _events(launch)
+
+    # released at the deadline: the input closed and terminated after one grace, not two
+    assert time.monotonic() - started < 3.0
+    (child,) = _children(tmp_path)
+    assert await _eventually(lambda: not alive(child))
+
+
+@pytest.mark.asyncio
+async def test_a_failing_snapshot_releases_the_process_without_an_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    steps = _record_stops(monkeypatch, tmp_path)
+
+    async def failing(self: Any) -> None:
+        raise RuntimeError("snapshot failed")
+
+    monkeypatch.setattr(_RecordedProcess, "snapshot", failing)
+    launch = _permission_launch(tmp_path, scenario="hang", timeout=0.5, grace=1.5)
+
+    started = time.monotonic()
+    with pytest.raises(ClaudeCodeTimedOut):
+        await _events(launch)
+
+    assert time.monotonic() - started < 3.0  # released at the deadline
+    assert [step for step, _ in steps] == ["release", "release"]
+    (child,) = _children(tmp_path)
+    assert await _eventually(lambda: not alive(child))
+
+
+@pytest.mark.asyncio
+async def test_a_failing_snapshot_is_logged_by_its_type_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _record_stops(monkeypatch, tmp_path)
+    logged: list[str] = []
+
+    async def failing(self: Any) -> None:
+        raise RuntimeError("snapshot failed with very-private detail")
+
+    def recording(message: str, *args: Any, **kwargs: Any) -> None:
+        logged.append(message)
+
+    monkeypatch.setattr(_RecordedProcess, "snapshot", failing)
+    monkeypatch.setattr(ctx, "log_error", recording)
+    launch = _permission_launch(tmp_path, scenario="hang", timeout=0.5, grace=0.5)
+
+    with pytest.raises(ClaudeCodeTimedOut):  # how the run ended is kept
+        await _events(launch)
+
+    assert logged == ["Stopping the turn of Claude Code failed with RuntimeError"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["close", "deadline"])
+async def test_a_process_left_without_a_parent_by_the_interrupt_is_killed_after_the_stop(
+    tmp_path: Path,
+    stop: str,
+) -> None:
+    launch = _permission_launch(
+        tmp_path, scenario="command", timeout=1.0 if stop == "deadline" else 30.0
+    )
+    try:
+        if stop == "deadline":
+            with pytest.raises(ClaudeCodeTimedOut):
+                await _events(launch)
+
+        else:
+            async with aclosing(run_process(launch)) as stream:
+                async for event in stream:
+                    if isinstance(event, ClaudeCodeText):
+                        break
+
+        assert [line["type"] for line in _received(tmp_path)] == ["user", "control_request"]
+        (orphan,) = _children(tmp_path)
+        assert await _eventually(lambda: not alive(orphan))
+
+    finally:
+        for child in _children(tmp_path):  # the orphan has no group of the run to be killed with
+            if alive(child):
+                os.kill(child, signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+async def test_the_input_ends_with_the_result_while_the_consumer_holds_it(tmp_path: Path) -> None:
+    async with aclosing(run_process(_permission_launch(tmp_path, scenario="echo"))) as stream:
+        async for event in stream:
+            if isinstance(event, ClaudeCodeResult):
+                # released with the result, not when the consumer resumes
+                assert await _eventually((tmp_path / "eof.txt").exists)
 
 
 @pytest.mark.asyncio

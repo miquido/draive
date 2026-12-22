@@ -1,36 +1,38 @@
-from typing import Any, Protocol, runtime_checkable
+from collections.abc import Mapping
 
-from haiway import Meta, State
+from haiway import Meta, MetaValues
 
-from draive.multimodal import MultimodalContent
+from draive.guardrails.types import GuardrailsException, GuardrailsViolation
 
-__all__ = (
-    "GuardrailsAnonymizedContent",
-    "GuardrailsContentAnonymizing",
-    "GuardrailsContentDeanonymizing",
-)
+__all__ = ("GuardrailsPrivacyException",)
 
 
-@runtime_checkable
-class GuardrailsContentDeanonymizing(Protocol):
-    async def __call__(
+class GuardrailsPrivacyException(GuardrailsException):
+    """Content holds personal data the privacy check does not let through.
+
+    Raised in blocking mode when the detector's assessment has violations. In redacting mode
+    it is raised only for a violation the detector reports as unredactable
+    (``GuardrailsUnredactable``), which the regex detector never does.
+
+    It carries no content, which would hold the personal data it was raised for.
+
+    Parameters
+    ----------
+    *args : object
+        Exception arguments; the message names the violated rules only.
+    violations : Mapping[str, GuardrailsViolation]
+        Violations of the assessment, keyed by rule identifier.
+    meta : Meta | MetaValues | None
+        Metadata of the assessment.
+    """
+
+    __slots__ = ("violations",)
+
+    def __init__(
         self,
-        content: MultimodalContent,
-        /,
-    ) -> MultimodalContent: ...
-
-
-class GuardrailsAnonymizedContent(State):
-    content: MultimodalContent
-    deanonymize: GuardrailsContentDeanonymizing | None = None
-    meta: Meta = Meta.empty
-
-
-@runtime_checkable
-class GuardrailsContentAnonymizing(Protocol):
-    async def __call__(
-        self,
-        content: MultimodalContent,
-        /,
-        **extra: Any,
-    ) -> GuardrailsAnonymizedContent: ...
+        *args: object,
+        violations: Mapping[str, GuardrailsViolation],
+        meta: Meta | MetaValues | None = None,
+    ) -> None:
+        super().__init__(*args, meta=meta)
+        self.violations: Mapping[str, GuardrailsViolation] = violations

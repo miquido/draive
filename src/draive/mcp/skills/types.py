@@ -24,16 +24,16 @@ __all__ = (
     "skill_entry",
 )
 
-# identifier of the extension, private to draive.mcp (TDS-002 D-38)
+# identifier of the extension, private to draive.mcp
 MCP_SKILLS_EXTENSION: Final[str] = "io.modelcontextprotocol/skills"
 
 _DIGEST: Final[re.Pattern[str]] = re.compile(r"sha256:[0-9a-f]{64}")
 # C0 controls, DEL and C1 controls: line breaks and terminal controls could forge lines of
-# the catalog the skills tools show (TDS-002 FR-52)
+# the catalog the skills tools show
 _CONTROL: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # what no skill URI holds: the control characters, every Unicode space and separator (Zs,
 # Zl, Zp) and the bidirectional controls, which could forge lines of the catalog or disguise
-# a URI as another (TDS-002 FR-52)
+# a URI as another
 _NOT_IN_SKILL_URI: Final[re.Pattern[str]] = re.compile(
     r"[\x00-\x20\x7f-\xa0\u061c\u1680\u2000-\u200a\u200e\u200f"
     r"\u2028-\u202f\u205f\u2066-\u2069\u3000]"
@@ -133,7 +133,7 @@ class MCPDirectoryReadResult(State):
 
 @final
 class MCPServedSkills(State):
-    """The skill entries an entered server serves, held by its serving state (TDS-002 FR-17).
+    """The skill entries an entered server serves, held by its serving state.
 
     Attributes
     ----------
@@ -163,7 +163,7 @@ def skill_entry(
 ) -> MCPReceivedSkill:
     """Decode a received skill entry, ignoring unknown members such as ``_meta``.
 
-    Raises ``ValueError`` naming the first violated rule (TDS-002 FR-52), never a value.
+    Raises ``ValueError`` naming the first violated rule, never a value.
     """
     resources: BasicValue = value.get("resources")
     kind: type[MCPSkillManifest] | type[MCPDynamicSkillManifest]
@@ -171,7 +171,7 @@ def skill_entry(
         kind = MCPDynamicSkillManifest
 
     elif isinstance(resources, Sequence) and not isinstance(resources, str):
-        # decoding would take an integral float such as 1.0 as an int (TDS-002 FR-52)
+        # decoding would take an integral float such as 1.0 as an int
         if any(
             isinstance(file, Mapping) and isinstance(file.get("size"), float) for file in resources
         ):
@@ -179,7 +179,7 @@ def skill_entry(
 
         kind = MCPSkillManifest
 
-    else:  # absent, or any other value (TDS-002 FR-52)
+    else:  # absent, or any other value
         raise ValueError("Skill entry resources are neither an array nor dynamic")
 
     entry: MCPSkillEntry
@@ -254,7 +254,7 @@ def is_skill_uri(
     /,
 ) -> bool:
     """Whether ``uri`` holds no control, space, separator or bidirectional character, as
-    every skill URI a server sends and a client accepts (TDS-002 FR-15, FR-52)."""
+    every skill URI a server sends and a client accepts."""
     return _NOT_IN_SKILL_URI.search(uri) is None
 
 
@@ -263,7 +263,7 @@ def is_skill_description(
     /,
 ) -> bool:
     """Whether ``description`` holds no control character but whitespace, as every skill
-    description a server serves and a client accepts (TDS-002 D-72, OQ-26).
+    description a server serves and a client accepts.
 
     Whitespace is left aside since the catalog collapses it, and a folded description ends in
     a line break.
@@ -276,7 +276,7 @@ def check_directory_child(
     /,
 ) -> None:
     """Check a child of a received directory listing against the skill URI rule of
-    ``skill_entry`` and its ``mimeType`` for control characters (TDS-002 FR-52).
+    ``skill_entry`` and its ``mimeType`` for control characters.
 
     Raises ``ValueError`` naming the violated rule, never a value.
     """

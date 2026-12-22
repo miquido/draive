@@ -104,10 +104,10 @@ __all__ = (
 )
 
 _DRAIVE_VERSION: Final[str] = version("draive")
-# the methods whose params take an echoed requestState (FR-28)
+# the methods whose params take an echoed requestState
 _INPUT_RESPONDING_METHODS: Final[frozenset[str]] = frozenset({"tools/call", "resources/read"})
 _ACKNOWLEDGED: Final[str] = "notifications/subscriptions/acknowledged"
-# the answers to resources/read meaning a missing resource, -32002 being retired (FR-143)
+# the answers to resources/read meaning a missing resource, -32002 being retired
 _MISSING_RESOURCE: Final[frozenset[int]] = frozenset({RESOURCE_NOT_FOUND, INVALID_PARAMS})
 _DEFAULT_PAGINATION_LIMIT: Final[int] = 32
 # prefix of the pagination tokens the clients issue themselves, kept from client.py
@@ -121,7 +121,7 @@ _DEFAULT_MIME_TYPE: Final[str] = "application/octet-stream"
 
 @final
 class _ToolListing:
-    """A complete tool listing, converted, reusable until ``expires`` (FR-17)."""
+    """A complete tool listing, converted, reusable until ``expires``."""
 
     __slots__ = ("expires", "schemas", "tools")
 
@@ -141,7 +141,7 @@ class _ToolListing:
 
 @final
 class _ResourcesPage(State):
-    """A ``resources/list`` result, reusable until ``expires``, a monotonic_ns (FR-17)."""
+    """A ``resources/list`` result, reusable until ``expires``, a monotonic_ns."""
 
     result: MCPListResourcesResult
     expires: int
@@ -167,11 +167,11 @@ class _Open(State):
     extensions: Mapping[str, MCPClientExtension]
     # the HTTP client created on entering, closed on exit; None when it was injected
     http_client: HTTPXClient | None
-    # the last complete tool listing of the entering, Missing before the first (FR-17, FR-166)
+    # the last complete tool listing of the entering, Missing before the first
     tools: _ToolListing | Missing
-    # the reusable resources/list results by the cursor requested, None for the first page
-    # (FR-17), in storing order; a result is kept only while it may be reused, and only the
-    # latest MCP_RESOURCE_PAGE_CACHE_LIMIT ones
+    # the reusable resources/list results by the cursor requested, None for the first page, in
+    # storing order; a result is kept only while it may be reused, and only the latest
+    # MCP_RESOURCE_PAGE_CACHE_LIMIT ones
     resource_pages: Mapping[str | None, _ResourcesPage]
 
 
@@ -182,7 +182,7 @@ class _Closing(State):
 
 @final
 class _Exited(State):
-    """Exited, or failed entering; never entered again (FR-172)."""
+    """Exited, or failed entering; never entered again."""
 
 
 type _ClientState = _New | _Opening | _Open | _Closing | _Exited
@@ -193,9 +193,8 @@ class MCPClient:
     """A client of an MCP server over the Streamable HTTP transport, entered once.
 
     Build it with ``streamable_http``. Entering opens the transport, discovers the server
-    (FR-13) and returns the requested features the server declares (FR-58); exiting fails
-    the requests in flight and releases the transport. A client is entered at most once
-    (FR-172).
+    and returns the requested features the server declares; exiting fails
+    the requests in flight and releases the transport. A client is entered at most once.
 
     Examples
     --------
@@ -224,38 +223,38 @@ class MCPClient:
         tags: MetaTags = (),
         http_client: HTTPRequesting | None = None,
     ) -> Self:
-        """Prepare a client of the MCP endpoint ``url`` (FR-37).
+        """Prepare a client of the MCP endpoint ``url``.
 
         Parameters
         ----------
         identifier
-            Routing name of the client (FR-62), the ``mcp_server`` of its metadata and logs;
+            Routing name of the client, the ``mcp_server`` of its metadata and logs;
             a generated UUID when ``None``. It is not sent to the server.
         url
-            The MCP endpoint, an absolute ``http`` or ``https`` URL (FR-130).
+            The MCP endpoint, an absolute ``http`` or ``https`` URL.
         headers
-            Headers sent with every request; their values are never logged (FR-124).
+            Headers sent with every request; their values are never logged.
         authentication
-            Hook adding headers to every POST and deciding on rejections (FR-122, FR-123).
+            Hook adding headers to every POST and deciding on rejections.
         authentication_retry_limit
             Resends of one request after rejections the hook asked to retry, at least 0.
         request_timeout
-            Total timeout of a request in seconds, above 0 (FR-20).
+            Total timeout of a request in seconds, above 0.
         message_limit
-            Largest response body or event accepted, in bytes, at least 1024 (FR-76).
+            Largest response body or event accepted, in bytes, at least 1024.
         features
-            The states returned on entering, of those the server declares (FR-58).
+            The states returned on entering, of those the server declares.
         keep_alive_interval
             Keep-alive interval of subscriptions in seconds, above 0; a subscription silent
-            for three of them ends (FR-141).
+            for three of them ends.
         extensions
             Client wrapper classes, such as ``MCPTasksClient``, whose extensions the client
-            declares (FR-173).
+            declares.
         tags
-            Tags of the metadata of the returned features (FR-58).
+            Tags of the metadata of the returned features.
         http_client
             HTTP client the requests go through, neither entered nor closed by the client;
-            when ``None`` the client creates one on entering and closes it on exit (FR-139).
+            when ``None`` the client creates one on entering and closes it on exit.
 
         Returns
         -------
@@ -265,11 +264,10 @@ class MCPClient:
         Raises
         ------
         ValueError
-            When ``url`` is not an absolute ``http`` or ``https`` URL with a host (FR-130), a
-            setting is out of its range, or two ``extensions`` classes carry one extension
-            (FR-173).
+            When ``url`` is not an absolute ``http`` or ``https`` URL with a host, a
+            setting is out of its range, or two ``extensions`` classes carry one extension.
         ValidationError
-            When ``headers`` names a header the transport sets itself (FR-189).
+            When ``headers`` names a header the transport sets itself.
         """
         return cls(
             identifier,
@@ -346,7 +344,7 @@ class MCPClient:
                     cause=ValueError(f"The MCP transport sets the header {name} itself"),
                 )
 
-        # one declaration per identifier: clientCapabilities.extensions is a map (FR-173)
+        # one declaration per identifier: clientCapabilities.extensions is a map
         configured: dict[str, MCPClientExtension] = {}
         for wrapper in extensions:
             extension: MCPClientExtension = wrapper.__MCP_CLIENT_EXTENSION__
@@ -373,7 +371,7 @@ class MCPClient:
 
     @property
     def identifier(self) -> str:
-        """The routing name of the client (FR-62): the given identifier or a UUID."""
+        """The routing name of the client: the given identifier or a UUID."""
         return self._identifier
 
     @property
@@ -398,29 +396,29 @@ class MCPClient:
         Returns
         -------
         Sequence[ResourcesRepository | ToolsProvider]
-            The states of the requested ``features`` the server declares (FR-58).
+            The states of the requested ``features`` the server declares.
 
         Raises
         ------
         MCPException
-            When the client was entered before (FR-172); nothing is sent.
+            When the client was entered before; nothing is sent.
         MCPConnectionError
             When the transport fails.
         MCPTimeout
             When ``server/discover`` has no response within ``request_timeout``.
         MCPIncompatiblePeer
-            For a legacy server, a server sharing no protocol version (FR-9, FR-89), or one
-            not declaring an extension with ``unsupported="reject"`` (FR-150).
+            For a legacy server, a server sharing no protocol version, or one
+            not declaring an extension with ``unsupported="reject"``.
         MCPInvalidMessage
-            When ``server/discover`` returns no valid ``DiscoverResult`` (FR-13).
+            When ``server/discover`` returns no valid ``DiscoverResult``.
         MCPProtocolError
             For any other JSON-RPC error of ``server/discover``.
         MCPHTTPError
-            For an HTTP status the client does not process (FR-89, FR-140).
+            For an HTTP status the client does not process.
         MCPAuthenticationError
-            When the authentication hook does not get the request accepted (FR-123).
+            When the authentication hook does not get the request accepted.
         ValueError
-            When the authentication hook returns a header the client owns (FR-122).
+            When the authentication hook returns a header the client owns.
         """
         match self._state:
             case _New():
@@ -459,7 +457,7 @@ class MCPClient:
                 keep_alive_interval=self._keep_alive_interval,
             )
             # the first request declares every configured extension: the server's support is
-            # not known before its answer (FR-150)
+            # not known before its answer
             description: MCPServerDescription = _described(
                 await _sent(
                     peer,
@@ -524,7 +522,7 @@ class MCPClient:
         """Fail the requests in flight and the open subscriptions, release the transport.
 
         Requests in flight raise ``MCPConnectionError``; the HTTP client created on entering
-        is closed (FR-139). Teardown errors of the HTTP client are logged by type, never
+        is closed. Teardown errors of the HTTP client are logged by type, never
         raised.
 
         Raises
@@ -561,10 +559,10 @@ class MCPClient:
     ) -> Mapping[str, BasicValue]:
         """Send a request with request metadata and return its final result object.
 
-        The request metadata (FR-6) is sent in ``_meta``, merged over a ``_meta`` mapping of
+        The request metadata is sent in ``_meta``, merged over a ``_meta`` mapping of
         ``params``. A state-only input-required result of ``tools/call`` and
-        ``resources/read`` is retried with its ``requestState`` (FR-28), and a result type of
-        a declared extension is completed by that extension (FR-86).
+        ``resources/read`` is retried with its ``requestState``, and a result type of
+        a declared extension is completed by that extension.
 
         Parameters
         ----------
@@ -587,20 +585,20 @@ class MCPClient:
         MCPConnectionError
             When the transport fails, or the client exits with the request in flight.
         MCPTimeout
-            When the request has no response within the timeout (FR-20).
+            When the request has no response within the timeout.
         MCPInvalidMessage
-            For an unrecognized ``resultType`` (FR-11), input requests (FR-29), or a request
-            still input-required after ``MCP_MRTR_RETRY_LIMIT`` retries (FR-28).
+            For an unrecognized ``resultType``, input requests, or a request
+            still input-required after ``MCP_MRTR_RETRY_LIMIT`` retries.
         MCPIncompatiblePeer
-            When the server answers ``-32022`` (FR-9).
+            When the server answers ``-32022``.
         MCPProtocolError
             For any other JSON-RPC error.
         MCPHTTPError
             For an HTTP status the client does not process.
         MCPAuthenticationError
-            When the authentication hook does not get the request accepted (FR-123).
+            When the authentication hook does not get the request accepted.
         ValueError
-            When the authentication hook returns a header the client owns (FR-122).
+            When the authentication hook returns a header the client owns.
         """
         return await self._requested(self._opened(), method, params, timeout)
 
@@ -629,7 +627,7 @@ class MCPClient:
 
             completion: MCPResultCompletion | None = _completion(opened, result_type)
             if completion is None:
-                # inactive extensions, input_required out of a completion included (FR-11)
+                # inactive extensions, input_required out of a completion included
                 raise MCPInvalidMessage(
                     f"MCP server answered {method} with an unrecognized resultType",
                     server=self._identifier,
@@ -659,12 +657,12 @@ class MCPClient:
         notifications: MCPSubscriptionFilter,
         /,
     ) -> AsyncGenerator[AsyncIterator[MCPServerNotification]]:
-        """Open a subscription for the duration of the context (FR-27).
+        """Open a subscription for the duration of the context.
 
         Entering sends ``subscriptions/listen`` and waits for its acknowledgement; the
         iterator yields the notifications tagged with the subscription and ends without
-        raising when the server ends the subscription (FR-142). Leaving the context closes
-        the subscription's stream (FR-21). Notifications of other subscriptions, untagged
+        raising when the server ends the subscription. Leaving the context closes
+        the subscription's stream. Notifications of other subscriptions, untagged
         ones and malformed ones are skipped.
 
         Parameters
@@ -685,9 +683,9 @@ class MCPClient:
             When the subscription ends before it is acknowledged.
         MCPConnectionError
             When the stream fails, or from the iterator when it is silent for three
-            keep-alive intervals (FR-141) or the client exits.
+            keep-alive intervals or the client exits.
         MCPIncompatiblePeer
-            When the server answers ``-32022`` (FR-9).
+            When the server answers ``-32022``.
         MCPProtocolError
             When the server answers with any other JSON-RPC error.
         """
@@ -705,15 +703,14 @@ class MCPClient:
         self,
         **extra: Any,
     ) -> Sequence[Tool]:
-        """List the tools of the server and convert them (FR-19, FR-59).
+        """List the tools of the server and convert them.
 
-        The listing follows ``nextCursor`` until it is absent or repeats (FR-19), all of its
-        pages within one ``request_timeout``, and is reused while its ``ttlMs`` has not passed
-        (FR-17). A tool whose ``inputSchema`` can not be translated into tool parameters or
-        exceeds the schema limits (FR-59, FR-75), or whose ``x-mcp-header`` annotations are
-        invalid (FR-38), is left out with a warning naming it. Each tool sends its arguments as
-        the model produced them, the server validating them, and raises ``ToolError`` for a
-        result with ``isError`` (FR-60).
+        The listing follows ``nextCursor`` until it is absent or repeats, all of its pages within
+        one ``request_timeout``, and is reused while its ``ttlMs`` has not passed. A tool whose
+        ``inputSchema`` can not be translated into tool parameters or exceeds the schema limits, or
+        whose ``x-mcp-header`` annotations are invalid, is left out with a warning naming it. Each
+        tool sends its arguments as the model produced them, the server validating them, and raises
+        ``ToolError`` for a result with ``isError``.
 
         Parameters
         ----------
@@ -737,7 +734,7 @@ class MCPClient:
         return await self.__mcp_tools__()
 
     async def __mcp_tools__(self) -> Sequence[CoroutineTool[..., MultimodalContent]]:
-        """The tools of ``tools_fetch`` as built, which ``MCPClients`` renames (FR-63).
+        """The tools of ``tools_fetch`` as built, which ``MCPClients`` renames.
 
         Private to ``draive.mcp``.
         """
@@ -822,7 +819,7 @@ class MCPClient:
         async def remote_call(**arguments: BasicValue) -> MultimodalContent:
             return await self._tool_called(name, arguments, schemas)
 
-        # annotations are not trusted, they shape nothing (FR-59)
+        # annotations are not trusted, they shape nothing
         return CoroutineTool(
             remote_call,
             name=name,
@@ -839,7 +836,7 @@ class MCPClient:
         schemas: ToolSchemas,
         /,
     ) -> MultimodalContent:
-        # sent as the model produced them, the server validates its own input (FR-59)
+        # sent as the model produced them, the server validates its own input
         result: Mapping[str, BasicValue] = await self._requested(
             self._opened(),
             "tools/call",
@@ -855,7 +852,7 @@ class MCPClient:
         result: Mapping[str, BasicValue],
         /,
     ) -> MultimodalContent:
-        """Convert a ``tools/call`` result of ``tool`` as a remote tool call does (FR-166).
+        """Convert a ``tools/call`` result of ``tool`` as a remote tool call does.
 
         Private to ``draive.mcp``: the tasks extension converts task results with it. Nothing is
         sent and ``structuredContent`` is not checked against an ``outputSchema``.
@@ -865,7 +862,7 @@ class MCPClient:
         MCPException
             When the client is not entered.
         ToolError
-            For a result with ``isError`` (FR-60).
+            For a result with ``isError``.
         MCPInvalidMessage
             For an invalid result.
         """
@@ -885,7 +882,7 @@ class MCPClient:
             server=self._identifier,
         )
         if called.is_error:
-            # the content of an error result is meant for the model (FR-60)
+            # the content of an error result is meant for the model
             raise ToolError(
                 f"Remote tool {tool} failed: {_error_text(called.content)}",
                 meta=self._meta(),
@@ -893,7 +890,7 @@ class MCPClient:
 
         match called.structured_content:
             case {**artifact}:
-                # the artifact alone, named by the tool as the server lists it (FR-145)
+                # the artifact alone, named by the tool as the server lists it
                 return MultimodalContent.of(ArtifactContent.of(artifact, category=tool))
 
             case structured if structured is Missing:
@@ -926,12 +923,12 @@ class MCPClient:
         pagination: Pagination | None,
         **extra: Any,
     ) -> Paginated[ResourceReference]:
-        """List the resources of the server as references scoped by the identifier (FR-62).
+        """List the resources of the server as references scoped by the identifier.
 
         A page of ``pagination.limit`` references may span pages of the server; the token
         returned continues where the page ended, also within a page of the server. The pages
         of one call take at most ``request_timeout`` together. A ``resources/list`` result is
-        reused while its ``ttlMs`` has not passed (FR-17), the latest
+        reused while its ``ttlMs`` has not passed, the latest
         ``MCP_RESOURCE_PAGE_CACHE_LIMIT`` results at most.
 
         Parameters
@@ -999,7 +996,7 @@ class MCPClient:
                     next_token = _page_token(_PagePosition(cursor=cursor, offset=offset + consumed))
                     break
 
-                # a cursor seen before means the server cycles (FR-19)
+                # a cursor seen before means the server cycles
                 if next_cursor is None or next_cursor in visited:
                     next_token = None
                     break
@@ -1083,7 +1080,7 @@ class MCPClient:
         uri: str,
         **extra: Any,
     ) -> Collection[ResourceReference] | ResourceContent | None:
-        """Read a resource of the server, ``None`` when it is missing (FR-62, FR-143).
+        """Read a resource of the server, ``None`` when it is missing.
 
         Parameters
         ----------
@@ -1207,7 +1204,7 @@ class MCPClient:
         wrapper: type[MCPExtensionClient],
         /,
     ) -> bool:
-        """Check whether the client was built with the extension of ``wrapper`` (FR-173).
+        """Check whether the client was built with the extension of ``wrapper``.
 
         Private to ``draive.mcp``: the wrapper classes check their client with it.
         """
@@ -1215,7 +1212,7 @@ class MCPClient:
         return self._extensions.get(extension.identifier) is extension
 
     def __mcp_session__(self) -> MCPClientSession:
-        """The client as client extension code sees it, with the raw-result request (FR-171).
+        """The client as client extension code sees it, with the raw-result request.
 
         Private to ``draive.mcp``: the wrapper classes send their requests through it.
         """
@@ -1261,7 +1258,7 @@ class MCPClient:
         timeout: float | None,
         headers: Mapping[str, str],
     ) -> tuple[MCPSentRequest, Mapping[str, BasicValue]]:
-        # sends the request until its result is not input-required (FR-28, FR-29); returns
+        # sends the request until its result is not input-required; returns
         # the request as last sent, without _meta, and its result
         sent: Mapping[str, BasicValue] = params
         retries: int = 0
@@ -1309,7 +1306,7 @@ class MCPClient:
         uri: str,
         /,
     ) -> str:
-        # scopes a URI the server sent (FR-62)
+        # scopes a URI the server sent
         if not uri:
             return uri
 
@@ -1411,7 +1408,7 @@ class MCPClient:
                     )
 
                 case "core":
-                    pass  # inactive: not declared, its result types unrecognized (FR-150)
+                    pass  # inactive: not declared, its result types unrecognized
 
         return active
 
@@ -1523,7 +1520,7 @@ def _request_meta(
     extensions: Mapping[str, MCPClientExtension],
     /,
 ) -> Mapping[str, BasicValue]:
-    # only extensions are ever declared (FR-78), and only the active ones (FR-68, FR-150)
+    # only extensions are ever declared, and only the active ones
     return {
         MCP_META_PROTOCOL_VERSION: MCP_PROTOCOL_VERSION,
         MCP_META_CLIENT_CAPABILITIES: {
@@ -1549,7 +1546,7 @@ def _compatible(
         if exc.code != UNSUPPORTED_PROTOCOL_VERSION:
             raise
 
-        # the server shares no version with the client, which speaks only one (FR-9)
+        # the server shares no version with the client, which speaks only one
         supported: Sequence[str] = ()
         match exc.data:
             case {"supported": [*versions]}:
@@ -1627,7 +1624,7 @@ def _request_state(
             server=server,
         ) from None
 
-    # the client declares no input kinds, so it can answer no input request (FR-29)
+    # the client declares no input kinds, so it can answer no input request
     if input_required.input_requests is not Missing or input_required.request_state is Missing:
         raise MCPInvalidMessage(
             "MCP server requested input the client did not declare",
@@ -1682,7 +1679,7 @@ async def _subscribed(
     with _compatible(server=server):
         async for message in messages:
             if _subscription(message) != subscription:
-                continue  # not of this subscription (FR-27)
+                continue  # not of this subscription
 
             notification: MCPServerNotification
             try:
@@ -1789,7 +1786,7 @@ def _blob_part(
         case str() as mime_type:
             return ResourceContent.of(blob.blob, mime_type=mime_type)
 
-        case _:  # Missing, given the default type (FR-61)
+        case _:  # Missing, given the default type
             return ResourceContent.of(blob.blob, mime_type=_DEFAULT_MIME_TYPE)
 
 
@@ -1944,8 +1941,7 @@ class MCPClients:
     Entering enters every client concurrently and returns one ``ResourcesRepository`` and
     one ``ToolsProvider`` over the clients declaring them, with meta
     ``{"mcp_server": "mcp_aggregate"}``. Resource URIs route to the client which listed
-    them (FR-62); tools listed by more than one client are prefixed by its identifier
-    (FR-63).
+    them; tools listed by more than one client are prefixed by its identifier.
 
     Parameters
     ----------
@@ -2128,7 +2124,7 @@ class MCPClients:
         uri: str,
         **extra: Any,
     ) -> Collection[ResourceReference] | ResourceContent | None:
-        """Read a resource from the client which listed it (FR-62).
+        """Read a resource from the client which listed it.
 
         Returns
         -------
@@ -2186,7 +2182,7 @@ class MCPClients:
         mcp_server: str | None = None,
         **extra: Any,
     ) -> Sequence[Tool]:
-        """List the tools of one client, or of all of them (FR-63).
+        """List the tools of one client, or of all of them.
 
         The tools of all clients keep their names, except names listed by more than one
         client, which become ``<identifier>_<name>``; a renamed tool still calls its server

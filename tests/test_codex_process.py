@@ -199,14 +199,19 @@ async def test_timeout_stops_the_process_of_a_paused_consumer(tmp_path: Path) ->
 async def test_timeout_stops_the_process_of_a_paused_consumer_when_the_interrupt_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def failing(self: CodexConnection) -> None:
-        raise RuntimeError("interrupt failed")
+    write = CodexConnection._write
 
-    monkeypatch.setattr(CodexConnection, "_interrupt", failing)
+    async def failing(self: CodexConnection, message: Mapping[str, Any]) -> None:
+        if message.get("method") == "turn/interrupt":
+            raise RuntimeError("interrupt failed")
+        await write(self, message)
+
+    monkeypatch.setattr(CodexConnection, "_write", failing)
 
     async def consuming() -> AsyncGenerator[None]:
         async with _connection(tmp_path, scenario="hang", timeout=1.0) as connection:
             assert await connection.receive() == {"ready": True}
+            connection.begin_turn(Turn("thread", "turn", None))
             yield
 
     with _child_liveness(tmp_path) as descriptor:
@@ -442,6 +447,230 @@ async def test_command_orphaned_by_the_interrupt_is_killed_with_the_run(
             _kill(tmp_path / "child.pid")
 
 
+class _RecordedProcess:
+    def __init__(self, process: Any, steps: list[str]) -> None:
+        self._process = process
+        self._steps = steps
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._process, name)
+
+    async def snapshot(self) -> None:
+        await self._process.snapshot()
+        self._steps.append("snapshot")  # once taken
+
+
+class _RecordedHold:
+    def __init__(self, hold: Any, steps: list[str]) -> None:
+        self._hold = hold
+        self._steps = steps
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._hold, name)
+
+    @property
+    def process(self) -> _RecordedProcess:
+        return _RecordedProcess(self._hold.process, self._steps)
+
+    def release(self) -> None:
+        self._steps.append("release")
+        self._hold.release()
+
+
+def _record_stops(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    # the snapshot, the interrupt written and the release of the stop - leaving the hold
+    # releases the process too, which is not recorded
+    steps: list[str] = []
+    held = codex_process.held_process
+    write = CodexConnection._write
+
+    async def writing(self: CodexConnection, message: Mapping[str, Any]) -> None:
+        if message.get("method") == "turn/interrupt":
+            steps.append("interrupt")
+        await write(self, message)
+
+    @asynccontextmanager
+    async def recording(*arguments: Any, **options: Any) -> AsyncGenerator[Any]:
+        async with held(*arguments, **options) as hold:
+            yield _RecordedHold(hold, steps)
+
+    monkeypatch.setattr(codex_process, "held_process", recording)
+    monkeypatch.setattr(CodexConnection, "_write", writing)
+    return steps
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["cancelled", "timed out"])
+async def test_an_answered_interrupt_releases_the_process_before_the_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    steps = _record_stops(monkeypatch)
+    ready = asyncio.Event()
+
+    async def consume() -> None:
+        async with _connection(
+            tmp_path,
+            scenario="interruptible",
+            grace=5,
+            timeout=1.0 if ending == "timed out" else 10,
+        ) as connection:
+            await connection.receive()
+            connection.begin_turn(Turn("thread", "turn", None))
+            ready.set()
+            await connection.receive()
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(ready.wait(), 5)
+    started = asyncio.get_running_loop().time()
+    if ending == "cancelled":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        with pytest.raises(CodexTimedOut):
+            await task
+    assert asyncio.get_running_loop().time() - started < 3  # the turn ended within the grace
+    assert steps == ["snapshot", "interrupt", "release"]
+    assert _log(tmp_path) == ["interrupt", "EOF"]
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_interrupt_releases_the_process_after_the_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = _record_stops(monkeypatch)
+    ready = asyncio.Event()
+
+    async def consume() -> None:
+        async with _connection(tmp_path, scenario="ordered", grace=1.0) as connection:
+            await connection.receive()
+            connection.begin_turn(Turn("thread", "turn", None))
+            ready.set()
+            await connection.receive()
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(ready.wait(), 5)
+    started = asyncio.get_running_loop().time()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert asyncio.get_running_loop().time() - started >= 0.9  # the whole grace
+    assert steps == ["snapshot", "interrupt", "release"]
+    assert _log(tmp_path) == ["EOF"]  # then the input was closed, no signal was needed
+
+
+@pytest.mark.asyncio
+async def test_a_stop_begun_by_the_deadline_is_waited_for_and_not_begun_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = _record_stops(monkeypatch)
+    started = asyncio.get_running_loop().time()
+    # the deadline leaves the start time to answer, also under load
+    async with _connection(tmp_path, scenario="ordered", timeout=1.5, grace=1.0) as connection:
+        await connection.receive()
+        connection.begin_turn(Turn("thread", "turn", None))
+        with pytest.raises(CodexTimedOut):
+            await connection.receive()
+        # left within the grace of the stop the deadline began
+    assert asyncio.get_running_loop().time() - started >= 2.4
+    assert steps == ["snapshot", "interrupt", "release"]
+    assert _log(tmp_path) == ["EOF"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_again_during_the_stop_lets_it_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = _record_stops(monkeypatch)
+    ready = asyncio.Event()
+
+    async def consume() -> None:
+        async with _connection(tmp_path, scenario="ordered", grace=1.0) as connection:
+            await connection.receive()
+            connection.begin_turn(Turn("thread", "turn", None))
+            ready.set()
+            await connection.receive()
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(ready.wait(), 5)
+    started = asyncio.get_running_loop().time()
+    task.cancel()
+    await asyncio.sleep(0.3)  # the turn is interrupted, its grace runs
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert asyncio.get_running_loop().time() - started >= 0.9  # not cut short
+    assert steps == ["snapshot", "interrupt", "release"]
+    assert _log(tmp_path) == ["EOF"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [OSError, ValueError, RuntimeError])
+async def test_a_failing_interrupt_releases_the_process_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    write = CodexConnection._write
+
+    async def failing(self: CodexConnection, message: Mapping[str, Any]) -> None:
+        if message.get("method") == "turn/interrupt":
+            raise error("interrupt failed")
+        await write(self, message)
+
+    monkeypatch.setattr(CodexConnection, "_write", failing)
+
+    async def run() -> None:
+        async with _connection(tmp_path, scenario="ordered", grace=5) as connection:
+            await connection.receive()
+            connection.begin_turn(Turn("thread", "turn", None))
+
+    started = asyncio.get_running_loop().time()
+    if error is RuntimeError:  # not a failure of writing, it is the outcome of the stop
+        with pytest.raises(RuntimeError, match="interrupt failed"):
+            await run()
+    else:
+        await run()
+    assert asyncio.get_running_loop().time() - started < 3
+    assert _log(tmp_path) == ["EOF"]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_snapshot_fails_the_stop_and_releases_the_process_without_an_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = _record_stops(monkeypatch)
+
+    async def failing(self: Any) -> None:
+        raise RuntimeError("snapshot failed")
+
+    monkeypatch.setattr(_RecordedProcess, "snapshot", failing)
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(RuntimeError, match="snapshot failed"):
+        async with _connection(tmp_path, scenario="ordered", grace=5) as connection:
+            await connection.receive()
+            connection.begin_turn(Turn("thread", "turn", None))
+    assert asyncio.get_running_loop().time() - started < 3
+    assert steps == ["release"]
+    assert _log(tmp_path) == ["EOF"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn", ["none", "ended", "running"])
+async def test_only_a_running_turn_is_recorded_and_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turn: str
+) -> None:
+    steps = _record_stops(monkeypatch)
+    async with _connection(
+        tmp_path, scenario="interruptible", grace=5, completed=turn == "ended"
+    ) as connection:
+        await connection.receive()
+        if turn != "none":
+            connection.begin_turn(Turn("thread", "turn", None))
+        if turn == "ended":
+            assert (await connection.receive())["method"] == "turn/completed"
+    expected = ["snapshot", "interrupt", "release"] if turn == "running" else ["release"]
+    assert steps == expected
+
+
 def _kill(identifier: Path) -> None:
     if identifier.exists():
         try:
@@ -645,6 +874,48 @@ async def test_abandoned_config_write_failing_later_is_not_left_unretrieved(
         release.set()
         await asyncio.wait((worker,))
         del worker
+        gc.collect()  # a failure nobody retrieved is reported once its task is collected
+        assert unhandled == []
+
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_config_write_failing_after_a_cancellation_is_not_left_unretrieved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import threading
+
+    release = threading.Event()
+    original = codex_process._write_config
+
+    def stalled(directory: str, files: Mapping[str, str], commit: Commit) -> None:
+        release.wait(5)
+        original(directory, files, commit)
+
+    monkeypatch.setattr(codex_process, "_write_config", stalled)
+    unhandled: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: unhandled.append(context))
+    directory = tmp_path / "root" / "config"
+    directory.mkdir(parents=True)
+    try:
+        staging = asyncio.create_task(
+            codex_process._stage(
+                str(directory), {"config.toml": "x = 1\n"}, deadline=Deadline.after(10)
+            )
+        )
+        await asyncio.sleep(0.1)  # the worker waits
+        staging.cancel()
+        await asyncio.sleep(0.05)  # the staging waits for the worker it abandoned
+        directory.rmdir()  # the run removed its directories meanwhile, the worker fails then
+        directory.parent.rmdir()
+        release.set()
+        # not awaited - the traceback of the cancellation raised again would keep the worker
+        await asyncio.wait((staging,))
+        assert staging.cancelled()
+        del staging
         gc.collect()  # a failure nobody retrieved is reported once its task is collected
         assert unhandled == []
 

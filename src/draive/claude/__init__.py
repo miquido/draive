@@ -24,12 +24,10 @@ from draive.claude.config import (
     ClaudeCodeTelemetry,
 )
 from draive.claude.credentials import (
-    ClaudeCodeAccessToken,
     ClaudeCodeApiKey,
     ClaudeCodeCredential,
     ClaudeCodeLocalLogin,
     ClaudeCodeOAuthToken,
-    ClaudeCodeResolvedCredential,
 )
 from draive.claude.events import (
     ClaudeCodeCompacted,
@@ -95,7 +93,6 @@ from draive.claude.workspace import ClaudeCodeWorkspace
 
 __all__ = (
     "ClaudeCode",
-    "ClaudeCodeAccessToken",
     "ClaudeCodeAccountConnectors",
     "ClaudeCodeAdditionalClaudeMd",
     "ClaudeCodeAllConnectors",
@@ -147,7 +144,6 @@ __all__ = (
     "ClaudeCodeReasoningDelta",
     "ClaudeCodeRequestFinished",
     "ClaudeCodeRequestStarted",
-    "ClaudeCodeResolvedCredential",
     "ClaudeCodeResult",
     "ClaudeCodeResumedSession",
     "ClaudeCodeRetrying",

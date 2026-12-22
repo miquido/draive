@@ -391,7 +391,7 @@ def _decoded_header(value: str) -> str:
     return value
 
 
-# --- FR-37, FR-24: request headers and body ---
+# --- request headers and body ---
 
 
 @pytest.mark.asyncio
@@ -410,7 +410,7 @@ async def test_request_carries_transport_headers_and_encoded_name() -> None:
     assert headers.get_all("content-type") == ("application/json",)
     assert headers.get_all("accept") == ("application/json, text/event-stream",)
     assert headers.get_all("x-static") == ("static",)
-    # the request is sent as given: no progressToken (FR-24), no metadata of the engine
+    # the request is sent as given: no progressToken, no metadata of the engine
     assert recorded.json == {
         "jsonrpc": "2.0",
         "id": 1,
@@ -495,7 +495,7 @@ async def test_additional_header_values_are_encoded(value: str, encoded: bool) -
     assert _decoded_header(sent) == value
 
 
-# --- FR-37: responses ---
+# --- responses ---
 
 
 @pytest.mark.asyncio
@@ -630,7 +630,7 @@ async def test_unreachable_server_raises_connection_error() -> None:
             await running.peer.request("server/discover", {})
 
 
-# --- FR-76: message limit ---
+# --- message limit ---
 
 
 @pytest.mark.asyncio
@@ -673,7 +673,7 @@ async def test_message_limit_bounds_each_event_not_the_stream() -> None:
         assert await running.peer.request("tools/call", {"name": "t"}) == {"resultType": "complete"}
 
 
-# --- FR-20, FR-21, FR-39: deadline and cancellation ---
+# --- deadline and cancellation ---
 
 
 @pytest.mark.asyncio
@@ -833,7 +833,7 @@ async def test_cancelled_again_listener_leaves_after_its_stream_is_released() ->
     assert running.requesting.order == ["release start", "release end", "ended"]
 
 
-# --- FR-140: redirects ---
+# --- redirects ---
 
 
 @pytest.mark.asyncio
@@ -856,7 +856,7 @@ async def test_redirect_is_not_followed(follow_redirects: bool) -> None:
         assert target.requests == ()
 
 
-# --- FR-89: legacy detection on server/discover ---
+# --- legacy detection on server/discover ---
 
 
 @pytest.mark.asyncio
@@ -927,7 +927,7 @@ async def test_legacy_answer_to_another_method_is_no_incompatibility() -> None:
     assert raised.value.status == 405
 
 
-# --- FR-122, FR-123: authentication ---
+# --- authentication ---
 
 
 @dataclass(eq=False, slots=True)
@@ -971,7 +971,7 @@ class SlowHook:
 
 @pytest.mark.asyncio
 async def test_deadline_covers_a_slow_authentication_hook() -> None:
-    # the request's clock starts before the hook, which may never hold a request past it (FR-20)
+    # the request's clock starts before the hook, which may never hold a request past it
     hook = SlowHook(delay=1.0)
     async with served(authentication=hook.authentication(), request_timeout=0.1) as (
         running,
@@ -1155,7 +1155,7 @@ async def test_secrets_stay_out_of_every_output(caplog: pytest.LogCaptureFixture
     assert "s2-secret" not in outputs
 
 
-# --- FR-3: request IDs ---
+# --- request IDs ---
 
 
 @pytest.mark.asyncio
@@ -1173,7 +1173,7 @@ async def test_ids_count_from_one_per_peer() -> None:
     assert server.requests[0].json["id"] == 1
 
 
-# --- NFR-5: independent responses ---
+# --- independent responses ---
 
 
 @pytest.mark.asyncio
@@ -1223,7 +1223,7 @@ async def test_close_of_a_closed_peer_does_nothing() -> None:
         await running.peer.close()
 
 
-# --- FR-73: metrics ---
+# --- metrics ---
 
 
 @pytest.mark.asyncio
@@ -1275,7 +1275,7 @@ async def test_cancelled_request_is_measured_as_cancelled() -> None:
     ]
 
 
-# --- FR-139: HTTP client arguments ---
+# --- HTTP client arguments ---
 
 
 @pytest.mark.asyncio
@@ -1301,7 +1301,7 @@ async def test_every_post_passes_its_timeout_and_no_redirects() -> None:
     ]
 
 
-# --- FR-141, FR-142, NFR-6: subscriptions ---
+# --- subscriptions ---
 
 
 @pytest.mark.asyncio

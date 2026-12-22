@@ -258,15 +258,37 @@ async with ctx.scope(
 ```
 
 ## Guardrails
-Guardrail checks are state-based and usually come from active provider/client features.
+Guardrail checks are explicit calls on State bound in the scope; an unbound check raises
+`ContextStateMissing`. Every State requires a mode: `blocking` raises, `recording` only records,
+`redacting` (safety, privacy) hands onward redacted content. Clients register no guardrails State,
+bind their moderation methods.
 
 ```python
-from draive.guardrails import GuardrailsModeration
-from draive.multimodal import MultimodalContent
+from draive import GuardrailsModeration, GuardrailsSafety, ctx
+from draive.openai import OpenAI
 
-await GuardrailsModeration.check_input(MultimodalContent.of("user content"))
-await GuardrailsModeration.check_output(MultimodalContent.of("assistant content"))
+openai = OpenAI()
+
+async with ctx.scope(
+    "guardrails",
+    GuardrailsSafety(mode="redacting"),
+    GuardrailsModeration(
+        input_checking=openai.content_moderation,
+        input_mode="blocking",
+        output_checking=openai.content_moderation,
+        output_mode="recording",
+    ),
+    disposables=(openai,),
+):
+    protected = await GuardrailsSafety.sanitize("user content")  # .content, .assessment
+    await GuardrailsModeration.check_input(protected.content)
+    assessment = await GuardrailsModeration.check_output("assistant content")
+    # assessment.violations, assessment.near_misses
 ```
+
+- Also `GuardrailsQualityVerification.of(evaluator, mode=...)` with `verify(...)`, and
+  `GuardrailsPrivacy(mode=..., detecting=guardrails_regex_pii_detector())` with `protect(...)`.
+- Near misses are recorded and never enforced.
 
 ## Evaluation
 Use `@evaluator` and `evaluate(...)` for repeatable quality checks.

@@ -41,6 +41,7 @@ from draive.models._decision_questions import (
     selection_answer,
     selection_questions,
 )
+from draive.models.metrics import RATE_LIMIT_STATUS
 from draive.multimodal import ArtifactContent, Multimodal, MultimodalContent, TextContent
 from draive.ollama.api import OllamaAPI
 from draive.ollama.config import OllamaDecisionConfig
@@ -50,7 +51,7 @@ __all__ = ("OllamaDecisions",)
 # ollama answers up to 64 questions within a single request
 _MAX_QUESTIONS: Final[int] = 64
 _INPUT_INVALID_STATUS_CODES: Final[frozenset[int]] = frozenset((400, 413))
-_RATE_LIMIT_STATUS_CODES: Final[frozenset[int]] = frozenset((429, 503))
+_RATE_LIMIT_STATUS_CODES: Final[frozenset[int]] = frozenset((RATE_LIMIT_STATUS, 503))
 
 
 class OllamaDecisions(OllamaAPI):

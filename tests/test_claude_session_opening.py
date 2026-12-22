@@ -15,7 +15,11 @@ from draive.claude import (
     ClaudeCodeSessionRoot,
     ClaudeCodeSessions,
 )
-from draive.claude.launch import ClaudeCodeLaunch
+from draive.claude._settings import settings_value
+from draive.claude.launch import (
+    ClaudeCodeLaunch,
+    _prepare_arguments,  # pyright: ignore[reportPrivateUsage]
+)
 from draive.claude.workspace import ClaudeCodeWorkspace
 
 
@@ -202,8 +206,8 @@ async def test_default_allowed_tools_are_what_a_launch_allows_by_default(tmp_pat
         _sessions(tmp_path).opened(str(uuid4())) as root,
         ClaudeCodeWorkspace.prepare(config, root) as workspace,
     ):
-        arguments = ClaudeCodeLaunch.prepare_arguments(config)
+        arguments = _prepare_arguments(config)
 
     assert "--allowedTools" not in arguments
-    permissions = ClaudeCodeLaunch.prepare_settings(config, workspace=workspace)
+    permissions = settings_value(config, workspace, None)
     assert permissions["permissions"]["allow"] == list(config.default_allowed_tools)

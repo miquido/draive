@@ -5,7 +5,7 @@ from typing import Any, cast
 from uuid import UUID
 
 import pytest
-from haiway import Meta, ctx
+from haiway import Meta, Missing, ctx
 from openai.types.realtime.realtime_conversation_item_assistant_message import (
     Content as AssistantContent,
 )
@@ -519,3 +519,53 @@ async def test_realtime_failure_events_raise_model_output_failed(event: Any) -> 
         await session._reading()  # pyright: ignore[reportPrivateUsage]
 
     await scope.__aexit__(None, None, None)
+
+
+def test_realtime_config_requires_no_audio_parameters() -> None:
+    config = OpenAIRealtimeConfig()
+
+    assert config.input_parameters is Missing
+    assert config.output_parameters is Missing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "audio"),
+    [
+        pytest.param(OpenAIRealtimeConfig(), None, id="neither"),
+        pytest.param(
+            OpenAIRealtimeConfig(
+                input_parameters={"format": {"type": "audio/pcmu"}},
+            ),
+            {"input": {"format": {"type": "audio/pcmu"}}},
+            id="input-only",
+        ),
+        pytest.param(
+            OpenAIRealtimeConfig(output_parameters={"voice": "alloy"}),
+            {"output": {"voice": "alloy"}},
+            id="output-only",
+        ),
+    ],
+)
+async def test_session_sends_only_the_configured_audio_parameters(
+    config: OpenAIRealtimeConfig,
+    audio: Mapping[str, Any] | None,
+) -> None:
+    connection = _MockConnection()
+    connection.session = _MockSessionResource()
+    model = OpenAIRealtime(api_key="test")
+    model._client = cast(Any, _MockClient(_MockConnectionManager(connection)))
+
+    async with ctx.scope("test", config):
+        # no explicit config, the contextual one applies
+        scope = model.session_prepare(
+            instructions="",
+            tools=ModelTools.none,
+            context=(),
+            output="audio",
+        )
+        await scope.__aenter__()
+        await scope.__aexit__(None, None, None)
+
+    assert connection.session.updates[0].get("audio") == audio
+    assert ("audio" in connection.session.updates[0]) is (audio is not None)

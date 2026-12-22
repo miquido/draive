@@ -32,7 +32,7 @@ from draive.tools import Tool, ToolError, ToolsProvider, tool
 
 __all__ = ("MCPTasksClient",)
 
-# wait polls at this interval when the task suggests none above 0 (TDS-003 FR-39, D-32)
+# wait polls at this interval when the task suggests none above 0
 _DEFAULT_POLL_INTERVAL_MS: Final[int] = 1000
 # the tools of MCPTasksClient.tools, named by the handle text as well
 _STATUS_TOOL: Final[str] = "mcp_task_status"
@@ -46,7 +46,6 @@ async def _task_handle(
     /,
 ) -> Mapping[str, BasicValue]:
     # the completion of resultType "task": the handle for the model, sending nothing
-    # (TDS-003 FR-31, D-11)
     server: str = session.identifier
     tool: BasicValue = sent.params.get("name")
     if sent.method != "tools/call" or not isinstance(tool, str):
@@ -136,7 +135,7 @@ class MCPTasksClient:
         """Call a tool of the server with one ``tools/call``.
 
         The call sends the ``x-mcp-header`` headers of the tool's listed schema for
-        ``arguments`` (FR-38), as a remote tool call does; the tool listing is reused while
+        ``arguments``, as a remote tool call does; the tool listing is reused while
         fresh, otherwise listed first as ``MCPClient.tools_fetch`` lists it. A tool not listed
         is called without them.
 
@@ -166,7 +165,7 @@ class MCPTasksClient:
         """
         server: str = self._client.identifier
         session: MCPClientSession = self._client.__mcp_session__()
-        # read as received, so a task is returned instead of its handle text (TDS-003 FR-73)
+        # read as received, so a task is returned instead of its handle text
         result: Mapping[str, BasicValue] = await session.raw_request(
             "tools/call",
             {"name": tool, "arguments": arguments},
@@ -223,7 +222,7 @@ class MCPTasksClient:
         """
         task: MCPTask | MCPInputRequiredTask = await self.__mcp_task__(task_id)
         if isinstance(task, MCPInputRequiredTask):
-            # the client declares no input kinds (TDS-003 FR-35)
+            # the client declares no input kinds
             raise MCPInvalidMessage(
                 "MCP server reported a task waiting for input the client did not declare",
                 server=self._client.identifier,
@@ -282,10 +281,10 @@ class MCPTasksClient:
             raise ValueError("MCPTasksClient.wait needs a finite timeout above 0")
 
         server: str = self._client.identifier
-        # one deadline over every read and sleep; the task is left running (TDS-003 FR-37)
+        # one deadline over every read and sleep; the task is left running
         async with overall_deadline("tasks/get", limit=timeout, server=server):
             while True:
-                # a failed read ends the wait as it is (TDS-003 FR-38)
+                # a failed read ends the wait as it is
                 match await self.get(task_id):
                     case MCPWorkingTask(poll_interval_ms=poll_interval_ms):
                         interval_ms: int = (
@@ -300,7 +299,7 @@ class MCPTasksClient:
                         except OverflowError:  # beyond any float, the deadline comes first
                             delay = timeout
 
-                        await sleep(delay)  # (TDS-003 FR-39)
+                        await sleep(delay)
 
                     case MCPCompletedTask(result=result):
                         return self._client.__mcp_tool_output__(tool, result)
@@ -399,7 +398,7 @@ class MCPTasksClient:
             "tasks/get",
             {"taskId": task_id},
         )
-        # the variant by status, unknown fields ignored (TDS-003 Wire types, FR-35)
+        # the variant by status, unknown fields ignored
         variant: type[MCPTask | MCPInputRequiredTask]
         match result.get("status"):
             case "working":
@@ -447,7 +446,7 @@ def _unknown_task(
     server: str,
     /,
 ) -> ToolError:
-    # -32602 answers an unknown task, which an evicted one is (TDS-003 FR-47)
+    # -32602 answers an unknown task, which an evicted one is
     return ToolError(f"Task is unknown or expired on MCP server {server}")
 
 
@@ -488,7 +487,7 @@ def _status_tool(
 
         match task:
             case MCPWorkingTask(status_message=status_message, poll_interval_ms=poll_interval_ms):
-                # each field only when the task has it (TDS-003 FR-42)
+                # each field only when the task has it
                 return (
                     "Task is working"
                     + ("" if status_message is Missing else f" ({status_message})")

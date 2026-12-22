@@ -18,7 +18,6 @@ import pytest_asyncio
 from draive.claude import (
     ClaudeCodeApiKey,
     ClaudeCodeConfig,
-    ClaudeCodeLocalLogin,
     ClaudeCodePermissionAllow,
     ClaudeCodePermissionDecision,
     ClaudeCodePermissionRequest,
@@ -28,13 +27,16 @@ from draive.claude import (
     ClaudeCodeSuccess,
 )
 from draive.claude._settings import file_tool_denials
-from draive.claude.launch import ClaudeCodeLaunch
+from draive.claude.launch import (
+    ClaudeCodeLaunch,
+    _prepare_arguments,  # pyright: ignore[reportPrivateUsage]
+)
 from draive.claude.process import run_process
 from draive.claude.workspace import ClaudeCodeWorkspace
 from draive.utils import _processes as processes_module
 from draive.utils._pipes import StderrTail
 from tests._claude_cli import launch_at
-from tests._claude_live_stub import Run, Stub, call, outputs
+from tests._claude_live_stub import Run, Stub, call, fake_login, outputs
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("DRAIVE_CLAUDE_SMOKE") != "1" or shutil.which("claude") is None,
@@ -163,7 +165,7 @@ async def test_a_run_with_allowed_paths_deep_within_a_hidden_directory_starts(
             directory=str(work),
             launch=launch_at(str(root / "runs" / "one" / "launch")),
         )
-        arguments = ClaudeCodeLaunch.prepare_arguments(config)
+        arguments = _prepare_arguments(config)
         assert sum(len(argument) + 1 for argument in arguments) < _ARGMAX // 10
         # the rules are the reason for this layout - they fit no argument nor settings file
         rules = list(file_tool_denials(config, workspace))
@@ -441,25 +443,10 @@ async def test_an_edit_rule_never_makes_a_protected_directory_writable_to_comman
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # the login of the test directory - on macOS it would be looked up in the keychain
-    monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: False)
     # Claude Code applies the allow rules of its settings to the sandbox of `Bash` as well
     login = tmp_path / "login"
     extra = tmp_path / "extra"
-    login.mkdir()
     extra.mkdir()
-    (login / ".credentials.json").write_text(
-        json.dumps(
-            {
-                "claudeAiOauth": {
-                    "accessToken": "access-token-of-the-login",
-                    "refreshToken": "refresh-token-of-the-login",
-                    "scopes": ["user:inference"],
-                    "expiresAt": 4_102_444_800_000,
-                }
-            }
-        )
-    )
     run = stub.add(
         Run(
             "RUN-WRITE",
@@ -474,14 +461,16 @@ async def test_an_edit_rule_never_makes_a_protected_directory_writable_to_comman
         )
     )
 
-    await call(
-        stub,
-        "RUN-WRITE",
-        native=("Bash", "Edit"),
-        allowed_tools=("Bash", f"Edit(//{login}/**)", f"Edit(//{login.parent}/**)"),
-        additional_directories=(str(extra),),
-        login=ClaudeCodeLocalLogin(config_directory=str(login)),
-    )
+    # a login of fake tokens, never the one of the user
+    with fake_login(login, tmp_path / "user", monkeypatch) as local:
+        await call(
+            stub,
+            "RUN-WRITE",
+            native=("Bash", "Edit"),
+            allowed_tools=("Bash", f"Edit(//{login}/**)", f"Edit(//{login.parent}/**)"),
+            additional_directories=(str(extra),),
+            login=local,
+        )
 
     statuses = [status for _, status in outputs(run.results[0])]
     assert statuses[:3] == ["0", "0", "0"], run.results  # the working, temporary, additional

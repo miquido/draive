@@ -4,7 +4,6 @@ import os
 import sys
 import time
 from collections.abc import AsyncGenerator
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -15,6 +14,8 @@ from haiway.helpers import processes as haiway_processes
 
 from draive import (
     Agent,
+    AgentException,
+    AgentMessage,
     ResourceContent,
     ResourceReference,
     Template,
@@ -24,12 +25,12 @@ from draive import (
 )
 from draive.claude import (
     ClaudeCode,
-    ClaudeCodeAccessToken,
     ClaudeCodeApiKey,
     ClaudeCodeAuthenticationFailed,
     ClaudeCodeCompacted,
     ClaudeCodeConfig,
     ClaudeCodeErrored,
+    ClaudeCodeException,
     ClaudeCodeFailed,
     ClaudeCodeFailure,
     ClaudeCodeLocalLogin,
@@ -225,7 +226,12 @@ async def test_agent_runs_isolated_with_its_instructions(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_template_instructions_are_resolved(tmp_path: Path) -> None:
+async def test_template_instructions_are_resolved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records: list[dict[str, Any]] = []
+    _record_infos(monkeypatch, records)
     setup = _Setup(tmp_path)
     agent = claude_code_agent("coder", instructions=Template.of("coder_rules"))
 
@@ -233,6 +239,22 @@ async def test_template_instructions_are_resolved(tmp_path: Path) -> None:
         await _call(agent)
 
     assert setup.recorded()["instructions"] == "templated rules"
+    assert {"attributes": {"instructions.template": "coder_rules"}} in records
+
+
+@pytest.mark.asyncio
+async def test_a_call_without_a_thread_is_refused(tmp_path: Path) -> None:
+    setup = _Setup(tmp_path)
+    agent = claude_code_agent("coder")
+
+    async with setup.scope():
+        # ``Agent`` binds the thread of every call, only its executor runs without one
+        stream = agent._executing(AgentMessage.of("hello"))  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(AgentException, match="AgentThread is not available") as failure:
+            await anext(stream)
+
+    # the failure every agent raises, not one of a Claude Code run
+    assert not isinstance(failure.value, ClaudeCodeException)
 
 
 @pytest.mark.asyncio
@@ -355,10 +377,10 @@ async def test_a_failed_server_named_draive_without_tools_only_warns(
     [
         ("/outside/login", "/outside/login"),
         ("/outside/../outside/login", "/outside/login"),
-        ("login-of-the-user", os.path.join(os.getcwd(), "login-of-the-user")),
-    ],
+    ],  # a relative directory is refused, see test_claude_local_login
 )
 async def test_the_directory_of_a_login_is_protected_from_the_run(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     directory: str,
     protected: str,
@@ -369,12 +391,9 @@ async def test_the_directory_of_a_login_is_protected_from_the_run(
         launches.append(launch)
         yield ClaudeCodeStarted(session_id="s", api_key_source="none")
 
-    async def stored(_: ClaudeCodeLocalLogin, /) -> ClaudeCodeAccessToken:
-        return ClaudeCodeAccessToken(
-            value=SECRET, scopes=(), expires_at=datetime.now(UTC) + timedelta(hours=1)
-        )
-
-    monkeypatch.setattr("draive.claude.login._stored", stored)
+    # never the login of the user, nothing of it is read
+    monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     login = ClaudeCodeLocalLogin(config_directory=directory)
     async with ctx.scope(
         "test",

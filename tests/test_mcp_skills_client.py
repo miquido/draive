@@ -106,7 +106,7 @@ def _files(name: str, files: Mapping[str, bytes] = {}) -> dict[str, bytes]:
 
 
 def _alias_bomb() -> tuple[str, ...]:
-    # each level holds two aliases of the one before: 2**28 strings once expanded (OQ-22)
+    # each level holds two aliases of the one before: 2**28 strings once expanded
     return (
         "l0: &l0 [a, a]",
         *(f"l{level}: &l{level} [*l{level - 1}, *l{level - 1}]" for level in range(1, 28)),
@@ -305,7 +305,7 @@ class _OtherClient:
     )
 
 
-# --- FR-66: the wrapper over a client without the extension ---
+# --- the wrapper over a client without the extension ---
 
 
 def test_wrapper_over_a_client_without_the_extension_is_refused() -> None:
@@ -338,7 +338,7 @@ async def test_wrapper_is_built_before_and_after_entering() -> None:
     ]
 
 
-# --- FR-20: declaration ---
+# --- declaration ---
 
 
 @pytest.mark.asyncio
@@ -377,7 +377,7 @@ async def test_client_stops_declaring_the_extension_a_server_lacks() -> None:
     ]
 
 
-# --- FR-21, FR-22: use only after the server's declaration ---
+# --- use only after the server's declaration ---
 
 
 @pytest.mark.asyncio
@@ -414,7 +414,7 @@ async def test_cached_listing_is_not_used_after_the_client_exits() -> None:
         await skills.skill("skill://a/SKILL.md")
 
 
-# --- FR-23: listing ---
+# --- listing ---
 
 
 @pytest.mark.asyncio
@@ -495,7 +495,7 @@ async def test_listed_skill_carries_its_identity_and_frontmatter_metadata() -> N
     assert "level" not in skill.meta
 
 
-# --- FR-24: caching skills results ---
+# --- caching skills results ---
 
 
 @pytest.mark.asyncio
@@ -566,7 +566,7 @@ async def test_listing_lifetime_counts_each_page_from_its_receipt() -> None:
     assert server.sent("skills/list") == [{}, {"cursor": "c"}, {}, {"cursor": "c"}]
 
 
-# --- FR-43: loading by URI ---
+# --- loading by URI ---
 
 
 @pytest.mark.asyncio
@@ -602,7 +602,7 @@ async def test_get_answering_another_skill_is_invalid() -> None:
     assert raised.value.reason == "invalid"
 
 
-# --- FR-52: invalid entries ---
+# --- invalid entries ---
 
 
 @pytest.mark.asyncio
@@ -767,7 +767,7 @@ async def test_descriptions_with_whitespace_controls_are_accepted() -> None:
     ]
 
 
-# --- FR-29: size limits ---
+# --- size limits ---
 
 
 @pytest.mark.asyncio
@@ -788,7 +788,7 @@ async def test_entry_beyond_the_limits_is_accepted() -> None:
     assert len(skill.resources) == 600
 
 
-# --- FR-25: no retrieval ahead of need ---
+# --- no retrieval ahead of need ---
 
 
 @pytest.mark.asyncio
@@ -804,7 +804,7 @@ async def test_listing_and_getting_read_no_file() -> None:
     assert not server.sent("resources/directory/read")
 
 
-# --- FR-26, FR-55, FR-54: digest and size verification, verified files ---
+# --- digest and size verification, verified files ---
 
 
 def _served_files(
@@ -958,7 +958,7 @@ async def test_concurrent_reads_of_a_failing_file_both_fail() -> None:
     assert all(isinstance(result, SkillVerificationFailed) for result in results)
 
 
-# --- FR-27: frontmatter verification ---
+# --- frontmatter verification ---
 
 
 @pytest.mark.asyncio
@@ -1229,7 +1229,7 @@ async def test_frontmatter_at_the_limit_is_verified() -> None:
     assert instructions == "Body of a."
 
 
-# --- FR-39: observability ---
+# --- observability ---
 
 
 @pytest.mark.asyncio
@@ -1256,7 +1256,7 @@ async def test_verification_failure_is_logged_without_content(
     assert secret.decode() not in caplog.text
 
 
-# --- FR-28: dynamic skills ---
+# --- dynamic skills ---
 
 
 @pytest.mark.asyncio
@@ -1322,7 +1322,7 @@ async def test_dynamic_skill_files_are_not_cached() -> None:
     assert len(server.sent("resources/read")) == 2
 
 
-# --- FR-34: failures ---
+# --- failures ---
 
 
 @pytest.mark.asyncio
@@ -1359,7 +1359,7 @@ async def test_read_answered_another_error_fails_loading() -> None:
             await skill.resource("a.md")
 
 
-# --- FR-44, FR-45: reads restricted to the manifest, refresh ---
+# --- reads restricted to the manifest, refresh ---
 
 
 @pytest.mark.asyncio
@@ -1494,7 +1494,7 @@ async def test_file_read_before_a_verification_failure_is_not_kept() -> None:
     ]
 
 
-# --- FR-46: entry held by a skill ---
+# --- entry held by a skill ---
 
 
 @pytest.mark.asyncio
@@ -1514,7 +1514,7 @@ async def test_skill_verifies_against_the_entry_it_was_built_from() -> None:
     assert content.to_bytes() == b"world!"
 
 
-# --- FR-31, FR-44, FR-55, FR-64, FR-69: reads by URI for the skills tools ---
+# --- reads by URI for the skills tools ---
 
 
 async def _remote(skills: MCPSkillsClient, uri: str) -> _RemoteSkill:

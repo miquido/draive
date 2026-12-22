@@ -1,57 +1,128 @@
 from base64 import b64decode
-from collections.abc import Mapping
-from typing import Any, Literal
+from collections.abc import Generator, Mapping, Sequence
+from typing import Any, Final, Literal
 
 from haiway import asynchronous, ctx
 
 from draive.bedrock.api import BedrockAPI
 from draive.bedrock.config import BedrockInputGuardrailsConfig, BedrockOutputGuardrailsConfig
-from draive.guardrails import GuardrailsFailure, GuardrailsModerationException
+from draive.guardrails import GuardrailsFailure
+from draive.guardrails._findings import merged_finding
+from draive.guardrails.types import (
+    GuardrailsAssessment,
+    GuardrailsFinding,
+    GuardrailsNearMiss,
+    GuardrailsScore,
+    GuardrailsViolation,
+)
 from draive.models import record_guardrails_invocation
 from draive.multimodal import Multimodal, MultimodalContent, TextContent
 from draive.resources import ResourceContent, ResourceReference
+from draive.resources._mime import is_text_mime_type
 
 __all__ = ("BedrockGuardrails",)
 
 
-# (policy, entries, identifying field, violation prefix) - matched values of sensitive
-# information are intentionally not reported, only the kind of information
-_ASSESSED_RULES: tuple[tuple[str, str, str, str], ...] = (
+# entries named by a field holding a provider type or a configured name:
+# (policy, entries, naming field, rule prefix)
+_NAMED_ENTRIES: Final[Sequence[tuple[str, str, str, str]]] = (
     ("contentPolicy", "filters", "type", ""),
     ("topicPolicy", "topics", "name", "topic:"),
     ("sensitiveInformationPolicy", "piiEntities", "type", "pii:"),
-    ("sensitiveInformationPolicy", "regexes", "name", "regex:"),
-    ("wordPolicy", "customWords", "match", "word:"),
-    ("wordPolicy", "managedWordLists", "match", "word:"),
     ("contextualGroundingPolicy", "filters", "type", "grounding:"),
+)
+# word entries carry only the text they found, which never names a rule:
+# (policy, entries, rule)
+_WORD_ENTRIES: Final[Sequence[tuple[str, str, str]]] = (
+    ("wordPolicy", "customWords", "word:custom"),
+    ("wordPolicy", "managedWordLists", "word:managed"),
 )
 
 
-def _triggered(entry: Mapping[str, Any], /) -> bool:
-    detected: Any = entry.get("detected")
-    if detected is not None:
-        return bool(detected)
+def _assessed_entries(
+    response: Mapping[str, Any],
+    /,
+) -> Generator[tuple[str, str, Mapping[str, Any]]]:
+    assessment: Mapping[str, Any]
+    entry: Mapping[str, Any]
+    for assessment in response.get("assessments", ()):
+        for policy, entries, field, prefix in _NAMED_ENTRIES:
+            for entry in assessment.get(policy, {}).get(entries, ()):
+                if field in entry:
+                    yield policy, f"{prefix}{entry[field]}", entry
 
-    return entry.get("action") in ("BLOCKED", "ANONYMIZED")
+        # the name of a regex is optional, its other fields hold content or a pattern
+        for entry in assessment.get("sensitiveInformationPolicy", {}).get("regexes", ()):
+            rule: str = f"regex:{entry['name']}" if "name" in entry else "regex"
+            yield "sensitiveInformationPolicy", rule, entry
+
+        for policy, entries, rule in _WORD_ENTRIES:
+            for entry in assessment.get(policy, {}).get(entries, ()):
+                yield policy, rule, entry
 
 
-def _violations(
+def _finding(
+    policy: str,
+    entry: Mapping[str, Any],
+    /,
+) -> GuardrailsFinding | None:
+    action: Any = entry.get("action")
+    if action in ("BLOCKED", "ANONYMIZED"):
+        return GuardrailsViolation(score=_score(policy, entry))
+
+    # detected but let through (detect mode), or rated by a content filter at any
+    # confidence the filter strength let through
+    if action == "NONE" and (
+        entry.get("detected") is True
+        or (policy == "contentPolicy" and entry.get("confidence") in ("LOW", "MEDIUM", "HIGH"))
+    ):
+        return GuardrailsNearMiss(score=_score(policy, entry))
+
+    return None
+
+
+def _score(
+    policy: str,
+    entry: Mapping[str, Any],
+    /,
+) -> GuardrailsScore | None:
+    # only contextual grounding reports numbers, content scoring below the threshold
+    # is detected
+    if policy != "contextualGroundingPolicy":
+        return None
+
+    score: Any = entry.get("score")
+    threshold: Any = entry.get("threshold")
+    if score is None or threshold is None:
+        return None
+
+    return GuardrailsScore(
+        value=score,
+        threshold=threshold,
+        worse="lower",
+    )
+
+
+def _assessment(
     response: Mapping[str, Any],
     /,
     *,
-    default: str,
-) -> dict[str, float]:
-    # bedrock do not provide scores in response, every triggered rule counts as 1.0
-    violations: dict[str, float] = {}
-    assessment: Mapping[str, Any]
-    for assessment in response.get("assessments", ()):
-        for policy, entries, field, prefix in _ASSESSED_RULES:
-            entry: Mapping[str, Any]
-            for entry in assessment.get(policy, {}).get(entries, ()):
-                if field in entry and _triggered(entry):
-                    violations[f"{prefix}{entry[field]}"] = 1.0
+    guardrail: str,
+) -> GuardrailsAssessment:
+    findings: dict[str, GuardrailsFinding] = {}
+    for policy, rule, entry in _assessed_entries(response):
+        finding: GuardrailsFinding | None = _finding(policy, entry)
+        if finding is not None:
+            findings[rule] = merged_finding(findings.get(rule), finding)
 
-    return violations or {default: 1.0}
+    # an intervention without an entry telling why is reported as a violation of the
+    # whole guardrail
+    if response.get("action") == "GUARDRAIL_INTERVENED" and not any(
+        isinstance(finding, GuardrailsViolation) for finding in findings.values()
+    ):
+        findings[guardrail] = GuardrailsViolation(score=None)
+
+    return GuardrailsAssessment(findings=findings)
 
 
 class BedrockGuardrails(BedrockAPI):
@@ -62,8 +133,31 @@ class BedrockGuardrails(BedrockAPI):
         *,
         config: BedrockInputGuardrailsConfig | None = None,
         **extra: Any,
-    ) -> None:
-        await self._content_verification(
+    ) -> GuardrailsAssessment:
+        """Check input content with a Bedrock guardrail.
+
+        Parameters
+        ----------
+        content : Multimodal
+            Content to check. Text, ``text/*`` resources and visible artifacts are sent to
+            the service as text, png and jpeg images as images.
+        config : BedrockInputGuardrailsConfig | None
+            Guardrail configuration, the contextual one when not given.
+        **extra : Any
+            Ignored, accepted for compatibility with ``GuardrailsModerationChecking``.
+
+        Returns
+        -------
+        GuardrailsAssessment
+            Violations and near misses reported by the guardrail.
+
+        Raises
+        ------
+        GuardrailsFailure
+            When the content has a resource reference or media the service does not
+            support, without calling the service.
+        """
+        return await self._content_verification(
             content,
             source="input",
             config=config or ctx.state(BedrockInputGuardrailsConfig),
@@ -76,8 +170,31 @@ class BedrockGuardrails(BedrockAPI):
         *,
         config: BedrockOutputGuardrailsConfig | None = None,
         **extra: Any,
-    ) -> None:
-        await self._content_verification(
+    ) -> GuardrailsAssessment:
+        """Check output content with a Bedrock guardrail.
+
+        Parameters
+        ----------
+        content : Multimodal
+            Content to check. Text, ``text/*`` resources and visible artifacts are sent to
+            the service as text, png and jpeg images as images.
+        config : BedrockOutputGuardrailsConfig | None
+            Guardrail configuration, the contextual one when not given.
+        **extra : Any
+            Ignored, accepted for compatibility with ``GuardrailsModerationChecking``.
+
+        Returns
+        -------
+        GuardrailsAssessment
+            Violations and near misses reported by the guardrail.
+
+        Raises
+        ------
+        GuardrailsFailure
+            When the content has a resource reference or media the service does not
+            support, without calling the service.
+        """
+        return await self._content_verification(
             content,
             source="output",
             config=config or ctx.state(BedrockOutputGuardrailsConfig),
@@ -90,7 +207,7 @@ class BedrockGuardrails(BedrockAPI):
         *,
         source: Literal["input", "output"],
         config: BedrockInputGuardrailsConfig | BedrockOutputGuardrailsConfig,
-    ) -> None:
+    ) -> GuardrailsAssessment:
         async with ctx.scope("guardrails.invocation"):
             record_guardrails_invocation(
                 provider="bedrock",
@@ -99,62 +216,42 @@ class BedrockGuardrails(BedrockAPI):
                 source=source,
             )
 
-            content = MultimodalContent.of(content)
             # converted within the scope - the verification runs outside of the context
             moderated_content: list[dict[str, Any]] = self._convert_content(
-                content,
+                MultimodalContent.of(content),
                 qualifier="query" if source == "input" else "guard_content",
             )
             if not moderated_content:
-                return  # nothing to verify, the service rejects empty content
+                # nothing to verify, the service rejects empty content
+                return GuardrailsAssessment(findings={})
 
-            await self._apply_guardrail(
-                content,
+            response: Mapping[str, Any] = await self._apply_guardrail(
                 moderated_content,
                 source=source,
                 config=config,
+            )
+            return _assessment(
+                response,
+                guardrail=config.guardrail_identifier,
             )
 
     @asynchronous
     def _apply_guardrail(
         self,
-        content: MultimodalContent,
         moderated_content: list[dict[str, Any]],
         /,
         *,
         source: Literal["input", "output"],
         config: BedrockInputGuardrailsConfig | BedrockOutputGuardrailsConfig,
-    ) -> None:
-        response: dict[str, Any]
-        reason: str | None
-        match source:
-            case "input":
-                response = self._client.apply_guardrail(
-                    guardrailIdentifier=config.guardrail_identifier,
-                    guardrailVersion=config.guardrail_version,
-                    source="INPUT",
-                    content=moderated_content,
-                )
-                reason = None
-
-            case "output":
-                response = self._client.apply_guardrail(
-                    guardrailIdentifier=config.guardrail_identifier,
-                    guardrailVersion=config.guardrail_version,
-                    source="OUTPUT",
-                    content=moderated_content,
-                    outputScope="INTERVENTIONS",
-                )
-                reason = response.get("actionReason")
-
-        if response.get("action") == "GUARDRAIL_INTERVENED":
-            raise GuardrailsModerationException(
-                f"Content violated guardrails ({config.guardrail_identifier}) rules"
-                if reason is None
-                else f"Violated guardrails rules: {reason}",
-                violations=_violations(response, default=config.guardrail_identifier),
-                content=content,
-            )
+    ) -> Mapping[str, Any]:
+        # the full scope reports also the entries the guardrail did not act on
+        return self._client.apply_guardrail(
+            guardrailIdentifier=config.guardrail_identifier,
+            guardrailVersion=config.guardrail_version,
+            source=source.upper(),
+            content=moderated_content,
+            outputScope="FULL",
+        )
 
     def _convert_content(
         self,
@@ -227,7 +324,7 @@ def _convert_resource(
             }
         }
 
-    if resource.mime_type.startswith("text/"):
+    if is_text_mime_type(resource.mime_type):
         text: str = resource.to_bytes().decode("utf-8", errors="replace")
         if not text.strip():
             return None

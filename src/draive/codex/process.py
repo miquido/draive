@@ -2,8 +2,9 @@ import asyncio
 import json
 import math
 import os
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from functools import partial
 from pathlib import Path
 from typing import Any, Final, NamedTuple, final
 
@@ -30,6 +31,7 @@ from draive.utils._processes import (
     ProcessHold,
     ProcessStartFailed,
     ProcessStopFailed,
+    TurnStop,
     held_process,
 )
 from draive.utils._tasks import completed
@@ -83,19 +85,21 @@ class CodexConnection:
     ) -> None:
         self._hold = hold
         self._deadline = deadline
-        self._timed_out = False
         self._failure: CodexFailed | None = None
-        self._grace = stop_grace
         self._turn: Turn | None = None
-        self._turn_ended = asyncio.Event()  # also set when nothing else will arrive
         self._output_ended = False
         self._completed_turns: set[str] = set()
         self._messages: asyncio.Queue[Mapping[str, Any] | CodexFailed | _Malformed] = (
             asyncio.Queue()
         )
-        self._stopping: asyncio.Task[None] | None = None
+        self._stop = TurnStop(
+            hold,
+            deadline=deadline,
+            grace=stop_grace,
+            interrupt=self._interruption,
+            on_stop=self._stopping,
+        )
         self._pump = asyncio.create_task(self._pumping())
-        self._timer = asyncio.get_running_loop().call_at(deadline.at, self._expire)
 
     @property
     def deadline(self) -> Deadline:
@@ -103,7 +107,7 @@ class CodexConnection:
 
     @property
     def timed_out(self) -> bool:
-        return self._timed_out
+        return self._stop.expired
 
     @property
     def secrets(self) -> Sequence[str]:
@@ -118,18 +122,11 @@ class CodexConnection:
         self._turn = turn
         if self._output_ended or turn.turn in self._completed_turns:
             # its end was read before the caller got to know the turn, or nothing else will arrive
-            self._turn_ended.set()
+            self._stop.turn_ended()
 
-    def _expire(self) -> None:
-        self._timed_out = True
-        self._messages.put_nowait(CodexTimedOut())  # wakes a reader waiting for output
-        self._start_stopping()
-
-    def _start_stopping(self) -> asyncio.Task[None]:
-        # the stop is shielded from callers: it has to finish whatever happens to them
-        if self._stopping is None:
-            self._stopping = asyncio.create_task(self._stop())
-        return self._stopping
+    def _stopping(self, expired: bool) -> None:
+        if expired:
+            self._messages.put_nowait(CodexTimedOut())  # wakes a reader waiting for output
 
     async def send(self, message: Mapping[str, Any]) -> None:
         if self.timed_out:
@@ -172,7 +169,7 @@ class CodexConnection:
                 self._messages.put_nowait(self._parsed(line))
         finally:
             self._output_ended = True
-            self._turn_ended.set()  # nothing else will arrive
+            self._stop.turn_ended()  # nothing else will arrive
 
     async def _ended(self, reason: str) -> CodexEnded:
         await self._hold.ended()
@@ -196,7 +193,7 @@ class CodexConnection:
         identifier = ended.params.turn.id
         self._completed_turns.add(identifier)
         if self._turn is not None and identifier == self._turn.turn:
-            self._turn_ended.set()
+            self._stop.turn_ended()
 
     async def receive(self) -> Mapping[str, Any]:
         if self.timed_out:
@@ -213,39 +210,23 @@ class CodexConnection:
             raise CodexProtocolError(item.reason)
         return item
 
-    async def _interrupt(self) -> None:
+    def _interruption(self) -> Callable[[], Awaitable[None]] | None:
         turn = self._turn
-        process = self._hold.process
-        if turn is None or process.returncode is not None or self._turn_ended.is_set():
-            return
-        # the commands are recorded while the app-server is still their parent, the interrupt
-        # can orphan them - the stop of the process kills what was recorded
-        await process.snapshot()
+        if turn is None or self._hold.process.returncode is not None:
+            return None  # nothing runs which the interrupt would stop
 
-        async def interrupting() -> None:
-            await self._write(
-                {
-                    "id": "draive-interrupt",
-                    "method": "turn/interrupt",
-                    "params": {"threadId": turn.thread, "turnId": turn.turn},
-                }
-            )
-            await self._turn_ended.wait()
-
-        try:
-            await asyncio.wait_for(interrupting(), self._grace)
-        except TimeoutError, OSError, ValueError:
-            pass  # the process is stopped next
-
-    async def _stop(self) -> None:
-        try:
-            await self._interrupt()
-        finally:
-            self._hold.release()
+        return partial(
+            self._write,
+            {
+                "id": "draive-interrupt",
+                "method": "turn/interrupt",
+                "params": {"threadId": turn.thread, "turnId": turn.turn},
+            },
+        )
 
     async def dispose(self) -> None:
-        self._timer.cancel()
-        await completed(self._start_stopping())
+        self._stop.stop()
+        await self._stop.stopped()
         self._pump.cancel()
         await asyncio.gather(self._pump, return_exceptions=True)
 
@@ -351,6 +332,7 @@ async def bundled_catalog(
 async def _discard(directory: str, files: Sequence[str], writing: asyncio.Task[None]) -> None:
     # an abandoned write can still land, the files are removed once it finished
     await asyncio.wait((writing,))
+    discard_outcome(writing)  # it fails once the run removed its directory
     await asyncio.to_thread(_remove_config, directory, files)
 
 

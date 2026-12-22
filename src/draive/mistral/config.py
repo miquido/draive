@@ -1,7 +1,9 @@
 from collections.abc import Mapping, Sequence
-from typing import Literal
+from typing import Annotated, Literal
 
-from haiway import Configuration, Missing
+from haiway import Configuration, Missing, Validator
+
+from draive.guardrails.moderation._providers import verified_near_miss_floor
 
 __all__ = (
     "MistralChatConfig",
@@ -32,3 +34,5 @@ class MistralEmbeddingConfig(Configuration):
 class MistralModerationConfig(Configuration):
     model: str = "mistral-moderation-latest"
     category_thresholds: Mapping[str, float] | Missing = Missing
+    # categories which are not violated but score at or above it are near misses
+    near_miss_floor: Annotated[float | Missing, Validator(verified_near_miss_floor)] = Missing

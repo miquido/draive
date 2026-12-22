@@ -1,61 +1,55 @@
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import Any, overload
 
 from haiway import State, statemethod
 
-from draive.guardrails._translation import translated
-from draive.guardrails.metrics import guardrails_verdict
+from draive.guardrails._enforcement import enforced_assessment
 from draive.guardrails.moderation.types import (
     GuardrailsInputModerationException,
     GuardrailsModerationChecking,
     GuardrailsModerationException,
     GuardrailsOutputModerationException,
 )
-from draive.guardrails.types import GuardrailsException
+from draive.guardrails.types import GuardrailsAssessment, GuardrailsMode
 from draive.multimodal import Multimodal, MultimodalContent
 
 __all__ = ("GuardrailsModeration",)
 
 
-async def _no_moderation(
-    content: MultimodalContent,
-    /,
-    **extra: Any,
-) -> None:
-    pass
-
-
-def _blocked[Verdict: GuardrailsModerationException](
-    verdict: type[Verdict],
+def _blocked[Blocked: GuardrailsModerationException](
+    exception: type[Blocked],
     /,
     *,
     label: str,
     content: MultimodalContent,
-) -> Callable[[GuardrailsException], Verdict]:
-    def blocked(exc: GuardrailsException) -> Verdict:
-        violations: Mapping[str, float]
-        replacement: MultimodalContent | None
-        match exc:
-            case GuardrailsModerationException():
-                violations = exc.violations
-                replacement = exc.replacement
-
-            case _:  # any other guardrails exception is a single violation
-                violations = {str(exc): 1.0}
-                replacement = None
-
-        return verdict(
-            f"{label} moderation guardrails triggered: {exc}",
+) -> Callable[[GuardrailsAssessment], Blocked]:
+    def blocked(assessment: GuardrailsAssessment) -> Blocked:
+        # rule identifiers only, the message never carries the content
+        return exception(
+            f"{label} moderation guardrails triggered: {', '.join(sorted(assessment.violations))}",
+            violations=assessment.violations,
             content=content,
-            violations=violations,
-            replacement=replacement,
-            meta=exc.meta,
+            meta=assessment.meta,
         )
 
     return blocked
 
 
 class GuardrailsModeration(State):
+    """Moderation of input and output content, each direction with its backend and mode.
+
+    Parameters
+    ----------
+    input_checking : GuardrailsModerationChecking
+        Backend checking input content.
+    input_mode : GuardrailsMode
+        Mode of input checks.
+    output_checking : GuardrailsModerationChecking
+        Backend checking output content.
+    output_mode : GuardrailsMode
+        Mode of output checks.
+    """
+
     @overload
     @classmethod
     async def check_input(
@@ -63,7 +57,7 @@ class GuardrailsModeration(State):
         content: Multimodal,
         /,
         **extra: Any,
-    ) -> None: ...
+    ) -> GuardrailsAssessment: ...
 
     @overload
     async def check_input(
@@ -71,42 +65,44 @@ class GuardrailsModeration(State):
         content: Multimodal,
         /,
         **extra: Any,
-    ) -> None: ...
+    ) -> GuardrailsAssessment: ...
 
     @statemethod
-    @guardrails_verdict("moderation.input")
     async def check_input(
         self,
         content: Multimodal,
         /,
         **extra: Any,
-    ) -> None:
-        """Check user input against the moderation rules.
+    ) -> GuardrailsAssessment:
+        """Check user input against the moderation rules in the input mode.
 
         Parameters
         ----------
         content : Multimodal
             Content to check.
         **extra : Any
-            Additional options forwarded to the guardrails implementation.
+            Additional options forwarded to the input backend.
+
+        Returns
+        -------
+        GuardrailsAssessment
+            The backend's assessment, when the check does not raise.
 
         Raises
         ------
         GuardrailsInputModerationException
-            When the input violates the moderation rules.
+            When the input has a violation in blocking mode.
         GuardrailsFailure
-            When the moderation itself fails.
+            When the moderation itself fails, in every mode.
+        ContextStateMissing
+            When called on the class with no moderation bound in the context.
         """
-        content = MultimodalContent.of(content)
-
-        await translated(
-            self._input_checking(
-                content,
-                **extra,
-            ),
-            verdict=GuardrailsInputModerationException,
-            blocked=_blocked(GuardrailsInputModerationException, label="Input", content=content),
-            failure="Input moderation guardrails failed",
+        checked: MultimodalContent = MultimodalContent.of(content)
+        return await enforced_assessment(
+            lambda: self._input_checking(checked, **extra),
+            kind="moderation.input",
+            mode=self.input_mode,
+            blocked=_blocked(GuardrailsInputModerationException, label="Input", content=checked),
         )
 
     @overload
@@ -116,7 +112,7 @@ class GuardrailsModeration(State):
         content: Multimodal,
         /,
         **extra: Any,
-    ) -> None: ...
+    ) -> GuardrailsAssessment: ...
 
     @overload
     async def check_output(
@@ -124,53 +120,61 @@ class GuardrailsModeration(State):
         content: Multimodal,
         /,
         **extra: Any,
-    ) -> None: ...
+    ) -> GuardrailsAssessment: ...
 
     @statemethod
-    @guardrails_verdict("moderation.output")
     async def check_output(
         self,
         content: Multimodal,
         /,
         **extra: Any,
-    ) -> None:
-        """Check model output against the moderation rules.
+    ) -> GuardrailsAssessment:
+        """Check model output against the moderation rules in the output mode.
 
         Parameters
         ----------
         content : Multimodal
             Content to check.
         **extra : Any
-            Additional options forwarded to the guardrails implementation.
+            Additional options forwarded to the output backend.
+
+        Returns
+        -------
+        GuardrailsAssessment
+            The backend's assessment, when the check does not raise.
 
         Raises
         ------
         GuardrailsOutputModerationException
-            When the output violates the moderation rules.
+            When the output has a violation in blocking mode.
         GuardrailsFailure
-            When the moderation itself fails.
+            When the moderation itself fails, in every mode.
+        ContextStateMissing
+            When called on the class with no moderation bound in the context.
         """
-        content = MultimodalContent.of(content)
-
-        await translated(
-            self._output_checking(
-                content,
-                **extra,
-            ),
-            verdict=GuardrailsOutputModerationException,
-            blocked=_blocked(GuardrailsOutputModerationException, label="Output", content=content),
-            failure="Output moderation guardrails failed",
+        checked: MultimodalContent = MultimodalContent.of(content)
+        return await enforced_assessment(
+            lambda: self._output_checking(checked, **extra),
+            kind="moderation.output",
+            mode=self.output_mode,
+            blocked=_blocked(GuardrailsOutputModerationException, label="Output", content=checked),
         )
 
-    _input_checking: GuardrailsModerationChecking = _no_moderation
+    input_mode: GuardrailsMode
+    output_mode: GuardrailsMode
+    _input_checking: GuardrailsModerationChecking
     _output_checking: GuardrailsModerationChecking
 
     def __init__(
         self,
-        input_checking: GuardrailsModerationChecking = _no_moderation,
-        output_checking: GuardrailsModerationChecking = _no_moderation,
+        input_checking: GuardrailsModerationChecking,
+        input_mode: GuardrailsMode,
+        output_checking: GuardrailsModerationChecking,
+        output_mode: GuardrailsMode,
     ) -> None:
         super().__init__(
+            input_mode=input_mode,
+            output_mode=output_mode,
             _input_checking=input_checking,
             _output_checking=output_checking,
         )
