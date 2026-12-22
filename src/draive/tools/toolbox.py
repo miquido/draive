@@ -2,6 +2,7 @@ import asyncio
 from collections import deque
 from collections.abc import (
     AsyncGenerator,
+    Callable,
     Collection,
     Iterable,
     Mapping,
@@ -31,6 +32,7 @@ from draive.models import (
     ModelToolSpecification,
     ModelToolsSelection,
 )
+from draive.models._context import interruption_response
 from draive.multimodal import MultimodalContent, MultimodalContentPart
 from draive.tools.types import (
     Tool,
@@ -287,15 +289,45 @@ class Toolbox(State):
             Tool events and output chunks emitted during execution, followed by tool
             responses describing final status and aggregated results.
         """
-        return _ordering_responses(
-            _merging_output(
-                stream_concurrently(
-                    *(self.response_stream(request) for request in requests),
-                    exhaustive=True,
-                )
-            ),
-            order=tuple(request.identifier for request in requests),
-        )
+        return _delivering(requests, stream=self.response_stream)
+
+    def resume(
+        self,
+        requests: Collection[ModelToolRequest],
+    ) -> AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart]:
+        """Continue interrupted model tool requests and stream responses, events, and output.
+
+        A request of a tool which is in the toolbox and has ``interruption`` ``"rerun"``
+        is executed again, as by ``handle``. Any other request, including one of an unknown
+        tool, is answered with an error response reporting the interruption, without running
+        anything. Concurrency, merging of output and ordering are those of ``handle``.
+
+        Parameters
+        ----------
+        requests : Collection[ModelToolRequest]
+            Tool requests which were interrupted before their responses were recorded.
+
+        Yields
+        ------
+        ModelToolResponse | ProcessingEvent | MultimodalContentPart
+            Tool events and output chunks of the executed requests, and the responses of all
+            requests in their order. Consumers stopping before the stream ends have to close
+            it explicitly, releasing the running tools.
+        """
+        return _delivering(requests, stream=self._resumed_stream)
+
+    def _resumed_stream(
+        self,
+        request: ModelToolRequest,
+    ) -> AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart]:
+        tool: Tool | None = self.tools.get(request.tool)
+        # the option of a removed tool is unknown, repeating its call is not declared safe
+        match "report" if tool is None else tool.interruption:
+            case "rerun":
+                return self.response_stream(request)
+
+            case "report":
+                return _interrupted_stream(request)
 
     async def response_stream(
         self,
@@ -594,6 +626,33 @@ def _no_suggestion(
     iteration: int,
 ) -> ModelToolSpecification | bool:
     return False
+
+
+def _delivering(
+    requests: Collection[ModelToolRequest],
+    /,
+    *,
+    stream: Callable[
+        [ModelToolRequest],
+        AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart],
+    ],
+) -> AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart]:
+    return _ordering_responses(
+        _merging_output(
+            stream_concurrently(
+                *(stream(request) for request in requests),
+                exhaustive=True,
+            )
+        ),
+        order=tuple(request.identifier for request in requests),
+    )
+
+
+async def _interrupted_stream(
+    request: ModelToolRequest,
+    /,
+) -> AsyncGenerator[ModelToolResponse]:
+    yield interruption_response(request)
 
 
 async def _merging_output(  # noqa: C901, PLR0912

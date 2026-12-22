@@ -37,6 +37,7 @@ from draive.tools.types import (
     ToolArgumentsException,
     ToolException,
     ToolExecution,
+    ToolInterruption,
     ToolOutputChunk,
 )
 
@@ -53,6 +54,7 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         "description",
         "execution",
         "handling",
+        "interruption",
         "name",
         "parameters",
         "specification",
@@ -69,6 +71,7 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         handling: ModelToolHandling,
         meta: Meta,
         execution: ToolExecution = "inline",
+        interruption: ToolInterruption = "report",
     ) -> None:
         """Initialize a function-backed tool.
 
@@ -89,6 +92,8 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
             Metadata attached to the generated tool specification.
         execution : ToolExecution, default="inline"
             Execution kind of the tool, ``"inline"`` or ``"task"``.
+        interruption : ToolInterruption, default="report"
+            Handling of an interrupted call, ``"report"`` or ``"rerun"``.
 
         Raises
         ------
@@ -107,6 +112,7 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
             handling=handling,
             meta=meta,
             execution=execution,
+            interruption=interruption,
         )
 
     def _configure(
@@ -118,6 +124,7 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         handling: ModelToolHandling,
         meta: Meta,
         execution: ToolExecution,
+        interruption: ToolInterruption,
     ) -> None:
         self.name: str = name
         self.description: str | None = description
@@ -133,6 +140,7 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         )
         self.handling: ModelToolHandling = handling
         self.execution: ToolExecution = execution
+        self.interruption: ToolInterruption = interruption
 
     def _inferred_parameters(self) -> ModelToolParametersSpecification:
         required: MutableSequence[str] = []
@@ -186,6 +194,7 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         parameters: ModelToolParametersSpecification | None = None,
         handling: ModelToolHandling | None = None,
         execution: ToolExecution | None = None,
+        interruption: ToolInterruption | None = None,
         meta: Meta | MetaValues | None = None,
     ) -> Self:
         """Return a copy with selected attributes replaced.
@@ -205,6 +214,9 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
             Replacement handling mode.
         execution : ToolExecution | None, default=None
             Replacement execution kind. Passing ``None`` keeps the current value.
+        interruption : ToolInterruption | None, default=None
+            Replacement handling of an interrupted call. Passing ``None`` keeps the
+            current value.
         meta : Meta | MetaValues | None, default=None
             Replacement metadata for the tool specification.
 
@@ -218,6 +230,7 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         parameters = parameters if parameters is not None else self._declared_parameters
         handling = handling if handling is not None else self.handling
         execution = execution if execution is not None else self.execution
+        interruption = interruption if interruption is not None else self.interruption
         updated_meta: Meta = Meta.of(meta) if meta is not None else self.specification.meta
         if function is None or function is self._call:
             # the same function was already accepted, a copy keeps it instead of resolving
@@ -230,6 +243,7 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
                 handling=handling,
                 meta=updated_meta,
                 execution=execution,
+                interruption=interruption,
             )
             return updated
 
@@ -240,6 +254,7 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
             parameters=parameters,
             handling=handling,
             execution=execution,
+            interruption=interruption,
             meta=updated_meta,
         )
 
@@ -272,6 +287,7 @@ class CoroutineTool[**Args, Result: Multimodal = MultimodalContent](
         handling: ModelToolHandling,
         meta: Meta,
         execution: ToolExecution = "inline",
+        interruption: ToolInterruption = "report",
     ) -> None:
         super().__init__(
             function,
@@ -281,6 +297,7 @@ class CoroutineTool[**Args, Result: Multimodal = MultimodalContent](
             handling=handling,
             meta=meta,
             execution=execution,
+            interruption=interruption,
         )
         # resolved again only after the function was resolved, so its errors stay first
         type_hints: dict[str, Any] = get_type_hints(function, include_extras=True)
@@ -427,6 +444,7 @@ def tool(
     parameters: ModelToolParametersSpecification | None = None,
     handling: ModelToolHandling = "response",
     execution: ToolExecution = "inline",
+    interruption: ToolInterruption = "report",
     meta: Meta | MetaValues | None = None,
 ) -> FunctionToolWrapper: ...
 
@@ -441,6 +459,7 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
     parameters: ModelToolParametersSpecification | None = None,
     handling: ModelToolHandling = "response",
     execution: ToolExecution = "inline",
+    interruption: ToolInterruption = "report",
     meta: Meta | MetaValues | None = None,
 ) -> FunctionToolWrapper | CoroutineTool[Args, Result] | GeneratorTool[Args]:
     """Create or configure a decorator that turns an async callable into a tool.
@@ -464,6 +483,10 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
     execution : ToolExecution, default="inline"
         Execution kind of the tool. ``"inline"`` runs it in the caller's request, ``"task"``
         marks a task tool for an MCP server with tasks. ``Toolbox`` runs both kinds the same way.
+    interruption : ToolInterruption, default="report"
+        Handling of a call interrupted before its response was recorded, applied by
+        ``Toolbox.resume``. ``"report"`` reports it to the model as interrupted, ``"rerun"``
+        runs it again - declare it only when repeating the call is safe.
     meta : Meta | MetaValues | None, default=None
         Metadata attached to the generated tool specification.
 
@@ -507,6 +530,7 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
                 parameters=parameters,
                 handling=handling,
                 execution=execution,
+                interruption=interruption,
                 meta=Meta.of(meta),
             )
 
@@ -518,6 +542,7 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
                 parameters=parameters,
                 handling=handling,
                 execution=execution,
+                interruption=interruption,
                 meta=Meta.of(meta),
             )
 
