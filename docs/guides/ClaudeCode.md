@@ -141,7 +141,10 @@ item, and the run gets `USER` of the environment, the account Claude Code looks 
 in the store directory (the absolute `~/.claude` by default), so no link is made. The links are
 removed when the run ends - only while they still point where they were put, the targets are never
 touched. A home of a session which outlives its run loses the stale links of an earlier run, and
-forked sessions never copy them.
+forked sessions never copy them. A `.claude` directory an earlier sandboxed run of the session left
+in its home, where the link of the default store belongs, is removed and replaced by the link
+
+- only that directory of the run home, never followed into a link.
 
 **Protection.** The directory of the login, and on macOS `~/Library/Keychains` (and `~/.claude` for
 the default store), are denied to the sandboxed `Bash` and to the file tools, under their real paths

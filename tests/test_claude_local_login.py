@@ -501,7 +501,30 @@ async def test_a_link_an_earlier_run_left_is_replaced(
 
 
 @pytest.mark.asyncio
-async def test_a_directory_where_a_link_belongs_refuses_the_run_and_leaves_no_link(
+async def test_a_claude_directory_of_the_run_home_is_replaced_by_the_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _macos(monkeypatch)
+    claude, _ = _user_login(tmp_path)
+
+    async with _session_root(tmp_path / "state") as root:
+        # i.e. made by the sandbox of an earlier run with another credential - the link within
+        # it is removed, never followed
+        own = root.directory / "home" / ".claude"
+        (own / "debug").mkdir(parents=True)
+        (own / "user").symlink_to(claude)
+        async with ClaudeCodeWorkspace.prepare(
+            ClaudeCodeConfig(), root, login=ClaudeCodeLocalLogin()
+        ) as workspace:
+            assert _links(workspace.home)[".claude"] == str(claude)
+
+    assert sorted(path.name for path in claude.iterdir()) == [".credentials.json"]
+    assert not own.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_keychains_directory_where_a_link_belongs_refuses_the_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -509,8 +532,8 @@ async def test_a_directory_where_a_link_belongs_refuses_the_run_and_leaves_no_li
     _user_login(tmp_path)
 
     async with _session_root(tmp_path / "state") as root:
-        # i.e. made by an earlier run with another credential, never replaced nor followed
-        own = root.directory / "home" / ".claude"
+        # only the .claude the sandbox makes is the run's own to replace
+        own = root.directory / "home" / "Library" / "Keychains"
         own.mkdir(parents=True)
         (own / "file").write_text("of the run")
         with pytest.raises(ClaudeCodeUnavailable, match="link the login"):
@@ -519,7 +542,7 @@ async def test_a_directory_where_a_link_belongs_refuses_the_run_and_leaves_no_li
             ):
                 pass
 
-        assert _links(root.directory / "home") == {".claude": None, "Library/Keychains": None}
+        assert _links(root.directory / "home")["Library/Keychains"] is None
         assert (own / "file").read_text() == "of the run"
         assert [path.name for path in (root.directory / "home").rglob(".login-*")] == []
 

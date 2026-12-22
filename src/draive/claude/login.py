@@ -1,6 +1,7 @@
 import asyncio
 import errno
 import os
+import stat
 import sys
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -13,7 +14,7 @@ from haiway import State, ctx
 from draive.claude._storage import unavailable_on_os_error
 from draive.claude.credentials import ClaudeCodeLocalLogin
 from draive.claude.exceptions import ClaudeCodeUnavailable
-from draive.utils._files import private_directory
+from draive.utils._files import private_directory, remove_tree
 from draive.utils._tasks import completed
 
 __all__ = (
@@ -135,6 +136,13 @@ async def login_links(store: ClaudeCodeLoginStore | None, home: str, /) -> Async
 
 def _linked(home: str, links: Mapping[str, str], /) -> None:
     _unlinked({place: None for place in login_linked(home) if place not in links})
+    # the sandbox of an earlier run of the session, with another credential, leaves a directory
+    # of its own where the link of the default store belongs - only that one, and only as a
+    # directory within the run home, never a link, is removed in its place
+    own: str = os.path.join(home, _CLAUDE)
+    if own in links and stat.S_ISDIR(_mode(own)) and not remove_tree(Path(own)):
+        raise OSError(errno.ENOTEMPTY, "the .claude directory of the run home could not be removed")
+
     for place, target in links.items():
         private_directory(Path(place).parent)
         temporary: str = os.path.join(os.path.dirname(place), f".login-{uuid4().hex}")
@@ -145,6 +153,14 @@ def _linked(home: str, links: Mapping[str, str], /) -> None:
         except BaseException:
             os.unlink(temporary)
             raise
+
+
+def _mode(path: str, /) -> int:
+    try:
+        return os.lstat(path).st_mode  # of the path itself, a link is never followed
+
+    except FileNotFoundError:
+        return 0
 
 
 def _unlinked(links: Mapping[str, str | None], /) -> None:
