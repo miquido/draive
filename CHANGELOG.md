@@ -64,7 +64,7 @@
     replaces `GuardrailsAnonymizedContent`, and `GuardrailsRestoring` replaces
     `GuardrailsContentDeanonymizing`.
 - `guardrails.verdicts` gains `guardrails.mode` and the outcomes `recorded` and `redacted`.
-- Custom `RegexSanitizationRule` validators receive the match and text of the normalized copy the
+- Custom `RegexSanitizationRule` validators receive the match and text of the folded copy the
     sanitizer matches against (see Changed).
 - Bedrock word-policy findings are identified as `word:custom` and `word:managed` (were `word:`
     followed by the matched word), and a regex entry without a name as `regex` (it was not reported
@@ -226,11 +226,15 @@
     attribute, as other agents do.
 - Sandboxed Claude Code commands on Linux may read `/etc/alternatives`, through which Debian links
     default tools such as `cc`; before, a `cargo` build failed to find its linker.
-- The regex PII detector and safety sanitizer match against a copy of the text with every character
-    NFKC-normalized, Unicode spaces as spaces and runs of spaces collapsed, so full-width digits
-    and letters, ligatures and other compatibility forms, non-breaking spaces and doubled spaces no
-    longer hide a match. Matches redact or mask exactly the original characters, and restore
-    returns the original text. A card number with a doubled space between groups is now a card,
+- The regex PII detector and safety sanitizer match against a copy of the text folded character by
+    character: invisible format characters (zero-width spaces and joiners, soft hyphens, bidi
+    controls, variation selectors, tag characters) are dropped, space separators and tabs become a
+    space and runs of spaces collapse, decimal digits of every script become ASCII digits, dashes
+    and the minus sign become `-`, and other characters take their NFKC form (full-width forms,
+    ligatures). Superscripts, subscripts, circled numbers, fractions and similar symbols are not
+    folded, so a footnote mark next to a value doesn't hide it. Line breaks are not joined, and
+    look-alike letters of other scripts and combining marks are not mapped. Matches redact or mask
+    the whole original characters they cover, and restore returns the original text. A card number with a doubled space between groups is now a card,
     and equal values share a placeholder only when written the same.
 - OpenAI moderation reports every category its API returns, including ones the SDK does not
     declare; a category without a `<name>_threshold` in `OpenAIModerationConfig` follows the

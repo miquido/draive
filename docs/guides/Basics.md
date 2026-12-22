@@ -239,10 +239,20 @@ async with ctx.scope(
 rules target prompt injection. A `RegexSanitizationRule` with a `mask` is redacted by replacing the
 match, a rule with `mask=None` can't be redacted.
 
-Rules match a copy of the text in which every character is NFKC-normalized (full-width letters and
-digits, ligatures and other compatibility forms become their plain forms), every Unicode space
-becomes a space and runs of spaces collapse into one. A custom `validator` receives that copy. Masks
-replace the characters of the original text, and the rest of it stays as written.
+Rules match a copy of the text folded character by character:
+
+- invisible format characters (zero-width spaces and joiners, soft hyphens, bidi controls, variation
+    selectors, tag characters) are dropped;
+- space separators (such as non-breaking spaces) and tabs become a space, and runs of spaces
+    collapse into one;
+- decimal digits of every script become ASCII digits, dashes and the minus sign become `-`;
+- other characters take their NFKC form: full-width letters, digits and punctuation, ligatures.
+
+Superscripts, subscripts, circled numbers, fractions and similar symbols are not folded, so a
+footnote mark next to a value doesn't hide it. Line breaks are not joined, and look-alike letters of
+other scripts (Cyrillic `а`) and combining marks are not mapped, so these can still hide a match. A
+custom `validator` receives the folded copy. Masks replace the whole original characters a match
+covers, and the rest of the text stays as written.
 
 File parts with a `text/*` MIME type are read as UTF-8, the way the model receives them, checked
 like text, and masked in redacting mode. A text file declaring a charset other than UTF-8 or ASCII,
@@ -283,9 +293,9 @@ finds in text:
 
 A card number or IBAN failing its check is a near miss and doesn't stop the phone check, so
 `+44 20 7946 0958` is redacted as a phone number. A valid card number or IBAN next to other digits
-or words is still found. Matching runs on the same normalized copy of the text as the safety rules,
-so a card number in full-width digits or with non-breaking spaces is found, and the original
-characters are redacted.
+or words is still found. Matching runs on the same folded copy of the text as the safety rules, so a
+card number in full-width digits or with non-breaking spaces is found, and the original characters
+are redacted.
 
 In redacting mode each value becomes a placeholder such as `[EMAIL_1]`, values written the same
 share one, and `restore` puts the originals back (it is `None` when nothing was replaced). The
