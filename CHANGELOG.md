@@ -51,7 +51,7 @@
 
 ### Changed
 
-- haiway 0.75.0. Its breaking changes reach the symbols draive re-exports: `DefaultValue` is the
+- haiway 0.75.1. Its breaking changes reach the symbols draive re-exports: `DefaultValue` is the
     union of `ConstantDefault` and `ComputedDefault`, `AttributeRequirement` exposes one typed
     `condition` instead of `operator`, `lhs` and `rhs`, and `ctx.disposables`, `AttributePath`
     and the jobs value types raise as described in the haiway changelog. The Postgres, Qdrant and
