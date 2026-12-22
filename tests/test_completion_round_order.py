@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 from haiway import Meta, ctx
 
-from draive.agents import AgentIdentity, AgentMemory, AgentThread
+from draive.agents import AgentGuardrails, AgentIdentity, AgentMemory, AgentThread
 from draive.agents.agent import _generative_step  # pyright: ignore[reportPrivateUsage]
 from draive.conversation import Conversation
 from draive.conversation.state import ConversationMemory
@@ -225,6 +225,7 @@ async def test_generative_agent_step_stream_order(scenario: str) -> None:
             memory=memory,
             output="auto",
             max_iterations=None,
+            guardrails=AgentGuardrails(),
         )._executing(  # pyright: ignore[reportPrivateUsage]
             state=StepState.of((_INPUT,))
         )

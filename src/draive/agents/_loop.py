@@ -4,15 +4,23 @@ from typing import Any, final
 
 from haiway import ctx
 
+from draive.agents._guardrails import checked_output, checked_response
 from draive.agents._turns import is_answered, message_identifier
 from draive.agents.state import AgentMemory, has_turns
-from draive.agents.types import AgentException, AgentIdentity, AgentMessageHandled, AgentThread
+from draive.agents.types import (
+    AgentException,
+    AgentGuardrails,
+    AgentIdentity,
+    AgentMessageHandled,
+    AgentThread,
+)
 from draive.models._context import (
     ContextAwaitingTools,
     ContextComplete,
     ContextContinuation,
     context_continuation,
     context_merged,
+    interruption_response,
 )
 from draive.models.types import (
     ModelContext,
@@ -24,11 +32,17 @@ from draive.models.types import (
     ModelToolRequest,
     ModelToolResponse,
 )
-from draive.multimodal import MultimodalContentPart
+from draive.multimodal import MultimodalContent, MultimodalContentPart
 from draive.steps import StepState, StepStream
 from draive.tools import Toolbox
-from draive.tools._round import ToolsRoundItem, model_round, resumed_round, tools_round
-from draive.tools.toolbox import reruns_interrupted
+from draive.tools._round import (
+    ToolsRoundItem,
+    model_round,
+    recorded_direct_output,
+    resumed_round,
+    tools_round,
+)
+from draive.tools.toolbox import request_handling, reruns_interrupted
 from draive.utils import ProcessingEvent
 
 __all__ = ("generative_turn",)
@@ -44,16 +58,21 @@ class _Turn:
     merge of the stored snapshot and journal.
     """
 
-    __slots__ = ("_memory", "_recording", "_thread", "context")
+    __slots__ = ("_guardrails", "_memory", "_recording", "_thread", "_toolbox", "context")
 
     def __init__(
         self,
         memory: AgentMemory,
         thread: AgentThread,
         context: ModelContext,
+        *,
+        toolbox: Toolbox,
+        guardrails: AgentGuardrails,
     ) -> None:
         self._memory: AgentMemory = memory
         self._thread: AgentThread = thread
+        self._toolbox: Toolbox = toolbox
+        self._guardrails: AgentGuardrails = guardrails
         # tools of a round end concurrently, while resources of a memory can be exclusive
         self._recording: Lock = Lock()
         self.context: ModelContext = context
@@ -85,13 +104,46 @@ class _Turn:
 
             self.context = context_merged(self.context, (item,))
 
+    async def record_output(
+        self,
+        output: ModelOutput,
+        /,
+    ) -> None:
+        if not output.tool_requests:  # only a final output is an answer
+            output = await checked_output(self._guardrails, output)
+
+        await self.record(output)
+
     async def record_response(
         self,
+        request: ModelToolRequest,
         response: ModelToolResponse,
         /,
     ) -> ModelToolResponse:
+        # checked ahead of recording, checks of parallel tools do not wait for each other
+        if response != interruption_response(request):  # its text is fixed
+            response = await checked_response(
+                self._guardrails,
+                request,
+                response,
+                handling=request_handling(self._toolbox, request),
+            )
+
         await self.record(response)
         return response
+
+    async def record_direct_output(
+        self,
+        streamed: ModelOutput,
+        /,
+    ) -> None:
+        if not self._guardrails.tools and not self._guardrails.output:
+            return await self.record(streamed)
+
+        # what was streamed is not checked, the responses recorded before are
+        parts: Sequence[MultimodalContentPart] = recorded_direct_output(self._toolbox, self.context)
+        if parts:  # otherwise the responses are left to the model
+            await self.record(ModelOutput.of(MultimodalContent.of(*parts)))
 
     async def finish(self) -> bool:
         """Tells if the turn has ended, otherwise there are new messages to answer."""
@@ -111,6 +163,7 @@ async def generative_turn(
     toolbox: Toolbox,
     output: ModelOutputSelection,
     max_iterations: int | None,
+    guardrails: AgentGuardrails,
 ) -> StepStream:
     # the state holds the message to answer, nothing when only continuing the stored work
     message: ModelInput | None = next(
@@ -119,7 +172,13 @@ async def generative_turn(
     )
     context: ModelContext = await memory.begin(thread, message)
     try:  # the turn is owned from now on, whatever happens it has to be released
-        turn: _Turn = _Turn(memory, thread, context)
+        turn: _Turn = _Turn(
+            memory,
+            thread,
+            context,
+            toolbox=toolbox,
+            guardrails=guardrails,
+        )
         round_stream: AsyncGenerator[_OutputItem]
         # without turns there is no interrupted work, a completion always follows the message
         unfinished: bool = True
@@ -227,7 +286,7 @@ async def _completion_round(
             if isinstance(item, ModelOutput):
                 # the only place where an output of the model, a final one included, joins the
                 # turn - it is stored before any of its tools can start
-                await turn.record(item)
+                await turn.record_output(item)
                 requests = item.tool_requests
                 yield state.replacing_context(turn.context)
 
@@ -264,7 +323,7 @@ async def _recorded_round(
         async for item in tools_stream:
             match item:
                 case ModelOutput():
-                    await turn.record(item)  # direct output of the tools
+                    await turn.record_direct_output(item)
 
                 case ModelInput():
                     pass  # each of its responses was recorded when its tool ended

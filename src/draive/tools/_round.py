@@ -48,6 +48,7 @@ __all__ = (
     "ToolsRoundItem",
     "completion_round",
     "model_round",
+    "recorded_direct_output",
     "resumed_round",
     "tools_round",
 )
@@ -170,18 +171,6 @@ def resumed_round(
     # Completes the last round of the context as tools_round does. Only the requests without
     # a response are resumed, the output of the others is not streamed again, but it is a part
     # of the direct output.
-    requests: Sequence[ModelToolRequest] = ()
-    responses: Sequence[ModelToolResponse] = ()
-    # paired - each request has its response, the ones to resume that of an interrupted call
-    for element in context_paired(context):
-        match element:
-            case ModelOutput():
-                requests = element.tool_requests
-                responses = ()
-
-            case ModelInput():
-                responses = (*responses, *element.tool_responses)
-
     unanswered: Sequence[ModelToolRequest] = ()
     match context_continuation(context):
         case ContextAwaitingTools() as awaiting:
@@ -192,11 +181,32 @@ def resumed_round(
 
     return _tools_round(
         resumed_requests(toolbox, unanswered, recording=recording),
-        recorded_parts=tuple(
-            part
-            for request, response in zip(requests, responses, strict=True)
-            for part in recorded_output(toolbox, request, response)
-        ),
+        recorded_parts=recorded_direct_output(toolbox, context),
+    )
+
+
+def recorded_direct_output(
+    toolbox: Toolbox,
+    context: ModelContext,
+    /,
+) -> Sequence[MultimodalContentPart]:
+    # Parts of the direct output of the last round, rebuilt from its recorded responses.
+    requests: Sequence[ModelToolRequest] = ()
+    responses: Sequence[ModelToolResponse] = ()
+    # paired - each request has its response, the ones not finished that of an interrupted call
+    for element in context_paired(context):
+        match element:
+            case ModelOutput():
+                requests = element.tool_requests
+                responses = ()
+
+            case ModelInput():
+                responses = (*responses, *element.tool_responses)
+
+    return tuple(
+        part
+        for request, response in zip(requests, responses, strict=True)
+        for part in recorded_output(toolbox, request, response)
     )
 
 

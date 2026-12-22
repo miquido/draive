@@ -5,6 +5,12 @@ from uuid import UUID, uuid4
 
 from haiway import Default, Meta, MetaValues, State
 
+from draive.guardrails import (
+    GuardrailsModeration,
+    GuardrailsPrivacy,
+    GuardrailsQualityVerification,
+    GuardrailsSafety,
+)
 from draive.models.types import (
     ModelContext,
     ModelInput,
@@ -20,6 +26,8 @@ __all__ = (
     "AgentDiscarding",
     "AgentException",
     "AgentExecuting",
+    "AgentGuardrail",
+    "AgentGuardrails",
     "AgentIdentity",
     "AgentMailboxFull",
     "AgentMemoryAcquiring",
@@ -45,6 +53,41 @@ __all__ = (
     "AgentUnavailable",
     "AgentUnsupported",
 )
+
+
+type AgentGuardrail = (
+    GuardrailsSafety | GuardrailsPrivacy | GuardrailsModeration | GuardrailsQualityVerification
+)
+"""Guardrail an agent can run, its own mode decides what it does with a violation."""
+
+
+@final
+class AgentGuardrails(State):
+    """Guardrails an agent runs on its messages, tool results and answers.
+
+    Guardrails of each field run one after another in the given order, each on the content the
+    previous one returned, so the order decides what a provider used by a guardrail can see.
+    Instructions, metadata, events, reasoning, tool arguments and text beside tool requests
+    are not checked.
+
+    Parameters
+    ----------
+    input : Sequence[AgentGuardrail], default=()
+        Guardrails of messages, run before a message is stored. When they raise, so does
+        ``respond`` or ``send`` and nothing is stored.
+    tools : Sequence[AgentGuardrail], default=()
+        Guardrails of tool results, run before a result is stored or passed to the model.
+        When they raise, the model gets an error in place of the result and the turn goes on.
+        Moderation uses its input direction.
+    output : Sequence[AgentGuardrail], default=()
+        Guardrails of final answers, run after an answer was streamed and before it is stored.
+        When they raise, so does ``respond`` or ``resume`` and the answer is not stored. They
+        also run on results of tools handled as output, which are treated as tool results.
+    """
+
+    input: Sequence[AgentGuardrail] = ()
+    tools: Sequence[AgentGuardrail] = ()
+    output: Sequence[AgentGuardrail] = ()
 
 
 class AgentException(Exception):

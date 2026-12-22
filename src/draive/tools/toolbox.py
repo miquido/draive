@@ -50,12 +50,15 @@ __all__ = (
     "Toolbox",
     "handled_requests",
     "recorded_output",
+    "request_handling",
     "reruns_interrupted",
     "resumed_requests",
 )
 
 # Stores the response of a tool as soon as the tool ended, returns the one to deliver.
-type ToolResponseRecording = Callable[[ModelToolResponse], Awaitable[ModelToolResponse]]
+type ToolResponseRecording = Callable[
+    [ModelToolRequest, ModelToolResponse], Awaitable[ModelToolResponse]
+]
 
 
 def _empty_toolbox() -> Toolbox:
@@ -361,7 +364,7 @@ class Toolbox(State):
                 )
                 return  # finished handling
 
-            handling: ModelToolHandling = _handling(request, tool=tool)
+            handling: ModelToolHandling = request_handling(self, request)
             accumulator: MutableSequence[MultimodalContentPart] = []
             try:
                 async for chunk in tool_stream:
@@ -667,21 +670,21 @@ def recorded_output(
     if response.status != "success":
         return ()
 
-    if _handling(request, tool=toolbox.tools.get(request.tool)) != "output":
+    if request_handling(toolbox, request) != "output":
         return ()
 
     return tuple(_stamped(part, request) for part in response.content.parts)
 
 
-def _handling(
+def request_handling(
+    toolbox: Toolbox,
     request: ModelToolRequest,
     /,
-    *,
-    tool: Tool | None,
 ) -> ModelToolHandling:
     if request.handling is not None:
         return request.handling
 
+    tool: Tool | None = toolbox.tools.get(request.tool)
     return tool.handling if tool is not None else "response"
 
 
@@ -714,7 +717,7 @@ def _delivering(
                 *(
                     stream(request)
                     if recording is None
-                    else _recorded_stream(stream(request), recording=recording)
+                    else _recorded_stream(stream(request), request=request, recording=recording)
                     for request in requests
                 ),
                 exhaustive=True,
@@ -728,6 +731,7 @@ async def _recorded_stream(
     stream: AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart],
     /,
     *,
+    request: ModelToolRequest,
     recording: ToolResponseRecording,
 ) -> AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart]:
     # Runs ahead of merging and ordering, so neither a slow consumer nor another tool delays
@@ -735,7 +739,7 @@ async def _recorded_stream(
     try:
         async for chunk in stream:
             if isinstance(chunk, ModelToolResponse):
-                yield await recording(chunk)
+                yield await recording(request, chunk)
 
             else:
                 yield chunk

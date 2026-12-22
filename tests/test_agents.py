@@ -6,7 +6,14 @@ import pytest
 from haiway import ContextStateMissing, Meta, ctx
 
 from draive import Agent, AgentIdentity, AgentMessage
-from draive.agents import AgentException, AgentMemory, AgentsGroup, AgentThread, AgentUnavailable
+from draive.agents import (
+    AgentException,
+    AgentGuardrails,
+    AgentMemory,
+    AgentsGroup,
+    AgentThread,
+    AgentUnavailable,
+)
 from draive.models import (
     GenerativeModel,
     ModelContextElement,
@@ -635,6 +642,7 @@ async def test_generative_step_requires_agent_thread() -> None:
         memory=AgentMemory.disabled,
         output="auto",
         max_iterations=None,
+        guardrails=AgentGuardrails(),
     )
     async with ctx.scope("test"):  # no AgentThread bound
         with pytest.raises(AgentException, match="agent steps and memory operations") as raised:

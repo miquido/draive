@@ -12,11 +12,14 @@ from uuid import UUID, uuid4
 
 from haiway import Meta, MetaValues, ctx
 
+from draive.agents._guardrails import checked_content
 from draive.agents._loop import generative_turn
 from draive.agents.state import AgentMemory, current_thread
 from draive.agents.types import (
     AgentDiscarding,
     AgentExecuting,
+    AgentGuardrail,
+    AgentGuardrails,
     AgentIdentity,
     AgentMessage,
     AgentResuming,
@@ -158,6 +161,7 @@ class Agent:
         memory: AgentMemory = AgentMemory.disabled,
         output: ModelOutputSelection = "auto",
         max_iterations: int | None = DEFAULT_MAX_ITERATIONS,
+        guardrails: AgentGuardrails | None = None,
     ) -> Self: ...
 
     @overload
@@ -172,6 +176,7 @@ class Agent:
         memory: AgentMemory = AgentMemory.disabled,
         output: ModelOutputSelection = "auto",
         max_iterations: int | None = DEFAULT_MAX_ITERATIONS,
+        guardrails: AgentGuardrails | None = None,
         meta: Meta | MetaValues | None = None,
     ) -> Self: ...
 
@@ -186,6 +191,7 @@ class Agent:
         memory: AgentMemory = AgentMemory.disabled,
         output: ModelOutputSelection = "auto",
         max_iterations: int | None = DEFAULT_MAX_ITERATIONS,
+        guardrails: AgentGuardrails | None = None,
         meta: Meta | MetaValues | None = None,
     ) -> Self:
         """Create a model-backed agent using the completion-and-tools loop.
@@ -217,6 +223,12 @@ class Agent:
             Maximum number of completion iterations within a single turn,
             including those answering messages sent while it was running.
             ``None`` removes the limit.
+        guardrails : AgentGuardrails | None, default=None
+            Guardrails run on messages, tool results and final answers. Without
+            them nothing is checked, those bound in the scope are not used. An
+            answer is streamed while it is generated and checked at its end, so
+            the caller can already have received text that is then blocked or
+            redacted.
         meta : Meta | MetaValues | None, default=None
             Additional metadata attached to the agent identity.
 
@@ -258,6 +270,7 @@ class Agent:
             memory=memory,
             output=output,
             max_iterations=max_iterations,
+            guardrails=guardrails,
         )
 
     @overload
@@ -270,6 +283,7 @@ class Agent:
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
         memory: AgentMemory = AgentMemory.disabled,
         output: ModelOutputSelection = "auto",
+        guardrails: AgentGuardrails | None = None,
     ) -> Self: ...
 
     @overload
@@ -281,6 +295,7 @@ class Agent:
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
         memory: AgentMemory = AgentMemory.disabled,
         output: ModelOutputSelection = "auto",
+        guardrails: AgentGuardrails | None = None,
         meta: Meta | MetaValues | None = None,
     ) -> Self: ...
 
@@ -293,6 +308,7 @@ class Agent:
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
         memory: AgentMemory = AgentMemory.disabled,
         output: ModelOutputSelection = "auto",
+        guardrails: AgentGuardrails | None = None,
         meta: Meta | MetaValues | None = None,
     ) -> Self:
         """Create a model-backed agent from an Agent Skill.
@@ -320,6 +336,12 @@ class Agent:
             replacing provided tools using the same names.
         output : ModelOutputSelection, default="auto"
             Output selection mode forwarded to model completion.
+        guardrails : AgentGuardrails | None, default=None
+            Guardrails run on messages, tool results and final answers. Without
+            them nothing is checked, those bound in the scope are not used. An
+            answer is streamed while it is generated and checked at its end, so
+            the caller can already have received text that is then blocked or
+            redacted.
         meta : Meta | MetaValues | None, default=None
             Additional metadata merged with the skill metadata and attached to
             the agent identity.
@@ -359,6 +381,7 @@ class Agent:
             memory=memory,
             output=output,
             max_iterations=DEFAULT_MAX_ITERATIONS,
+            guardrails=guardrails,
         )
 
     @classmethod
@@ -372,7 +395,9 @@ class Agent:
         memory: AgentMemory,
         output: ModelOutputSelection,
         max_iterations: int | None,
+        guardrails: AgentGuardrails | None,
     ) -> Self:
+        used_guardrails: AgentGuardrails = guardrails or AgentGuardrails()
         pipeline: Step = Step.sequence(
             _generative_step(
                 identity=identity,
@@ -381,11 +406,12 @@ class Agent:
                 memory=memory,
                 output=output,
                 max_iterations=max_iterations,
+                guardrails=used_guardrails,
             )
         )
 
         async def send(message: AgentMessage) -> None:
-            element: ModelInput = await _message_input(message)
+            element: ModelInput = await _message_input(message, used_guardrails.input)
             await memory.enqueue(current_thread(), element)
 
         def resume() -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
@@ -396,7 +422,7 @@ class Agent:
 
         return cls(
             identity=identity,
-            executing=_message_executing(pipeline),
+            executing=_message_executing(pipeline, used_guardrails.input),
             sending=send,
             resuming=resume,
             discarding=discard,
@@ -484,7 +510,7 @@ class Agent:
 
         return cls(
             identity=identity,
-            executing=_message_executing(Step.sequence(step, *steps)),
+            executing=_message_executing(Step.sequence(step, *steps), ()),
         )
 
     __slots__ = (
@@ -619,6 +645,11 @@ class Agent:
         thread, then continues unfinished work of the thread, if any, together with the
         message. Repeating a message which was not answered yet does not add it again.
 
+        Guardrails of the agent check the message before anything is stored or waited for,
+        and each answer after it was streamed. The caller can already have received text
+        that is then blocked or redacted. A blocked answer is not stored and its messages
+        stay unfinished work.
+
         Parameters
         ----------
         message : AgentMessage
@@ -637,6 +668,9 @@ class Agent:
             Raised when the turn was not granted in time.
         AgentReentrant
             Raised when called from within the current turn of the thread.
+        GuardrailsException
+            Raised when guardrails block the message or the answer, as
+            ``GuardrailsFailure`` when they fail to check it in any mode.
         """
         return self._stream(
             thread=message.thread,
@@ -655,7 +689,8 @@ class Agent:
         running turn takes the message before its next completion and answers it in
         its own output stream. Without a running turn the message waits for the next
         ``respond`` or ``resume``, nothing is started for it. A message which is already
-        stored in the thread is not stored again.
+        stored in the thread is not stored again. Guardrails of the agent check the message
+        here, before it is stored, and not again in the turn taking it.
 
         Parameters
         ----------
@@ -673,6 +708,9 @@ class Agent:
             Raised when the limit of queued messages is reached.
         AgentUnsupported
             Raised when the agent can't queue messages or its memory has no turns.
+        GuardrailsException
+            Raised when guardrails block the message, as ``GuardrailsFailure`` when they
+            fail to check it in any mode. The message is not stored then.
         """
         if self._sending is None:
             raise self._unsupported("send")
@@ -696,6 +734,9 @@ class Agent:
         ``interruption`` of each tool. Output stored before is not emitted again, the
         stream is empty when there is nothing left to do.
 
+        Guardrails of the agent check what is produced here, not what was stored before.
+        The caller can already have received text that is then blocked or redacted.
+
         Parameters
         ----------
         thread : UUID
@@ -716,6 +757,9 @@ class Agent:
             Raised when the turn was not granted in time.
         AgentReentrant
             Raised when called from within the current turn of the thread.
+        GuardrailsException
+            Raised when guardrails block an answer, as ``GuardrailsFailure`` when they
+            fail to check it in any mode.
         """
         return self._stream(
             thread=thread,
@@ -945,6 +989,7 @@ def _generative_step(
     memory: AgentMemory,
     output: ModelOutputSelection,
     max_iterations: int | None,
+    guardrails: AgentGuardrails,
 ) -> Step:
     async def step(
         state: StepState,
@@ -974,6 +1019,7 @@ def _generative_step(
                 toolbox=agent_tools,
                 output=output,
                 max_iterations=max_iterations,
+                guardrails=guardrails,
             )
             try:
                 async for chunk in turn_stream:
@@ -985,21 +1031,29 @@ def _generative_step(
     return Step(step)
 
 
-async def _message_input(message: AgentMessage, /) -> ModelInput:
+async def _message_input(
+    message: AgentMessage,
+    guardrails: Sequence[AgentGuardrail],
+    /,
+) -> ModelInput:
     # the only place where a message becomes an input, always before any use of a memory
     return ModelInput.of(
-        message.content,
+        await checked_content(guardrails, message.content, moderation="input"),
         meta=message.meta.with_identifier(message.identifier),
     )
 
 
-def _message_executing(pipeline: Step, /) -> AgentExecuting:
+def _message_executing(
+    pipeline: Step,
+    guardrails: Sequence[AgentGuardrail],
+    /,
+) -> AgentExecuting:
     async def execute(
         message: AgentMessage,
     ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
         output_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = _visible_output(
             pipeline,
-            (await _message_input(message),),
+            (await _message_input(message, guardrails),),
         )
         try:
             async for chunk in output_stream:
