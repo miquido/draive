@@ -4,7 +4,8 @@ from urllib.parse import quote
 
 from haiway import Meta, MetaValues, ctx
 
-from draive.agents import Agent, AgentIdentity, AgentMessage, AgentThread
+from draive.agents import Agent, AgentIdentity, AgentMessage
+from draive.agents.state import current_thread
 from draive.codex._callbacks import CallbackExpired, CallbackFailed, callback_result
 from draive.codex.config import CodexConfig
 from draive.codex.sessions import CodexSession, CodexSessions
@@ -128,7 +129,7 @@ def codex_agent(
                 if not ctx.contains_state(CodexRunner):
                     raise CodexUnavailable("Enter a Codex disposable before calling the agent")
                 runner = ctx.state(CodexRunner)
-                thread = ctx.state(AgentThread)
+                thread = current_thread()
                 resolved, configuration = await _resolved(
                     instructions, config or ctx.state(CodexConfig)
                 )
@@ -193,7 +194,9 @@ async def _resolved(
     deadline = Deadline.after(configuration.timeout)
     try:
         resolved = await callback_result(
-            lambda: TemplatesRepository.resolve_str(instructions),
+            lambda: TemplatesRepository.resolved_str(
+                instructions, attribute="instructions.template"
+            ),
             deadline=deadline,
             grace=configuration.stop_grace,
         )

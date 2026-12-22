@@ -146,8 +146,10 @@
 - **Breaking:** a Claude Code agent call without a bound `AgentThread` fails with the
     `AgentException` the other agents raise instead of `ClaudeCodeException`, and no longer reports
     `claude_code.failed` for it.
-- Template instructions of a Claude Code agent record the `instructions.template` attribute, as
-    other agents do.
+- **Breaking:** a Codex agent call without a bound `AgentThread` fails with `AgentException`
+    instead of haiway's `ContextStateMissing`.
+- Template instructions of Claude Code and Codex agents record the `instructions.template`
+    attribute, as other agents do.
 
 ### Fixed
 
