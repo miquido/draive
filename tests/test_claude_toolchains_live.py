@@ -118,7 +118,10 @@ async def test_gh_authenticates_with_the_token_of_the_host(stub: Stub, tmp_path:
         stub,
         tmp_path,
         toolchains.GH,
-        sandbox=ClaudeCodeSandbox(allowed_domains=("api.github.com",)),
+        sandbox=ClaudeCodeSandbox(
+            allowed_reads=toolchains.install_directories("gh"),
+            allowed_domains=("api.github.com",),
+        ),
         settings=_GO_CLIENTS,
         secrets=(token,),
         env={"GH_TOKEN": token},
@@ -186,7 +189,11 @@ async def test_npm_installs_a_package(stub: Stub, tmp_path: Path) -> None:
         stub,
         tmp_path,
         toolchains.NPM,
-        sandbox=ClaudeCodeSandbox(allowed_domains=("registry.npmjs.org",)),
+        # node links libraries of other packages installed under the same prefix
+        sandbox=ClaudeCodeSandbox(
+            allowed_reads=(str(Path(toolchains.host_directory("node")).parent),),
+            allowed_domains=("registry.npmjs.org",),
+        ),
     )
     _succeeded(output, status, toolchains.EXPECTED["npm"])
 
@@ -203,6 +210,8 @@ async def test_uv_installs_a_package(stub: Stub, tmp_path: Path) -> None:
             allowed_reads=(str(binaries),),
             allowed_domains=("pypi.org", "files.pythonhosted.org"),
         ),
+        # the system trust service is blocked by the sandbox
+        env={"UV_TLS_CA_STORE": "bundled"},
     )
     _succeeded(output, status, toolchains.EXPECTED["uv"])
 
@@ -257,7 +266,9 @@ async def test_swift_builds_a_package(stub: Stub, tmp_path: Path) -> None:
     output, status = await _run(
         stub,
         tmp_path,
-        toolchains.SWIFT.replace("SWIFT_FLAGS", "--disable-sandbox"),
+        # the default module cache is in the per-user cache directory, which is not readable
+        'export CLANG_MODULE_CACHE_PATH="$PWD/.modules"\n'
+        + toolchains.SWIFT.replace("SWIFT_FLAGS", "--disable-sandbox"),
         sandbox=ClaudeCodeSandbox(allowed_writes=(toolchains.darwin_temp_dir(),)),
     )
     _succeeded(output, status, toolchains.EXPECTED["swift"])
@@ -292,7 +303,10 @@ async def test_playwright_chromium_takes_screenshots(stub: Stub, tmp_path: Path,
         stub,
         tmp_path,
         toolchains.playwright_command(mode, toolchains.free_port()),
-        sandbox=ClaudeCodeSandbox(allowed_reads=(browsers,), allowed_domains=("example.com",)),
+        sandbox=ClaudeCodeSandbox(
+            allowed_reads=(browsers, str(Path(toolchains.host_directory("node")).parent)),
+            allowed_domains=("example.com",),
+        ),
         settings={"sandbox": {"network": {"allowLocalBinding": True}}},
         env={"NODE_PATH": modules, "PLAYWRIGHT_BROWSERS_PATH": browsers},
     )

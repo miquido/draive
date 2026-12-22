@@ -209,6 +209,13 @@ def host_directory(binary: str) -> str:
     return str(Path(found).parent)
 
 
+def install_directories(binary: str) -> tuple[str, str]:
+    # where a tool is found on the search path and where it is installed, which differ when the
+    # former holds a link, as the directory of Homebrew does
+    directory = host_directory(binary)
+    return directory, str((Path(directory) / binary).resolve().parent)
+
+
 def require(*binaries: str) -> None:
     for binary in binaries:
         if shutil.which(binary) is None and not Path(binary).exists():

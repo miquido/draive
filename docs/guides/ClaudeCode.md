@@ -635,13 +635,13 @@ Linux). A working directory managed by draive is removed with the run.
 
 ## Developer tools in the sandbox
 
-The recipes below were verified before the current read restrictions and may need explicit
-`allowed_reads` for toolchains outside the runtime roots, such as `/opt/homebrew`. They were
-verified live on macOS with Claude Code 2.1.335 (`tests/test_claude_toolchains_live.py`, see
-[Live tests](#live-tests)), and on Linux (Debian 13 arm64, bubblewrap 0.12.0): all of them pass
-there except swift (not installed) and gh and glab (not run, no credentials). Every recipe needs
-`Bash` in `tools`; `allowed_tools` defaults to all of `tools`, so no permission rule is required.
-Linux differs in a few points:
+The recipes below were verified live on macOS with Claude Code 2.1.355
+(`tests/test_claude_toolchains_live.py`, see [Live tests](#live-tests)), except glab (not run).
+Toolchains outside the runtime roots, such as the ones of Homebrew under `/opt/homebrew`, need an
+explicit `allowed_reads`. On Linux (Debian 13 arm64, bubblewrap 0.12.0) they were verified before
+the current read restrictions: all of them passed there except swift (not installed) and gh and glab
+(not run, no credentials). Every recipe needs `Bash` in `tools`; `allowed_tools` defaults to all of
+`tools`, so no permission rule is required. Linux differs in a few points:
 
 - go needs no `enableWeakerNetworkIsolation` (gh and glab were not tried there).
 - Chromium works without `--single-process`.
@@ -672,17 +672,26 @@ only run the recipes with the setting). `enableWeakerNetworkIsolation` lets comm
 trust service (`com.apple.trustd.agent`) - a weaker isolation, enable it only for the tools which
 need it:
 
+A `gh` installed with Homebrew needs `allowed_reads` of the directory holding its link and of the
+one holding the binary:
+
 ```python
+from pathlib import Path
+
+gh = Path("/opt/homebrew/bin/gh")  # as `which gh` reports it
 ClaudeCodeConfig(
     tools=("Bash",),
     env={"GH_TOKEN": github_token},
-    sandbox=ClaudeCodeSandbox(allowed_domains=("api.github.com",)),  # add "github.com" if needed
+    sandbox=ClaudeCodeSandbox(
+        allowed_reads=(str(gh.parent), str(gh.resolve().parent)),
+        allowed_domains=("api.github.com",),  # add "github.com" if needed
+    ),
     settings={"sandbox": {"enableWeakerNetworkIsolation": True}},
 )
 ```
 
 For `glab` allow the host of the GitLab instance and pass the token, naming the host for `glab`
-inline in the command:
+inline in the command, and add `allowed_reads` of its install when it is outside the runtime roots:
 
 ```python
 ClaudeCodeConfig(
@@ -714,8 +723,8 @@ Only `https` remotes are covered, ssh remotes are not.
 
 ### Package managers
 
-When the tool is installed outside the home, each needs the registry domains and nothing else, the
-caches go to the home of the commands:
+Each needs the registry domains, the caches go to the home of the commands. A tool installed outside
+the runtime roots or under the home needs `allowed_reads` as well:
 
 | Tool                                      | `allowed_domains`                    |
 | ----------------------------------------- | ------------------------------------ |
@@ -727,6 +736,35 @@ caches go to the home of the commands:
 ClaudeCodeConfig(
     tools=("Bash",),
     sandbox=ClaudeCodeSandbox(allowed_domains=("pypi.org", "files.pythonhosted.org")),
+)
+```
+
+`node` of Homebrew links libraries of other packages, so `npm` needs the whole prefix. This makes
+everything under it readable, the configuration and data of its services (`etc`, `var`) included:
+
+```python
+ClaudeCodeConfig(
+    tools=("Bash",),
+    sandbox=ClaudeCodeSandbox(
+        allowed_reads=("/opt/homebrew",),
+        allowed_domains=("registry.npmjs.org",),
+    ),
+)
+```
+
+`uv` fails to verify certificates through the system trust service of macOS, which the sandbox
+blocks, so make it use its bundled ones. The example reads a `uv` installed in `~/.local/bin`:
+
+```python
+from pathlib import Path
+
+ClaudeCodeConfig(
+    tools=("Bash",),
+    env={"UV_TLS_CA_STORE": "bundled"},
+    sandbox=ClaudeCodeSandbox(
+        allowed_reads=(str(Path.home() / ".local" / "bin"),),
+        allowed_domains=("pypi.org", "files.pythonhosted.org"),
+    ),
 )
 ```
 
@@ -767,7 +805,9 @@ ClaudeCodeConfig(
     SwiftPM can not nest (`sandbox-exec: sandbox_apply: Operation not permitted`), and
     `allowed_writes=(<output of getconf DARWIN_USER_TEMP_DIR>,)`, as it writes to the per-user
     temporary directory. Mind that this opens the whole per-user temporary directory of the user to
-    every command of the run.
+    every command of the run. The default module cache of the compiler is in the per-user cache
+    directory, which commands can not use, so start the command with
+    `export CLANG_MODULE_CACHE_PATH="$PWD/.modules"`.
 
 ### Local servers and browsers
 
@@ -786,9 +826,10 @@ mode the browser dies with
 `bootstrap_check_in org.chromium.Chromium.MachPortRendezvousServer...: Permission denied (1100)`
 (the live test asserts this). On Linux the normal multi-process mode works. It needs:
 
-- `allowed_reads` of the browser cache (`~/Library/Caches/ms-playwright`, the live test reads only
-    that), and of the global `node_modules` only when it lives under the home (i.e. nvm), with
-    `NODE_PATH` and `PLAYWRIGHT_BROWSERS_PATH` in `env`,
+- `allowed_reads` of the browser cache (`~/Library/Caches/ms-playwright`) and of the `node` install
+    with its global `node_modules` when they are outside the runtime roots (`/opt/homebrew` for
+    Homebrew, as for `npm` above) or under the home (i.e. nvm), with `NODE_PATH` and
+    `PLAYWRIGHT_BROWSERS_PATH` in `env`,
 - `allowLocalBinding` for local pages,
 - for external sites, the site in `allowed_domains` and the proxy passed to `launch`, because
     Chromium ignores the proxy variables. Split the credentials out of `HTTPS_PROXY`:
