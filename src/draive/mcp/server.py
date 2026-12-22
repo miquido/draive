@@ -40,7 +40,7 @@ from draive.mcp.extensions import (
     check_no_cursor,
     record_request,
 )
-from draive.mcp.http import MCPEndpoint, MCPEndpointEvent, MCPEndpointReply, media_type
+from draive.mcp.http import MCPEndpoint, MCPEndpointEvent, MCPEndpointReply
 from draive.mcp.skills.server import (
     SKILLS_EXTENSION,
     prepared_skills,
@@ -84,6 +84,7 @@ from draive.mcp.types import (
 from draive.models import ModelToolParametersSpecification
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.resources import Resource, ResourceContent, ResourceReference, ResourceTemplate
+from draive.resources._mime import is_text_mime_type, media_type
 from draive.skills import Skill
 from draive.tools import Tool, Toolbox, ToolException
 
@@ -798,7 +799,7 @@ def _resource_block(
     if content.mime_type.startswith("audio"):
         return MCPAudioContent(type="audio", data=content.data, mime_type=content.mime_type)
 
-    if media_type(content.mime_type).startswith("text/"):
+    if is_text_mime_type(content.mime_type):
         text: str | None = _decoded_text(content.data, mime_type=content.mime_type)
         if text is not None:
             return MCPTextContent(type="text", text=text)
@@ -842,7 +843,7 @@ def _is_text_mime_type(
     /,
 ) -> bool:
     media: str = media_type(mime_type)
-    return media.startswith("text/") or media == "application/json" or media.endswith("+json")
+    return is_text_mime_type(media) or media == "application/json" or media.endswith("+json")
 
 
 def _decoded_text(

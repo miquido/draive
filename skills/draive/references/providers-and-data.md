@@ -48,7 +48,8 @@ async with ctx.scope("app", OpenAIResponsesConfig(model="gpt-5.5"), disposables=
   `model` is required except for `OpenAIEmbeddingConfig`, `OpenAIRealtimeConfig`,
   `OpenAIImageGenerationConfig`, `OpenAIModerationConfig`, `MistralModerationConfig` and the
   decision configs (`GeminiDecisionConfig`, `OllamaDecisionConfig`, `SystemOneConfig`), which
-  default it (`OpenAIRealtimeConfig` still requires `input_parameters`/`output_parameters`).
+  default it; `OpenAIRealtimeConfig` leaves `input_parameters`/`output_parameters` to the API
+  defaults unless set.
   `CohereTextEmbeddingConfig.purpose` is required (`"search_query"` / `"search_document"` / ...).
 - Defaults that bite: `AnthropicConfig.max_output_tokens=16384` and thinking consumes it (a small
   limit ends a turn without an answer); `GeminiConfig.temperature=1.0` and every Gemini safety

@@ -193,7 +193,7 @@ class MCPClient:
     """A client of an MCP server over the Streamable HTTP transport, entered once.
 
     Build it with ``streamable_http``. Entering opens the transport, discovers the server
-     and returns the requested features the server declares; exiting fails
+    and returns the requested features the server declares; exiting fails
     the requests in flight and releases the transport. A client is entered at most once.
 
     Examples

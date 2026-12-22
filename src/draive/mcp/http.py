@@ -68,6 +68,7 @@ from draive.mcp.types import (
     WireResult,
     wire_message,
 )
+from draive.resources._mime import media_type
 from draive.utils._json import strict_loads
 
 __all__ = (
@@ -1548,15 +1549,6 @@ def _media_type(
 
         case _:
             return None
-
-
-def media_type(
-    content_type: str,
-    /,
-) -> str:
-    """The media type of a ``Content-Type`` value or a MIME type, in lower case without its
-    parameters; private to ``draive.mcp``."""
-    return content_type.partition(";")[0].strip().lower()
 
 
 def _json(

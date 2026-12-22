@@ -24,6 +24,7 @@ from haiway import (
 
 from draive.models import ModelInstructions
 from draive.resources import ResourceContent
+from draive.resources._mime import is_text_mime_type, media_type
 from draive.tools.function import tool
 from draive.tools.types import Tool, ToolError
 
@@ -1149,9 +1150,9 @@ def _unterminated(text: str) -> str:
 
 
 def _is_textual_mime_type(mime_type: str) -> bool:
-    normalized: str = mime_type.partition(";")[0].lower()
+    normalized: str = media_type(mime_type)
     return (
-        normalized.startswith("text/")
+        is_text_mime_type(normalized)
         or normalized
         in {
             "application/javascript",

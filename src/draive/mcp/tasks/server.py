@@ -87,7 +87,7 @@ _INTERNAL_FAILURE: Final[_MCPTaskError] = _MCPTaskError(
 
 
 # registered at import as one static job for every server of the process, the server name
-# travelling in its argument: the user's decision T1 D-70 / T3 D-47. haiway's
+# travelling in its argument, as the tasks design decided. haiway's
 # registry is process-wide; registering here is the one write to it, and a taken name raises
 # from the import. No time limit or retry is set: haiway's defaults apply, a try of at most
 # one hour and no retry.
