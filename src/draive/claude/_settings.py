@@ -292,13 +292,12 @@ def _canonical(
     return decomposed
 
 
-def _compared(
-    path: str,
+def _folded(
+    name: str,
     /,
 ) -> str:
     # macOS ignores the case of names too - the canonical caseless form of unicode
-    canonical: str = _canonical(path)
-    return canonical if is_linux() else unicodedata.normalize("NFD", canonical.casefold())
+    return name if is_linux() else unicodedata.normalize("NFD", name.casefold())
 
 
 def _canonical_spellings(
@@ -488,7 +487,7 @@ def read_scopes(
     # Only the own directories of the run lie within it. Nor is the store of a login - an allowed
     # read at or within a denied path opens it to commands
     private: tuple[str, ...] = tuple(
-        map(_compared, _canonical_spellings((str(parent_path()), *workspace.protected)))
+        map(_canonical, _canonical_spellings((str(parent_path()), *workspace.protected)))
     )
     if not is_linux():
         # a glob may match the data volume without spelling it, `/System/*/Data/Users`
@@ -500,8 +499,8 @@ def read_scopes(
         *(() if config.directory is Missing else (config.directory,)),
     ):
         for spelling in _canonical_spellings((path,)):
-            compared: str = _compared(spelling)
-            if any(_reaches(compared, root) for root in private):
+            canonical: str = _canonical(spelling)
+            if any(_reaches(canonical, root) for root in private):
                 raise ClaudeCodeUnavailable(
                     f"allowed path '{path}' is or may match a path within the private directory"
                     " of the runs or the store of the login, which are never readable by a run"
@@ -552,7 +551,9 @@ def _reaches(
     # glob patterns of allowed paths, and a match is allowed within a denied root. Only `*` and
     # `?` are matched here, any other syntax - `**`, classes, escapes, braces, extended globs -
     # may match anything, a class even a separator. A `?` stands for one character of a name which
-    # is not plain ASCII in one unicode form, or in a sandbox counting bytes, and more in another
+    # is not plain ASCII in one unicode form, or in a sandbox counting bytes, and more in another -
+    # decided before case folding, which turns `ß` into `ss`. Both are canonical, names are
+    # compared folded
     segments: list[str] = pattern.split(os.sep)
     for index, name in enumerate(root.split(os.sep)):
         if index == len(segments):
@@ -566,7 +567,7 @@ def _reaches(
         ):
             return True
 
-        if not fnmatchcase(name, segment):
+        if not fnmatchcase(_folded(name), _folded(segment)):
             return False
 
     return True

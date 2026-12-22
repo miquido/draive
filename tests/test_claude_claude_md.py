@@ -1,5 +1,6 @@
 import os
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from haiway import Missing, ValidationError
@@ -35,7 +36,8 @@ USER_EXCLUDES = [
 
 
 def _environment(config: ClaudeCodeConfig) -> Any:
-    return _prepare_environment(config, workspace=WORKSPACE, parent={})
+    with patch.dict(os.environ, {}, clear=True):
+        return _prepare_environment(config, workspace=WORKSPACE)
 
 
 @pytest.mark.parametrize(

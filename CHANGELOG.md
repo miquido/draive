@@ -254,6 +254,10 @@
     as other lines which are not messages are, instead of ending the run with `RecursionError`.
 - A ChatGPT access token refreshed during a Codex run is redacted from the `codex.mcp_server` event
     of a server which failed to start afterwards, as the token the run started with is.
+- On macOS a Claude Code configuration allowing a `?` glob aimed at a protected name which is
+    plain ASCII only after case folding (`Straße`, `ﬁles`) is refused like other globs which may
+    match the store of the login or the private directory of the runs. Before, the folded name was
+    taken for ASCII and the pattern was allowed.
 
 ## 0.127.3
 

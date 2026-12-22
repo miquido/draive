@@ -9,6 +9,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -238,7 +239,8 @@ def test_the_account_of_the_keychain_item_comes_from_the_inherited_environment(
     monkeypatch.setenv("USER", "process-user")
     workspace = WORKSPACE.updating(login=login_store(ClaudeCodeLocalLogin(config_directory="/l")))
 
-    environment = _prepare_environment(ClaudeCodeConfig(), workspace=workspace, parent=parent)
+    with patch.dict(os.environ, parent, clear=True):
+        environment = _prepare_environment(ClaudeCodeConfig(), workspace=workspace)
 
     assert environment.get("USER") == expected
 

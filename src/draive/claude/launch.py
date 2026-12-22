@@ -364,7 +364,7 @@ class ClaudeCodeLaunch(State):
             # a default only, the inherited and configured environment of the run may undo it
             environment = {**_NEGOTIATION, **environment}
 
-        _verify_sandbox(config, environment)
+        _verify_sandbox_tools(config, environment)
         launch: Self = cls(
             binary=binary,
             arguments=_prepare_arguments(config, session=session),
@@ -527,13 +527,11 @@ def _prepare_environment(
     base_url: str | None = None,
     trace_context: Mapping[str, str] | None = None,
     resource_attributes: Mapping[str, str] | None = None,
-    parent: Mapping[str, str] | None = None,
 ) -> Mapping[str, str]:
-    inherited: Mapping[str, str] = os.environ if parent is None else parent
     environment: dict[str, str] = {
-        name: inherited[name]
+        name: os.environ[name]
         for name in (*_INHERITED_ENV, *config.inherit_env)
-        if name in inherited
+        if name in os.environ
     }
     environment.update(
         {
@@ -559,7 +557,7 @@ def _prepare_environment(
         environment["ANTHROPIC_BASE_URL"] = base_url
 
     if workspace.login is not None:
-        environment.update(login_environment(workspace.login, inherited))
+        environment.update(login_environment(workspace.login, os.environ))
 
     environment.update(derived_connectors(config, None).environment)
     environment.update(derived_claude_md(config, workspace).environment)
@@ -616,7 +614,7 @@ def _verify_connectors(
             )
 
 
-def _verify_sandbox(
+def _verify_sandbox_tools(
     config: ClaudeCodeConfig,
     environment: Mapping[str, str],
     /,

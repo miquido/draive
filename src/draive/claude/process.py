@@ -696,7 +696,7 @@ async def _initialized(
     raise failure
 
 
-def _verify_sandbox(
+def _verify_sandbox_started(
     event: ClaudeCodeEvent,
     observed: _Observed,
     /,
@@ -969,7 +969,7 @@ async def _streamed(
             for reported in events_of(message):
                 event: ClaudeCodeEvent = _redacted(reported, launch.redactions)
                 observed = observed.after(event)
-                _verify_sandbox(event, observed)
+                _verify_sandbox_started(event, observed)
                 if isinstance(event, ClaudeCodeResult):
                     _concluded(event, launch, observed, stop, handlers, hold)
 

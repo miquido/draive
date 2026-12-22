@@ -6,11 +6,13 @@ with a limited argument list only: Linux limits every single argument and enviro
 """
 
 import json
+import os
 import pwd
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
+from unittest.mock import patch
 
 import pytest
 from haiway import Missing
@@ -252,7 +254,8 @@ def _launch(scenario: Scenario) -> ClaudeCodeLaunch:
 
 
 def _environment(scenario: Scenario) -> Mapping[str, str]:
-    return _prepare_environment(scenario.config, workspace=scenario.workspace, parent={})
+    with patch.dict(os.environ, {}, clear=True):
+        return _prepare_environment(scenario.config, workspace=scenario.workspace)
 
 
 def _flags(arguments: Sequence[str]) -> set[str]:
@@ -341,7 +344,8 @@ def test_content_of_the_configuration_never_appears_on_the_command_line(tmp_path
     )
     arguments = launch.arguments
     request = json.dumps(launch.initialize_request())
-    environment = _prepare_environment(config, workspace=workspace, parent={})
+    with patch.dict(os.environ, {}, clear=True):
+        environment = _prepare_environment(config, workspace=workspace)
 
     for kind, marker in SENTINELS.items():
         assert not any(marker in argument for argument in arguments), kind

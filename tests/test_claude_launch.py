@@ -4,6 +4,7 @@ import pwd
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
+from unittest.mock import patch
 
 import pytest
 from haiway import Missing, SubprocessMarker, ValidationError
@@ -31,7 +32,7 @@ from draive.claude._storage import parent_path
 from draive.claude.launch import (
     ClaudeCodeLaunch,
     _prepare_environment,  # pyright: ignore[reportPrivateUsage]
-    _verify_sandbox,  # pyright: ignore[reportPrivateUsage]
+    _verify_sandbox_tools,  # pyright: ignore[reportPrivateUsage]
 )
 from draive.claude.login import login_store
 from draive.claude.workspace import ClaudeCodeWorkspace
@@ -1090,22 +1091,19 @@ async def test_workspace_knows_when_project_settings_reach_user_agents(
 
 
 def _environment(config: ClaudeCodeConfig | None = None, **arguments: Any) -> Any:
-    return _prepare_environment(
-        config or ClaudeCodeConfig(),
-        workspace=WORKSPACE,
-        parent={
-            "PATH": "/usr/bin",
-            "LANG": "en_US.UTF-8",
-            "HTTPS_PROXY": "http://proxy",
-            "CLAUDECODE": "1",
-            "CLAUDE_CODE_ENTRYPOINT": "cli",
-            "ANTHROPIC_API_KEY": "parent-secret",
-            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://parent-collector",
-            "AWS_SECRET_ACCESS_KEY": "other-secret",
-            "CUSTOM": "custom",
-        },
-        **arguments,
-    )
+    parent: dict[str, str] = {
+        "PATH": "/usr/bin",
+        "LANG": "en_US.UTF-8",
+        "HTTPS_PROXY": "http://proxy",
+        "CLAUDECODE": "1",
+        "CLAUDE_CODE_ENTRYPOINT": "cli",
+        "ANTHROPIC_API_KEY": "parent-secret",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "http://parent-collector",
+        "AWS_SECRET_ACCESS_KEY": "other-secret",
+        "CUSTOM": "custom",
+    }
+    with patch.dict(os.environ, parent, clear=True):
+        return _prepare_environment(config or ClaudeCodeConfig(), workspace=WORKSPACE, **arguments)
 
 
 def test_environment_is_built_from_scratch() -> None:
@@ -1919,7 +1917,8 @@ def test_the_environment_is_not_scrubbed_by_claude_code_and_servers_get_no_crede
     linux: bool,
 ) -> None:
     _on_linux(monkeypatch, linux)
-    environment = _prepare_environment(ClaudeCodeConfig(), workspace=WORKSPACE, parent={})
+    with patch.dict(os.environ, {}, clear=True):
+        environment = _prepare_environment(ClaudeCodeConfig(), workspace=WORKSPACE)
 
     # on no platform - Claude Code forces the permission mode to `default` while it is set
     assert "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB" not in environment
@@ -2025,12 +2024,12 @@ def test_a_sandbox_without_its_tools_on_the_path_is_refused_on_linux(
     config = ClaudeCodeConfig(tools=("Bash",))
 
     with pytest.raises(ClaudeCodeUnavailable, match=f"needs '{missing}'"):
-        _verify_sandbox(config, {"PATH": str(tmp_path)})
+        _verify_sandbox_tools(config, {"PATH": str(tmp_path)})
 
     executable = tmp_path / missing
     executable.write_text("#!/bin/sh\n")
     executable.chmod(0o755)
-    _verify_sandbox(config, {"PATH": str(tmp_path)})  # found now
+    _verify_sandbox_tools(config, {"PATH": str(tmp_path)})  # found now
 
 
 @pytest.mark.parametrize(
@@ -2049,7 +2048,7 @@ def test_tools_of_the_sandbox_are_not_needed_where_there_is_none(
 ) -> None:
     _on_linux(monkeypatch, linux)
 
-    _verify_sandbox(config, {"PATH": "/nowhere"})
+    _verify_sandbox_tools(config, {"PATH": "/nowhere"})
 
 
 def test_commands_write_a_home_of_their_own_and_never_the_one_of_the_process() -> None:

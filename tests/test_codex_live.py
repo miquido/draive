@@ -310,6 +310,9 @@ async def test_dynamic_tool_events_precede_the_execution(tmp_path: Path) -> None
             async for chunk in agent.call(input="SMOKE_PROMPT")
             if isinstance(chunk, ProcessingEvent) and chunk.event.startswith("codex.tool_")
         ]
+    # the duration is measured by Codex, a fast tool takes a millisecond or none
+    duration = seen[-1][2].pop("duration_ms", None)
+    assert isinstance(duration, int) and 0 <= duration < 1_000, duration
     assert seen == [
         (
             "codex.tool_use",
@@ -320,7 +323,7 @@ async def test_dynamic_tool_events_precede_the_execution(tmp_path: Path) -> None
         (
             "codex.tool_result",
             ["observed_marker"],
-            {"tool": "observed_marker", "identifier": "call_1", "failed": False, "duration_ms": 0},
+            {"tool": "observed_marker", "identifier": "call_1", "failed": False},
             "OBSERVED",
         ),
     ]

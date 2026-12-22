@@ -178,6 +178,9 @@ def test_without_a_login_the_directory_is_an_ordinary_path() -> None:
         pytest.param(COMPOSED, f"{DECOMPOSED.upper()}/x", id="decomposed-case"),
         pytest.param(COMPOSED, "/srv/caf?", id="glob-composed-store"),
         pytest.param(DECOMPOSED, "/srv/caf?", id="glob-decomposed-store"),
+        # names which are not plain ASCII until case folding makes them so
+        pytest.param("/srv/Stra\u00dfe", "/srv/Stra?e", id="glob-folded-sharp-s"),
+        pytest.param("/srv/\ufb01les", "/srv/?les", id="glob-folded-ligature"),
         pytest.param(f"{DATA_VOLUME}{STORE}", STORE, id="data-volume-store"),
         pytest.param(f"{DATA_VOLUME}{STORE}", f"{STORE}/projects", id="within-data-volume-store"),
     ],

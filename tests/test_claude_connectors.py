@@ -1,6 +1,8 @@
 import json
+import os
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from haiway import Missing, ValidationError, ctx
@@ -49,7 +51,8 @@ def _isolated_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def _environment(
     config: ClaudeCodeConfig,
 ) -> Any:
-    return _prepare_environment(config, workspace=WORKSPACE, parent={})
+    with patch.dict(os.environ, {}, clear=True):
+        return _prepare_environment(config, workspace=WORKSPACE)
 
 
 def test_connectors_are_off_by_default() -> None:
