@@ -19,7 +19,8 @@ The package is intentionally small. It builds on top of existing Draive primitiv
 The agents API is intentionally built as a thin layer over existing Draive runtime abstractions.
 
 - `AgentIdentity` describes the agent instance: `uri`, `name`, `description`, `meta`.
-- `AgentMessage` is the fully prepared input payload: `thread`, `created`, `content`, `meta`.
+- `AgentMessage` is the fully prepared input payload: `thread`, `created`, `content`, `meta`,
+    `identifier`.
 - `AgentThread` is the scoped runtime state propagated through `ctx.scope(...)`: its `identifier`
     names the conversation thread shared across nested agent calls, while `agent_uri` marks the URI
     of the agent currently executing within it - agents bind a thread stamped with their own URI
@@ -111,6 +112,11 @@ One important implication: if your step emits reasoning or tool protocol chunks,
 agent will not see them - those chunks are dropped from the public stream. `Agent.steps(...)` is
 intentionally a public-facing wrapper over a more verbose internal step stream.
 
+A step-backed agent does not know what its steps use, so `send`, `resume` and `discard` (see
+[Turns](#3-turns-queued-messages-and-unfinished-work)) raise `AgentUnsupported`. The same applies to
+Claude Code and Codex agents, `Agent.noop(...)` and an `Agent(identity, executing)` built without
+`sending=`, `resuming=` and `discarding=`.
+
 ## 2. Build A Generative Model-Backed Agent
 
 Use `Agent.generative(...)` when the agent should directly call the configured
@@ -162,15 +168,16 @@ For each call, the agent:
 1. collects any `ModelToolRequest`s,
 1. executes them through `Toolbox.handle(...)`,
 1. appends `ModelToolResponse`s back into model context,
-1. repeats until the model produces a final answer.
+1. takes messages sent to the thread meanwhile, before each completion,
+1. repeats until the model produces a final answer and no sent message waits.
 
 If a tool uses `handling="output"`, the tool can stream visible output directly and terminate the
 loop early.
 
-The loop is bounded by `max_iterations` (32 by default, `None` removes the limit). An agent which
-keeps requesting tools past the limit fails with an `AgentException`. The conversation completion
-loop is bounded the same way (`Conversation.completion(max_iterations=...)`) and fails with a
-`ConversationException`.
+The loop is bounded by `max_iterations` (32 by default, `None` removes the limit), which also counts
+completions answering sent messages. An agent which keeps requesting tools past the limit fails with
+an `AgentException`. The conversation completion loop is bounded the same way
+(`Conversation.completion(max_iterations=...)`) and fails with a `ConversationException`.
 
 By default the model context is local to a single request; the agent does not persist prior turns by
 itself. Pass `memory=` to keep context across turns (see below), use higher level conversation APIs,
@@ -179,14 +186,14 @@ or provide the required context explicitly.
 ### Persist Context Across Turns With `AgentMemory`
 
 `Agent.generative(...)` and `Agent.from_skill(...)` accept a `memory` argument controlling how model
-context is prepared and recalled before each turn and persisted afterwards. The default is
-`AgentMemory.disabled`, which scopes context to a single turn. `Agent.steps(...)` applies no memory
+context is prepared and resolved before each turn and how its work is stored. The default is
+`AgentMemory.disabled`, which scopes context to a single turn. Both call `memory.prepare`, then use
+[turns](#3-turns-queued-messages-and-unfinished-work) when the memory provides them, as the built-in
+ones do, and plain `recall` and `remember` otherwise. `Agent.steps(...)` applies no memory
 implicitly - compose the predefined memory steps (`memory.recall_step()`, `memory.remember_step()`)
-into the pipeline where needed; `Agent.generative(...)` and `Agent.from_skill(...)` invoke
-`memory.prepare`, `memory.recall`, and `memory.remember` directly within their step bodies instead.
-There is no `prepare` step - a step cannot contribute the tools it produces to the toolbox of a
-subsequent completion step - so preparation runs only in `Agent.generative(...)` and
-`Agent.from_skill(...)`.
+into the pipeline where needed. There is no `prepare` step - a step cannot contribute the tools it
+produces to the toolbox of a subsequent completion step - so preparation runs only in
+`Agent.generative(...)` and `Agent.from_skill(...)`.
 
 ```python
 from draive import Agent, AgentMemory
@@ -227,7 +234,9 @@ worker: Agent = Agent.steps(
 
 `recall_step()` replaces `StepState.context` with the recalled context, `remember_step()` persists
 the current `StepState.context` and leaves state unchanged. Running recall twice within one pipeline
-duplicates stored history; that is a composition error.
+duplicates stored history; that is a composition error. Memory steps use plain recall and remember:
+they neither wait for a turn nor see its unfinished work. Use one style per agent - either turns or
+plain recall and remember - on its threads.
 
 Memory operations receive the active `AgentThread` - the executing agent's URI together with the
 conversation thread identifier - so one memory instance can serve multiple agents and multiple
@@ -236,27 +245,60 @@ built-in ones do). Context is stored as the latest snapshot per agent and thread
 remembered after a turn becomes the next recalled context, exactly as provided, which allows steps
 to compact, summarize, or replace the context freely.
 
-- `AgentMemory.volatile(...)` keeps snapshots in-process, optionally seeded with an `initial`
-    context for new agent-thread entries, and with optional LRU-like eviction via `threads_limit`.
-    An entry's usage is refreshed by `prepare` and `remember`, but not by `recall`; intended for
-    local development, tests, and single-process deployments.
-- `PostgresAgentMemory.instance()` (from `draive.postgres`) persists immutable snapshots in
-    PostgreSQL, keyed by executing agent URI and thread; run `PostgresAgentMemory.migrate()` once to
-    create its schema.
+The agent part of that key is its URI. An agent created with a name only gets a new random
+`agent://<uuid>` URI, so to continue stored threads after a restart give it a stable one with
+`AgentIdentity.of("agent://support", name="support")`.
+
+- `AgentMemory.volatile(...)` keeps threads in-process, optionally seeded with an `initial` context
+    for new agent-thread entries, and with optional LRU-like eviction via `threads_limit`. An
+    entry's usage is refreshed by `prepare`, `remember`, the end of a turn and `send`, but not by
+    `recall`. Entries with unfinished work, queued messages or a running turn are never evicted, so
+    the limit is exceeded when there are no others. Intended for local development, tests, and
+    single-process deployments.
+- `PostgresAgentMemory.instance()` (from `draive.postgres`) persists immutable snapshots, queued
+    messages and unfinished turns in PostgreSQL, keyed by executing agent URI and thread; run
+    `PostgresAgentMemory.migrate()` to create its schema, see [Postgres](./Postgres.md).
 - `AgentMemory(recalling=..., remembering=...)` wraps custom async callables for any other backend;
-    each receives the executing `AgentThread`, and an optional `preparing=` callable runs before
-    each recall to set up state based on the agent's instructions (it must be idempotent per agent
-    and thread).
+    each receives the executing `AgentThread`, an optional `preparing=` callable runs before each
+    turn to set up state based on the agent's instructions (it must be idempotent per agent and
+    thread), and an optional `turns=` provides turns.
+
+`memory.with_ctx(*state, disposables=...)` binds state and resources to the memory operations. The
+disposables are entered for each operation, except waiting for a turn and releasing it, and can be
+entered concurrently: by turns of different threads, by a `send` during a turn, and by the end of
+one turn and the start of the next. They have to support repeated and overlapping use.
 
 Three behavioral notes:
 
-- Context is remembered only when a turn completes and its output stream is fully consumed; turns
-    abandoned mid-stream or failing with an error are not persisted.
+- With turns, work is stored as it happens and a turn which fails or is abandoned keeps it. Without
+    turns, context is remembered only when a turn completes and its output stream is fully consumed.
 - Memory steps (`recall_step`, `remember_step`) require an `AgentThread` bound in the current
     context and raise `AgentException` otherwise. Agents bind one stamped with their own URI
     automatically; when running memory steps outside an agent, enter a scope with an `AgentThread`
     instance first.
 - `preparing=` may return tools (`Sequence[Tool] | None`); see below.
+
+#### Provide Turns From A Custom Memory
+
+Pass `turns=AgentMemoryTurns(...)` to `AgentMemory` with all eight callables. Each takes the
+executing `AgentThread` first and `**extra` last; `thread.execution` identifies the call owning the
+turn.
+
+| Callable     | Arguments after `thread` | What it does                                                                                                                                              |
+| ------------ | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `acquiring`  | none                     | Waits for the turn and takes it, waiters in order. Raises `AgentThreadBusy` on timeout and `AgentReentrant` when the owner is this call or an outer one.  |
+| `releasing`  | none                     | Ends the turn, keeping stored work. Not async, never raises, does nothing for a call which is not the owner.                                              |
+| `beginning`  | `message` or `None`      | Stores the message and any queued ones, returns stored context with all unfinished work. Raises `AgentMessageHandled` for an answered message.            |
+| `receiving`  | none                     | Takes the queued messages into the turn and returns them.                                                                                                 |
+| `recording`  | `*items`                 | Appends model outputs and tool responses to the unfinished work.                                                                                          |
+| `finishing`  | `context`                | Stores the context in place of the turn's work. Ends the turn and returns nothing, or, with queued messages, takes them, keeps the turn and returns them. |
+| `enqueuing`  | `message`                | Queues a message without waiting for the turn, skipping one already stored. Raises `AgentMailboxFull` at the limit.                                       |
+| `discarding` | none                     | Drops the unfinished work, keeping answered work and queued messages.                                                                                     |
+
+`receiving`, `recording` and `finishing` raise `AgentTurnLost` when the call does not own the turn.
+Every callable except `acquiring` has to take effect as one atomic step on the thread. `beginning`
+and `discarding` first move work which already has a final answer into the stored context.
+`ModelInput.meta["identifier"]` identifies a repeated message.
 
 #### Let Memory Contribute Tools
 
@@ -299,11 +341,216 @@ async def preparing(
     model may be required to call one of them (Anthropic only suggests it, see
     [Tools](BasicToolsUse.md#4-use-toolbox-for-selection-strategy)).
 - Returning `None` or an empty sequence contributes nothing and leaves the toolbox untouched.
-- Requests and responses of prepared tools are part of the context passed to `remember`, so a stored
-    turn may reference a tool that a later turn no longer offers. Keep tool names stable, or drop
-    those context elements before remembering.
+- Requests and responses of prepared tools are part of the stored context, so it may reference a
+    tool that a later turn no longer offers. Keep tool names stable, or drop those context elements
+    before storing.
 
-## 3. Preserve Thread And Metadata
+## 3. Turns, Queued Messages And Unfinished Work
+
+`Agent.generative(...)` and `Agent.from_skill(...)` agents whose memory provides turns - both
+built-in memories do - run each `respond` and `resume` as a turn of their thread. This section
+applies to them. `AgentMemory.disabled` has no turns, so `send`, `resume` and `discard` raise
+`AgentUnsupported` there.
+
+```python
+from draive import Agent, AgentIdentity, AgentMemory
+
+memory: AgentMemory = AgentMemory.volatile()  # create once and reuse it
+
+assistant: Agent = Agent.generative(
+    agent=AgentIdentity.of("agent://support", name="support"),
+    instructions="You are a concise support assistant.",
+    memory=memory,
+)
+```
+
+### One Turn At A Time
+
+Only one turn runs for an agent and thread at a time. Other calls wait for it in order, while other
+threads and agents are not affected. A call waits up to `turn_timeout` seconds, 600 by default
+(`None` removes the limit), then raises `AgentThreadBusy`; nothing of that call is stored.
+
+A turn lasts until its stream ends or is closed, so consume it fully or close it, for example with
+`contextlib.aclosing`. Do not call `respond` for the same thread from inside the loop consuming one:
+it waits for the turn the loop holds. Use `send` there.
+
+Turns are exclusive within one memory instance only. Use one instance, in one process, for a thread.
+When two overlap, for example when a new process starts before the old one has ended, the snapshot
+stored last replaces the other: the other turn's answers, and the messages it had taken, are missing
+from the history, or work both had merged appears twice.
+
+### Send Messages To A Thread
+
+`send(message)` stores an `AgentMessage` in the queue of its thread and returns without waiting for
+an answer. A running turn takes it before its next completion or at its end and answers it in its
+own output stream. Without a running turn the message waits for the next `respond` or `resume`.
+Nothing is started in the background.
+
+All waiting messages reach the model together. The queue holds up to `queue_limit` messages per
+thread, 128 by default (`None` removes the limit); past it `send` raises `AgentMailboxFull`.
+
+```python
+from uuid import uuid4
+
+from draive import AgentMessage, ctx
+from draive.openai import OpenAI, OpenAIResponsesConfig
+
+
+async with ctx.scope(
+    "chat",
+    OpenAIResponsesConfig(model="gpt-5.5"),
+    disposables=(OpenAI(),),
+):
+    thread = uuid4()
+    detail_sent: bool = False
+    async for chunk in assistant.respond(AgentMessage.of("Plan a trip to Rome", thread=thread)):
+        print(chunk)
+        if not detail_sent:  # stands for another request arriving while the agent works
+            await assistant.send(AgentMessage.of("I travel with a dog", thread=thread))
+            detail_sent = True
+```
+
+### Continue Unfinished Work
+
+A turn which fails (a model error, a cancellation, the iteration limit) or is abandoned keeps what
+it has finished: its messages, complete model outputs and tool responses. Partly streamed output is
+not kept. The next `respond` on the thread continues that work together with its new message, and
+`resume(thread=...)` continues it without one. `resume` also answers queued messages. It emits
+nothing which was stored before, and its stream is empty when there is nothing left to do.
+
+`Agent.call(...)` creates a new message every time, so calling it again after a failure adds a
+second message. Use `resume`, `respond` with the same `AgentMessage`, or `discard` first. A call
+which failed before its message was stored leaves `resume` nothing to do, while `respond` with the
+same message covers both cases.
+
+```python
+from uuid import UUID
+
+from draive import ctx
+
+
+async def check_status(thread: UUID) -> None:
+    try:
+        async for chunk in assistant.call(thread=thread, input="Check the system status"):
+            print(chunk)
+
+    except Exception as exc:
+        ctx.log_warning("Turn failed, continuing it", exception=exc)
+        async for chunk in assistant.resume(thread=thread):
+            print(chunk)
+```
+
+### Repeated Messages
+
+Each new `AgentMessage` gets its own `identifier`. Delivering a message with the same identifier
+again repeats it instead of adding another one:
+
+- while it is not answered, `respond` continues the work and does not add it twice,
+- once it is answered, `respond` raises `AgentMessageHandled`; the answer is in the history and is
+    not emitted again,
+- `send` of a message which is already stored returns without storing it.
+
+A `respond` which waited for its turn can also answer the earlier message of another caller whose
+turn failed, in its own stream. That caller gets `AgentMessageHandled` when it retries.
+
+The check looks for the message in the stored history. Compacting or summarizing the history so that
+the message is gone ends the protection for it. The identifier is stored in the metadata of the
+model input, replacing an `identifier` you put there.
+
+### Interrupted Tool Calls
+
+A turn can stop after the model requested tools and before all of their responses were stored. When
+it is continued, the `interruption` option of each such tool decides what happens:
+
+- `"report"`, the default, gives the model an error saying that the call was interrupted, may have
+    partly run, and should be checked before repeating it,
+- `"rerun"` runs the call again with the same arguments.
+
+Declare `"rerun"` only when running the call again is safe even if it had already run completely,
+for example when it only reads or when repeating it has no further effect. A tool which is no longer
+in the toolbox is reported. Calls with a stored response never run again. When another tool of the
+same round had already produced the final output (`handling="output"`), the turn ends with that
+output and the model sees the report in its next completion.
+
+```python
+from draive import tool
+
+
+@tool(interruption="rerun")
+async def order_status(order: str) -> str:
+    """Read the status of an order."""
+    return f"Order {order} is on its way"
+```
+
+### Discard Work Which Keeps Failing
+
+`discard(thread=...)` waits for a running turn and drops the unfinished work of the thread, along
+with the messages that work had taken. Answered history and still queued messages are kept.
+
+Call it when the stored work itself makes the turn fail, for example when it holds an input the
+provider always rejects. Every `respond` then fails again and adds its message to that work, without
+a limit. Draive does not count failures or close such a turn, so your application has to.
+
+```python
+from draive import (
+    Agent,
+    AgentMessage,
+    AgentMessageHandled,
+    AgentReentrant,
+    AgentThreadBusy,
+    ProcessingEvent,
+    ctx,
+)
+from draive.multimodal import MultimodalContent
+
+
+async def reply(
+    agent: Agent,
+    message: AgentMessage,
+    *,
+    attempts: int = 3,
+) -> MultimodalContent:
+    failures: int = 0
+    while True:
+        try:
+            return MultimodalContent.of(
+                *[
+                    chunk
+                    async for chunk in agent.respond(message)
+                    if not isinstance(chunk, ProcessingEvent)
+                ]
+            )
+
+        except (AgentThreadBusy, AgentReentrant, AgentMessageHandled):
+            raise  # not a failure of the stored work
+
+        except Exception as exc:
+            failures += 1
+            ctx.log_warning(f"Agent turn failed, attempt {failures}", exception=exc)
+            if failures >= attempts:
+                # the thread is usable again, the next message starts without the failed work
+                await agent.discard(thread=message.thread)
+                raise
+```
+
+A provider outage also counts as a failure here, so choose `attempts` and the errors you discard on
+to suit your application. Unfinished work of a thread nobody returns to stays stored until a turn
+takes it or `discard` drops it.
+
+### Errors
+
+All of them subclass `AgentException`.
+
+| Error                 | Raised by                      | Meaning                                                             |
+| --------------------- | ------------------------------ | ------------------------------------------------------------------- |
+| `AgentThreadBusy`     | `respond`, `resume`, `discard` | The turn was not granted in time; nothing of the call was stored.   |
+| `AgentReentrant`      | `respond`, `resume`, `discard` | The call runs inside the current turn of the same agent and thread. |
+| `AgentMessageHandled` | `respond`                      | The message was already answered; do not retry it.                  |
+| `AgentMailboxFull`    | `send`                         | The queue of the thread is full.                                    |
+| `AgentUnsupported`    | `send`, `resume`, `discard`    | The agent lacks the operation or its memory has no turns.           |
+| `AgentTurnLost`       | turn operations of a memory    | The call does not own the turn.                                     |
+
+## 4. Preserve Thread And Metadata
 
 `Agent.call(...)` automatically reuses the current `AgentThread` when present. That allows nested
 agent calls to share a logical thread and metadata.
@@ -355,7 +602,7 @@ This matters when agents call other agents. Nested calls inherit the active thre
 default, which makes it easier to correlate delegation chains in observability and preserve request
 context without global state.
 
-## 4. Expose Agents As Tools
+## 5. Expose Agents As Tools
 
 `AgentsGroup` lets one agent delegate work to another using the same tool infrastructure used for
 regular model tools.
@@ -384,6 +631,13 @@ The generated tool takes:
 
 - `agent`: selected agent name,
 - `task`: plain-text request sent to that agent.
+
+A delegated call uses the thread of the caller. With a memory with turns, parallel tool calls to one
+agent wait for each other, and one which waits longer than `turn_timeout` returns an error to the
+model. An agent which reaches itself, directly or through other agents, on the same thread raises
+`AgentReentrant`; inside a tool call the model receives it as a tool error.
+
+`AgentsGroup` has no `send`, `resume` or `discard`; call those on the agent itself.
 
 Agents are stored once, indexed by their identity URI. Direct `group.call(...)` accepts either a URI
 or a name; generated tools select agents by name. Names and URIs must be unique, and a name cannot
@@ -422,7 +676,7 @@ tools: list[Tool] = [
 ]
 ```
 
-## 5. Choose Response vs Output Handling
+## 6. Choose Response vs Output Handling
 
 Both `Agent.as_tool(...)` and `AgentsGroup.as_tool(...)` support two delegation modes through the
 `handling=` argument.
@@ -462,7 +716,7 @@ immediately, and the tool still finishes by returning a `ModelToolResponse` with
 Choose this mode when delegation should feel like a transfer of control rather than a background
 lookup.
 
-## 6. Typical Multi-Agent Pattern
+## 7. Typical Multi-Agent Pattern
 
 ```python
 from draive import Agent, AgentsGroup
@@ -500,7 +754,7 @@ This pattern works well when:
 Keep the specialized agents narrow. `AgentsGroup` is most useful when each delegated agent has a
 clear role and the coordinator can select among them by name from the generated tool schema.
 
-## 7. When To Use Each API
+## 8. When To Use Each API
 
 - Prefer `Agent.steps(...)` for deterministic pipelines, typed artifacts, and explicit control.
 - Try `Agent.generative(...)` for prompt-first, tool-aware model agents.
@@ -518,18 +772,28 @@ Avoid using `Agent.generative(...)` as a substitute for persistent chat history.
 only within one request while tools are being resolved; use `memory=` when prior turns should be
 recalled across requests.
 
-## 8. Public Types
+## 9. Public Types
 
 The public agents API exported from `draive` includes:
 
 - `Agent`
+- `AgentDiscarding`
 - `AgentException`
 - `AgentExecuting`
 - `AgentIdentity`
+- `AgentMailboxFull`
 - `AgentMemory`
+- `AgentMemoryTurns`
 - `AgentMessage`
+- `AgentMessageHandled`
+- `AgentReentrant`
+- `AgentResuming`
+- `AgentSending`
 - `AgentThread`
+- `AgentThreadBusy`
+- `AgentTurnLost`
 - `AgentUnavailable`
+- `AgentUnsupported`
 - `AgentsGroup`
 - `ProcessingEvent`
 
@@ -538,3 +802,11 @@ The memory protocols are exported from `draive.agents` only:
 - `AgentMemoryPreparing`
 - `AgentMemoryRecalling`
 - `AgentMemoryRemembering`
+- `AgentMemoryAcquiring`
+- `AgentMemoryReleasing`
+- `AgentMemoryBeginning`
+- `AgentMemoryReceiving`
+- `AgentMemoryRecording`
+- `AgentMemoryFinishing`
+- `AgentMemoryEnqueuing`
+- `AgentMemoryDiscarding`

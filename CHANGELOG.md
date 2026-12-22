@@ -130,6 +130,29 @@
     compared ignoring case and unicode form and through the `/System/Volumes/Data` firmlink, and the
     store is denied in that canonical spelling as well; on Linux they are compared exactly, so the
     private directory check no longer refuses a path which differs from it in case only.
+- Default agents with a memory providing turns, the built-in ones included, run one turn of an
+    agent and thread at a time. Other calls wait in order, up to `turn_timeout` (600 seconds), then
+    raise `AgentThreadBusy`. Use separate threads for concurrent work.
+- Such agents keep the work of a failed or abandoned turn, and the next turn of the thread
+    continues it. To retry, call `resume` or `respond` with the same `AgentMessage`; `Agent.call`
+    creates a new message each time, so call `discard` first when retrying with it. Work which
+    keeps failing stays until `discard` drops it.
+- `respond` of such an agent with an `AgentMessage` which was already answered on the thread
+    raises `AgentMessageHandled`. Create a new message for a new question.
+- Such an agent which reaches its own thread from within its turn raises `AgentReentrant`. Pass
+    another `thread` to the inner call.
+- The `Tool` protocol gains `interruption`. A custom `Tool` class without it is no longer an
+    instance of `Tool`, which `Toolbox.of` relies on; add a property returning `"report"`. Tools
+    made with `@tool` need nothing.
+- `AgentMemory.volatile` never evicts an entry with unfinished work, queued messages or a running
+    turn, so `threads_limit` can be exceeded.
+- `PostgresAgentMemory` needs the new `agent_memory_pending` table: run `migrate()` before the new
+    version starts. Existing snapshots stay as they are.
+- A default agent with Postgres memory is not supported with a `PostgresConnection` bound in scope
+    which is in an open transaction, or which a tool, a nested agent or a `send` uses while another
+    tool of the turn runs. Run the agent outside of the transaction and bind only the pool.
+- Agents store the message identifier in the metadata of the model input, replacing an
+    `identifier` the caller put there.
 
 ### Added
 
@@ -142,6 +165,16 @@
     events.
 - `OpenAIModerationConfig` and `MistralModerationConfig` have an optional score floor for near
     misses, `near_miss_floor`, unset by default.
+- `Agent.send`, `Agent.resume` and `Agent.discard` queue a message for a thread, continue its
+    unfinished work and drop it. `Agent` accepts `sending=`, `resuming=` and `discarding=`;
+    `AgentMessage` gains `identifier` and `AgentThread` gains `execution` and `enclosing`.
+- `AgentMemory` gains `turns=` (`AgentMemoryTurns` and its protocols) with `begin`, `receive`,
+    `record`, `finish`, `release`, `enqueue` and `discard`. `AgentMemory.volatile` and
+    `PostgresAgentMemory.instance` provide turns and accept `queue_limit` (128) and `turn_timeout`.
+- `AgentThreadBusy`, `AgentReentrant`, `AgentMessageHandled`, `AgentMailboxFull`,
+    `AgentUnsupported` and `AgentTurnLost`, all subclasses of `AgentException`.
+- `@tool(interruption="report" | "rerun")` and `Toolbox.resume` decide what happens to a tool call
+    interrupted before its response was recorded.
 - `ModelToolRequest.decoded` decodes the tool arguments received from a provider into a request.
 - `ClaudeCodeWorkspace.home_of` returns the private home of the process within the root of a run.
 - `draive` re-exports haiway's `ConstantDefault`, `ComputedDefault`, `RequirementCondition` and its
@@ -156,6 +189,9 @@
     `condition` instead of `operator`, `lhs` and `rhs`, and `ctx.disposables`, `AttributePath`
     and the jobs value types raise as described in the haiway changelog. The Postgres, Qdrant and
     SurrealDB filters translate the new conditions and build the same queries as before.
+- Every completion, of agents, steps and conversations, first pairs tool requests with their
+    responses in the context sent to the model, logging a warning when it had to correct it. The
+    stored context is not changed.
 - `Surreal.transaction()` hands the failure of its scope exit, such as a task spawned within the
     transaction which fails, to the transaction exit, which rolls back instead of committing; a
     failed commit reaches the session exit instead of a later failure replacing it.
@@ -253,6 +289,8 @@
     parameters, as the safety sanitizer does; any type starting with `text` was inlined before, and
     `Text/Plain` was not. Bedrock guardrails and the Postgres and SurrealDB vector indexes follow
     the same rule.
+- Concurrent turns of one thread of a default agent no longer overwrite each other in a built-in
+    memory instance, and a failed turn no longer loses its finished work.
 - `PostgresConversationMemory` no longer returns a pagination token, and so an empty next page,
     when the last page holds exactly `limit` turns.
 - `PostgresVectorIndex` search forwards its extra arguments to the query embedding, as the other
