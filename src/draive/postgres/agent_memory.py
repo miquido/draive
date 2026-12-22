@@ -1,12 +1,36 @@
 import json
-from typing import Any, NoReturn, final
+from collections.abc import AsyncGenerator, MutableSequence, Sequence, Set
+from contextlib import asynccontextmanager
+from hashlib import sha256
+from typing import Any, NamedTuple, NoReturn, final
 from uuid import UUID, uuid4
 
 from haiway import Meta, MetaValues, ctx
 from haiway.postgres import Postgres, PostgresConnection, PostgresRow
 
-from draive.agents import AgentMemory, AgentThread
-from draive.models import ModelContext, ModelContextElement, ModelInput, ModelOutput
+from draive.agents import (
+    AgentMailboxFull,
+    AgentMemory,
+    AgentMemoryTurns,
+    AgentMessageHandled,
+    AgentThread,
+)
+from draive.agents._turns import (
+    AgentTurnsGate,
+    answered_split,
+    is_answered,
+    is_stored,
+    message_identifier,
+)
+from draive.models import (
+    ModelContext,
+    ModelContextElement,
+    ModelInput,
+    ModelOutput,
+    ModelToolResponse,
+)
+from draive.models._context import ContextItem, context_merged
+from draive.postgres._transaction import postgres_transaction
 
 __all__ = ("PostgresAgentMemory",)
 
@@ -27,12 +51,30 @@ class PostgresAgentMemory:
     remember (compaction, summarization, replacement) - whatever is
     remembered becomes the next recalled context, exactly as provided.
     Previous snapshots are never modified or deleted and remain available
-    for tracking and verification. Persistence is lock-free and write-only:
-    concurrent remembers within the same thread each store their own
-    snapshot and recall picks the latest one by creation timestamp -
-    recorded at statement execution time with microsecond resolution, with
-    the snapshot identifier as a stable tie-break. Snapshot history grows
-    without bound over the lifetime of a thread.
+    for tracking and verification. Snapshot history grows without bound over
+    the lifetime of a thread.
+
+    Plain ``recall`` and ``remember`` are lock-free: ``remember`` only inserts,
+    so concurrent remembers within the same thread each store their own
+    snapshot and recall picks the latest one by creation timestamp - recorded
+    at statement execution time with microsecond resolution, with the snapshot
+    identifier as a stable tie-break.
+
+    Turns additionally store the messages queued for a thread and the items of
+    its unfinished turn in ``agent_memory_pending``. Each turn operation runs in
+    a single ``read_committed`` transaction holding an advisory lock of the
+    thread, so messages can be queued from any process. The turn itself is
+    exclusive within a single memory instance only: use a thread from one
+    process and one instance at a time. With two of them the snapshot stored
+    last replaces the other one.
+
+    Turn operations use the connection bound in scope, if there is any. Do not
+    bind one which is in an open transaction: nothing is durable and the lock
+    stays held until that transaction ends, and an isolation other than
+    ``read_committed`` is rejected. The same applies to disposables of
+    ``AgentMemory.with_ctx``: ``AgentMessageHandled`` passes through them as an
+    error although its answered work was stored, so a disposable which opens a
+    transaction would roll that back.
 
     Examples
     --------
@@ -58,8 +100,10 @@ class PostgresAgentMemory:
     async def migrate() -> None:
         """Create database structures required by agent memory.
 
-        This asynchronous method creates the `agent_memory` table and its
-        supporting index when they do not already exist.
+        This asynchronous method creates the `agent_memory` table with its
+        supporting index and the `agent_memory_pending` table, holding queued
+        messages and unfinished turns, when they do not already exist. Existing
+        rows are kept, running it again changes nothing.
 
         Parameters
         ----------
@@ -101,10 +145,30 @@ class PostgresAgentMemory:
             );
             """
         )
+        # rows without an execution are the queue, the others belong to the turn of theirs
+        await PostgresConnection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_memory_pending (
+                agent_uri TEXT NOT NULL,
+                thread_id UUID NOT NULL,
+                identifier UUID NOT NULL,
+                position BIGINT NOT NULL,
+                execution UUID NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('input', 'output', 'response')),
+                item JSONB NOT NULL,
+                created TIMESTAMPTZ NOT NULL,
+                PRIMARY KEY (agent_uri, thread_id, identifier),
+                UNIQUE (agent_uri, thread_id, position),
+                CHECK (execution IS NOT NULL OR kind = 'input')
+            );
+            """
+        )
 
     @staticmethod
     def instance(
         *,
+        queue_limit: int | None = 128,
+        turn_timeout: float | None = 600.0,
         meta: Meta | MetaValues | None = None,
     ) -> AgentMemory:
         """Create memory operations backed by PostgreSQL.
@@ -112,24 +176,36 @@ class PostgresAgentMemory:
         The executing agent is resolved per operation from the provided
         ``AgentThread``, so a single memory instance can serve multiple
         agents - recalled and remembered context is isolated per agent URI
-        and thread.
+        and thread. Turns are exclusive within the returned instance only.
 
         Parameters
         ----------
+        queue_limit : int | None, default=128
+            Maximum number of messages queued in a single thread. ``None``
+            disables the limit.
+        turn_timeout : float | None, default=600.0
+            Maximum time in seconds to wait for a turn. ``None`` disables the
+            limit.
         meta : Meta | MetaValues | None, default=None
             Additional metadata attached to the resulting memory instance.
 
         Returns
         -------
         AgentMemory
-            A configured agent memory instance with recall and remember
+            A configured agent memory instance with recall, remember and turn
             handlers scoped by the executing agent context.
 
         Raises
         ------
+        ValueError
+            Raised when any of the limits is not a positive finite number.
         Exception
             Raised by memory operations when PostgreSQL interactions fail.
         """
+        threads: _PostgresThreads = _PostgresThreads(
+            queue_limit=queue_limit,
+            turn_timeout=turn_timeout,
+        )
 
         async def recall(
             thread: AgentThread,
@@ -137,10 +213,7 @@ class PostgresAgentMemory:
             **extra: Any,
         ) -> ModelContext:
             return (
-                *await _recall(
-                    agent_uri=thread.agent_uri,
-                    thread_id=thread.identifier,
-                ),
+                *await _latest_snapshot(ctx.state(Postgres), thread),
                 *context,
             )
 
@@ -161,12 +234,583 @@ class PostgresAgentMemory:
             recalling=recall,
             remembering=remember,
             meta=Meta.of(meta),
+            turns=AgentMemoryTurns(
+                acquiring=threads.acquire,
+                releasing=threads.release,
+                beginning=threads.begin,
+                receiving=threads.receive,
+                recording=threads.record,
+                finishing=threads.finish,
+                enqueuing=threads.enqueue,
+                discarding=threads.discard,
+            ),
         )
 
     __slots__ = ()
 
     def __init__(self) -> NoReturn:
         raise RuntimeError("PostgresAgentMemory instantiation is forbidden")
+
+
+class _JournalRow(NamedTuple):
+    identifier: UUID
+    item: ContextItem
+
+
+@final
+class _PostgresThreads:
+    """Turns of a Postgres ``AgentMemory``, its methods are the memory callables."""
+
+    __slots__ = ("_gate", "_queue_limit")
+
+    def __init__(
+        self,
+        *,
+        queue_limit: int | None,
+        turn_timeout: float | None,
+    ) -> None:
+        if queue_limit is not None and queue_limit <= 0:
+            raise ValueError("queue_limit must be a positive integer")
+
+        self._gate: AgentTurnsGate = AgentTurnsGate(timeout=turn_timeout)
+        self._queue_limit: int | None = queue_limit
+
+    async def acquire(
+        self,
+        thread: AgentThread,
+        **extra: Any,
+    ) -> None:
+        await self._gate.acquire(thread)
+
+    def release(
+        self,
+        thread: AgentThread,
+        **extra: Any,
+    ) -> None:
+        self._gate.release(thread)
+
+    async def begin(
+        self,
+        thread: AgentThread,
+        message: ModelInput | None,
+        **extra: Any,
+    ) -> ModelContext:
+        self._gate.ensure_owned(thread)
+        identifier: str | None = message_identifier(message) if message is not None else None
+        async with _locked_transaction(thread) as connection:
+            snapshot, journal = await _answered_moved(connection, thread)
+            answered: bool = identifier is not None and is_answered(identifier, snapshot)
+            if not answered:
+                await _claim_journal(connection, thread)
+                # a turn repeating its message can end without a completion working on the queue
+                if identifier is None or not is_stored(identifier, journal):
+                    journal = (*journal, *await _take_queue(connection, thread))
+
+                if message is not None and (
+                    identifier is None or not is_stored(identifier, (*snapshot, *journal))
+                ):
+                    await _append(connection, thread, message, execution=thread.execution)
+                    journal = (*journal, message)
+
+        if answered:  # raised only now, the moved answer has to be committed
+            raise AgentMessageHandled(
+                f"Message {identifier} of agent {thread.agent_uri} thread {thread.identifier}"
+                " has already been answered"
+            )
+
+        return context_merged(snapshot, journal)
+
+    async def receive(
+        self,
+        thread: AgentThread,
+        **extra: Any,
+    ) -> Sequence[ModelInput]:
+        self._gate.ensure_owned(thread)
+        async with _locked_transaction(thread) as connection:
+            return await _take_queue(connection, thread)
+
+    async def record(
+        self,
+        thread: AgentThread,
+        *items: ModelOutput | ModelToolResponse,
+        **extra: Any,
+    ) -> None:
+        self._gate.ensure_owned(thread)
+        async with _locked_transaction(thread) as connection:
+            for item in items:
+                await _append(connection, thread, item, execution=thread.execution)
+
+    async def finish(
+        self,
+        thread: AgentThread,
+        context: ModelContext,
+        **extra: Any,
+    ) -> Sequence[ModelInput]:
+        self._gate.ensure_owned(thread)
+        async with _locked_transaction(thread) as connection:
+            # items of another execution stay, this context may not cover them
+            finished: Sequence[PostgresRow] = await connection.fetch(
+                """
+                DELETE FROM
+                    agent_memory_pending
+
+                WHERE
+                    agent_uri = $1::TEXT
+                AND
+                    thread_id = $2::UUID
+                AND
+                    execution = $3::UUID
+
+                RETURNING
+                    identifier;
+                """,
+                thread.agent_uri,
+                thread.identifier,
+                thread.execution,
+            )
+            if finished or tuple(context) != await _latest_snapshot(connection, thread):
+                await _store_snapshot(connection, thread, context)
+
+            queue: Sequence[ModelInput] = await _take_queue(connection, thread)
+
+        if not queue:  # only after the commit, until then the work still belongs to this turn
+            self._gate.release(thread)
+
+        return queue
+
+    async def enqueue(
+        self,
+        thread: AgentThread,
+        message: ModelInput,
+        **extra: Any,
+    ) -> None:
+        identifier: str | None = message_identifier(message)
+        async with _locked_transaction(thread) as connection:
+            # looked up by the server as the context can be long, no identifier matches nothing
+            state: PostgresRow | None = await connection.fetch_one(
+                """
+                SELECT
+                    EXISTS (
+                        SELECT
+                            1
+
+                        FROM
+                            agent_memory_pending
+
+                        WHERE
+                            agent_uri = $1::TEXT
+                        AND
+                            thread_id = $2::UUID
+                        AND
+                            item @> $3::JSONB
+                    )
+                    OR COALESCE(
+                        (
+                            SELECT
+                                context @> jsonb_build_array($3::JSONB)
+
+                            FROM
+                                agent_memory
+
+                            WHERE
+                                agent_uri = $1::TEXT
+                            AND
+                                thread_id = $2::UUID
+
+                            ORDER BY
+                                created DESC,
+                                identifier DESC
+
+                            LIMIT 1
+                        ),
+                        FALSE
+                    ) AS stored,
+                    (
+                        SELECT
+                            COUNT(*)
+
+                        FROM
+                            agent_memory_pending
+
+                        WHERE
+                            agent_uri = $1::TEXT
+                        AND
+                            thread_id = $2::UUID
+                        AND
+                            execution IS NULL
+                    ) AS queued;
+                """,
+                thread.agent_uri,
+                thread.identifier,
+                json.dumps({"kind": "input", "meta": {"identifier": identifier}})
+                if identifier is not None
+                else None,
+            )
+            if state is None or state.get_bool("stored", required=True):
+                return
+
+            if (
+                self._queue_limit is not None
+                and state.get_int("queued", required=True) >= self._queue_limit
+            ):
+                raise AgentMailboxFull(
+                    f"Queue of agent {thread.agent_uri} thread {thread.identifier}"
+                    f" already holds {self._queue_limit} messages"
+                )
+
+            await _append(connection, thread, message, execution=None)
+
+    async def discard(
+        self,
+        thread: AgentThread,
+        **extra: Any,
+    ) -> None:
+        self._gate.ensure_owned(thread)
+        async with _locked_transaction(thread) as connection:
+            _, dropped = await _answered_moved(connection, thread)
+            await connection.execute(
+                """
+                DELETE FROM
+                    agent_memory_pending
+
+                WHERE
+                    agent_uri = $1::TEXT
+                AND
+                    thread_id = $2::UUID
+                AND
+                    execution IS NOT NULL;
+                """,
+                thread.agent_uri,
+                thread.identifier,
+            )
+
+        if dropped:
+            ctx.log_info(
+                f"Discarded {len(dropped)} items of unfinished work"
+                f" of agent {thread.agent_uri} thread {thread.identifier}"
+            )
+
+
+@asynccontextmanager
+async def _locked_transaction(
+    thread: AgentThread,
+    /,
+) -> AsyncGenerator[PostgresConnection]:
+    # The lock is a statement of its own and the isolation is explicit, so each statement after
+    # it sees all that the former holder of the lock has committed, whatever the server default.
+    async with postgres_transaction(isolation="read_committed") as connection:
+        await connection.execute(
+            "SELECT pg_advisory_xact_lock($1::BIGINT)",
+            _lock_key(thread),
+        )
+        yield connection
+
+
+def _lock_key(
+    thread: AgentThread,
+    /,
+) -> int:
+    digest: bytes = sha256(
+        b"draive.agent_memory" + thread.identifier.bytes + thread.agent_uri.encode()
+    ).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+async def _answered_moved(
+    connection: PostgresConnection,
+    thread: AgentThread,
+    /,
+) -> tuple[ModelContext, Sequence[ContextItem]]:
+    """Move the answered part of the journal to the snapshot, returns both afterwards."""
+    stored: ModelContext = await _latest_snapshot(connection, thread)
+    rows: Sequence[_JournalRow] = await _journal(connection, thread)
+    snapshot, journal = answered_split(stored, tuple(row.item for row in rows))
+    # the split keeps the very same objects, equal items are told apart by their identity
+    kept: Set[int] = {id(item) for item in journal}
+    moved: Sequence[UUID] = tuple(row.identifier for row in rows if id(row.item) not in kept)
+    if moved:
+        await _store_snapshot(connection, thread, snapshot)
+        await connection.execute(
+            """
+            DELETE FROM
+                agent_memory_pending
+
+            WHERE
+                agent_uri = $1::TEXT
+            AND
+                thread_id = $2::UUID
+            AND
+                identifier = ANY($3::UUID[]);
+            """,
+            thread.agent_uri,
+            thread.identifier,
+            moved,
+        )
+
+    return (snapshot, journal)
+
+
+async def _journal(
+    connection: PostgresConnection,
+    thread: AgentThread,
+    /,
+) -> Sequence[_JournalRow]:
+    rows: MutableSequence[_JournalRow] = []
+    for row in await connection.fetch(
+        """
+        SELECT
+            identifier,
+            kind,
+            item::TEXT
+
+        FROM
+            agent_memory_pending
+
+        WHERE
+            agent_uri = $1::TEXT
+        AND
+            thread_id = $2::UUID
+        AND
+            execution IS NOT NULL
+
+        ORDER BY
+            position ASC;
+        """,
+        thread.agent_uri,
+        thread.identifier,
+    ):
+        content: str = row.get_str("item", required=True)
+        item: ContextItem
+        match row.get_str("kind", required=True):
+            case "input":
+                item = ModelInput.from_json(content)
+
+            case "output":
+                item = ModelOutput.from_json(content)
+
+            case "response":
+                item = ModelToolResponse.from_json(content)
+
+            case other:
+                raise ValueError(f"Unsupported agent memory pending item: {other}")
+
+        rows.append(_JournalRow(row.get_uuid("identifier", required=True), item))
+
+    return rows
+
+
+async def _claim_journal(
+    connection: PostgresConnection,
+    thread: AgentThread,
+    /,
+) -> None:
+    await connection.execute(
+        """
+        UPDATE
+            agent_memory_pending
+
+        SET
+            execution = $3::UUID
+
+        WHERE
+            agent_uri = $1::TEXT
+        AND
+            thread_id = $2::UUID
+        AND
+            execution IS NOT NULL;
+        """,
+        thread.agent_uri,
+        thread.identifier,
+        thread.execution,
+    )
+
+
+async def _take_queue(
+    connection: PostgresConnection,
+    thread: AgentThread,
+    /,
+) -> Sequence[ModelInput]:
+    """Move the queue to the end of the journal of the execution."""
+    # new positions are above all of the present ones, so none collides while rows are updated
+    rows: Sequence[PostgresRow] = await connection.fetch(
+        """
+        WITH queued AS (
+            SELECT
+                identifier,
+                ROW_NUMBER() OVER (ORDER BY position ASC) AS number
+
+            FROM
+                agent_memory_pending
+
+            WHERE
+                agent_uri = $1::TEXT
+            AND
+                thread_id = $2::UUID
+            AND
+                execution IS NULL
+        ),
+        taken AS (
+            UPDATE
+                agent_memory_pending AS pending
+
+            SET
+                execution = $3::UUID,
+                position = queued.number + (
+                    SELECT
+                        MAX(position)
+
+                    FROM
+                        agent_memory_pending
+
+                    WHERE
+                        agent_uri = $1::TEXT
+                    AND
+                        thread_id = $2::UUID
+                )
+
+            FROM
+                queued
+
+            WHERE
+                pending.agent_uri = $1::TEXT
+            AND
+                pending.thread_id = $2::UUID
+            AND
+                pending.identifier = queued.identifier
+
+            RETURNING
+                pending.position,
+                pending.item
+        )
+
+        SELECT
+            item::TEXT
+
+        FROM
+            taken
+
+        ORDER BY
+            position ASC;
+        """,
+        thread.agent_uri,
+        thread.identifier,
+        thread.execution,
+    )
+    return tuple(ModelInput.from_json(row.get_str("item", required=True)) for row in rows)
+
+
+async def _append(
+    connection: PostgresConnection,
+    thread: AgentThread,
+    item: ContextItem,
+    /,
+    *,
+    execution: UUID | None,
+) -> None:
+    kind: str
+    identifier: UUID = uuid4()
+    match item:
+        case ModelInput():
+            kind = "input"
+            # Only the canonical text is recognized when the message is repeated. Any other
+            # identifier can be stored repeatedly, so it can't identify the row.
+            text: str | None = message_identifier(item)
+            if text is not None and is_stored(text, (item,)):
+                identifier = UUID(text)
+
+        case ModelOutput():
+            kind = "output"
+
+        case ModelToolResponse():
+            kind = "response"
+
+    await connection.execute(
+        """
+        INSERT INTO
+            agent_memory_pending (
+                agent_uri,
+                thread_id,
+                identifier,
+                position,
+                execution,
+                kind,
+                item,
+                created
+            )
+
+        SELECT
+            $1::TEXT,
+            $2::UUID,
+            $3::UUID,
+            COALESCE(MAX(position), 0) + 1,
+            $4::UUID,
+            $5::TEXT,
+            $6::JSONB,
+            clock_timestamp()
+
+        FROM
+            agent_memory_pending
+
+        WHERE
+            agent_uri = $1::TEXT
+        AND
+            thread_id = $2::UUID;
+        """,
+        thread.agent_uri,
+        thread.identifier,
+        identifier,
+        execution,
+        kind,
+        item.to_json(),
+    )
+
+
+async def _store_snapshot(
+    connection: PostgresConnection,
+    thread: AgentThread,
+    context: ModelContext,
+    /,
+) -> None:
+    # always the latest one, also when the clock went back since the previous snapshot
+    await connection.execute(
+        """
+        INSERT INTO
+            agent_memory (
+                agent_uri,
+                thread_id,
+                identifier,
+                context,
+                created
+            )
+
+        SELECT
+            $1::TEXT,
+            $2::UUID,
+            $3::UUID,
+            $4::JSONB,
+            GREATEST(clock_timestamp(), MAX(created) + INTERVAL '1 microsecond')
+
+        FROM
+            agent_memory
+
+        WHERE
+            agent_uri = $1::TEXT
+        AND
+            thread_id = $2::UUID;
+        """,
+        thread.agent_uri,
+        thread.identifier,
+        uuid4(),
+        _context_json(context),
+    )
+
+
+def _context_json(
+    context: ModelContext,
+    /,
+) -> str:
+    # elements carry their own `kind` discriminator - store their JSON directly
+    return f"[{','.join(element.to_json() for element in context)}]"
 
 
 def _element_from_value(
@@ -185,12 +829,12 @@ def _element_from_value(
             raise ValueError(f"Unsupported agent memory snapshot element: {other}")
 
 
-async def _recall(
-    *,
-    agent_uri: str,
-    thread_id: UUID,
+async def _latest_snapshot(
+    connection: Postgres | PostgresConnection,
+    thread: AgentThread,
+    /,
 ) -> ModelContext:
-    snapshot: PostgresRow | None = await Postgres.fetch_one(
+    snapshot: PostgresRow | None = await connection.fetch_one(
         """
         SELECT
             context::TEXT
@@ -209,8 +853,8 @@ async def _recall(
 
         LIMIT 1;
         """,  # nosec: B608
-        agent_uri,
-        thread_id,
+        thread.agent_uri,
+        thread.identifier,
     )
     if snapshot is None:
         return ()
@@ -252,6 +896,5 @@ async def _remember(
         agent_uri,
         thread_id,
         uuid4(),
-        # elements carry their own `kind` discriminator - store their JSON directly
-        f"[{','.join(element.to_json() for element in context)}]",
+        _context_json(context),
     )
