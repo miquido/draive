@@ -7,7 +7,6 @@ from haiway import State
 from draive.bedrock.api import BedrockAPI
 from draive.bedrock.converse import BedrockConverse
 from draive.bedrock.guardrails import BedrockGuardrails
-from draive.guardrails import GuardrailsModeration
 from draive.models import GenerativeModel
 
 __all__ = ("Bedrock",)
@@ -24,14 +23,12 @@ class Bedrock(
     def __init__(
         self,
         *,
-        features: Collection[type[GenerativeModel | GuardrailsModeration]] | None = None,
+        features: Collection[type[GenerativeModel]] | None = None,
         aws_region: str | None = None,
     ) -> None:
         super().__init__(aws_region=aws_region)
         self._features: frozenset[type[State]] = (
-            frozenset(features)
-            if features is not None
-            else frozenset((GenerativeModel, GuardrailsModeration))
+            frozenset(features) if features is not None else frozenset((GenerativeModel,))
         )
 
     async def __aenter__(self) -> Iterable[State]:
@@ -39,14 +36,6 @@ class Bedrock(
         state: list[State] = []
         if GenerativeModel in self._features:
             state.append(GenerativeModel(generating=self.completion))
-
-        if GuardrailsModeration in self._features:
-            state.append(
-                GuardrailsModeration(
-                    input_checking=self.content_input_verification,
-                    output_checking=self.content_output_verification,
-                )
-            )
 
         return state
 

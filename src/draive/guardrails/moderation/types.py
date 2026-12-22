@@ -3,7 +3,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from haiway import Meta, MetaValues
 
-from draive.guardrails.types import GuardrailsException
+from draive.guardrails.types import GuardrailsAssessment, GuardrailsException, GuardrailsViolation
 from draive.multimodal import MultimodalContent
 
 __all__ = (
@@ -15,63 +15,49 @@ __all__ = (
 
 
 class GuardrailsModerationException(GuardrailsException):
-    __slots__ = ("content", "replacement", "violations")
+    """Content violated the moderation rules of a blocking check.
+
+    Parameters
+    ----------
+    *args : object
+        Exception arguments, the message names the violated rules.
+    violations : Mapping[str, GuardrailsViolation]
+        Violations of the assessment, keyed by rule identifier.
+    content : MultimodalContent
+        The checked content.
+    meta : Meta | MetaValues | None
+        Metadata of the assessment.
+    """
+
+    __slots__ = ("content", "violations")
 
     def __init__(
         self,
         *args: object,
-        violations: Mapping[str, float],
+        violations: Mapping[str, GuardrailsViolation],
         content: MultimodalContent,
-        replacement: MultimodalContent | None = None,
         meta: Meta | MetaValues | None = None,
     ) -> None:
         super().__init__(*args, meta=meta)
-        self.violations: Mapping[str, float] = violations
+        self.violations: Mapping[str, GuardrailsViolation] = violations
         self.content: MultimodalContent = content
-        self.replacement: MultimodalContent | None = replacement
 
 
 class GuardrailsInputModerationException(GuardrailsModerationException):
-    def __init__(
-        self,
-        *args: object,
-        violations: Mapping[str, float],
-        content: MultimodalContent,
-        replacement: MultimodalContent | None = None,
-        meta: Meta | MetaValues | None = None,
-    ) -> None:
-        super().__init__(
-            *args,
-            violations=violations,
-            content=content,
-            replacement=replacement,
-            meta=meta,
-        )
+    """Input violated the moderation rules of a blocking check."""
 
 
 class GuardrailsOutputModerationException(GuardrailsModerationException):
-    def __init__(
-        self,
-        *args: object,
-        violations: Mapping[str, float],
-        content: MultimodalContent,
-        replacement: MultimodalContent | None = None,
-        meta: Meta | MetaValues | None = None,
-    ) -> None:
-        super().__init__(
-            *args,
-            violations=violations,
-            content=content,
-            replacement=replacement,
-            meta=meta,
-        )
+    """Output violated the moderation rules of a blocking check."""
 
 
 @runtime_checkable
 class GuardrailsModerationChecking(Protocol):
+    """Moderation backend, reporting violations and near misses by its assessment."""
+
     async def __call__(
         self,
         content: MultimodalContent,
         /,
         **extra: Any,
-    ) -> None: ...
+    ) -> GuardrailsAssessment: ...

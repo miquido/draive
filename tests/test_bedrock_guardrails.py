@@ -1,108 +1,354 @@
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import pytest
 from haiway import State, ctx
 
+from draive.bedrock import guardrails as bedrock_guardrails
 from draive.bedrock.config import BedrockInputGuardrailsConfig, BedrockOutputGuardrailsConfig
 from draive.bedrock.guardrails import BedrockGuardrails
-from draive.guardrails import GuardrailsFailure, GuardrailsModerationException
+from draive.guardrails import (
+    GuardrailsFailure,
+    GuardrailsInputModerationException,
+    GuardrailsModeration,
+)
+from draive.guardrails.types import (
+    GuardrailsAssessment,
+    GuardrailsFinding,
+    GuardrailsMode,
+    GuardrailsNearMiss,
+    GuardrailsScore,
+    GuardrailsViolation,
+)
 from draive.multimodal import ArtifactContent, MultimodalContent
-from draive.resources import ResourceContent
+from draive.resources import ResourceContent, ResourceReference
 
 _INPUT_CONFIG = BedrockInputGuardrailsConfig(guardrail_identifier="gid", guardrail_version="1")
 _OUTPUT_CONFIG = BedrockOutputGuardrailsConfig(guardrail_identifier="gid", guardrail_version="1")
 
 
 class _FakeClient:
-    def __init__(self, response: dict[str, Any]) -> None:
-        self.response: dict[str, Any] = response
+    def __init__(self, response: Mapping[str, Any]) -> None:
+        self.response: Mapping[str, Any] = response
         self.calls: list[dict[str, Any]] = []
 
-    def apply_guardrail(self, **kwargs: Any) -> dict[str, Any]:
+    def apply_guardrail(self, **kwargs: Any) -> Mapping[str, Any]:
         self.calls.append(kwargs)
         return self.response
 
 
-def _guardrails(response: dict[str, Any]) -> tuple[BedrockGuardrails, _FakeClient]:
+def _guardrails(response: Mapping[str, Any]) -> tuple[BedrockGuardrails, _FakeClient]:
     guardrails = BedrockGuardrails()
     client = _FakeClient(response)
     guardrails._client = client  # pyright: ignore[reportPrivateUsage]
     return guardrails, client
 
 
+async def _assessed(response: Mapping[str, Any]) -> GuardrailsAssessment:
+    guardrails, _ = _guardrails(response)
+    async with ctx.scope("test"):
+        return await guardrails.content_input_verification("hi", config=_INPUT_CONFIG)
+
+
+def _grounding(score: float, threshold: float) -> GuardrailsScore:
+    return GuardrailsScore(value=score, threshold=threshold, worse="lower")
+
+
 @pytest.mark.asyncio
-async def test_bedrock_guardrails_pass_without_intervention() -> None:
+async def test_bedrock_guardrails_request_the_full_scope_in_both_directions() -> None:
+    # FR-62
     guardrails, client = _guardrails({"action": "NONE"})
     async with ctx.scope("test"):
-        await guardrails.content_input_verification("hi", config=_INPUT_CONFIG)
-        await guardrails.content_output_verification("hi", config=_OUTPUT_CONFIG)
-
-    assert [call["source"] for call in client.calls] == ["INPUT", "OUTPUT"]
-    assert client.calls[0]["content"] == [{"text": {"text": "hi", "qualifiers": ["query"]}}]
-    assert client.calls[1]["content"] == [{"text": {"text": "hi", "qualifiers": ["guard_content"]}}]
-    assert client.calls[1]["outputScope"] == "INTERVENTIONS"
-
-
-@pytest.mark.asyncio
-async def test_bedrock_input_intervention_reports_detected_content_filters() -> None:
-    guardrails, _ = _guardrails(
-        {
-            "action": "GUARDRAIL_INTERVENED",
-            "assessments": [
-                {
-                    "contentPolicy": {
-                        "filters": [
-                            {"type": "HATE", "detected": True},
-                            {"type": "VIOLENCE", "detected": False},
-                        ]
-                    }
-                }
-            ],
-        }
-    )
-    async with ctx.scope("test"):
-        with pytest.raises(GuardrailsModerationException) as raised:
+        assert (
             await guardrails.content_input_verification("hi", config=_INPUT_CONFIG)
+        ).findings == {}
+        assert (
+            await guardrails.content_output_verification("hi", config=_OUTPUT_CONFIG)
+        ).findings == {}
 
-    assert dict(raised.value.violations) == {"HATE": 1.0}
+    assert client.calls == [
+        {
+            "guardrailIdentifier": "gid",
+            "guardrailVersion": "1",
+            "source": "INPUT",
+            "content": [{"text": {"text": "hi", "qualifiers": ["query"]}}],
+            "outputScope": "FULL",
+        },
+        {
+            "guardrailIdentifier": "gid",
+            "guardrailVersion": "1",
+            "source": "OUTPUT",
+            "content": [{"text": {"text": "hi", "qualifiers": ["guard_content"]}}],
+            "outputScope": "FULL",
+        },
+    ]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "assessment",
+    ("response", "expected"),
     (
-        {"topicPolicy": {"topics": [{"name": "x", "type": "DENY", "action": "BLOCKED"}]}},
-        {
-            "sensitiveInformationPolicy": {
-                "piiEntities": [{"type": "EMAIL", "action": "BLOCKED", "match": "a@b.c"}]
-            }
-        },
-        {"wordPolicy": {"customWords": [{"match": "x", "action": "BLOCKED"}]}},
+        # FR-31: acted on entries are violations
+        (
+            {
+                "action": "GUARDRAIL_INTERVENED",
+                "assessments": [
+                    {
+                        "contentPolicy": {
+                            "filters": [
+                                {"type": "HATE", "confidence": "HIGH", "action": "BLOCKED"},
+                                {"type": "VIOLENCE", "confidence": "NONE", "action": "NONE"},
+                            ]
+                        }
+                    }
+                ],
+            },
+            {"HATE": GuardrailsViolation(score=None)},
+        ),
+        (
+            {"action": "GUARDRAIL_INTERVENED"},
+            {"gid": GuardrailsViolation(score=None)},
+        ),
+        (
+            {
+                "action": "GUARDRAIL_INTERVENED",
+                "assessments": [
+                    {
+                        "topicPolicy": {
+                            "topics": [
+                                {"name": "x", "type": "DENY", "action": "BLOCKED", "detected": True}
+                            ]
+                        },
+                        "sensitiveInformationPolicy": {
+                            "piiEntities": [{"type": "EMAIL", "action": "ANONYMIZED"}],
+                            "regexes": [{"name": "ticket", "action": "BLOCKED"}],
+                        },
+                        "wordPolicy": {
+                            "customWords": [{"action": "BLOCKED"}],
+                            "managedWordLists": [{"type": "PROFANITY", "action": "BLOCKED"}],
+                        },
+                    }
+                ],
+            },
+            {
+                "topic:x": GuardrailsViolation(score=None),
+                "pii:EMAIL": GuardrailsViolation(score=None),
+                "regex:ticket": GuardrailsViolation(score=None),
+                "word:custom": GuardrailsViolation(score=None),
+                "word:managed": GuardrailsViolation(score=None),
+            },
+        ),
+        # FR-31 acceptance 3, FR-34 acceptance 1: detect mode is a near miss
+        (
+            {
+                "action": "NONE",
+                "assessments": [
+                    {
+                        "topicPolicy": {
+                            "topics": [
+                                {"name": "t", "type": "DENY", "action": "NONE", "detected": True},
+                                {"name": "u", "type": "DENY", "action": "NONE", "detected": False},
+                            ]
+                        }
+                    }
+                ],
+            },
+            {"topic:t": GuardrailsNearMiss(score=None)},
+        ),
+        # FR-34 acceptance 2 and 3: content filters at any confidence let through
+        (
+            {
+                "action": "NONE",
+                "assessments": [
+                    {
+                        "contentPolicy": {
+                            "filters": [
+                                {
+                                    "type": "INSULTS",
+                                    "confidence": "LOW",
+                                    "action": "NONE",
+                                    "detected": False,
+                                },
+                                {
+                                    "type": "HATE",
+                                    "confidence": "MEDIUM",
+                                    "action": "NONE",
+                                    "detected": False,
+                                },
+                                {
+                                    "type": "SEXUAL",
+                                    "confidence": "HIGH",
+                                    "action": "NONE",
+                                    "detected": False,
+                                },
+                                {
+                                    "type": "VIOLENCE",
+                                    "confidence": "NONE",
+                                    "action": "NONE",
+                                    "detected": False,
+                                },
+                            ]
+                        }
+                    }
+                ],
+            },
+            {
+                "INSULTS": GuardrailsNearMiss(score=None),
+                "HATE": GuardrailsNearMiss(score=None),
+                "SEXUAL": GuardrailsNearMiss(score=None),
+            },
+        ),
+        (
+            {
+                "action": "GUARDRAIL_INTERVENED",
+                "assessments": [
+                    {
+                        "contentPolicy": {
+                            "filters": [
+                                {"type": "INSULTS", "confidence": "LOW", "action": "BLOCKED"},
+                            ]
+                        }
+                    }
+                ],
+            },
+            {"INSULTS": GuardrailsViolation(score=None)},
+        ),
+        # confidence of other policies does not make a near miss
+        (
+            {
+                "action": "NONE",
+                "assessments": [
+                    {
+                        "topicPolicy": {
+                            "topics": [{"name": "t", "confidence": "HIGH", "action": "NONE"}]
+                        }
+                    }
+                ],
+            },
+            {},
+        ),
+        # an intervention with near misses only is a violation of the guardrail
+        (
+            {
+                "action": "GUARDRAIL_INTERVENED",
+                "assessments": [
+                    {"wordPolicy": {"customWords": [{"action": "NONE", "detected": True}]}}
+                ],
+            },
+            {
+                "word:custom": GuardrailsNearMiss(score=None),
+                "gid": GuardrailsViolation(score=None),
+            },
+        ),
+        # FR-33: grounding scores, lower is worse
+        (
+            {
+                "action": "GUARDRAIL_INTERVENED",
+                "assessments": [
+                    {
+                        "contextualGroundingPolicy": {
+                            "filters": [
+                                {
+                                    "type": "GROUNDING",
+                                    "score": 0.2,
+                                    "threshold": 0.6,
+                                    "action": "BLOCKED",
+                                    "detected": True,
+                                },
+                                {
+                                    "type": "RELEVANCE",
+                                    "score": 0.9,
+                                    "threshold": 0.5,
+                                    "action": "NONE",
+                                    "detected": False,
+                                },
+                            ]
+                        },
+                    }
+                ],
+            },
+            {"grounding:GROUNDING": GuardrailsViolation(score=_grounding(0.2, 0.6))},
+        ),
+        (
+            {
+                "action": "NONE",
+                "assessments": [
+                    {
+                        "contextualGroundingPolicy": {
+                            "filters": [
+                                {
+                                    "type": "RELEVANCE",
+                                    "score": 0.3,
+                                    "threshold": 0.5,
+                                    "action": "NONE",
+                                    "detected": True,
+                                },
+                            ]
+                        },
+                    }
+                ],
+            },
+            {"grounding:RELEVANCE": GuardrailsNearMiss(score=_grounding(0.3, 0.5))},
+        ),
+        # FR-25 acceptance 2: one finding per rule across entries and assessments
+        (
+            {
+                "action": "GUARDRAIL_INTERVENED",
+                "assessments": [
+                    {
+                        "contextualGroundingPolicy": {
+                            "filters": [
+                                {
+                                    "type": "GROUNDING",
+                                    "score": 0.3,
+                                    "threshold": 0.6,
+                                    "action": "BLOCKED",
+                                },
+                            ]
+                        },
+                    },
+                    {
+                        "contextualGroundingPolicy": {
+                            "filters": [
+                                {
+                                    "type": "GROUNDING",
+                                    "score": 0.1,
+                                    "threshold": 0.6,
+                                    "action": "BLOCKED",
+                                },
+                            ]
+                        },
+                        "wordPolicy": {
+                            "customWords": [
+                                {"action": "NONE", "detected": True},
+                                {"action": "BLOCKED", "detected": True},
+                            ]
+                        },
+                    },
+                ],
+            },
+            {
+                "grounding:GROUNDING": GuardrailsViolation(score=_grounding(0.1, 0.6)),
+                "word:custom": GuardrailsViolation(score=None),
+            },
+        ),
     ),
 )
-async def test_bedrock_input_intervention_reports_non_content_policies(
-    assessment: dict[str, Any],
+async def test_bedrock_guardrails_findings(
+    response: Mapping[str, Any],
+    expected: Mapping[str, GuardrailsFinding],
 ) -> None:
-    guardrails, _ = _guardrails({"action": "GUARDRAIL_INTERVENED", "assessments": [assessment]})
-    async with ctx.scope("test"):
-        with pytest.raises(GuardrailsModerationException) as raised:
-            await guardrails.content_input_verification("hi", config=_INPUT_CONFIG)
-
-    assert raised.value.violations
+    assert (await _assessed(response)).findings == expected
 
 
-@pytest.mark.asyncio
-async def test_bedrock_output_intervention_reports_guardrail_identifier() -> None:
-    guardrails, _ = _guardrails({"action": "GUARDRAIL_INTERVENED", "actionReason": "blocked"})
-    async with ctx.scope("test"):
-        with pytest.raises(GuardrailsModerationException, match="blocked") as raised:
-            await guardrails.content_output_verification("hi", config=_OUTPUT_CONFIG)
-
-    assert dict(raised.value.violations) == {"gid": 1.0}
+def test_bedrock_guardrails_never_read_the_found_text() -> None:
+    # FR-64
+    assert '"match"' not in Path(bedrock_guardrails.__file__).read_text()
 
 
 @pytest.mark.asyncio
-async def test_bedrock_guardrails_convert_supported_images_and_text_fallback() -> None:
+async def test_bedrock_guardrails_convert_supported_images_and_text() -> None:
     guardrails, client = _guardrails({"action": "NONE"})
     png: bytes = b"\x89PNGdata"
     content = MultimodalContent.of(
@@ -122,72 +368,23 @@ async def test_bedrock_guardrails_convert_supported_images_and_text_fallback() -
 
 
 @pytest.mark.asyncio
-async def test_bedrock_output_intervention_message_without_reason() -> None:
-    guardrails, _ = _guardrails({"action": "GUARDRAIL_INTERVENED"})
-    async with ctx.scope("test"):
-        with pytest.raises(GuardrailsModerationException) as raised:
-            await guardrails.content_output_verification("hi", config=_OUTPUT_CONFIG)
-
-    assert "None" not in str(raised.value)
-
-
-@pytest.mark.asyncio
-async def test_bedrock_intervention_reports_grounding_and_skips_undetected_rules() -> None:
-    guardrails, _ = _guardrails(
-        {
-            "action": "GUARDRAIL_INTERVENED",
-            "assessments": [
-                {
-                    "contextualGroundingPolicy": {
-                        "filters": [
-                            {"type": "GROUNDING", "action": "BLOCKED", "detected": True},
-                            {"type": "RELEVANCE", "action": "NONE", "detected": False},
-                        ]
-                    },
-                    "topicPolicy": {"topics": [{"name": "t", "type": "DENY", "detected": False}]},
-                }
-            ],
-        }
-    )
-    async with ctx.scope("test"):
-        with pytest.raises(GuardrailsModerationException) as raised:
-            await guardrails.content_output_verification("hi", config=_OUTPUT_CONFIG)
-
-    assert dict(raised.value.violations) == {"grounding:GROUNDING": 1.0}
-
-
-@pytest.mark.asyncio
-async def test_bedrock_pii_violation_does_not_leak_matched_value() -> None:
-    guardrails, _ = _guardrails(
-        {
-            "action": "GUARDRAIL_INTERVENED",
-            "assessments": [
-                {
-                    "sensitiveInformationPolicy": {
-                        "piiEntities": [{"type": "EMAIL", "action": "BLOCKED", "match": "a@b.c"}]
-                    }
-                }
-            ],
-        }
-    )
-    async with ctx.scope("test"):
-        with pytest.raises(GuardrailsModerationException) as raised:
-            await guardrails.content_input_verification("hi", config=_INPUT_CONFIG)
-
-    assert dict(raised.value.violations) == {"pii:EMAIL": 1.0}
-    assert "a@b.c" not in str(raised.value)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mime_type", ("audio/mpeg", "video/mp4", "application/octet-stream"))
-async def test_bedrock_guardrails_reject_unsupported_media_instead_of_fake_text(
-    mime_type: str,
+@pytest.mark.parametrize(
+    "part",
+    (
+        ResourceContent.of(b"bytes", mime_type="audio/mpeg"),
+        ResourceContent.of(b"bytes", mime_type="video/mp4"),
+        ResourceContent.of(b"bytes", mime_type="application/octet-stream"),
+        ResourceReference.of("https://example.com/a.png", mime_type="image/png"),
+    ),
+)
+async def test_bedrock_guardrails_reject_unsupported_parts_without_calling_the_service(
+    part: ResourceContent | ResourceReference,
 ) -> None:
     guardrails, client = _guardrails({"action": "NONE"})
     async with ctx.scope("test"):
         with pytest.raises(GuardrailsFailure):
             await guardrails.content_input_verification(
-                MultimodalContent.of("hi", ResourceContent.of(b"bytes", mime_type=mime_type)),
+                MultimodalContent.of("hi", part),
                 config=_INPUT_CONFIG,
             )
 
@@ -196,14 +393,16 @@ async def test_bedrock_guardrails_reject_unsupported_media_instead_of_fake_text(
 
 @pytest.mark.asyncio
 async def test_bedrock_guardrails_skip_empty_content_without_calling_service() -> None:
-    guardrails, client = _guardrails({"action": "NONE"})
+    guardrails, client = _guardrails({"action": "GUARDRAIL_INTERVENED"})
     async with ctx.scope("test"):
-        await guardrails.content_input_verification("", config=_INPUT_CONFIG)
-        await guardrails.content_output_verification(
+        input_assessment = await guardrails.content_input_verification("", config=_INPUT_CONFIG)
+        output_assessment = await guardrails.content_output_verification(
             MultimodalContent.of("", "  "), config=_OUTPUT_CONFIG
         )
 
     assert client.calls == []
+    assert input_assessment.findings == {}
+    assert output_assessment.findings == {}
 
 
 class _Probe(State):
@@ -229,3 +428,67 @@ async def test_bedrock_guardrails_warn_about_unsupported_content_within_the_scop
 
     assert warned == ["scoped", "scoped"]
     assert len(client.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("blocking", "recording"))
+async def test_bedrock_guardrails_keep_content_out_of_telemetry_and_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: GuardrailsMode,
+) -> None:
+    # FR-21, FR-32, FR-67
+    marker = "xyzzy-word-1"
+    recorded: list[Any] = []
+
+    def recording(*args: Any, **kwargs: Any) -> None:
+        recorded.append((args, kwargs))
+
+    for name in ("record_debug", "record_info", "record_warning", "record_error"):
+        monkeypatch.setattr(ctx, name, recording)
+
+    for name in ("log_debug", "log_info", "log_warning", "log_error"):
+        monkeypatch.setattr(ctx, name, recording)
+
+    guardrails, _ = _guardrails(
+        {
+            "action": "GUARDRAIL_INTERVENED",
+            "actionReason": f"Guardrail blocked {marker}",
+            "assessments": [
+                {
+                    "wordPolicy": {
+                        "customWords": [
+                            {"match": marker, "action": "BLOCKED", "detected": True},
+                        ],
+                        "managedWordLists": [
+                            {
+                                "match": marker,
+                                "type": "PROFANITY",
+                                "action": "NONE",
+                                "detected": True,
+                            },
+                        ],
+                    },
+                }
+            ],
+        }
+    )
+    moderation = GuardrailsModeration(
+        input_checking=guardrails.content_input_verification,
+        input_mode=mode,
+        output_checking=guardrails.content_output_verification,
+        output_mode=mode,
+    )
+    async with ctx.scope("test", moderation, _INPUT_CONFIG):
+        try:
+            assessment = await GuardrailsModeration.check_input(f"say {marker}")
+            assert assessment.findings == {
+                "word:custom": GuardrailsViolation(score=None),
+                "word:managed": GuardrailsNearMiss(score=None),
+            }
+
+        except GuardrailsInputModerationException as exc:
+            assert str(exc) == "Input moderation guardrails triggered: word:custom"
+            assert marker not in repr(exc.violations)
+
+    assert any(kwargs.get("event") == "guardrails.near_miss" for _, kwargs in recorded)
+    assert marker not in repr(recorded)

@@ -4,7 +4,15 @@ from typing import Any
 from haiway import Missing, ctx
 from mistralai.client.models import ModerationResponse
 
-from draive.guardrails import GuardrailsModerationException
+from draive.guardrails import GuardrailsFailure
+from draive.guardrails.moderation._providers import merged_finding
+from draive.guardrails.types import (
+    GuardrailsAssessment,
+    GuardrailsFinding,
+    GuardrailsNearMiss,
+    GuardrailsScore,
+    GuardrailsViolation,
+)
 from draive.mistral.api import MistralAPI
 from draive.mistral.config import MistralModerationConfig
 from draive.mistral.utils import mistral_failures
@@ -18,35 +26,53 @@ __all__ = ("MistralContentModeration",)
 
 
 class MistralContentModeration(MistralAPI):
-    async def content_verification(  # noqa: C901, PLR0912
+    async def content_verification(
         self,
         content: Multimodal,
         /,
         config: MistralModerationConfig | None = None,
         **extra: Any,
-    ) -> None:
+    ) -> GuardrailsAssessment:
+        """Moderate content with the Mistral moderation endpoint.
+
+        Parameters
+        ----------
+        content : Multimodal
+            Content to moderate, text and visible artifacts are sent to the provider.
+        config : MistralModerationConfig | None
+            Moderation configuration, the contextual one when not given.
+        **extra : Any
+            Ignored, accepted for compatibility with ``GuardrailsModerationChecking``.
+
+        Returns
+        -------
+        GuardrailsAssessment
+            Violations and near misses of the moderation categories, empty when nothing
+            was left to send.
+
+        Raises
+        ------
+        GuardrailsFailure
+            When the content has a resource, without calling the provider.
+        """
         moderation_config: MistralModerationConfig = config or ctx.state(MistralModerationConfig)
         async with ctx.scope("guardrails.invocation"):
             record_guardrails_invocation(
                 provider="mistral",
                 model=moderation_config.model,
             )
-            content = MultimodalContent.of(content)
             moderated_content: list[str] = []
-            for part in content.parts:
+            for part in MultimodalContent.of(content).parts:
                 if isinstance(part, TextContent):
                     moderated_content.append(part.text)
 
-                elif isinstance(part, ResourceContent):
-                    ctx.log_warning(
-                        f"Mistral moderation: unsupported media {part.mime_type}; "
-                        "verifying as text."
+                elif isinstance(part, ResourceContent | ResourceReference):
+                    # the endpoint accepts text only, the uri of a reference is omitted
+                    # as it can carry credentials within its userinfo or query
+                    raise GuardrailsFailure(
+                        f"Mistral moderation supports only text, got {part.mime_type}",
+                        cause=ValueError(f"Unsupported media type: {part.mime_type}"),
                     )
-                    moderated_content.append(part.to_str(include_data=False))
-
-                elif isinstance(part, ResourceReference):
-                    # the uri is omitted, it can carry credentials within its userinfo or query
-                    ctx.log_warning("Mistral moderation: unsupported resource reference; skipping.")
 
                 else:
                     assert isinstance(part, ArtifactContent)  # nosec: B101
@@ -56,7 +82,8 @@ class MistralContentModeration(MistralAPI):
                     moderated_content.append(part.to_str())
 
             if not moderated_content:
-                return  # nothing the provider can moderate, already reported above
+                # only hidden artifacts, which are not moderated by design
+                return GuardrailsAssessment(findings={})
 
             response: ModerationResponse
             with provider_failure(
@@ -70,54 +97,51 @@ class MistralContentModeration(MistralAPI):
                         inputs=moderated_content,
                     )
 
-            violations: dict[str, float] = {}
+            thresholds: Mapping[str, float] = (
+                {}
+                if moderation_config.category_thresholds is Missing
+                else moderation_config.category_thresholds
+            )
+            findings: dict[str, GuardrailsFinding] = {}
             for result in response.results:
-                if result.categories is None or result.category_scores is None:
-                    continue  # skip empty, it should be always present though
+                flags: Mapping[str, bool] = result.categories or {}
+                scores: Mapping[str, float] = result.category_scores or {}
+                for category in dict.fromkeys((*flags, *scores)):
+                    finding: GuardrailsFinding | None = _finding(
+                        score=scores.get(category),
+                        flagged=flags.get(category, False),
+                        threshold=thresholds.get(category),
+                        floor=moderation_config.near_miss_floor,
+                    )
+                    if finding is not None:
+                        findings[category] = merged_finding(findings.get(category), finding)
 
-                if moderation_config.category_thresholds is Missing:
-                    for category, flagged in result.categories.items():
-                        if flagged:
-                            _record_violation(
-                                violations,
-                                category,
-                                result.category_scores.get(category, 1.0),
-                            )
-
-                        # skip not flagged
-
-                else:
-                    category_thresholds: Mapping[str, float] = moderation_config.category_thresholds
-                    for category, flagged in result.categories.items():
-                        if category in category_thresholds:
-                            score: float = result.category_scores.get(
-                                category, 1.0 if flagged else 0.0
-                            )
-                            if score >= category_thresholds[category]:
-                                _record_violation(violations, category, score)
-
-                        elif flagged:
-                            _record_violation(
-                                violations,
-                                category,
-                                result.category_scores.get(category, 1.0),
-                            )
-
-                        # skip not flagged
-
-            if violations:
-                raise GuardrailsModerationException(
-                    f"Content violated rule(s): {violations}",
-                    violations=violations,
-                    content=content,
-                )
+            return GuardrailsAssessment(findings=findings)
 
 
-def _record_violation(
-    violations: dict[str, float],
-    category: str,
-    score: float,
-    /,
-) -> None:
-    # every input is moderated separately, the report keeps the strongest signal
-    violations[category] = max(score, violations.get(category, score))
+def _finding(
+    *,
+    score: float | None,
+    flagged: bool,
+    threshold: float | None,
+    floor: float | Missing,
+) -> GuardrailsFinding | None:
+    if score is None:
+        # without a score only the provider flag can tell
+        return GuardrailsViolation(score=None) if flagged else None
+
+    # a configured threshold replaces the provider flag, which decides
+    # only for categories without a threshold
+    violated: bool = flagged if threshold is None else score >= threshold
+    guardrails_score = GuardrailsScore(
+        value=score,
+        threshold=threshold,
+        worse="higher",
+    )
+    if violated:
+        return GuardrailsViolation(score=guardrails_score)
+
+    if floor is not Missing and score >= floor:
+        return GuardrailsNearMiss(score=guardrails_score)
+
+    return None
