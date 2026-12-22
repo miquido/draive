@@ -64,7 +64,7 @@ _SEARCH_LIMIT: Final[int] = 20
 
 @final
 class _SkillsPage(State):
-    """A ``skills/list`` result, its entries decoded one by one (TDS-002 FR-52)."""
+    """A ``skills/list`` result, its entries decoded one by one."""
 
     skills: Sequence[BasicValue]
     next_cursor: Annotated[str | Missing, Alias("nextCursor")] = Missing
@@ -73,7 +73,7 @@ class _SkillsPage(State):
 
 @final
 class _SkillGot(State):
-    """A ``skills/get`` result, its entry decoded on its own (TDS-002 FR-52)."""
+    """A ``skills/get`` result, its entry decoded on its own."""
 
     skill: BasicValue
     ttl_ms: Annotated[int | Missing, Alias("ttlMs")] = Missing

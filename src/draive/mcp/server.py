@@ -276,7 +276,7 @@ class MCPServer:
         """Enter the server as a haiway ``Disposable`` of its host (FR-131).
 
         Reads every file of every skill once to prepare the skill entries the serving
-        state holds (TDS-002 FR-17).
+        state holds.
 
         Returns
         -------

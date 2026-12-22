@@ -45,7 +45,7 @@ __all__ = (
 _SKILL_FILE: Final[str] = "SKILL.md"
 _SKILL_FILE_MIME_TYPE: Final[str] = "text/markdown"
 _DIRECTORY_MIME_TYPE: Final[str] = "inode/directory"
-# limits of a skill a host has to support, a server warns beyond them (TDS-002 FR-13)
+# limits of a skill a host has to support, a server warns beyond them
 _FILES_LIMIT: Final[int] = 512
 _BYTES_LIMIT: Final[int] = 16_777_216
 
@@ -60,9 +60,8 @@ def skill_files(
     against the URIs of its exact resources.
 
     Raises ``ValueError`` for two skills with one name, a skill description with a control
-    character other than whitespace (TDS-002 D-72), a skill file at the URI of an exact
-    resource or with a character no skill URI holds (TDS-002 FR-15) and a dynamic skill
-    (TDS-002 FR-14).
+    character other than whitespace, a skill file at the URI of an exact
+    resource or with a character no skill URI holds and a dynamic skill.
     """
     names: set[str] = set()
     files: dict[str, tuple[Skill, str]] = {}
@@ -75,7 +74,7 @@ def skill_files(
             raise ValueError(f"Skill {skill.name} has a description with a control character")
 
         match skill.resources:
-            case "dynamic":  # nothing to publish a digest of, so never served (TDS-002 FR-14)
+            case "dynamic":  # nothing to publish a digest of, so never served
                 raise ValueError(
                     f"Skill {skill.name} is dynamic, a server serves listed files only"
                 )
@@ -107,7 +106,7 @@ async def prepared_skills(
     serves of them.
 
     Raises what a skill's loader raises, and ``ValueError`` for a ``SKILL.md`` whose
-    frontmatter is invalid, has no JSON value or differs from the skill (TDS-002 FR-17).
+    frontmatter is invalid, has no JSON value or differs from the skill.
     """
     skills: dict[str, tuple[Skill, list[str]]] = {}
     for skill, path in files.values():
@@ -139,7 +138,7 @@ async def _prepared_skill(
     frontmatter: Mapping[str, BasicValue] = _frontmatter(skill, skill_file.to_bytes())
     files: list[MCPSkillFile] = []
     children: dict[str, MutableMapping[str, MCPResource]] = {root: {}}
-    for path in sorted(paths):  # code point order of the paths (TDS-002 FR-6)
+    for path in sorted(paths):  # code point order of the paths
         content: ResourceContent = skill_file if path == _SKILL_FILE else await skill.resource(path)
         data: bytes = content.to_bytes()
         uri: str = _file_uri(skill, path)
@@ -167,7 +166,7 @@ async def _prepared_skill(
     if sum(file.size for file in files) > _BYTES_LIMIT:
         exceeded.append(f"{_BYTES_LIMIT} bytes")
 
-    if exceeded:  # served unchanged (TDS-002 FR-13, D-17)
+    if exceeded:  # served unchanged
         ctx.log_warning(
             "MCP server %s serves skill %s beyond the limit of %s",
             server,
@@ -192,9 +191,9 @@ async def skill_file_contents(
     server: str,
 ) -> MCPResourceContents | None:
     """Read the skill file at ``uri`` of ``skill_files`` through its skill's loader, ``None``
-    when no skill file is at ``uri`` (TDS-002 FR-9).
+    when no skill file is at ``uri``.
 
-    Raises ``MCPProtocolError`` ``-32603`` when the loader fails (TDS-002 FR-16).
+    Raises ``MCPProtocolError`` ``-32603`` when the loader fails.
     """
     file: tuple[Skill, str] | None = files.get(uri)  # exact URIs only
     if file is None:
@@ -206,7 +205,7 @@ async def skill_file_contents(
         content = await skill.resource(path)
 
     # a loader is arbitrary code; whatever it raises is an internal error, logged by type
-    # since its message may hold anything (TDS-002 FR-16, FR-147)
+    # since its message may hold anything
     except Exception as exc:
         ctx.log_error(
             "MCP server %s failed reading a file of skill %s: %s",
@@ -273,7 +272,7 @@ async def _directory_read(
     ).to_basic_object()
 
 
-# the skills extension a server with skills registers (TDS-001 FR-153); its methods answer
+# the skills extension a server with skills registers; its methods answer
 # from the entries of the serving state, a client not declaring it gets -32601 (FR-11)
 SKILLS_EXTENSION: Final[MCPServerExtension] = MCPServerExtension(
     identifier=MCP_SKILLS_EXTENSION,
@@ -293,7 +292,7 @@ def _root_uri(
     skill: Skill,
     /,
 ) -> str:
-    # a skill has no path prefix, its name is the whole skill path (TDS-002 FR-3)
+    # a skill has no path prefix, its name is the whole skill path
     return f"skill://{skill.name}"
 
 

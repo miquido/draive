@@ -46,7 +46,7 @@ _UNKNOWN_TASK_MESSAGE: Final[str] = "Unknown task"
 
 @final
 class _MCPTaskArgument(State):
-    # the principal as its to_json text, None exactly when none was bound (TDS-003 FR-8)
+    # the principal as its to_json text, None exactly when none was bound
     server: str
     request: MCPRequest
     principal: str | None
@@ -68,7 +68,7 @@ class _MCPTaskError(State):
 
 @final
 class _MCPTaskOutcome(State):
-    # one State class as the job result, which haiway requires (TDS-003 D-36)
+    # one State class as the job result, which haiway requires
     outcome: _MCPTaskCompleted | _MCPTaskError
 
 
@@ -87,16 +87,16 @@ _INTERNAL_FAILURE: Final[_MCPTaskError] = _MCPTaskError(
 
 
 # registered at import as one static job for every server of the process, the server name
-# travelling in its argument: the user's decision T1 D-70 / T3 D-47 (TDS-003 FR-7). haiway's
+# travelling in its argument: the user's decision T1 D-70 / T3 D-47. haiway's
 # registry is process-wide; registering here is the one write to it, and a taken name raises
 # from the import. No time limit or retry is set: haiway's defaults apply, a try of at most
-# one hour and no retry (TDS-003 FR-22).
+# one hour and no retry.
 @Jobs.register(name="draive.mcp.tasks")
 async def _task_run(
     argument: _MCPTaskArgument,
 ) -> _MCPTaskOutcome:
     # the serving state the host bound before entering its jobs runtime, never a closure or a
-    # registry, so a runtime of another server or of none runs no tool (TDS-003 FR-68, FR-71)
+    # registry, so a runtime of another server or of none runs no tool
     if not ctx.contains_state(MCPServing):
         ctx.log_error(
             "MCP task of server %s ran in a jobs runtime serving no MCP server",
@@ -119,11 +119,11 @@ async def _task_run(
             case (None, None):
                 principal = None
 
-            # a principal this server can not decode fails as any exception (TDS-003 FR-10)
+            # a principal this server can not decode fails as any exception
             case (str() as principal_json, type() as principal_class):
                 principal = principal_class.from_json(principal_json)
 
-            # the principal class of the hosts sharing a store differs (TDS-003 FR-71, A-3)
+            # the principal class of the hosts sharing a store differs
             case (None, type()) | (str(), None):
                 ctx.log_error(
                     "MCP task of server %s does not match the authorization of the server",
@@ -131,7 +131,7 @@ async def _task_run(
                 )
                 return _MCPTaskOutcome(outcome=_INTERNAL_FAILURE)
 
-        # the request context of the tools/call which created the task (TDS-003 FR-11), in a
+        # the request context of the tools/call which created the task, in a
         # scope without an observability of its own, recording through the try's (FR-56)
         outcome: _MCPTaskCompleted | _MCPTaskError
         async with ctx.scope(
@@ -175,15 +175,15 @@ def tasks_extension(
     tasks: MCPServerTasks,
     /,
 ) -> MCPServerExtension:
-    """The tasks extension a server with ``tasks`` registers (TDS-001 FR-156).
+    """The tasks extension a server with ``tasks`` registers.
 
     A client not declaring it gets its task tools run in the request and ``-32021`` for the
-    task methods and for ``taskIds`` subscriptions (TDS-003 FR-4, FR-25).
+    task methods and for ``taskIds`` subscriptions.
 
     Raises
     ------
     ValueError
-        When ``tasks`` violates its rules (TDS-003 FR-27, FR-63).
+        When ``tasks`` violates its rules.
     """
     check_tasks(tasks)
     return MCPServerExtension(
@@ -197,7 +197,7 @@ def tasks_extension(
         },
         wrapping={"tools/call": partial(_tools_call, tasks)},
         # task status notifications are never sent, a declaring client's subscription is
-        # acknowledged with none by the core (TDS-003 FR-25, FR-59)
+        # acknowledged with none by the core
         subscription_members=("taskIds",),
     )
 
@@ -209,7 +209,7 @@ async def _tools_call(
     /,
 ) -> Mapping[str, BasicValue]:
     serving: MCPServing = ctx.state(MCPServing)
-    # decided by the tool alone, never by a `task` member of the params (TDS-003 FR-2, FR-5);
+    # decided by the tool alone, never by a `task` member of the params;
     # only an unknown tool is the core's to answer: a known task tool gets its task whatever
     # its arguments, which fail within the task (FR-2)
     name: BasicValue = request.params.get("name")
@@ -221,7 +221,7 @@ async def _tools_call(
     principal_text: str | None = None
     if principal is not None:
         restored: State
-        try:  # a principal class haiway can not serialize is found here (TDS-003 FR-29)
+        try:  # a principal class haiway can not serialize is found here
             principal_text = principal.to_json()
             # decoded as the job decodes it (FR-11), the class being exactly the server's
             restored = type(principal).from_json(principal_text)
@@ -245,7 +245,7 @@ async def _tools_call(
             )
             raise MCPProtocolError(INTERNAL_ERROR, _INTERNAL_ERROR_MESSAGE)
 
-    # answered only once the job is stored (TDS-003 FR-3); the store is not interrupted midway,
+    # answered only once the job is stored; the store is not interrupted midway,
     # so a job stored for a request cancelled meanwhile is known, and cancelled before the
     # cancellation propagates - its ID would never reach the client
     creating: asyncio.Task[tuple[Job[_MCPTaskOutcome], JobSummary | None]] = asyncio.create_task(
@@ -263,7 +263,7 @@ async def _tools_call(
         raise
 
     # a store failure, a rejected argument or no jobs runtime bound; never the argument or the
-    # exception's message in the log (TDS-003 FR-55, FR-26)
+    # exception's message in the log
     except Exception as exc:
         ctx.log_error(
             "MCP server %s failed creating a task: %s",
@@ -280,7 +280,7 @@ async def _tools_call(
     return {
         "resultType": "task",
         **MCPTaskCreated(
-            status="working",  # whatever the job did meanwhile (TDS-003 FR-3)
+            status="working",  # whatever the job did meanwhile
             **_task_fields(
                 tasks,
                 task_id=make_task_id(tasks.key, server=serving.server, job=job.identifier),
@@ -337,7 +337,7 @@ async def _tasks_get(
 ) -> Mapping[str, BasicValue]:
     job: UUID = _task_job(tasks, request)
     summary: JobSummary | None = await _summary(job)
-    if summary is None:  # evicted or deleted (TDS-003 FR-16)
+    if summary is None:  # evicted or deleted
         raise MCPProtocolError(INVALID_PARAMS, _UNKNOWN_TASK_MESSAGE)
 
     task_id: str = make_task_id(tasks.key, server=ctx.state(MCPServing).server, job=job)
@@ -358,10 +358,10 @@ async def _tasks_get(
                 **fields,
             ).to_basic_object()
 
-        case "failed":  # haiway keeps an exception type only (TDS-003 FR-21)
+        case "failed":  # haiway keeps an exception type only
             outcome = _INTERNAL_FAILURE
 
-        case "finished":  # read after the summary, a settled job keeps it (TDS-003 FR-12)
+        case "finished":  # read after the summary, a settled job keeps it
             outcome = await _outcome(job)
 
     match outcome:
@@ -375,7 +375,7 @@ async def _tasks_get(
         case _MCPTaskError():
             return MCPFailedTask(
                 status="failed",
-                status_message=outcome.message,  # a fixed text of draive (TDS-003 FR-65)
+                status_message=outcome.message,  # a fixed text of draive
                 **fields,
                 error=MCPError(code=outcome.code, message=outcome.message, data=outcome.data),
             ).to_basic_object()
@@ -400,7 +400,7 @@ async def _tasks_cancel(
     /,
 ) -> Mapping[str, BasicValue]:
     # recorded and fenced by the store, a settled job unchanged; the running tool is left to
-    # run on (TDS-003 FR-18, FR-28)
+    # run on
     job: UUID = _task_job(tasks, request)
     with _jobs(MCPTasksJobs):
         cancelled: JobSummary | Missing = await Jobs.cancel(job)
@@ -416,7 +416,7 @@ def _task_job(
     request: MCPRequest,
     /,
 ) -> UUID:
-    # one answer for every task the server can not reach (TDS-003 FR-16)
+    # one answer for every task the server can not reach
     task_id: BasicValue = request.params.get("taskId")
     job: UUID | None = (
         verify_task_id(tasks.key, server=ctx.state(MCPServing).server, task_id=task_id)
@@ -441,8 +441,8 @@ def _task_fields(
         task_id=task_id,
         created_at=created,
         last_updated_at=updated,
-        ttl_ms=None,  # unlimited (TDS-003 FR-19)
-        # integer milliseconds, at least 1 for a checked interval (TDS-003 FR-20, FR-63)
+        ttl_ms=None,  # unlimited
+        # integer milliseconds, at least 1 for a checked interval
         poll_interval_ms=round(tasks.poll_interval * 1000),
     )
 
@@ -486,5 +486,5 @@ def _jobs(
     /,
 ) -> AbstractContextManager[None]:
     # the runtime a host binds apart from the one of its context, the Claude Code bridge's
-    # (TDS-003 FR-46), entered for one use at a time; the one of the context otherwise
+    #, entered for one use at a time; the one of the context otherwise
     return ctx.state(state).binding if ctx.contains_state(state) else nullcontext()

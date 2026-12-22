@@ -162,7 +162,7 @@ class MCPServing(State):
         The class of every principal of the server (``MCPServerAuthorization.principal``),
         ``None`` for a server without authorization.
     skills
-        The skill entries prepared when the server was entered (FR-131, TDS-002 FR-17),
+        The skill entries prepared when the server was entered,
         empty for a server without skills.
     tool
         The tool of the server with a given name, ``None`` when it has none (FR-163).
@@ -391,7 +391,7 @@ async def overall_deadline(
 ) -> AsyncGenerator[None]:
     """Bound a sequence of requests by one deadline of ``limit`` seconds, raising
     ``MCPTimeout`` with ``method`` when it passes: every page of one listing (FR-19, D-103),
-    every read and sleep of a task wait (TDS-003 FR-37)."""
+    every read and sleep of a task wait."""
     # one deadline over the whole sequence, as a server can issue a fresh cursor or keep a task
     # working forever; each request keeps its own timeout, which never ends later than this one
     deadline: Timeout = timeout(limit)
@@ -422,7 +422,7 @@ def routed[Client](
     /,
 ) -> Client:
     # the server a model names, refused visibly to the model when unknown, its name escaped
-    # as the text of a tool error is logged (TDS-002 FR-36, TDS-003 FR-47)
+    # as the text of a tool error is logged
     client: Client | None = clients.get(server)
     if client is None:
         raise ToolError(f"Unknown MCP server: {loggable(server)}")
@@ -454,7 +454,7 @@ def decoded[Result: _Decodable](
     try:
         return kind.from_mapping(result, ignore_extra=True)
 
-    # not chained: the exception may quote the received data, a task ID included (TDS-003 FR-41)
+    # not chained: the exception may quote the received data, a task ID included
     except TypeError, ValueError, ValidationError:
         raise MCPInvalidMessage(
             f"MCP server answered {method} with an invalid result",
@@ -472,7 +472,6 @@ async def paged[Page: _Page](
 ) -> int:
     # every page of a listing within one deadline (FR-19, D-103), handed to ``each``; the
     # listing is as fresh as its stalest page (FR-17), each counted from its receipt
-    # (TDS-002 FR-24)
     expiries: list[int] = []
     cursor: str | None = None
     requested: set[str | None] = {cursor}
@@ -488,7 +487,7 @@ async def paged[Page: _Page](
             )
             expiries.append(expiry(page.ttl_ms))
             each(page)
-            # a cursor requested before means the server cycles (FR-19, TDS-002 FR-23, FR-64)
+            # a cursor requested before means the server cycles
             if page.next_cursor is Missing or page.next_cursor in requested:
                 return min(expiries)
 

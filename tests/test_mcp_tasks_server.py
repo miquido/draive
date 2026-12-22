@@ -57,7 +57,7 @@ SECRET = "secret-value"
 
 
 def server_name() -> str:
-    # unique to each test (TDS-003 FR-50)
+    # unique to each test
     return f"s-{uuid4().hex[:12]}"
 
 

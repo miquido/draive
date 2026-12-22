@@ -346,7 +346,7 @@ async def test_raw_request_returns_the_result_without_completing_it() -> None:
 
 
 def test_session_holds_the_request_timeout_of_its_client() -> None:
-    # the deadline of the skills listings (TDS-001 D-126)
+    # the deadline of the skills listings
     client = MCPClient.streamable_http(url="http://127.0.0.1:9/mcp", request_timeout=7.5)
 
     assert client.__mcp_session__().request_timeout == 7.5

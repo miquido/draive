@@ -260,7 +260,7 @@ async def hosting(
     *tools: Tool,
     poll_interval: float = 0.05,
 ) -> AsyncGenerator[tuple[str, Recorded, str]]:
-    # a real MCPServer with tasks, its name unique to the test (TDS-003 FR-50)
+    # a real MCPServer with tasks, its name unique to the test
     name: str = server_name()
     server = tasks_server(name, *tools, poll_interval=poll_interval)
     recorded = Recorded(

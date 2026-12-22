@@ -42,16 +42,16 @@ __all__ = (
     "verify_task_id",
 )
 
-# identifier of the extension, private to draive.mcp (TDS-003 D-49)
+# identifier of the extension, private to draive.mcp
 MCP_TASKS_EXTENSION: Final[str] = "io.modelcontextprotocol/tasks"
-# the purpose label of the task tag input, zero byte included (TDS-003 Task IDs, D-47)
+# the purpose label of the task tag input, zero byte included
 _TASK_TAG_LABEL: Final[bytes] = b"draive.mcp.tasks.id\x00"
 # 48 bytes of job ID and tag in unpadded base64url; checked explicitly since base64 decoding
-# skips characters out of its alphabet and accepts padding (TDS-003 FR-16)
+# skips characters out of its alphabet and accepts padding
 _TASK_ID: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]{64}")
-# HMAC-SHA256 key floor of RFC 2104 (TDS-003 FR-27)
+# HMAC-SHA256 key floor of RFC 2104
 _KEY_MINIMUM: Final[int] = 32
-# pollIntervalMs is integer milliseconds, a shorter interval would round to 0 (TDS-003 FR-63)
+# pollIntervalMs is integer milliseconds, a shorter interval would round to 0
 _POLL_INTERVAL_MINIMUM: Final[float] = 0.001
 
 type MCPTaskStatus = Literal["working", "input_required", "completed", "failed", "cancelled"]
@@ -91,7 +91,7 @@ class MCPWorkingTask(State):
 class MCPInputRequiredTask(State):
     """``InputRequiredTask`` of the tasks extension schema, private to ``draive.mcp``.
 
-    Decoded only, to recognize a task draive cannot serve (TDS-003 FR-35).
+    Decoded only, to recognize a task draive cannot serve.
     """
 
     task_id: Annotated[str, Alias("taskId")]
@@ -150,14 +150,14 @@ type MCPTask = MCPWorkingTask | MCPCompletedTask | MCPFailedTask | MCPCancelledT
 
 @final
 class MCPTaskCancelled(MCPException):
-    """A waited task reached the status ``cancelled`` (TDS-003 FR-62)."""
+    """A waited task reached the status ``cancelled``."""
 
     __slots__ = ()
 
 
 @final
 class MCPTaskRun(State):
-    """Marker of a tool run by a task job, private to ``draive.mcp`` (TDS-003 FR-11, FR-60).
+    """Marker of a tool run by a task job, private to ``draive.mcp``.
 
     ``request`` is the very request object the run binds: a request served within the run's
     context, such as one of a Claude Code bridge the tool runs, binds its own and is no part of
@@ -241,7 +241,7 @@ def check_tasks(
     tasks: MCPServerTasks,
     /,
 ) -> None:
-    """Check the tasks configuration of a server (TDS-003 FR-27, FR-63).
+    """Check the tasks configuration of a server.
 
     Raises ``ValueError`` naming the violated rule, never the key.
     """
@@ -265,7 +265,7 @@ def make_task_id(
     server: str,
     job: UUID,
 ) -> str:
-    """Make the sealed task ID of a job of a server (TDS-003 FR-14): 64 characters of unpadded
+    """Make the sealed task ID of a job of a server: 64 characters of unpadded
     base64url holding the job ID and its tag."""
     return urlsafe_b64encode(job.bytes + _task_tag(key, server=server, job=job.bytes)).decode()
 
@@ -278,7 +278,7 @@ def verify_task_id(
     task_id: str,
 ) -> UUID | None:
     """The job ID a task ID of a server seals, ``None`` when it is not one ``make_task_id``
-    makes under ``key`` for ``server`` (TDS-003 FR-16)."""
+    makes under ``key`` for ``server``."""
     if _TASK_ID.fullmatch(task_id) is None:
         return None
 
