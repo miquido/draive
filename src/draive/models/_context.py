@@ -53,7 +53,7 @@ class ContextPairing(NamedTuple):
     context: ModelContext  # the given one itself when nothing had to change
     added: int  # responses generated for requests without one
     dropped: int  # responses answering no request of their round
-    moved: int  # kept responses taken from behind content or from a later input
+    moved: int  # kept responses not already at their place directly after the output
 
 
 _INTERRUPTION_CONTENT: Final[MultimodalContent] = MultimodalContent.of(
@@ -201,10 +201,13 @@ def _round_pairing(
         leading.append(block)
 
     matched: Sequence[ModelToolResponse | None] = _matched(requests, responses)
-    kept: int = sum(response is not None for response in matched)
-    in_place: int = sum(response is not None for response in _matched(requests, leading))
+    kept: Sequence[ModelToolResponse] = tuple(
+        response for response in matched if response is not None
+    )
+    in_place: int = sum(
+        response is current for response, current in zip(kept, leading, strict=False)
+    )
     if in_place == len(requests) == len(responses):
-        # paired already, also when the responses are not in request order
         return ContextPairing(context=inputs, added=0, dropped=0, moved=0)
 
     paired: MutableSequence[ModelContextElement] = []
@@ -229,9 +232,9 @@ def _round_pairing(
 
     return ContextPairing(
         context=paired,
-        added=len(requests) - kept,
-        dropped=len(responses) - kept,
-        moved=kept - in_place,
+        added=len(requests) - len(kept),
+        dropped=len(responses) - len(kept),
+        moved=len(kept) - in_place,
     )
 
 

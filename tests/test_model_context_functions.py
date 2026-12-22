@@ -276,8 +276,6 @@ _PAIRED: dict[str, ModelContext] = {
         _FINAL,
     ),
     "direct output": (_requesting("a"), ModelInput.of(_A), _direct("a"), _M),
-    # the glossary asks for one response per request, not for their order
-    "responses in another order": (_requesting("a", "b"), ModelInput.of(_B, _A)),
     "shared identifiers": (
         _requesting("a", "a"),
         ModelInput.of(_response("a", "1"), _response("a", "2")),
@@ -313,7 +311,13 @@ _UNPAIRED: dict[str, tuple[ModelContext, ModelContext, tuple[int, int, int]]] = 
     "responses in two inputs": (
         (_requesting("a", "b"), ModelInput.of(_B, _text("one")), ModelInput.of(_A, _text("two"))),
         (_requesting("a", "b"), ModelInput.of(_A, _B, _text("one")), ModelInput.of(_text("two"))),
-        (0, 0, 1),
+        (0, 0, 2),
+    ),
+    # complete, but not in request order
+    "responses in another order": (
+        (_requesting("a", "b"), ModelInput.of(_B, _A, meta={"k": "v"}), _M),
+        (_requesting("a", "b"), ModelInput.of(_A, _B, meta={"k": "v"}), _M),
+        (0, 0, 2),
     ),
     "content ahead of the response in one input": (
         (_requesting("a"), ModelInput.of(_text("note"), _A, meta={"k": "v"})),
