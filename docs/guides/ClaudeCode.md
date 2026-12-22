@@ -534,9 +534,12 @@ you would allow to run unsandboxed.
 
 The sandbox is strict: a blocked command is never rerun outside of it (`allowUnsandboxedCommands` is
 `False`) and a run fails when the sandbox can not start (`failIfUnavailable`) instead of running the
-commands unsandboxed. The draive tools keep working - Claude Code connects to the bridge of
-[draive tools](#draive-tools) itself, not through a command, and the sandbox confines the commands
-of `Bash` only.
+commands unsandboxed. Configured `settings` win over these: with
+`settings={"sandbox": {"allowUnsandboxedCommands": True}}` Claude Code may rerun a blocked command
+outside of the sandbox, where it runs without any filesystem or network restriction and can reach
+the store of a local login, as an excluded command can. The draive tools keep working - Claude Code
+connects to the bridge of [draive tools](#draive-tools) itself, not through a command, and the
+sandbox confines the commands of `Bash` only.
 
 Linux needs `bubblewrap` and `socat` (Claude Code uses it for the network proxy of the sandbox)
 installed, and unprivileged user namespaces. `bwrap` and `socat` must be found within the `PATH` of

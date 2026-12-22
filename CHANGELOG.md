@@ -155,6 +155,10 @@
     spelling, case or matching pattern) at or within the store of the login, or the keychains of
     the user on macOS, fails the run with `ClaudeCodeUnavailable`, as one reaching the private
     directory of the runs does. Before, such a path opened the login to the file tools and `Bash`.
+    On macOS paths are compared ignoring case and unicode form and through the
+    `/System/Volumes/Data` firmlink, and the store is denied in that canonical spelling as well; on
+    Linux they are compared exactly, so the private directory check no longer refuses a path which
+    differs from it in case only.
 - Sandboxed Claude Code commands on Linux may read `/etc/alternatives`, through which Debian links
     default tools such as `cc`; before, a `cargo` build failed to find its linker.
 

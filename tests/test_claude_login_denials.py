@@ -9,9 +9,11 @@ from draive.claude import (
     ClaudeCodeConfig,
     ClaudeCodeLaunch,
     ClaudeCodeLocalLogin,
+    ClaudeCodeNoSandbox,
     ClaudeCodeSandbox,
     ClaudeCodeUnavailable,
 )
+from draive.claude import _settings as settings_module
 from draive.claude._rules import file_pattern
 from draive.claude._settings import spellings
 from draive.claude.login import login_store
@@ -23,6 +25,10 @@ from tests._claude_cli import WORKSPACE, write_fake_sandbox_tools
 
 DARWIN = pytest.mark.skipif(sys.platform != "darwin", reason="paths of macOS")
 STORE = "/srv/login"
+DATA_VOLUME = "/System/Volumes/Data"
+# one name in both unicode forms, which the file systems of macOS do not tell apart
+COMPOSED = "/srv/caf\u00e9"
+DECOMPOSED = "/srv/cafe\u0301"
 
 
 @pytest.fixture(autouse=True)
@@ -97,13 +103,15 @@ _ALLOWING = [
         pytest.param(STORE, id="the-store"),
         pytest.param(f"{STORE}/", id="the-store-slash"),
         pytest.param(f"/srv/other/../{os.path.basename(STORE)}", id="the-store-spelled"),
-        pytest.param(STORE.upper(), id="the-store-case"),
+        pytest.param(STORE.upper(), id="the-store-case", marks=DARWIN),
         pytest.param(f"{STORE}/projects", id="within-the-store"),
         pytest.param("/srv/*", id="glob-the-store"),
         pytest.param("/srv/l?gin/x", id="glob-within-the-store"),
         pytest.param("/srv/**", id="glob-any-depth"),
         pytest.param("/srv/{login,other}", id="glob-braces"),
-        pytest.param(f"/System/Volumes/Data{STORE}", id="data-volume", marks=DARWIN),
+        pytest.param(f"{DATA_VOLUME}{STORE}", id="data-volume", marks=DARWIN),
+        pytest.param(f"{DATA_VOLUME.upper()}{STORE}", id="data-volume-case", marks=DARWIN),
+        pytest.param(f"/System/*/Data{STORE}", id="glob-data-volume", marks=DARWIN),
     ],
 )
 def test_allowing_the_store_of_a_login_is_refused(
@@ -158,3 +166,89 @@ def test_without_a_login_the_directory_is_an_ordinary_path() -> None:
     launch = ClaudeCodeLaunch.of(config, binary="/bin/claude", prompt=[], workspace=WORKSPACE)
 
     assert STORE in launch.settings["sandbox"]["filesystem"]["allowRead"]
+
+
+@DARWIN
+@pytest.mark.parametrize("allowing", _ALLOWING)
+@pytest.mark.parametrize(
+    ("store", "path"),
+    [
+        pytest.param(COMPOSED, DECOMPOSED, id="composed-store"),
+        pytest.param(DECOMPOSED, COMPOSED, id="decomposed-store"),
+        pytest.param(COMPOSED, f"{DECOMPOSED.upper()}/x", id="decomposed-case"),
+        pytest.param(COMPOSED, "/srv/caf?", id="glob-composed-store"),
+        pytest.param(DECOMPOSED, "/srv/caf?", id="glob-decomposed-store"),
+        pytest.param(f"{DATA_VOLUME}{STORE}", STORE, id="data-volume-store"),
+        pytest.param(f"{DATA_VOLUME}{STORE}", f"{STORE}/projects", id="within-data-volume-store"),
+    ],
+)
+def test_allowing_another_spelling_of_the_store_is_refused(
+    allowing: Callable[[str], ClaudeCodeConfig],
+    store: str,
+    path: str,
+) -> None:
+    # the file systems of macOS ignore the unicode form of a name, and the sandbox resolves the
+    # data volume - a store configured in either spelling is the same directory
+    with pytest.raises(ClaudeCodeUnavailable, match="store of the login"):
+        _launch(allowing(path), ClaudeCodeLocalLogin(config_directory=store))
+
+
+@DARWIN
+@pytest.mark.parametrize(
+    ("store", "denied"),
+    [
+        pytest.param(f"{DATA_VOLUME}{STORE}", STORE, id="data-volume"),
+        pytest.param(COMPOSED, DECOMPOSED, id="composed"),
+        pytest.param(DECOMPOSED, DECOMPOSED, id="decomposed"),
+    ],
+)
+def test_the_store_is_denied_in_its_canonical_spelling(store: str, denied: str) -> None:
+    # the sandbox ignores a denial spelled through the data volume
+    launch = _launch(
+        ClaudeCodeConfig(tools=("Read", "Bash")), ClaudeCodeLocalLogin(config_directory=store)
+    )
+
+    filesystem = launch.settings["sandbox"]["filesystem"]
+    assert denied in filesystem["denyRead"]
+    assert denied in filesystem["denyWrite"]
+    for tool in ("Read", "Edit"):
+        assert f"{tool}({file_pattern(denied)})" in launch.denied_tools
+        assert f"{tool}({file_pattern(denied)}/**)" in launch.denied_tools
+
+
+@DARWIN
+def test_the_store_is_denied_in_its_canonical_spelling_without_a_sandbox() -> None:
+    launch = _launch(
+        ClaudeCodeConfig(tools=("Read",), sandbox=ClaudeCodeNoSandbox()),
+        ClaudeCodeLocalLogin(config_directory=f"{DATA_VOLUME}{STORE}"),
+    )
+
+    for tool in ("Read", "Edit"):
+        assert f"{tool}({file_pattern(STORE)})" in launch.denied_tools
+        assert f"{tool}({file_pattern(STORE)}/**)" in launch.denied_tools
+
+
+@pytest.mark.parametrize(
+    ("store", "path"),
+    [
+        pytest.param(STORE, STORE.upper(), id="case"),
+        pytest.param(COMPOSED, DECOMPOSED, id="unicode-form"),
+        pytest.param(STORE, f"{DATA_VOLUME}{STORE}", id="data-volume"),
+    ],
+)
+def test_linux_tells_apart_paths_its_file_systems_tell_apart(
+    monkeypatch: pytest.MonkeyPatch,
+    store: str,
+    path: str,
+) -> None:
+    # names of Linux are exact - another case or unicode form is another directory
+    monkeypatch.setattr(settings_module, "is_linux", lambda: True)
+    config = ClaudeCodeConfig(
+        tools=("Read", "Bash"), sandbox=ClaudeCodeSandbox(allowed_reads=(path,))
+    )
+
+    launch = _launch(config, ClaudeCodeLocalLogin(config_directory=store))
+
+    filesystem = launch.settings["sandbox"]["filesystem"]
+    assert path in filesystem["allowRead"]
+    assert store in filesystem["denyRead"]
