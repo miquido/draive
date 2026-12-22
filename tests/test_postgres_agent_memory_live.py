@@ -1,16 +1,13 @@
 import json
-import sys
 from asyncio import (
     CancelledError,
     Event,
-    create_subprocess_exec,
     create_task,
     current_task,
     gather,
     sleep,
     timeout,
 )
-from asyncio.subprocess import PIPE, Process
 from collections import Counter
 from collections.abc import (
     AsyncGenerator,
@@ -20,7 +17,6 @@ from collections.abc import (
     MutableSequence,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from itertools import count
 from os import environ
 from random import Random
@@ -34,7 +30,6 @@ from haiway import ctx
 from haiway.postgres import (
     Postgres,
     PostgresConnection,
-    PostgresConnectionPool,
     PostgresException,
     PostgresTransactionIsolation,
 )
@@ -52,8 +47,10 @@ from draive.multimodal import MultimodalContent
 from draive.postgres import PostgresAgentMemory
 from tests._postgres_live import (
     Database,
+    database_scope,
     direct_output,
     message,
+    migrate,
     observed,
     output,
     requesting,
@@ -61,6 +58,7 @@ from tests._postgres_live import (
     temporary_database,
     thread_of,
     until_blocked,
+    worker,
 )
 
 pytestmark = [
@@ -83,8 +81,8 @@ async def empty_database() -> AsyncGenerator[Database]:
 
 @pytest_asyncio.fixture
 async def database(empty_database: Database) -> Database:
-    async with _scope(empty_database):
-        await _migrate()
+    async with database_scope(empty_database):
+        await migrate()
 
     return empty_database
 
@@ -98,56 +96,6 @@ async def connection(empty_database: Database) -> AsyncGenerator[asyncpg.Connect
 
     finally:
         await connection.close(timeout=5)
-
-
-def _scope(
-    database: Database,
-    *,
-    connections: int = 4,
-    acquire_timeout: float = 30,
-) -> AbstractAsyncContextManager[object]:
-    return ctx.scope(
-        "live",
-        disposables=(
-            PostgresConnectionPool.of(
-                database.dsn,
-                connection_limit=connections,
-                acquire_timeout=acquire_timeout,
-            ),
-        ),
-    )
-
-
-async def _migrate() -> None:
-    async with Postgres.acquire_connection() as connection:
-        with ctx.updating(connection):
-            await PostgresAgentMemory.migrate()
-
-
-@asynccontextmanager
-async def _worker(
-    database: Database,
-    thread: AgentThread,
-    *arguments: str,
-) -> AsyncGenerator[Process]:
-    process = await create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "tests._postgres_agent_memory_worker",
-        str(thread.identifier),
-        *arguments,
-        stdout=PIPE,
-        env={**environ, "DRAIVE_POSTGRES_DSN": database.dsn},
-    )
-    try:
-        async with timeout(60):
-            yield process
-
-    finally:
-        if process.returncode is None:
-            process.kill()
-
-        await process.wait()
 
 
 async def _stored(
@@ -269,8 +217,8 @@ async def test_migration_keeps_rows_stored_before(
         )
 
     before = await connection.fetch("SELECT * FROM agent_memory ORDER BY created")
-    async with _scope(empty_database):
-        await _migrate()
+    async with database_scope(empty_database):
+        await migrate()
         memory = PostgresAgentMemory.instance()
         sent, new = message("sent"), message("new")
         assert await memory.recall(thread, (new,)) == (*_OLD_CONTEXT, new)
@@ -280,7 +228,7 @@ async def test_migration_keeps_rows_stored_before(
         pending = await connection.fetch("SELECT * FROM agent_memory_pending ORDER BY position")
         assert len(pending) == 2
 
-        await _migrate()
+        await migrate()
         assert await connection.fetch("SELECT * FROM agent_memory ORDER BY created") == before
         assert pending == await connection.fetch(
             "SELECT * FROM agent_memory_pending ORDER BY position"
@@ -298,9 +246,9 @@ async def test_migration_of_an_empty_database(
     empty_database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(empty_database):
-        await _migrate()
-        await _migrate()
+    async with database_scope(empty_database):
+        await migrate()
+        await migrate()
 
     columns = await connection.fetch(
         "SELECT column_name, data_type, is_nullable FROM information_schema.columns"
@@ -333,7 +281,7 @@ async def test_each_operation_is_visible_to_other_connections(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance()
         thread = thread_of()
         sent, m, n = message("sent"), message("m"), message("n")
@@ -384,10 +332,10 @@ async def test_message_sent_by_another_process(
     database: Database,
 ) -> None:
     thread = thread_of()
-    async with _worker(database, thread, "send", "from another process") as sender:
+    async with worker(database, thread, "send", "from another process") as sender:
         assert await sender.wait() == 0
 
-    async with _worker(database, thread, "begin") as taking:
+    async with worker(database, thread, "begin") as taking:
         printed, _ = await taking.communicate()
         assert json.loads(printed) == ["from another process"]
         assert taking.returncode == 0
@@ -398,7 +346,7 @@ async def test_message_is_stored_once(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance(queue_limit=2)
         thread = thread_of()
         m, n = message("m"), message("n")
@@ -428,7 +376,7 @@ async def test_queue_is_limited(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database, connections=8):
+    async with database_scope(database, connections=8):
         memory = PostgresAgentMemory.instance(queue_limit=2)
         thread = thread_of()
         results = await gather(
@@ -470,7 +418,7 @@ async def test_finish_waits_for_an_uncommitted_message(
     committed: bool,
 ) -> None:
     await _set_default(connection, "default_transaction_isolation", isolation)
-    async with _scope(database):
+    async with database_scope(database):
         assert (await _default_isolation()) == isolation
         memory = PostgresAgentMemory.instance()
         thread = thread_of()
@@ -503,7 +451,7 @@ async def test_message_waits_for_an_uncommitted_finish(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance()
         thread = thread_of()
         m, sent = message("m"), message("sent")
@@ -529,7 +477,7 @@ async def test_failing_delete_changes_nothing(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance()
         thread = thread_of()
         history = (message("old"), output("old answer"))
@@ -569,7 +517,7 @@ async def test_finish_keeps_items_of_another_instance(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database):
+    async with database_scope(database):
         first, second = PostgresAgentMemory.instance(), PostgresAgentMemory.instance()
         thread = thread_of()
         m, n = message("m"), message("n")
@@ -589,7 +537,7 @@ async def test_records_on_a_single_connection(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database, connections=1):
+    async with database_scope(database, connections=1):
         memory = PostgresAgentMemory.instance()
         thread = thread_of()
         await memory.begin(thread, None)
@@ -621,7 +569,7 @@ async def test_bound_connection_in_an_open_transaction(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance()
         thread = thread_of()
         async with Postgres.acquire_connection() as bound:
@@ -662,7 +610,7 @@ async def test_answered_message_within_a_transaction_of_a_disposable(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance()
         thread = thread_of()
         m = message("m")
@@ -683,7 +631,7 @@ async def test_answered_message_within_a_transaction_of_a_disposable(
 async def test_waiting_holds_no_connection(
     database: Database,
 ) -> None:
-    async with _scope(database, connections=1):
+    async with database_scope(database, connections=1):
         memory = PostgresAgentMemory.instance().with_ctx(
             disposables=(Postgres.acquire_connection(),)
         )
@@ -705,7 +653,7 @@ async def test_order_ignores_the_clock(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance()
         thread = thread_of()
         first, second = message("first"), message("second")
@@ -728,7 +676,7 @@ async def test_lost_acknowledgement_of_finish(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance()
         thread = thread_of()
         a, c = message("a"), message("c")
@@ -760,7 +708,7 @@ async def test_snapshot_of_a_turn_is_the_latest(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance()
         thread = thread_of()
         await memory.remember(thread, (output("ahead"),))
@@ -784,7 +732,7 @@ async def test_plain_use_takes_no_lock(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance()
         thread = thread_of()
         pending, queued = message("pending"), message("queued")
@@ -809,7 +757,7 @@ async def test_answered_work_joins_the_history(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance()
         thread = thread_of()
         m, c, n = message("m"), message("c"), message("n")
@@ -839,7 +787,7 @@ async def test_messages_behind_a_direct_output(
     connection: asyncpg.Connection,
     operation: str,
 ) -> None:
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance()
         thread = thread_of()
         s, n = message("s"), message("n")
@@ -867,7 +815,7 @@ async def test_messages_behind_a_direct_output(
 async def test_given_identifiers_which_are_not_canonical(
     database: Database,
 ) -> None:
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance()
         for identifier in (None, "order-17", 17, str(uuid4()).upper()):
             thread = thread_of()
@@ -892,7 +840,7 @@ async def test_failing_or_cancelled_discard(
 ) -> None:
     thread = thread_of()
     m = message("m")
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance(turn_timeout=5)
         await memory.begin(thread, m)
         await memory.record(thread, requesting("a"))
@@ -901,7 +849,7 @@ async def test_failing_or_cancelled_discard(
     if not cancelled:
         await _set_default(connection, "lock_timeout", "50ms")
 
-    async with _scope(database, connections=2, acquire_timeout=30 if cancelled else 0.05):
+    async with database_scope(database, connections=2, acquire_timeout=30 if cancelled else 0.05):
         stored = await _stored(connection, thread)
         acquiring = Event()
 
@@ -986,7 +934,7 @@ async def test_interrupted_operation_takes_effect_at_once_or_not_at_all(
 
         return thread
 
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance(turn_timeout=5)
         thread = await prepared(memory)
         before = await _stored(connection, thread)
@@ -1064,13 +1012,13 @@ async def test_process_killed_while_a_tool_runs(
     connection: asyncpg.Connection,
 ) -> None:
     thread = thread_of()
-    async with _worker(database, thread, "tool", "m") as process:
+    async with worker(database, thread, "tool", "m") as process:
         assert process.stdout is not None
         assert await process.stdout.readline() == b"stopped\n"
         process.kill()
         assert await process.wait() == -9
 
-    async with _scope(database):
+    async with database_scope(database):
         memory = PostgresAgentMemory.instance()
         ((), (m, *_), ()) = await _stored(connection, thread)
         async with timeout(10):
@@ -1089,7 +1037,7 @@ async def test_process_killed_inside_finish(
 ) -> None:
     thread = thread_of()
     sent = message("sent")
-    async with _scope(database), _worker(database, thread, "finish", step) as process:
+    async with database_scope(database), worker(database, thread, "finish", step) as process:
         memory = PostgresAgentMemory.instance()
         assert process.stdout is not None
         assert await process.stdout.readline() == b"stopped\n"
@@ -1121,7 +1069,7 @@ async def test_parallel_turns_of_many_threads(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database, connections=8):
+    async with database_scope(database, connections=8):
         memory = PostgresAgentMemory.instance()
         threads = [thread_of(agent_uri=f"agent://agent-{index % 3}") for index in range(40)]
         sent: MutableMapping[UUID, MutableSequence[ModelInput]] = {}
@@ -1147,7 +1095,7 @@ async def test_turns_and_senders_on_one_thread(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database, connections=8):
+    async with database_scope(database, connections=8):
         memory, sending = PostgresAgentMemory.instance(), PostgresAgentMemory.instance()
         thread = thread_of()
         asked = [message(f"asked {index}") for index in range(20)]
@@ -1176,7 +1124,7 @@ async def test_same_behavior_as_the_volatile_memory(
     database: Database,
     connection: asyncpg.Connection,
 ) -> None:
-    async with _scope(database, connections=1):
+    async with database_scope(database, connections=1):
         made: Counter[str] = Counter()
         for seed in range(25):
             made += await _Comparison(connection, seed).run(60)

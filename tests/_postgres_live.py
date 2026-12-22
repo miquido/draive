@@ -1,17 +1,21 @@
-from asyncio import sleep, timeout
+import sys
+from asyncio import create_subprocess_exec, sleep, timeout
+from asyncio.subprocess import PIPE, Process
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
+from os import environ
 from types import TracebackType
 from typing import final
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import asyncpg
-from haiway import Meta
+from haiway import Meta, ctx
 from haiway.postgres import (
     Postgres,
     PostgresConnection,
+    PostgresConnectionPool,
     PostgresRow,
     PostgresTransactionIsolation,
     PostgresValue,
@@ -26,11 +30,14 @@ from draive.models import (
     ModelToolResponse,
 )
 from draive.multimodal import MultimodalContent, TextContent
+from draive.postgres import PostgresAgentMemory
 
 __all__ = (
     "Database",
+    "database_scope",
     "direct_output",
     "message",
+    "migrate",
     "observed",
     "output",
     "requesting",
@@ -38,6 +45,7 @@ __all__ = (
     "temporary_database",
     "thread_of",
     "until_blocked",
+    "worker",
 )
 
 # told each step of an operation right before it: "acquire", "begin", the statement, "commit",
@@ -66,6 +74,56 @@ async def temporary_database(server: Database) -> AsyncGenerator[Database]:
 
     finally:
         await admin.close()
+
+
+def database_scope(
+    database: Database,
+    *,
+    connections: int = 4,
+    acquire_timeout: float = 30,
+) -> AbstractAsyncContextManager[object]:
+    return ctx.scope(
+        "live",
+        disposables=(
+            PostgresConnectionPool.of(
+                database.dsn,
+                connection_limit=connections,
+                acquire_timeout=acquire_timeout,
+            ),
+        ),
+    )
+
+
+async def migrate() -> None:
+    async with Postgres.acquire_connection() as connection:
+        with ctx.updating(connection):
+            await PostgresAgentMemory.migrate()
+
+
+@asynccontextmanager
+async def worker(
+    database: Database,
+    thread: AgentThread,
+    *arguments: str,
+) -> AsyncGenerator[Process]:
+    process = await create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "tests._postgres_agent_memory_worker",
+        str(thread.identifier),
+        *arguments,
+        stdout=PIPE,
+        env={**environ, "DRAIVE_POSTGRES_DSN": database.dsn},
+    )
+    try:
+        async with timeout(60):
+            yield process
+
+    finally:
+        if process.returncode is None:
+            process.kill()
+
+        await process.wait()
 
 
 async def until_blocked(

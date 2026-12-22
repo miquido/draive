@@ -1,0 +1,253 @@
+"""Agents using the Postgres memory on a live server, the interruption points of FR-32 included."""
+
+from asyncio import Barrier
+from collections.abc import AsyncGenerator, MutableSequence, Sequence
+from os import environ
+from uuid import UUID
+
+import asyncpg
+import pytest
+import pytest_asyncio
+from haiway import ctx
+from haiway.postgres import Postgres, PostgresConnectionPool
+
+from draive.agents import AgentIdentity, AgentMemory
+from draive.models import ModelContext, ModelInput, ModelToolResponse
+from draive.models._context import interruption_response
+from draive.postgres import PostgresAgentMemory
+from draive.tools import tool
+from tests._agent_turns import (
+    MemoryFactory,
+    ScriptedModel,
+    agent_with,
+    answer,
+    collected,
+    element,
+    history,
+    message,
+    request,
+    text,
+)
+from tests._postgres_live import (
+    Database,
+    database_scope,
+    migrate,
+    requesting,
+    temporary_database,
+    thread_of,
+    worker,
+)
+from tests.test_agent_interruptions import (
+    no_corrections,
+    test_closed_after_the_last_response,
+    test_closed_while_a_tool_streams,
+    test_interrupted_before_finish,
+    test_interrupted_before_the_direct_output,
+    test_interrupted_before_the_tools_start,
+    test_interrupted_between_rounds,
+    test_interrupted_while_a_response_is_recorded,
+    test_interrupted_while_the_model_streams,
+    test_interrupted_while_tools_run,
+    test_interrupted_while_waiting_for_the_turn,
+    test_queued_messages_stay_queued,
+)
+
+# FR-32 acceptance 2, these run here with the memories defined below
+__all__ = (
+    "no_corrections",
+    "test_closed_after_the_last_response",
+    "test_closed_while_a_tool_streams",
+    "test_interrupted_before_finish",
+    "test_interrupted_before_the_direct_output",
+    "test_interrupted_before_the_tools_start",
+    "test_interrupted_between_rounds",
+    "test_interrupted_while_a_response_is_recorded",
+    "test_interrupted_while_the_model_streams",
+    "test_interrupted_while_tools_run",
+    "test_interrupted_while_waiting_for_the_turn",
+    "test_queued_messages_stay_queued",
+)
+
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.skipif(
+        environ.get("DRAIVE_POSTGRES_SMOKE") != "1" or not environ.get("DRAIVE_POSTGRES_DSN"),
+        reason="requires DRAIVE_POSTGRES_SMOKE=1 and a server at DRAIVE_POSTGRES_DSN",
+    ),
+]
+
+
+@pytest_asyncio.fixture
+async def database() -> AsyncGenerator[Database]:
+    async with temporary_database(Database(environ["DRAIVE_POSTGRES_DSN"])) as database:
+        async with database_scope(database):
+            await migrate()
+
+        yield database
+
+
+@pytest_asyncio.fixture
+async def connection(database: Database) -> AsyncGenerator[asyncpg.Connection]:
+    """A connection of its own, to look at the database from the outside."""
+    connection = await asyncpg.connect(database.dsn)
+    try:
+        yield connection
+
+    finally:
+        await connection.close(timeout=5)
+
+
+@pytest_asyncio.fixture(params=["same", "restarted"])
+async def memories(
+    request: pytest.FixtureRequest,
+    database: Database,
+) -> AsyncGenerator[MemoryFactory]:
+    """Memories of one database, "restarted" gives a new instance as another process has."""
+    if (
+        request.param == "restarted"
+        and request.function is test_interrupted_while_waiting_for_the_turn
+    ):
+        pytest.skip("turns are exclusive within one memory instance")
+
+    async with PostgresConnectionPool.of(database.dsn, connection_limit=4) as postgres:
+
+        def instance() -> AgentMemory:
+            return PostgresAgentMemory.instance(turn_timeout=60).with_ctx(postgres)
+
+        memory: AgentMemory = instance()
+        yield instance if request.param == "restarted" else lambda: memory
+
+
+async def _pending(connection: asyncpg.Connection, thread: UUID) -> Sequence[str]:
+    return [
+        row["kind"]
+        for row in await connection.fetch(
+            "SELECT kind FROM agent_memory_pending WHERE thread_id = $1 ORDER BY position",
+            thread,
+        )
+    ]
+
+
+# FR-19 acceptance 1, FR-41 acceptance 2, FR-56 - with the tools of a real round
+@pytest.mark.parametrize("bound", [False, True])
+async def test_tools_ending_together_record_on_one_connection(
+    database: Database,
+    connection: asyncpg.Connection,
+    bound: bool,
+) -> None:
+    question = message("question", thread_of().identifier)
+    ending = Barrier(2)
+    started: MutableSequence[Sequence[str]] = []
+
+    @tool
+    async def lookup(key: str) -> str:
+        await ending.wait()  # both run before any is recorded
+        if key == "a":
+            started.append(await _pending(connection, question.thread))
+
+        await ending.wait()
+        return key
+
+    async def check() -> None:  # the turn is still running
+        assert await _pending(connection, question.thread) == [
+            "input",
+            "output",
+            "response",
+            "response",
+        ]
+
+    model = ScriptedModel(
+        (request("a", "lookup", key="a"), request("b", "lookup", key="b")),
+        (check, text("answer")),
+    )
+    async with database_scope(database, connections=1):
+        agent = agent_with(PostgresAgentMemory.instance(), lookup)
+        with ctx.updating(model.state):
+            if bound:
+                async with Postgres.acquire_connection() as acquired:
+                    with ctx.updating(acquired):
+                        assert await collected(agent.respond(question)) == "answer"
+
+            else:
+                assert await collected(agent.respond(question)) == "answer"
+
+    assert started == [["input", "output"]]
+    assert await _pending(connection, question.thread) == []
+
+
+# FR-32, IP-11 as IP-5: an agent of this process continues the turn of a killed one
+@pytest.mark.parametrize("rerun", [False, True])
+async def test_agent_continues_a_turn_killed_while_its_tool_ran(
+    database: Database,
+    rerun: bool,
+) -> None:
+    calls: MutableSequence[str] = []
+
+    @tool(name="tool", interruption="rerun" if rerun else "report")
+    async def repeated() -> str:
+        calls.append("tool")
+        return "done"
+
+    thread = thread_of()
+    async with worker(database, thread, "tool", "m") as process:
+        assert process.stdout is not None
+        assert await process.stdout.readline() == b"stopped\n"
+        process.kill()
+        assert await process.wait() == -9
+
+    model = ScriptedModel((text("answer"),))
+    async with database_scope(database):
+        with ctx.updating(model.state):
+            agent = agent_with(
+                PostgresAgentMemory.instance(),
+                repeated,
+                identity=AgentIdentity.of(uri=thread.agent_uri, name="agent"),
+            )
+            assert await collected(agent.resume(thread=thread.identifier)) == "answer"
+
+    requested = requesting("a")
+    (first, *rest) = model.contexts[0]
+    assert first.content.to_str() == "m"
+    assert calls == (["tool"] if rerun else [])
+    assert rest == [
+        requested,
+        ModelInput.of(
+            ModelToolResponse.of("a", tool="tool", content="done")
+            if rerun
+            else interruption_response(requested.tool_requests[0])
+        ),
+    ]
+
+
+# FR-32, IP-11 as IP-9: killed right before and after the commit of finish
+@pytest.mark.parametrize("step", ["commit", "committed"])
+async def test_agent_continues_a_turn_killed_inside_finish(
+    database: Database,
+    connection: asyncpg.Connection,
+    step: str,
+) -> None:
+    thread = thread_of()
+    async with worker(database, thread, "finish", step) as process:
+        assert process.stdout is not None
+        assert await process.stdout.readline() == b"stopped\n"
+        process.kill()
+        assert await process.wait() == -9
+
+    following = message("following", thread.identifier)
+    model = ScriptedModel((text("next"),))
+    async with database_scope(database):
+        with ctx.updating(model.state):
+            memory = PostgresAgentMemory.instance()
+            agent = agent_with(
+                memory,
+                identity=AgentIdentity.of(uri=thread.agent_uri, name="agent"),
+            )
+            assert await collected(agent.resume(thread=thread.identifier)) == ""
+            assert model.contexts == []
+            assert await _pending(connection, thread.identifier) == []
+
+            assert await collected(agent.respond(following)) == "next"
+            final: ModelContext = await history(memory, thread.identifier, uri=thread.agent_uri)
+
+    assert [part.content.to_str() for part in final] == ["m", "answer", "following", "next"]
+    assert final[2:] == (element(following), answer("next"))
