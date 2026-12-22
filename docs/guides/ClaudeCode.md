@@ -122,13 +122,17 @@ exactly one refresh request). The Claude Code of the user works on the same stor
 
 `config_directory` is `None` by default, the directory the Claude Code of the user uses -
 `CLAUDE_CONFIG_DIR` of the environment, `~/.claude` otherwise. An empty `CLAUDE_CONFIG_DIR` counts
-as unset, as it does for Claude Code, and an empty `config_directory` is refused. Only `~` of
-`config_directory` is expanded, the directory is passed exactly as spelled - on macOS Claude Code
-derives the name of the keychain item from the exact string (`Claude Code-credentials-<suffix>`,
-where the suffix is the first 8 hexadecimal digits of the SHA-256 of it), so the string has to be
-the same one the Claude Code of the user gets as `CLAUDE_CONFIG_DIR`. A different spelling of the
-same directory, `/var/...` for `/private/var/...` or an explicit `"~/.claude"` for the default,
-selects another item and the run is not logged in (verified with Claude Code 2.1.353).
+as unset, as it does for Claude Code, and an empty `config_directory` is refused. The directory has
+to be absolute once `~` is expanded - Claude Code would resolve a relative one against the working
+directory of the run, which is not where draive protects it: a relative `config_directory` fails the
+validation of the state, a relative `CLAUDE_CONFIG_DIR` fails the run with `ClaudeCodeUnavailable`.
+Only `~` of `config_directory` is expanded, the directory is passed exactly as spelled - on macOS
+Claude Code derives the name of the keychain item from the exact string
+(`Claude Code-credentials-<suffix>`, where the suffix is the first 8 hexadecimal digits of the
+SHA-256 of it), so the string has to be the same one the Claude Code of the user gets as
+`CLAUDE_CONFIG_DIR`. A different spelling of the same directory, `/var/...` for `/private/var/...`
+or an explicit `"~/.claude"` for the default, selects another item and the run is not logged in
+(verified with Claude Code 2.1.353).
 
 On macOS the home of the run gets a link `Library/Keychains` to the keychains of the user, and for
 the default store a link `.claude` to `~/.claude`, where Claude Code keeps the lock of the default
@@ -156,14 +160,16 @@ short runs, only their creation was checked).
 
 Entering the `ClaudeCode` scope does not check the login. A run whose Claude Code reports that it
 can not use the login fails with `ClaudeCodeLoginUnusable`, detected from the
-`authentication_failed` message of Claude Code, which gives its text as the reason - see
-[Output](#output). Nothing is renewed by draive: log in again with `claude /login`, as the user of
-the login and with the same configuration directory. `timeout` of the configuration bounds a run,
-and a run may take longer while it is being stopped, see [Stopping runs](#stopping-runs). A launch
-of your own (`ClaudeCodeLaunch` with `runner.running`) works with a local login when the workspace
-was prepared with that login (`ClaudeCodeWorkspace.prepare(..., login=...)`) - and only with it: a
-workspace prepared with another login, or with one while the credential is not a login, fails with
-`ClaudeCodeUnavailable` before the process starts.
+`authentication_failed` message of Claude Code (of the run itself, not of a subagent), which gives
+its text as the reason - Claude Code 2.1.353 sends it for a store without a login, a login which
+expired and could not be renewed, and a token the API rejects - see [Output](#output). Nothing is
+renewed by draive: log in again with `claude /login`, as the user of the login and with the same
+configuration directory. `timeout` of the configuration bounds a run, and a run may take longer
+while it is being stopped, see [Stopping runs](#stopping-runs). A launch of your own
+(`ClaudeCodeLaunch` with `runner.running`) works with a local login when the workspace was prepared
+with a login (`ClaudeCodeWorkspace.prepare(..., login=...)`), whose store the run then uses: a local
+login with a workspace prepared without one, or another credential with a workspace prepared with
+one, fails with `ClaudeCodeUnavailable` before the process starts.
 
 ### Filtering connectors
 
@@ -1346,12 +1352,14 @@ sandbox:
 DRAIVE_CLAUDE_SMOKE=1 uv run --frozen pytest -q tests/test_claude_sandbox_live.py
 ```
 
-`tests/test_claude_sandbox_live.py` also covers the home of commands and the private home of the
-process. `tests/test_claude_sessions_live.py` forks and deletes sessions of real runs, and checks
-that the forks share their history until they diverge. `tests/test_claude_toolchains_live.py` runs
-the recipes of [Developer tools in the sandbox](#developer-tools-in-the-sandbox) against real
-registries and GitHub, so it needs `DRAIVE_TOOLCHAINS_SMOKE=1` as well.
-`DRAIVE_TOOLCHAINS_GITLAB_HOST=<host>` adds the `glab` check against that host:
+`tests/test_claude_local_login_live.py` runs fake local logins (a throwaway keychain on macOS) with
+connections to anything but the stub refused. `tests/test_claude_sandbox_live.py` also covers the
+home of commands and the private home of the process. `tests/test_claude_sessions_live.py` forks and
+deletes sessions of real runs, and checks that the forks share their history until they diverge.
+`tests/test_claude_toolchains_live.py` runs the recipes of
+[Developer tools in the sandbox](#developer-tools-in-the-sandbox) against real registries and
+GitHub, so it needs `DRAIVE_TOOLCHAINS_SMOKE=1` as well. `DRAIVE_TOOLCHAINS_GITLAB_HOST=<host>` adds
+the `glab` check against that host:
 
 ```bash
 DRAIVE_CLAUDE_SMOKE=1 DRAIVE_TOOLCHAINS_SMOKE=1 uv run --frozen pytest -q tests/test_claude_toolchains_live.py

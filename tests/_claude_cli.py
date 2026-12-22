@@ -524,6 +524,12 @@ elif scenario == "login":
     reason = "Not logged in · Please run /login " + (key or "")
     if "synthetic" in reported:
         assistant({{"type": "text", "text": reason}}, error="authentication_failed")
+    if "subagent" in reported:  # of a subagent, not of the run
+        assistant(
+            {{"type": "text", "text": reason}},
+            error="authentication_failed",
+            parent_tool_use_id="toolu_subagent",
+        )
     if "failed" in reported:
         result(result=reason, is_error=True, terminal_reason="api_error")
     else:

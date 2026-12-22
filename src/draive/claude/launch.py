@@ -44,7 +44,7 @@ from draive.claude.credentials import (
     ClaudeCodeOAuthToken,
 )
 from draive.claude.exceptions import ClaudeCodeUnavailable
-from draive.claude.login import login_environment, login_store
+from draive.claude.login import login_environment
 from draive.claude.permissions import ClaudeCodePermissionHandling
 from draive.claude.sessions import (
     ClaudeCodeNewSession,
@@ -153,7 +153,7 @@ class ClaudeCodeLaunch(State):
     credential
         The only credential of the run. A key or a token is handed over through a file
         descriptor, a local login is reached by the process in its own store - see
-        ``ClaudeCodeLocalLogin`` - and the workspace has to be prepared with it.
+        ``ClaudeCodeLocalLogin`` - in the store the workspace was prepared with.
     timeout
         Configured limit of the call in seconds, the one reported when it is exceeded.
     budget
@@ -296,8 +296,8 @@ class ClaudeCodeLaunch(State):
         session
             Persistence of the run within Claude Code sessions.
         credential
-            The only credential of the run, a local login is the one the workspace was prepared
-            with.
+            The only credential of the run, a local login is reached in the store of the login
+            the workspace was prepared with.
         base_url
             Custom API endpoint.
         trace_context
@@ -327,8 +327,9 @@ class ClaudeCodeLaunch(State):
         ------
         ClaudeCodeUnavailable
             When account connectors are enabled and the credential is not a local login, the
-            workspace was prepared with another local login or with one while the credential
-            is not, the configuration of connectors or ``CLAUDE.md`` can not work, or the
+            credential is a local login and the workspace was not prepared with one, or the
+            workspace was prepared with a local login and the credential is not one, the
+            configuration of connectors or ``CLAUDE.md`` can not work, or the
             sandbox can not start for its tools missing, or the initialize request exceeds the
             limit of Claude Code, or with ``ClaudeCodeSandbox`` a path the configuration allows
             the run lies within the private directory of the runs - see ``prepare_settings``.
@@ -336,13 +337,12 @@ class ClaudeCodeLaunch(State):
             When ``tools_server`` is given and the configured MCP servers use the ``draive`` name.
         """
         cls.verify_connectors(config, credential)
-        # policy: the home of the run links the login it was prepared with, the environment
-        # points at its store - never another one, nor one a run with other credentials gets
-        if workspace.login != (
-            login_store(credential) if isinstance(credential, ClaudeCodeLocalLogin) else None
-        ):
+        # policy: the store of the login is the one of the workspace, resolved once when it was
+        # prepared - a local login needs one, a run with other credentials gets nothing of it
+        if isinstance(credential, ClaudeCodeLocalLogin) != (workspace.login is not None):
             raise ClaudeCodeUnavailable(
-                "the workspace of a run has to be prepared with its local login, and only with it"
+                "a run with a local login needs a workspace prepared with a local login, a run"
+                " with other credentials one prepared without"
             )
 
         cls.verify_allowed_servers(config)
@@ -645,8 +645,9 @@ class ClaudeCodeLaunch(State):
             with a local login points the process at its store with
             ``CLAUDE_SECURESTORAGE_CONFIG_DIR``.
         """
+        inherited: Mapping[str, str] = os.environ if parent is None else parent
         environment: dict[str, str] = dict(
-            ClaudeCodeLaunch.inherited_environment(parent, extra=config.inherit_env),
+            ClaudeCodeLaunch.inherited_environment(inherited, extra=config.inherit_env),
         )
         environment.update(
             {
@@ -672,7 +673,7 @@ class ClaudeCodeLaunch(State):
             environment["ANTHROPIC_BASE_URL"] = base_url
 
         if workspace.login is not None:
-            environment.update(login_environment(workspace.login))
+            environment.update(login_environment(workspace.login, inherited))
 
         environment.update(derived_connectors(config, None).environment)
         environment.update(derived_claude_md(config, workspace).environment)

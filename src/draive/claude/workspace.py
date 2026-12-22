@@ -117,7 +117,8 @@ class ClaudeCodeWorkspace(State):
         Raises
         ------
         ClaudeCodeUnavailable
-            When the directories or the links of the login can not be created.
+            When the directories or the links of the login can not be created, or the store of
+            the login is not an absolute path - ``CLAUDE_CONFIG_DIR`` of the environment.
         ValueError
             When the configured working directory does not exist.
         """

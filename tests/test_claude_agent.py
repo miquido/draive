@@ -353,8 +353,7 @@ async def test_a_failed_server_named_draive_without_tools_only_warns(
     [
         ("/outside/login", "/outside/login"),
         ("/outside/../outside/login", "/outside/login"),
-        ("login-of-the-user", os.path.join(os.getcwd(), "login-of-the-user")),
-    ],
+    ],  # a relative directory is refused, see test_claude_local_login
 )
 async def test_the_directory_of_a_login_is_protected_from_the_run(
     tmp_path: Path,

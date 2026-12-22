@@ -12,7 +12,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from haiway import ctx
+from haiway import Missing, ValidationError, ctx
 
 from draive.claude import (
     ClaudeCode,
@@ -80,14 +80,14 @@ def _hashed(directory: str) -> str:
 def _file_store(login: ClaudeCodeLocalLogin, monkeypatch: pytest.MonkeyPatch) -> str:
     # the directory whose credentials file the run uses where there is no keychain
     monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: False)
-    return login_environment(login_store(login))[VARIABLE]
+    return login_environment(login_store(login), os.environ)[VARIABLE]
 
 
 def _keychain_item(login: ClaudeCodeLocalLogin, monkeypatch: pytest.MonkeyPatch) -> str:
     # the keychain item the run uses on macOS
     monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: True)
     # Claude Code takes the default item for an empty value, the hashed one for a path
-    directory: str = login_environment(login_store(login))[VARIABLE]
+    directory: str = login_environment(login_store(login), os.environ)[VARIABLE]
     return _hashed(directory) if directory else DEFAULT_ITEM
 
 
@@ -159,7 +159,7 @@ def test_an_explicit_directory_is_taken_verbatim_with_the_home_expanded(
     assert _keychain_item(login, monkeypatch) == _hashed(spelled)
 
 
-@pytest.mark.parametrize("directory", ["/c/./d/", "/c//d", "relative/dir", "~/unexpanded"])
+@pytest.mark.parametrize("directory", ["/c/./d/", "/c//d"])
 def test_the_directory_of_the_environment_is_taken_verbatim(
     monkeypatch: pytest.MonkeyPatch,
     directory: str,
@@ -168,6 +168,26 @@ def test_the_directory_of_the_environment_is_taken_verbatim(
 
     assert _file_store(ClaudeCodeLocalLogin(), monkeypatch) == directory
     assert _keychain_item(ClaudeCodeLocalLogin(), monkeypatch) == _hashed(directory)
+
+
+# intentionally refused since relative stores were accepted: Claude Code resolves a relative store
+# against the working directory of the run, the protection of the login against the one of draive
+@pytest.mark.parametrize("directory", ["relative/dir", "~/unexpanded", "./login", "."])
+def test_a_relative_directory_of_the_environment_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    directory: str,
+) -> None:
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", directory)
+
+    with pytest.raises(ClaudeCodeUnavailable, match="absolute"):
+        login_store(ClaudeCodeLocalLogin())
+
+
+@pytest.mark.parametrize("directory", ["relative/dir", "./login", ".", "~no-such-user-draive/x"])
+def test_a_relative_explicit_directory_is_refused(directory: str) -> None:
+    # ``~`` of an unknown user stays unexpanded, relative
+    with pytest.raises(ValidationError, match="absolute after `~` expansion"):
+        ClaudeCodeLocalLogin(config_directory=directory)
 
 
 @pytest.mark.parametrize("variable", [None, ""])
@@ -195,9 +215,31 @@ def test_the_account_of_the_keychain_item_reaches_the_run_on_macos_only(
     # (verified with 2.1.353), the file store of Linux needs no account
     monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: keychain)
     monkeypatch.setenv("USER", "login-user")
-    environment = login_environment(login_store(ClaudeCodeLocalLogin(config_directory="/login")))
+    environment = login_environment(
+        login_store(ClaudeCodeLocalLogin(config_directory="/login")), os.environ
+    )
 
     assert {name: value for name, value in environment.items() if name != VARIABLE} == expected
+
+
+@pytest.mark.parametrize(
+    ("parent", "expected"), [({"USER": "parent-user"}, "parent-user"), ({}, None)]
+)
+def test_the_account_of_the_keychain_item_comes_from_the_inherited_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    parent: dict[str, str],
+    expected: str | None,
+) -> None:
+    # the environment a launch inherits from is the one the account is taken from as well
+    _macos(monkeypatch)
+    monkeypatch.setenv("USER", "process-user")
+    workspace = WORKSPACE.updating(login=login_store(ClaudeCodeLocalLogin(config_directory="/l")))
+
+    environment = ClaudeCodeLaunch.prepare_environment(
+        ClaudeCodeConfig(), workspace=workspace, parent=parent
+    )
+
+    assert environment.get("USER") == expected
 
 
 @pytest.mark.asyncio
@@ -483,7 +525,7 @@ async def test_a_directory_where_a_link_belongs_refuses_the_run_and_leaves_no_li
 
 
 @pytest.mark.asyncio
-async def test_a_cancelled_preparation_leaves_no_link(
+async def test_a_run_cancelled_after_entering_the_workspace_leaves_no_link(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -616,12 +658,15 @@ async def test_no_code_path_opens_a_credential_nor_runs_the_keychain(
 
     def audit(event: str, arguments: tuple[Any, ...]) -> None:
         # refused within draive itself - opening or listing them, running `security`
+        if not active:
+            return  # the hook stays installed for the session, idle once the test ended
+
         target: str
         match event:
-            case "open" | "os.listdir" | "os.scandir" if active:
+            case "open" | "os.listdir" | "os.scandir":
                 target = str(arguments[0])
 
-            case "subprocess.Popen" if active:
+            case "subprocess.Popen":
                 executable, command = arguments[0], arguments[1]
                 target = str(executable or (command[0] if isinstance(command, list) else command))
 
@@ -632,7 +677,7 @@ async def test_no_code_path_opens_a_credential_nor_runs_the_keychain(
             seen.append(f"{event} {target}")
             raise PermissionError(target)
 
-    sys.addaudithook(audit)  # can not be removed, it is idle once the test ends
+    sys.addaudithook(audit)  # can not be removed
     try:
         # the guard itself
         with pytest.raises(PermissionError):
@@ -658,16 +703,16 @@ async def test_no_code_path_opens_a_credential_nor_runs_the_keychain(
     assert any(isinstance(chunk, TextContent) for chunk in chunks)
 
 
-def test_a_workspace_has_to_be_prepared_with_the_login_of_the_launch(tmp_path: Path) -> None:
+def test_a_workspace_has_to_be_prepared_with_a_login_for_a_login(tmp_path: Path) -> None:
     login = ClaudeCodeLocalLogin(config_directory="/login")
     prepared = WORKSPACE.updating(login=login_store(login))
 
     for workspace, credential in [
         (WORKSPACE, login),  # the process would find no login
         (prepared, ClaudeCodeApiKey(value=SECRET)),  # the home would link a login
-        (prepared, ClaudeCodeLocalLogin(config_directory="/other")),
+        (prepared, Missing),
     ]:
-        with pytest.raises(ClaudeCodeUnavailable, match="prepared with its local login"):
+        with pytest.raises(ClaudeCodeUnavailable, match="prepared with a local login"):
             ClaudeCodeLaunch.of(
                 ClaudeCodeConfig(),
                 binary="/bin/claude",
@@ -686,6 +731,31 @@ def test_a_workspace_has_to_be_prepared_with_the_login_of_the_launch(tmp_path: P
         ).environment[VARIABLE]
         == "/login"
     )
+
+
+@pytest.mark.parametrize("keychain", [True, False])
+def test_the_store_the_workspace_was_prepared_with_is_the_only_one(
+    monkeypatch: pytest.MonkeyPatch,
+    keychain: bool,
+) -> None:
+    # the environment changing after the preparation changes nothing of the run, on either platform
+    monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: keychain)
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/prepared")
+    prepared = WORKSPACE.updating(login=login_store(ClaudeCodeLocalLogin()))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/changed")
+
+    launch = ClaudeCodeLaunch.of(
+        ClaudeCodeConfig(tools=("Read", "Bash")),
+        binary="/bin/claude",
+        prompt=[],
+        workspace=prepared,
+        credential=ClaudeCodeLocalLogin(),
+    )
+
+    assert launch.environment[VARIABLE] == "/prepared"
+    assert "/prepared" in launch.settings["sandbox"]["filesystem"]["denyRead"]
+    assert not any("/changed" in rule for rule in launch.denied_tools)
 
 
 @pytest.mark.asyncio
@@ -752,7 +822,7 @@ def test_an_unusable_login_is_reported_bounded_and_redacted() -> None:
     assert secret not in failure
     assert failure.startswith("*** xxx")
     assert len(failure) == 300
-    assert _login_failure(empty, (secret,)) == "authentication_failed"
+    assert _login_failure(empty, (secret,)) == "the login could not be used, with no description"
 
 
 @pytest.mark.asyncio
@@ -762,6 +832,7 @@ def test_an_unusable_login_is_reported_bounded_and_redacted() -> None:
         (ClaudeCodeApiKey(value=SECRET), "synthetic,failed", True),  # not a login
         (ClaudeCodeLocalLogin(), "failed", True),  # the result alone tells nothing of the login
         (ClaudeCodeLocalLogin(), "synthetic", False),  # the run did not fail
+        (ClaudeCodeLocalLogin(), "subagent,failed", True),  # the login of a subagent only
     ],
 )
 async def test_other_failures_are_reported_by_the_result(

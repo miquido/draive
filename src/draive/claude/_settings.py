@@ -27,7 +27,7 @@ from draive.claude.config import (
     ClaudeCodeSkipAdditionalClaudeMd,
 )
 from draive.claude.exceptions import ClaudeCodeUnavailable
-from draive.claude.login import login_linked
+from draive.claude.login import LOGIN_VARIABLE, login_linked
 from draive.claude.tools import TOOLS_SERVER_KEY, TOOLS_SERVER_RULE
 from draive.claude.workspace import CREDENTIALS_FILE, LAUNCH_PREFIX, ClaudeCodeWorkspace
 
@@ -534,6 +534,7 @@ def credential_variables(
                 *(name for name in config.inherit_env if name not in config.env),
                 "CLAUDE_CODE_MESSAGING_TOKEN",
                 "CLAUDE_CONFIG_DIR",
+                LOGIN_VARIABLE,
                 # set by the launch for the process: headers of telemetry carry its credentials
                 # and an endpoint of a gateway may carry them too
                 "OTEL_EXPORTER_OTLP_HEADERS",

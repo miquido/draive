@@ -323,6 +323,7 @@ def test_shell_environment_hides_inherited_secrets_and_keeps_explicit_values(
         "SHARED_VALUE": "explicit",
         "CLAUDE_CODE_MESSAGING_TOKEN": "token",
         "CLAUDE_CONFIG_DIR": "/private-config",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR": "/login-store",
     }
     if sandboxed:
         environment["SANDBOX_RUNTIME"] = "1"
@@ -333,7 +334,8 @@ def test_shell_environment_hides_inherited_secrets_and_keeps_explicit_values(
             "-c",
             script
             + 'printf "%s\\n" "${INHERITED_SECRET-unset}" "${SHARED_VALUE-unset}" '
-            + '"${CLAUDE_CODE_MESSAGING_TOKEN-unset}" "${CLAUDE_CONFIG_DIR-unset}" "$HOME"',
+            + '"${CLAUDE_CODE_MESSAGING_TOKEN-unset}" "${CLAUDE_CONFIG_DIR-unset}" '
+            + '"${CLAUDE_SECURESTORAGE_CONFIG_DIR-unset}" "$HOME"',
         ],
         env=environment,
         capture_output=True,
@@ -344,6 +346,7 @@ def test_shell_environment_hides_inherited_secrets_and_keeps_explicit_values(
     assert result.stdout.splitlines() == [
         "unset",
         "explicit",
+        "unset",
         "unset",
         "unset",
         WORKSPACE.shell_home if sandboxed else "/original-home",

@@ -35,7 +35,6 @@ from draive.claude._wire import (
 )
 from draive.claude.credentials import (
     ClaudeCodeApiKey,
-    ClaudeCodeLocalLogin,
     ClaudeCodeOAuthToken,
 )
 from draive.claude.events import (
@@ -93,6 +92,7 @@ _REASON_LIMIT: Final[int] = 300
 # the error of the synthetic assistant message describing a login Claude Code can not use - the
 # result of such a run is reported as a success with ``is_error`` set (verified with 2.1.353)
 _LOGIN_FAILED: Final[str] = "authentication_failed"
+_LOGIN_UNDESCRIBED: Final[str] = "the login could not be used, with no description"
 
 
 def _drained_within(
@@ -759,7 +759,7 @@ def _login_failure(
 ) -> str:
     text: str = next(
         (block.text for block in message.message.content if isinstance(block, WireText)),
-        _LOGIN_FAILED,
+        _LOGIN_UNDESCRIBED,
     )
     return redacted(text, secrets, mask="***")[:_REASON_LIMIT]
 
@@ -783,11 +783,7 @@ def _concluded(
 
     # a login is used by Claude Code alone, only its report tells it is unusable - with other
     # credentials the result reports the failure as it is
-    if (
-        result.failed
-        and observed.login_failure is not None
-        and isinstance(launch.credential, ClaudeCodeLocalLogin)
-    ):
+    if result.failed and observed.login_failure is not None and launch.workspace.login is not None:
         raise ClaudeCodeLoginUnusable(f"Claude Code reported: {observed.login_failure}")
 
     # nothing follows the turn - its input ends and the process exits, also while the consumer
@@ -860,7 +856,8 @@ async def run_process(
         written to the launch directory of the workspace - a workspace is meant for one run, the
         launch files are written exclusively and those of an earlier run refuse the next.
     ClaudeCodeLoginUnusable
-        When the credential is a local login and Claude Code reported it can not use it - not
+        When the workspace was prepared with a local login and Claude Code reported for the
+        run itself, not for a subagent, that it can not use it - not
         logged in, expired and not renewed, or rejected - and the run failed.
     ClaudeCodeTimedOut
         When the budget of the run expired, also while initialization was not confirmed yet.
@@ -959,8 +956,9 @@ async def _streamed(
                     await _control(message, input, handlers)
                     continue
 
-                case WireAssistant(error=error) if error == _LOGIN_FAILED:
-                    # reported by no event, the result of the run follows
+                case WireAssistant(error=error, parent_tool_use_id=None) if error == _LOGIN_FAILED:
+                    # reported by no event, the result of the run follows - of the run itself
+                    # only, never of a subagent
                     observed = observed.updating(
                         login_failure=_login_failure(message, launch.redactions)
                     )

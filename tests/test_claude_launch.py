@@ -600,6 +600,7 @@ SANDBOX = {
         "envVars": [
             {"name": "CLAUDE_CODE_MESSAGING_TOKEN", "mode": "deny"},
             {"name": "CLAUDE_CONFIG_DIR", "mode": "deny"},
+            {"name": "CLAUDE_SECURESTORAGE_CONFIG_DIR", "mode": "deny"},
             {"name": "OTEL_EXPORTER_OTLP_HEADERS", "mode": "deny"},
             {"name": "ANTHROPIC_BASE_URL", "mode": "deny"},
         ]
@@ -2121,7 +2122,7 @@ def test_sandboxed_commands_get_their_home_from_a_file_of_the_launch() -> None:
     # the home applies to the sandboxed commands only, the excluded ones run outside of the sandbox
     quoted = "'/run dir/it'\"'\"'s/shell-home'"
     assert files["shell-environment.sh"] == (
-        "unset -- CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_CONFIG_DIR"
+        "unset -- CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR"
         " OTEL_EXPORTER_OTLP_HEADERS ANTHROPIC_BASE_URL\n"
         f'if [ "${{SANDBOX_RUNTIME-}}" = 1 ]; then export HOME={quoted}; fi\n'
     )
@@ -2309,12 +2310,14 @@ def test_sandboxed_commands_do_not_see_the_inherited_variables_nor_those_of_clau
         "OTHER_VALUE",
         "CLAUDE_CODE_MESSAGING_TOKEN",
         "CLAUDE_CONFIG_DIR",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
         "OTEL_EXPORTER_OTLP_HEADERS",
         "ANTHROPIC_BASE_URL",
     ]
     assert _hidden_variables(ClaudeCodeConfig(tools=("Bash",))) == [
         "CLAUDE_CODE_MESSAGING_TOKEN",
         "CLAUDE_CONFIG_DIR",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
         "OTEL_EXPORTER_OTLP_HEADERS",
         "ANTHROPIC_BASE_URL",
     ]
@@ -2340,6 +2343,7 @@ def test_configured_hidden_variables_are_added_to_the_derived_ones() -> None:
         "SERVICE_TOKEN",
         "CLAUDE_CODE_MESSAGING_TOKEN",
         "CLAUDE_CONFIG_DIR",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
         "OTEL_EXPORTER_OTLP_HEADERS",
         "ANTHROPIC_BASE_URL",
         "EXTRA_SECRET",

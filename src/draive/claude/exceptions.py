@@ -28,10 +28,12 @@ class ClaudeCodeException(AgentException):
 
 
 class ClaudeCodeUnavailable(ClaudeCodeException):
-    """Raised when Claude Code can not be started - missing binary or credentials, bad setup.
+    """Raised when Claude Code can not be started - missing binary or credentials, bad setup -
+    or can not work with its credentials.
 
     Also raised after a run delivered its result when its process, or what it left running,
-    could not be stopped. ``ClaudeCodeLoginUnusable`` is the only variant of it.
+    could not be stopped. ``ClaudeCodeLoginUnusable`` is the only variant of it, raised once
+    Claude Code reported during the run that it can not use the login.
 
     Parameters
     ----------
@@ -80,10 +82,11 @@ class ClaudeCodeSessionBusy(ClaudeCodeException):
 class ClaudeCodeLoginUnusable(ClaudeCodeUnavailable):
     """Claude Code reported the ``ClaudeCodeLocalLogin`` of a run unusable - log in again.
 
-    The run failed after Claude Code reported it could not authenticate with the login - it is
-    not logged in, the login expired and could not be renewed, or the API rejected it. draive
-    never reads nor renews a login: logging in again with ``claude /login``, as the user of the
-    login and with its configuration directory, is what helps. Still a ``ClaudeCodeUnavailable``.
+    Raised during the run, not before it starts: the run failed after Claude Code reported it
+    could not authenticate with the login - it is not logged in, the login expired and could
+    not be renewed, or the API rejected it. draive never reads nor renews a login: logging in
+    again with ``claude /login``, as the user of the login and with its configuration directory,
+    is what helps. Still a ``ClaudeCodeUnavailable``.
 
     Parameters
     ----------

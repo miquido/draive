@@ -12,10 +12,12 @@ from haiway import State, ctx
 
 from draive.claude._storage import unavailable_on_os_error
 from draive.claude.credentials import ClaudeCodeLocalLogin
+from draive.claude.exceptions import ClaudeCodeUnavailable
 from draive.utils._files import private_directory
 from draive.utils._tasks import completed
 
 __all__ = (
+    "LOGIN_VARIABLE",
     "ClaudeCodeLoginStore",
     "login_environment",
     "login_linked",
@@ -27,7 +29,7 @@ __all__ = (
 # Claude Code keeps its login where this points, the run keeps its own configuration directory.
 # A path is the store, on macOS the keychain item hashed from the path as spelled; empty is the
 # default item with its refresh lock in ``$HOME/.claude``, which works on macOS only (2.1.353)
-_VARIABLE: Final[str] = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+LOGIN_VARIABLE: Final[str] = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
 _CLAUDE: Final[str] = ".claude"
 _KEYCHAINS: Final[str] = "Library/Keychains"
 
@@ -50,33 +52,50 @@ def _keychain_platform() -> bool:
 
 
 def login_store(login: ClaudeCodeLocalLogin, /) -> ClaudeCodeLoginStore:
+    store: ClaudeCodeLoginStore
     if login.config_directory is not None:  # never empty, verified
-        return _DirectoryStore(directory=os.path.expanduser(login.config_directory))
+        store = _DirectoryStore(directory=os.path.expanduser(login.config_directory))
 
-    if configured := os.environ.get("CLAUDE_CONFIG_DIR"):  # empty is unset for Claude Code
-        return _DirectoryStore(directory=configured)
+    elif configured := os.environ.get("CLAUDE_CONFIG_DIR"):  # empty is unset for Claude Code
+        store = _DirectoryStore(directory=configured)
 
-    return _DefaultStore(directory=os.path.expanduser(f"~/{_CLAUDE}"))
+    else:
+        store = _DefaultStore(directory=os.path.expanduser(f"~/{_CLAUDE}"))
+
+    # policy: the protection of the login has to cover the store the run uses - Claude Code
+    # would resolve a relative one against the working directory of the run, not of draive
+    if not os.path.isabs(store.directory):
+        raise ClaudeCodeUnavailable(
+            f"the configuration directory of a local login has to be absolute, {store.directory!r}"
+            " is not"
+        )
+
+    return store
 
 
-def login_environment(store: ClaudeCodeLoginStore, /) -> Mapping[str, str]:
+def login_environment(
+    store: ClaudeCodeLoginStore,
+    inherited: Mapping[str, str],
+    /,
+) -> Mapping[str, str]:
     if not _keychain_platform():
-        return {_VARIABLE: store.directory}
+        return {LOGIN_VARIABLE: store.directory}
 
     # the keychain item is looked up for the account in ``USER``, as the Claude Code of the user
-    # does - a run without it finds no login (2.1.353)
-    account: Mapping[str, str] = {"USER": os.environ["USER"]} if "USER" in os.environ else {}
+    # does - a run without it finds no login (2.1.353). Taken from the environment the run
+    # inherits from
+    account: Mapping[str, str] = {"USER": inherited["USER"]} if "USER" in inherited else {}
     match store:
         case _DefaultStore():
-            return {_VARIABLE: "", **account}
+            return {LOGIN_VARIABLE: "", **account}
 
         case _DirectoryStore():
-            return {_VARIABLE: store.directory, **account}
+            return {LOGIN_VARIABLE: store.directory, **account}
 
 
 def login_protected(store: ClaudeCodeLoginStore, /) -> Sequence[str]:
     # never readable by the run - normalized, unlike the store, the keychains hold every login
-    directory: str = os.path.abspath(store.directory)
+    directory: str = os.path.normpath(store.directory)  # absolute, see ``login_store``
     if _keychain_platform():
         return (directory, os.path.expanduser(f"~/{_KEYCHAINS}"))
 

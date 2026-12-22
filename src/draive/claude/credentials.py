@@ -1,3 +1,4 @@
+import os
 from typing import Annotated, Final, final
 
 from haiway import Sensitive, State, Verifier
@@ -32,6 +33,11 @@ def _directory(
 ) -> str | None:
     if value == "":
         raise ValueError("A configuration directory can not be empty, None is the default one")
+
+    # policy: Claude Code would resolve a relative directory against the working directory of
+    # the run, not the one draive protects - the spelling is kept as it is
+    if value is not None and not os.path.isabs(os.path.expanduser(value)):
+        raise ValueError("A configuration directory has to be absolute after `~` expansion")
 
     return value
 
@@ -120,7 +126,9 @@ class ClaudeCodeLocalLogin(State):
         ``~/.claude`` otherwise. Only ``~`` is expanded, the path is used exactly as spelled: on
         macOS it selects the keychain item by its spelling, which has to be the one the Claude
         Code of the user gets as ``CLAUDE_CONFIG_DIR`` - an explicit ``~/.claude`` does not
-        select the default item.
+        select the default item. It has to be absolute once ``~`` is expanded, a relative one
+        fails the validation of the state; a relative ``CLAUDE_CONFIG_DIR`` fails the run with
+        ``ClaudeCodeUnavailable`` before it starts.
     """
 
     config_directory: Annotated[str | None, Verifier(_directory)] = None

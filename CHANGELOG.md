@@ -122,11 +122,14 @@
 - **Breaking:** `ClaudeCodeAccessToken` and `ClaudeCodeResolvedCredential` are removed,
     `ClaudeCodeLaunch.credential` is a `ClaudeCodeCredential | Missing`, and
     `ClaudeCodeWorkspace.prepare` takes `login=` (the `ClaudeCodeLocalLogin` of the run, or `None`)
-    instead of `protected=`. A launch with a local login works when its workspace was prepared with
-    that login, and fails with `ClaudeCodeUnavailable` otherwise.
-- Commands which are not sandboxed (`ClaudeCodeNoSandbox`, excluded commands) are allowed with a
-    local login and can reach the login, its refresh token included; the sandboxed `Bash` and the
-    file tools are denied the login directory (on macOS `~/Library/Keychains` as well).
+    instead of `protected=`. A launch with a local login uses the store its workspace was prepared
+    with, and fails with `ClaudeCodeUnavailable` when the workspace was prepared without one.
+- **Breaking:** the configuration directory of a `ClaudeCodeLocalLogin` has to be absolute once `~`
+    is expanded: a relative `config_directory` fails validation, a relative `CLAUDE_CONFIG_DIR`
+    fails the run with `ClaudeCodeUnavailable`.
+- With a local login the sandboxed `Bash` and the file tools are denied `~/Library/Keychains` on
+    macOS as well as the login directory, and commands do not see `CLAUDE_SECURESTORAGE_CONFIG_DIR`;
+    commands excluded from the sandbox, like those of `ClaudeCodeNoSandbox`, can reach the login.
 - With a local login on macOS every run creates or keeps a `Claude Code-write-check` item in the
     login keychain of the user, and sandboxed runs create empty directories (`bridge-spawn`,
     `daemon`, `debug`, `telemetry` and others) in the `.claude` of the run home, the `~/.claude` of

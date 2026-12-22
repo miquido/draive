@@ -141,7 +141,7 @@ async def test_connectors_are_a_part_of_the_scoped_configuration() -> None:
         assert ctx.state(ClaudeCodeConfig).connectors == ClaudeCodeAccountConnectors()
 
 
-def test_launches_refuse_connectors_with_credentials_without_the_scope() -> None:
+def test_launches_refuse_connectors_with_a_credential_other_than_a_login() -> None:
     with pytest.raises(ClaudeCodeUnavailable):
         ClaudeCodeLaunch.of(
             ClaudeCodeConfig(connectors=ClaudeCodeAccountConnectors()),
