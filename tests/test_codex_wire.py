@@ -119,7 +119,7 @@ def test_a_request_keeps_its_identifier_and_is_not_a_notification() -> None:
 
 @pytest.mark.parametrize("method", ["error", "turn/completed"])
 def test_a_terminal_notification_with_a_malformed_scope_fails_the_turn(method: str) -> None:
-    output = _Output(Turn("t", "u", None), structured=False, secrets=())
+    output = _Output(Turn("t", "u", None), structured=False, secrets=lambda: ())
 
     with pytest.raises(CodexProtocolError):
         output.step(RpcNotification(method=method, params={"threadId": 5}))
@@ -128,6 +128,6 @@ def test_a_terminal_notification_with_a_malformed_scope_fails_the_turn(method: s
 
 
 def test_another_notification_with_a_malformed_scope_is_ignored() -> None:
-    output = _Output(Turn("t", "u", None), structured=False, secrets=())
+    output = _Output(Turn("t", "u", None), structured=False, secrets=lambda: ())
 
     assert output.step(RpcNotification(method="warning", params={"threadId": 5})) == ()

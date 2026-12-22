@@ -53,6 +53,7 @@ from draive.claude.sessions import (
 )
 from draive.claude.tools import TOOLS_SERVER_KEY
 from draive.claude.workspace import ClaudeCodeWorkspace
+from draive.utils._environment import INHERITED_VARIABLES
 
 __all__ = ("ClaudeCodeLaunch",)
 
@@ -79,24 +80,7 @@ _SHELL_ENVIRONMENT_FILE: Final[str] = "shell-environment.sh"
 
 # the process gets nothing of the parent environment but these, anything else of it, i.e. the
 # markers of Claude Code running the parent, would change the behavior of the run
-_INHERITED_ENV: Final[Sequence[str]] = (
-    "PATH",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TZ",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "NO_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "no_proxy",
-    "all_proxy",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "NODE_EXTRA_CA_CERTS",
-)
+_INHERITED_ENV: Final[Sequence[str]] = (*INHERITED_VARIABLES, "TZ", "NODE_EXTRA_CA_CERTS")
 
 # the addresses of the draive tools, never reached through a proxy
 _LOOPBACK: Final[Sequence[str]] = ("127.0.0.1", "localhost")

@@ -6,7 +6,6 @@ from uuid import UUID
 import pytest
 from haiway import ValidationError
 
-from draive.codex._deadline import Deadline
 from draive.codex.sessions import (
     CodexSessions,
     SessionRecord,
@@ -14,6 +13,7 @@ from draive.codex.sessions import (
     save_session,
     session_lock,
 )
+from draive.utils._deadline import Deadline
 from draive.utils._sessions import SessionStamp
 
 THREAD = UUID("11111111-1111-4111-8111-111111111111")

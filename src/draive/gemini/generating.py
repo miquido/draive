@@ -28,10 +28,8 @@ from draive.gemini.config import (
 )
 from draive.gemini.content import block_parts, part_as_stream_elements
 from draive.gemini.utils import (
-    RATE_LIMIT_STATUS_CODE,
-    UNAVAILABLE_STATUS_CODE,
+    api_failure,
     combined_input_tokens,
-    quota_limit,
     speech_config,
     thinking_config,
 )
@@ -39,7 +37,6 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
-    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -47,9 +44,9 @@ from draive.models import (
     ModelOutputSelection,
     ModelOutputStream,
     ModelTools,
-    model_rate_limit,
     record_model_invocation,
     record_usage_metrics,
+    request_building,
 )
 
 __all__ = ("GeminiGenerating",)
@@ -70,7 +67,7 @@ _SAFETY_FINISH_REASONS: Final[frozenset[FinishReason]] = frozenset(
 
 
 class GeminiGenerating(GeminiAPI):
-    async def completion(  # noqa: C901, PLR0912, PLR0915
+    async def completion(  # noqa: C901, PLR0912
         self,
         *,
         instructions: ModelInstructions,
@@ -96,26 +93,18 @@ class GeminiGenerating(GeminiAPI):
                 thinking_level=config.thinking_level,
             )
 
-            # built before the request to let an unsupported configuration surface
-            # as itself instead of being reported as a failed generation
-            request_config: GenerateContentConfigDict = _request_config(
-                instructions=instructions,
-                tools=tools,
-                output=output,
-                config=config,
-            )
-
+            # prepare the request outside of the request handling
+            request_config: GenerateContentConfigDict
             request_content: list[dict[str, Any]]
-            try:
+            with request_building(provider="gemini", model=config.model):
+                request_config = _request_config(
+                    instructions=instructions,
+                    tools=tools,
+                    output=output,
+                    config=config,
+                )
                 # eagerly materialize to convert context errors to ModelInputInvalid here
                 request_content = list(_request_content(context))
-
-            except Exception as exc:
-                raise ModelInputInvalid(
-                    provider="gemini",
-                    model=config.model,
-                    reason=str(exc),
-                ) from exc
 
             usage_meta: GenerateContentResponseUsageMetadata | None = None
             # the client declares a plain iterator while always producing an async
@@ -193,7 +182,7 @@ class GeminiGenerating(GeminiAPI):
                         raise ModelOutputLimit(
                             provider="gemini",
                             model=config.model,
-                            max_output_tokens=0
+                            max_output_tokens=None
                             if config.max_output_tokens is Missing
                             else config.max_output_tokens,
                         )
@@ -209,27 +198,9 @@ class GeminiGenerating(GeminiAPI):
                         )
 
             except APIError as exc:
-                if exc.code == RATE_LIMIT_STATUS_CODE:
-                    raise model_rate_limit(
-                        provider="gemini",
-                        model=config.model,
-                        retry_after=None,
-                        quota_limit=quota_limit(exc),
-                    ) from exc
-
-                if exc.code == UNAVAILABLE_STATUS_CODE or exc.status == "UNAVAILABLE":
-                    # temporary capacity failures are retryable, same as rate limits
-                    raise model_rate_limit(
-                        provider="gemini",
-                        model=config.model,
-                        retry_after=None,
-                        error_code="unavailable",
-                    ) from exc
-
-                raise ModelOutputFailed(
-                    provider="gemini",
+                raise api_failure(
+                    exc,
                     model=config.model,
-                    reason=str(exc),
                 ) from exc
 
             except ModelException as exc:
@@ -413,10 +384,7 @@ def _request_config(  # noqa: C901, PLR0912
                     FunctionDeclarationDict(
                         name=tool.name,
                         description=tool.description,
-                        # tools without parameters still get an empty object schema
-                        parameters_json_schema=tool.parameters
-                        if tool.parameters is not None
-                        else {"type": "object", "properties": {}},
+                        parameters_json_schema=tool.parameters,
                     )
                     for tool in tools.specification
                 ]

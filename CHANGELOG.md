@@ -1,5 +1,129 @@
 # Changelog
 
+## 0.128.0
+
+### Breaking
+
+- `PostgresVectorIndex` raises `ValueError` instead of `AssertionError` for a non-positive
+    `mmr_multiplier`, an `attribute` that is neither a path nor a function, and a `score_threshold`
+    given without a `query`.
+- `SurrealConversationMemory` rejects the legacy offset pagination tokens, `"0"` included, with
+    `ValueError`.
+- `SurrealSessionContext.__aexit__` and `SurrealTransactionContext.__aexit__` return `bool | None`
+    and take their arguments positional-only, as `contextlib.AbstractAsyncContextManager` does;
+    implementations returning `None` still conform.
+- `ModelOutputLimit.max_output_tokens` is `int | None`: `None` when the call had no configured limit
+    (it was `0`), and the message then omits the token count.
+- `BedrockInputGuardraisConfig` and `BedrockOutputGuardraisConfig` are renamed
+    `BedrockInputGuardrailsConfig` and `BedrockOutputGuardrailsConfig`.
+- `BedrockChatConfig.guardrail`, a `BedrockGuardrail(identifier=, version=)`, replaces
+    `guardrail_identifier` and `guardrail_version`, so a half-set guardrail is no longer possible
+    (it was skipped silently).
+- An output selection a provider does not support raises `NotImplementedError` from Anthropic,
+    Ollama and Bedrock, as the other adapters do (it was `ModelOutputFailed` or
+    `ModelInputInvalid`).
+- `ModelToolFunctionSpecification.parameters` is always present and defaults to the empty object
+    schema, `None` is no longer accepted. Every adapter sends it as is; Gemini live and OpenAI
+    realtime now send the explicit empty schema for a tool without arguments.
+- Ollama and Bedrock read their config when the response stream is first consumed, as the other
+    adapters do (it was when the call was made).
+- `DecisionModel.decide` and `DecisionGeneration.decide` raise `ValueError` instead of
+    `AssertionError` for empty questions or questions with repeated identifiers, also under
+    `python -O`, which used to skip the check.
+- `ConversationCompleting` implementations receive a `max_iterations` keyword argument
+    (`int | None`, `None` for no limit) and have to honor it; an implementation still shaped as
+    before, taking `**extra`, receives it there and enforces no limit.
+- A `max_iterations` passed among the extra arguments of `Conversation.completion`, which used to
+    reach the provider, is now the limit of model and tool rounds.
+- The telemetry attribute recording the message template of `Conversation.completion` is
+    `input.template` (was `message.template`), as in every other facade.
+- A generative agent step run without an `AgentThread` in the context raises `AgentException` (was
+    `ValueError`), as the agent memory operations do; the missing context state is chained as its
+    cause.
+
+### Added
+
+- `ModelToolRequest.decoded` decodes the tool arguments received from a provider into a request.
+
+### Changed
+
+- `Surreal.transaction()` hands the failure of its scope exit, such as a task spawned within the
+    transaction which fails, to the transaction exit, which rolls back instead of committing; a
+    failed commit reaches the session exit instead of a later failure replacing it.
+- S3, SQS and CloudWatch translate AWS errors the same way: access denial is reported before a
+    missing resource when both match, and every message ends with
+    `[provider=aws_<service> operation=<operation> resource=<resource>]`. S3 messages gain that
+    suffix, SQS messages name the queue as `resource=` instead of `queue=`.
+- Tool arguments are decoded the same way in every adapter: argument errors carry the same
+    reasons, and blank or whitespace-only arguments, as well as JSON `null`, are `{}` everywhere.
+- An error while building a request, other than an unsupported capability, is `ModelInputInvalid`
+    in every completion adapter. Previously some reached the caller raw (Gemini request config,
+    Anthropic tools) or as `ModelOutputFailed` (Anthropic system, thinking and output config,
+    Ollama response format and tools).
+- Gemini generating, like Gemini live, maps errors whose message contains `RESOURCE_EXHAUSTED` or
+    `quota` to a rate limit (`ModelQuotaLimit` when the reported quota is zero, `ModelRateLimit`
+    otherwise), and errors with `UNAVAILABLE` in the message or status 503 to a retryable
+    `ModelRateLimit`.
+- Internal refactoring of the Ollama, System One and Gemini decision adapters: one owner for the
+    question keys, the expansion of a selection into one question per option and its reassembly,
+    the level criteria and the choice of the rated level. Each adapter keeps its own wire types,
+    limits and confidence.
+- `Conversation.completion(max_iterations=...)` makes the limit of model and tool rounds
+    configurable: 32 by default, `None` removes it, a value below 1 raises `ValueError` when the
+    stream starts. The limit message names the configured number.
+- `TemplatesRepository.resolved` and `TemplatesRepository.resolved_str` resolve a `Template` and
+    record its identifier under the given telemetry attribute; any other content is returned as
+    it is, without rendering braces in plain text.
+- Internal refactoring: steps, agents and conversation share one model and tools round and one
+    default iteration limit; each keeps its own loop, limit exception and telemetry scope names.
+    Conversation groups its output with `model_output_blocks`. Image and audio generation share
+    one default generator.
+- Internal refactoring of `draive.evaluators`: the LLM-judged evaluators share one helper for the
+    judge request and one for rendering a model context, with prompts, inputs and scores
+    unchanged.
+- Once the Codex app-server process exited, reads of its output wait up to one second in total for
+    more of it (was half a second), as Claude Code runs do, before a command which inherited the
+    output and holds it open no longer holds the run back; the end of its error output is waited
+    for as long.
+- Directories a Codex run creates for its session, the missing parents of
+    `CodexSessions.state_directory` included, are created readable by their owner only, as Claude
+    Code sessions are; before, missing parents got the default permissions.
+- `CodexConfig` and `CodexHTTPMCPServer` refuse a time which is not finite and positive with
+    `Value has to be a finite positive number`, and `max_output_bytes` below one with `Value has to
+    be at least 1`, as `ClaudeCodeConfig` does.
+
+### Fixed
+
+- `GuardrailsSafety.sanitize` passes a `GuardrailsFailure` of the sanitizer through instead of
+    reporting it as a blocked content `GuardrailsSafetyException`.
+- `PostgresConversationMemory` no longer returns a pagination token, and so an empty next page,
+    when the last page holds exactly `limit` turns.
+- `PostgresVectorIndex` search forwards its extra arguments to the query embedding, as the other
+    vector indexes do.
+- Gemini live no longer sends `history_config` in the session setup, which `gemini-live-1` rejects.
+    The initial history is sent as before, and both `gemini-live-1` and `gemini-4-live` recall it.
+- Claude Code events and the kept stderr tail of Claude Code and Codex runs redact secrets which
+    overlap or contain one another as one merged span, the tail also when a secret arrives split
+    across reads. Before, a shorter secret replaced first could break a longer one and leave part
+    of it in the output.
+- A Codex agent run that fails releases its run (the stream of the `CodexRunning`, with the
+    process, the session lock and the staged configuration it holds) before it yields the
+    `codex.failed` event, as the Claude Code agent does, and a failure while releasing it is added
+    as a note to the original error instead of replacing it. The default runner already released
+    on failure; this matters for `CodexRunning` implementations that release on `aclose()`.
+- A Codex structured-output answer or model catalog nested deeper than the JSON parser can follow
+    fails with `CodexProtocolError` (`Codex final message is not valid JSON`, `Invalid Codex model
+    catalog`) instead of escaping as `RecursionError`.
+- A Codex run of a session whose time runs out, or which is cancelled, while it prepares the
+    directories of the run waits for that file work before it releases its session, and still
+    fails with `CodexTimedOut`; the timeout is now reported once that work ended. Before, the
+    abandoned work could create directories in the session after the lock was released. Staging
+    the configuration is still given up at the deadline.
+- A Claude Code output line nested deeper than the JSON parser can follow is skipped as malformed,
+    as other lines which are not messages are, instead of ending the run with `RecursionError`.
+- A ChatGPT access token refreshed during a Codex run is redacted from the `codex.mcp_server` event
+    of a server which failed to start afterwards, as the token the run started with is.
+
 ## 0.127.3
 
 ### Changed

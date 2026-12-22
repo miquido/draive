@@ -3,6 +3,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from typing import Final, Literal, final
 
+from draive.utils._redaction import masked, occurrences
 from draive.utils._tasks import supervised, unwound
 
 __all__ = (
@@ -236,7 +237,7 @@ class Lines:
 class StderrTail:
     """The last bytes of an error output with known secrets redacted."""
 
-    __slots__ = ("_limit", "_secrets", "_tail")
+    __slots__ = ("_limit", "_secrets", "_tail", "_trimmed")
 
     def __init__(
         self,
@@ -251,25 +252,21 @@ class StderrTail:
             secret.encode("utf-8", "surrogateescape") for secret in secrets if secret
         ]
         self._tail: bytearray = bytearray()
+        self._trimmed: bool = False  # the beginning of the output was dropped
+
+    @property
+    def secrets(self) -> Sequence[str]:
+        """The secrets redacted, the ones hidden while the process runs included."""
+        return tuple(secret.decode("utf-8", "surrogateescape") for secret in self._secrets)
 
     def hide(
         self,
         secret: str,
         /,
     ) -> None:
-        """Redact a secret which appeared while the process runs from now on."""
+        """Redact a secret which appeared while the process runs, in what is still kept."""
         if secret:
             self._secrets.append(secret.encode("utf-8", "surrogateescape"))
-            self._redact(self._tail)
-
-    def _redact(
-        self,
-        tail: bytearray,
-        /,
-    ) -> None:
-        for secret in self._secrets:
-            if secret in tail:
-                tail[:] = bytes(tail).replace(secret, _REDACTED)
 
     async def drain(
         self,
@@ -280,24 +277,21 @@ class StderrTail:
         tail: bytearray = self._tail
         while chunk := await reader.read(_CHUNK):
             tail.extend(chunk)
-            # redacted before the tail is cut, which could leave a part of a secret behind
-            self._redact(tail)
-
-            # a tail shorter than a secret could never match it, so the secrets are kept whole
+            # kept as read, redacting a part could break a longer secret which is not complete yet
             retained: int = self._retained()
             if len(tail) > retained:
                 del tail[: len(tail) - retained]
+                self._trimmed = True
 
     def _retained(self) -> int:
-        # enough of the beginning of a secret which is not complete yet to finish it later
-        return max(self._limit, *(len(secret) - 1 for secret in self._secrets), 0)
+        # an occurrence of a secret which is not kept whole ends before the last bytes shown
+        return self._limit + max((len(secret) for secret in self._secrets), default=0)
 
     @property
     def text(self) -> str:
-        """The tail, its end redacted when it could be the beginning of a secret."""
+        """The last bytes of the output, redacted, its end too when it could begin a secret."""
         tail: bytes = bytes(self._tail)
-        for secret in self._secrets:
-            tail = tail.replace(secret, _REDACTED)
+        spans: list[tuple[int, int]] = occurrences(tail, self._secrets)
 
         # a secret split between reads is not complete yet, its beginning is not shown
         longest: int = 0
@@ -308,9 +302,31 @@ class StderrTail:
                     break
 
         if longest:
-            tail = tail[:-longest] + _REDACTED
+            spans.append((len(tail) - longest, len(tail)))
 
-        return tail[-self._limit :].decode(errors="replace").strip()
+        # a secret hidden once its beginning was dropped already, its end is not shown either
+        if self._trimmed:
+            leading: int = 0
+            for secret in self._secrets:
+                for size in range(min(len(secret) - 1, len(tail)), leading, -1):
+                    if tail.startswith(secret[-size:]):
+                        leading = size
+                        break
+
+            if leading:
+                spans.append((0, leading))
+
+        # cut on the bytes as read, a secret cut at the beginning is shown by its mask only
+        shown: int = max(len(tail) - self._limit, 0)
+        return (
+            masked(
+                tail[shown:],
+                [(max(start, shown) - shown, end - shown) for start, end in spans if end > shown],
+                mask=_REDACTED,
+            )
+            .decode(errors="replace")
+            .strip()
+        )
 
 
 async def _discarded(

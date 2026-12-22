@@ -771,6 +771,7 @@ elif scenario == "stderr_flood":
 
 elif scenario == "garbage":
     sys.stdout.write("not json at all\\n[1, 2]\\n{{}}\\n")
+    sys.stdout.write("[" * 2000000 + "]" * 2000000 + "\\n")  # deeper than the parser follows
     sys.stdout.flush()
     assistant({{"type": "text", "text": "after garbage"}})
     result(result="after garbage")

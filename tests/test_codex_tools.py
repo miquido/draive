@@ -8,10 +8,10 @@ from draive.codex import (
     CodexRequest,
     codex_agent,
 )
-from draive.codex.tools import input_parts
+from draive.codex.tools import input_parts, specifications
 from draive.multimodal import ArtifactContent, MultimodalContent
 from draive.resources import ResourceContent
-from draive.tools import tool
+from draive.tools import Toolbox, tool
 
 
 @pytest.mark.parametrize("tool_output", [False, True])
@@ -39,6 +39,28 @@ def test_inline_images_and_text_preserve_content(tool_output: bool) -> None:
 def test_unsupported_or_empty_input_is_rejected(content: MultimodalContent) -> None:
     with pytest.raises(ValueError):
         input_parts(content)
+
+
+def test_tool_parameters_reach_the_specification_as_they_are() -> None:
+    @tool
+    async def ping() -> str:
+        return "pong"
+
+    @tool
+    async def echo(text: str) -> str:
+        return text
+
+    specs = specifications(Toolbox.of(ping, echo))
+    assert [spec["inputSchema"] for spec in specs] == [
+        ping.specification.parameters,
+        echo.specification.parameters,
+    ]
+    assert specs[0]["inputSchema"] == {
+        "type": "object",
+        "properties": {},
+        "required": (),
+        "additionalProperties": False,
+    }
 
 
 def test_nonresponse_tools_are_rejected_before_launch() -> None:

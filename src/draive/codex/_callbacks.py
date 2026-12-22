@@ -3,8 +3,8 @@ from collections.abc import Awaitable, Callable
 
 from haiway import ctx
 
-from draive.codex._deadline import Deadline
 from draive.codex.types import CodexTimedOut
+from draive.utils._deadline import Deadline
 from draive.utils._tasks import abandon
 
 

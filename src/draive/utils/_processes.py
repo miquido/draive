@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from functools import partial
-from typing import final
+from typing import Final, final
 
 from haiway import Subprocess, SubprocessException, SubprocessMarker, ctx
 
@@ -10,11 +10,16 @@ from draive.utils._pipes import Lines, StderrTail, discarding
 from draive.utils._tasks import completed, supervised
 
 __all__ = (
+    "OUTPUT_DRAIN",
     "ProcessHold",
     "ProcessStartFailed",
     "ProcessStopFailed",
     "held_process",
 )
+
+# the output of a process which exited is complete once reads waited this long for more of it,
+# whoever else holds its pipe - a child which inherited it can keep it open forever
+OUTPUT_DRAIN: Final[float] = 1.0
 
 
 @final
@@ -67,15 +72,12 @@ class ProcessHold:
     def stderr(self) -> StderrTail:
         return self._stderr
 
-    async def ended(
-        self,
-        timeout: float,
-        /,
-    ) -> None:
-        """Wait up to `timeout` for the process to exit and its error output to end."""
+    async def ended(self) -> None:
+        """Wait a moment for the process to exit and its error output to end - a child which
+        inherited the error output can keep it open after the exit."""
         exiting: asyncio.Task[int] = asyncio.create_task(self._process.wait())
         try:
-            await asyncio.wait((exiting, self._draining), timeout=timeout)
+            await asyncio.wait((exiting, self._draining), timeout=OUTPUT_DRAIN)
 
         finally:
             exiting.cancel()
@@ -111,6 +113,18 @@ async def _kept(
     # on a full pipe would not end by itself
     await released.wait()
     await lines.keep()
+
+
+async def _output_ended_after_exit(
+    process: Subprocess,
+    lines: Lines,
+    /,
+) -> None:
+    # a child of the process which inherited its output keeps the pipe open after the exit, a
+    # reader would wait for it without an end. What the process wrote is read nonetheless, also
+    # by a reader which resumes much later
+    await process.wait()
+    lines.end_after_waiting(OUTPUT_DRAIN)
 
 
 async def _abandoned(
@@ -157,8 +171,10 @@ async def held_process(
     """Start a process held by a task of its own until released or until the hold is left.
 
     Leaving the hold releases the process and waits until it is stopped, also when the
-    caller is cancelled. See `Subprocess.running` for the start and the stop, `marker` has the
-    same meaning there: `None` is a fresh private one, a marker is used by this process only.
+    caller is cancelled. Once the process exited its lines end after waiting a moment for more
+    of them, also while a child holds the output open. See `Subprocess.running` for the start
+    and the stop, `marker` has the same meaning there: `None` is a fresh private one, a marker
+    is used by this process only.
     The lines of the output are limited by `output_limit` as a whole, `secrets` are redacted
     from the tail of the error output.
 
@@ -214,6 +230,7 @@ async def held_process(
     # both outputs are read until the process is stopped, nothing waits for their end
     draining: asyncio.Task[None] = asyncio.create_task(stderr.drain(process.stderr))
     keeping: asyncio.Task[None] = asyncio.create_task(_kept(lines, released))
+    ending: asyncio.Task[None] = asyncio.create_task(_output_ended_after_exit(process, lines))
     hold: ProcessHold = ProcessHold(process, lines, stderr, draining, released)
     try:
         try:
@@ -232,6 +249,6 @@ async def held_process(
             raise ProcessStopFailed(str(exc)) from exc
 
     finally:
-        for task in (draining, keeping):
+        for task in (draining, keeping, ending):
             task.cancel()
             supervised(task, failure="Reading the outputs of a held process failed")

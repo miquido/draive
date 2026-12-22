@@ -3,8 +3,6 @@ from collections.abc import (
     Awaitable,
     Callable,
     Iterable,
-    MutableMapping,
-    MutableSequence,
     Sequence,
 )
 from re import sub
@@ -13,7 +11,7 @@ from uuid import UUID, uuid4
 
 from haiway import Meta, MetaValues, ctx
 
-from draive.agents.state import AgentMemory
+from draive.agents.state import AgentMemory, current_thread
 from draive.agents.types import (
     AgentException,
     AgentExecuting,
@@ -22,17 +20,14 @@ from draive.agents.types import (
     AgentThread,
 )
 from draive.models import (
-    GenerativeModel,
     ModelInstructions,
     ModelOutput,
-    ModelOutputChunk,
     ModelOutputSelection,
     ModelReasoningChunk,
     ModelToolRequest,
     ModelToolResponse,
-    model_output_blocks,
 )
-from draive.models.types import ModelInput, ModelOutputStream, ModelToolHandling
+from draive.models.types import ModelInput, ModelToolHandling
 from draive.multimodal import (
     Multimodal,
     MultimodalContent,
@@ -43,13 +38,12 @@ from draive.multimodal import (
 from draive.skills import Skill
 from draive.steps import Step, StepState, StepStream
 from draive.tools import Tool, Toolbox, tool
+from draive.tools._round import RoundItem, completion_round
 from draive.tools.types import ToolOutputChunk
 from draive.utils import ProcessingEvent
-from draive.utils.limits import verify_max_iterations
+from draive.utils.limits import DEFAULT_MAX_ITERATIONS, verify_max_iterations
 
 __all__ = ("Agent",)
-
-_DEFAULT_MAX_ITERATIONS: int = 32
 
 
 @final
@@ -143,7 +137,7 @@ class Agent:
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
         memory: AgentMemory = AgentMemory.disabled,
         output: ModelOutputSelection = "auto",
-        max_iterations: int | None = _DEFAULT_MAX_ITERATIONS,
+        max_iterations: int | None = DEFAULT_MAX_ITERATIONS,
     ) -> Self: ...
 
     @overload
@@ -157,7 +151,7 @@ class Agent:
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
         memory: AgentMemory = AgentMemory.disabled,
         output: ModelOutputSelection = "auto",
-        max_iterations: int | None = _DEFAULT_MAX_ITERATIONS,
+        max_iterations: int | None = DEFAULT_MAX_ITERATIONS,
         meta: Meta | MetaValues | None = None,
     ) -> Self: ...
 
@@ -171,7 +165,7 @@ class Agent:
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
         memory: AgentMemory = AgentMemory.disabled,
         output: ModelOutputSelection = "auto",
-        max_iterations: int | None = _DEFAULT_MAX_ITERATIONS,
+        max_iterations: int | None = DEFAULT_MAX_ITERATIONS,
         meta: Meta | MetaValues | None = None,
     ) -> Self:
         """Create a model-backed agent using the completion-and-tools loop.
@@ -228,11 +222,10 @@ class Agent:
             identity = agent
 
         async def resolve_instructions() -> ModelInstructions:
-            if isinstance(instructions, Template):
-                ctx.record_info(attributes={"instructions.template": instructions.identifier})
-                return await TemplatesRepository.resolve_str(instructions)
-
-            return instructions
+            return await TemplatesRepository.resolved_str(
+                instructions,
+                attribute="instructions.template",
+            )
 
         return cls.steps(
             _generative_step(
@@ -340,7 +333,7 @@ class Agent:
                 toolbox=resolved_toolbox,
                 memory=memory,
                 output=output,
-                max_iterations=_DEFAULT_MAX_ITERATIONS,
+                max_iterations=DEFAULT_MAX_ITERATIONS,
             ),
             agent=identity,
         )
@@ -701,7 +694,7 @@ def _agent_tool_name(
             return f"agent_{sub(r'[^A-Za-z0-9_-]+', '_', agent_name).strip('_-')}_handover"
 
 
-def _generative_step(  # noqa: C901, PLR0915
+def _generative_step(
     *,
     identity: AgentIdentity,
     instructions: Callable[[], Awaitable[ModelInstructions]],
@@ -710,16 +703,13 @@ def _generative_step(  # noqa: C901, PLR0915
     output: ModelOutputSelection,
     max_iterations: int | None,
 ) -> Step:
-    async def step(  # noqa: C901, PLR0912, PLR0915
+    async def step(
         state: StepState,
     ) -> StepStream:
         async with ctx.scope("agent.generative"):
             resolved_instructions: ModelInstructions = await instructions()
 
-            if not ctx.contains_state(AgentThread):
-                raise ValueError("AgentThread not specified")
-
-            thread: AgentThread = ctx.state(AgentThread)
+            thread: AgentThread = current_thread()
 
             memory_tools: Sequence[Tool] | None = await memory.prepare(
                 thread=thread,
@@ -740,7 +730,7 @@ def _generative_step(  # noqa: C901, PLR0915
             )
 
             iteration: int = 0
-            while True:  # loop until we get ModelOutput without tools
+            while True:  # loop until the context ends with ModelOutput
                 if max_iterations is not None and iteration >= max_iterations:
                     raise AgentException(
                         f"Agent `{identity.name}` exceeded the limit of "
@@ -748,85 +738,36 @@ def _generative_step(  # noqa: C901, PLR0915
                     )
 
                 async with ctx.scope(f"agent.generative.turn_{iteration}"):
-                    ctx.log_debug("Generating completion...")
-                    chunks_accumulator: MutableSequence[ModelOutputChunk] = []
-
-                    completion_stream: ModelOutputStream = GenerativeModel.completion(
+                    round_stream: AsyncGenerator[RoundItem] = completion_round(
                         instructions=resolved_instructions,
-                        tools=agent_tools.model_tools(iteration=iteration),
+                        toolbox=agent_tools,
                         context=state.context,
                         output=output,
+                        iteration=iteration,
+                        extra={},
                     )
                     try:
-                        async for chunk in completion_stream:
-                            yield chunk
-                            # TODO: start handling tool requests immediately
-                            chunks_accumulator.append(chunk)
+                        async for item in round_stream:
+                            if isinstance(item, ModelOutput):
+                                state = state.appending_context(item)
+                                yield state
 
-                    finally:
-                        await completion_stream.aclose()
-
-                    model_output: ModelOutput = ModelOutput.of(
-                        *model_output_blocks(chunks_accumulator)
-                    )
-
-                    state = state.appending_context(model_output)
-                    yield state
-
-                    tool_requests: Sequence[ModelToolRequest] = model_output.tool_requests
-                    if not tool_requests:
-                        break  # end of loop
-
-                    ctx.log_debug("...handling tool requests...")
-
-                    responses: MutableSequence[ModelToolResponse] = []
-                    tools_output_accumulator: MutableMapping[
-                        str, MutableSequence[MultimodalContentPart]
-                    ] = {}
-                    tools_stream = agent_tools.handle(tool_requests)
-                    try:
-                        async for chunk in tools_stream:
-                            if isinstance(chunk, ModelToolResponse):
-                                responses.append(chunk)
-                                yield chunk
-
-                            elif isinstance(chunk, ProcessingEvent):
-                                yield chunk
+                            elif isinstance(item, ModelInput):
+                                # tool responses, tools output may follow within the round
+                                state = state.appending_context(item)
 
                             else:
-                                tools_output_accumulator.setdefault(
-                                    chunk.meta.get_str("request", default=""), []
-                                ).append(chunk)
-                                yield chunk
+                                yield item
 
                     finally:
-                        await tools_stream.aclose()
+                        await round_stream.aclose()
 
-                    ctx.log_debug("...received tool responses...")
+                    if isinstance(state.context[-1], ModelOutput):
+                        break  # model output without tools or tools output, end of loop
 
-                    if tools_output_accumulator:  # tools direct result
-                        ctx.log_debug("...tools generated output...")
-                        state = state.appending_context(
-                            ModelInput.of(*responses),
-                            ModelOutput.of(
-                                MultimodalContent.of(
-                                    *(
-                                        part
-                                        for parts in tools_output_accumulator.values()
-                                        for part in parts
-                                    )
-                                )
-                            ),
-                        )
-                        yield state
-                        break  # end of loop
+                    yield state  # tool responses, continue next iteration
 
-                    else:  # regular tools result
-                        state = state.appending_context(
-                            ModelInput.of(*responses),
-                        )
-                        yield state
-                        iteration += 1  # continue next iteration
+                iteration += 1
 
             await memory.remember(
                 thread=thread,

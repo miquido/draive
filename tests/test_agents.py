@@ -3,7 +3,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from haiway import Meta, ctx
+from haiway import ContextStateMissing, Meta, ctx
 
 from draive import Agent, AgentIdentity, AgentMessage
 from draive.agents import AgentException, AgentMemory, AgentsGroup, AgentThread, AgentUnavailable
@@ -619,3 +619,25 @@ def test_generative_agent_rejects_non_positive_iteration_limit(max_iterations: i
 
 def test_generative_agent_accepts_unlimited_iterations() -> None:
     Agent.generative("helper", instructions="Use tools", max_iterations=None)
+
+
+@pytest.mark.asyncio
+async def test_generative_step_requires_agent_thread() -> None:
+    from draive.agents.agent import _generative_step  # pyright: ignore[reportPrivateUsage]
+
+    async def instructions() -> str:
+        return "Use tools"
+
+    step = _generative_step(
+        identity=AgentIdentity.of(name="helper"),
+        instructions=instructions,
+        toolbox=Toolbox.empty,
+        memory=AgentMemory.disabled,
+        output="auto",
+        max_iterations=None,
+    )
+    async with ctx.scope("test"):  # no AgentThread bound
+        with pytest.raises(AgentException, match="agent steps and memory operations") as raised:
+            _ = [chunk async for chunk in step.stream()]
+
+    assert isinstance(raised.value.__cause__, ContextStateMissing)

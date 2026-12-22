@@ -198,6 +198,8 @@ async def test_queue_url_is_used_directly() -> None:
         ("InvalidAccessKeyId", 403, AWSAccessDenied),
         ("Anything", 401, AWSAccessDenied),
         ("Throttling", 400, AWSError),
+        # access is checked before a missing resource
+        ("NoSuchQueue", 403, AWSAccessDenied),
     ),
 )
 async def test_errors_are_translated(
@@ -216,7 +218,7 @@ async def test_errors_are_translated(
 
     assert type(raised.value) is expected
     assert "provider=aws_sqs" in str(raised.value)
-    assert "queue=jobs" in str(raised.value)
+    assert "resource=jobs" in str(raised.value)
 
 
 @pytest.mark.asyncio

@@ -3,7 +3,7 @@ from collections.abc import Collection, Sequence
 from typing import Any, ClassVar, Self, final
 from uuid import UUID
 
-from haiway import Disposable, Meta, MetaValues, State, ctx
+from haiway import ContextMissing, ContextStateMissing, Disposable, Meta, MetaValues, State, ctx
 
 from draive._constant import class_constant
 from draive.agents.types import (
@@ -347,7 +347,7 @@ class AgentMemory(State):
         ) -> StepState:
             return state.replacing_context(
                 await self._recalling(
-                    _current_thread(),
+                    current_thread(),
                     state.context,
                     **extra,
                 )
@@ -416,7 +416,7 @@ class AgentMemory(State):
             state: StepState,
         ) -> StepState:
             await self._remembering(
-                _current_thread(),
+                current_thread(),
                 state.context,
                 **extra,
             )
@@ -426,15 +426,16 @@ class AgentMemory(State):
         return remember
 
 
-def _current_thread() -> AgentThread:
+def current_thread() -> AgentThread:
     try:
         return ctx.state(AgentThread)
 
-    except Exception:
+    except (ContextMissing, ContextStateMissing) as exc:
         raise AgentException(
-            "AgentThread is not available in the current context - memory operations require"
-            " an active agent thread bound in scope, e.g. by running within an Agent."
-        ) from None
+            "AgentThread is not available in the current context - agent steps and memory"
+            " operations require an active agent thread bound in scope, e.g. by running"
+            " within an Agent."
+        ) from exc
 
 
 async def _prepare(

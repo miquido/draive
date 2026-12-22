@@ -12,7 +12,8 @@ import pytest
 from haiway import BasicValue, SubprocessException, SubprocessMarker
 from haiway.helpers import processes as haiway_processes
 
-from draive.codex._deadline import Deadline
+from draive.codex import process as codex_process
+from draive.codex._commit import Commit
 from draive.codex.process import CodexConnection, Turn, connect
 from draive.codex.types import (
     CodexEnded,
@@ -22,6 +23,7 @@ from draive.codex.types import (
     CodexTimedOut,
     CodexUnavailable,
 )
+from draive.utils._deadline import Deadline
 from tests._codex_cli import directories_in, write_fake_codex
 
 
@@ -136,7 +138,7 @@ async def test_process_exit_ends_the_output_a_command_holds_open(tmp_path: Path)
     try:
         async with _connection(tmp_path, scenario="inherited", timeout=5) as connection:
             with pytest.raises(CodexEnded) as raised:
-                await asyncio.wait_for(connection.receive(), 2)
+                await asyncio.wait_for(connection.receive(), 4)  # two drains of the output
         assert raised.value.exit_code == 3
     finally:
         _kill(tmp_path / "child.pid")
@@ -606,6 +608,46 @@ async def test_abandoned_config_write_never_lands_in_the_reused_directory(
         await asyncio.to_thread(_until_quiet, config)
         assert (config / "config.toml").read_text() == "next = true\n"
         assert [path.name for path in config.iterdir()] == ["config.toml"]
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_abandoned_config_write_failing_later_is_not_left_unretrieved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import threading
+
+    release = threading.Event()
+    original = codex_process._write_config
+
+    def stalled(directory: str, files: Mapping[str, str], commit: Commit) -> None:
+        release.wait(5)
+        original(directory, files, commit)
+
+    monkeypatch.setattr(codex_process, "_write_config", stalled)
+    unhandled: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: unhandled.append(context))
+    directory = tmp_path / "root" / "config"
+    directory.mkdir(parents=True)
+    try:
+        with pytest.raises(CodexTimedOut):  # given up while the worker waits
+            await codex_process._stage(
+                str(directory), {"config.toml": "x = 1\n"}, deadline=Deadline.after(0.05)
+            )
+
+        (worker,) = (
+            task for task in asyncio.all_tasks() if task.get_coro().__qualname__ == "to_thread"
+        )
+        directory.rmdir()  # the run removed its directories meanwhile, the worker fails then
+        directory.parent.rmdir()
+        release.set()
+        await asyncio.wait((worker,))
+        del worker
+        gc.collect()  # a failure nobody retrieved is reported once its task is collected
+        assert unhandled == []
+
     finally:
         release.set()
 

@@ -1,10 +1,12 @@
 import asyncio
 import json
 import os
+import tempfile
 import time
 import tomllib
 from collections.abc import AsyncGenerator, Mapping
 from pathlib import Path
+from types import TracebackType
 from typing import Any
 from uuid import uuid4
 
@@ -27,12 +29,14 @@ from draive.codex import (
     CodexUnavailable,
     codex_agent,
 )
-from draive.codex._deadline import Deadline
+from draive.codex import process as codex_process
+from draive.codex._commit import Commit
 from draive.codex.process import connect
 from draive.codex.sessions import session_lock
 from draive.multimodal import MultimodalContentPart, Template, TemplatesRepository, TextContent
 from draive.tools import tool
 from draive.utils import ProcessingEvent
+from draive.utils._deadline import Deadline
 from tests._codex_agent_cli import write_fake_agent_codex
 from tests._codex_cli import directories_in, write_fake_codex
 
@@ -162,6 +166,66 @@ async def test_failure_during_stream_close_propagates_without_event() -> None:
                 break
         with pytest.raises(CodexFailed, match="cleanup failure"):
             await stream.aclose()
+
+
+class _HeldStream(AsyncGenerator[MultimodalContentPart | ProcessingEvent]):
+    # unlike a native generator, it still holds its resources after failing, until closed
+    def __init__(self, closing: Exception | None = None) -> None:
+        self.closing = closing
+        self.closed = False
+
+    async def asend(self, value: None) -> MultimodalContentPart | ProcessingEvent:
+        raise CodexFailed("failure")
+
+    async def athrow(
+        self,
+        typ: type[BaseException] | BaseException,
+        val: object = None,
+        tb: TracebackType | None = None,
+        /,
+    ) -> MultimodalContentPart | ProcessingEvent:
+        raise typ if isinstance(typ, BaseException) else typ()
+
+    async def aclose(self) -> None:
+        self.closed = True
+        if self.closing is not None:
+            raise self.closing
+
+
+@pytest.mark.asyncio
+async def test_failure_event_follows_stream_release() -> None:
+    stream = _HeldStream()
+    closed_at_event: list[bool] = []
+    async with ctx.scope(
+        "test",
+        CodexRunner(
+            binary="unused", credential=CodexApiKey(value="dummy"), running=lambda _: stream
+        ),
+    ):
+        with pytest.raises(CodexFailed, match="failure"):
+            async for chunk in codex_agent("held").call(input="hello"):
+                if isinstance(chunk, ProcessingEvent) and chunk.event == "codex.failed":
+                    closed_at_event.append(stream.closed)
+    assert closed_at_event == [True]
+
+
+@pytest.mark.asyncio
+async def test_failure_survives_stream_release_failure() -> None:
+    stream = _HeldStream(closing=RuntimeError("cleanup"))
+    events: list[ProcessingEvent] = []
+    async with ctx.scope(
+        "test",
+        CodexRunner(
+            binary="unused", credential=CodexApiKey(value="dummy"), running=lambda _: stream
+        ),
+    ):
+        with pytest.raises(CodexFailed, match="failure") as failure:
+            async for chunk in codex_agent("held").call(input="hello"):
+                if isinstance(chunk, ProcessingEvent):
+                    events.append(chunk)
+    assert failure.value.__notes__ == ["Cleanup failed with RuntimeError"]
+    assert [event.event for event in events] == ["codex.failed"]
+    assert events[0].meta == {"error": "CodexFailed"}
 
 
 @pytest.mark.asyncio
@@ -509,20 +573,102 @@ async def test_handler_local_timeout_is_not_invocation_timeout(
 
 
 @pytest.mark.asyncio
-async def test_directory_preparation_obeys_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("ended", ["deadline", "cancelled"])
+async def test_directory_preparation_left_unfinished_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ended: str
 ) -> None:
+    # the run removes its temporary root once it gave up, a worker still preparing the
+    # directories within it must not recreate any of it afterwards
+    system = tmp_path / "system"
+    system.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(system))
     original_mkdir = Path.mkdir
 
     def stalled(
         self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
     ) -> None:
         if "draive-codex-" in str(self):  # inside the workspace, not its creation
-            time.sleep(0.6)
+            time.sleep(0.1)
+        original_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    async def run(timeout: float) -> None:
+        _ = [
+            chunk
+            async for chunk in codex_agent(
+                "stalled", config=_config(tmp_path).updating(timeout=timeout)
+            ).call(input="hello")
+        ]
+
+    monkeypatch.setattr(Path, "mkdir", stalled)
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
+        ),
+    ):
+        if ended == "deadline":
+            with pytest.raises(CodexTimedOut):
+                await run(0.05)
+
+        else:
+            running = asyncio.create_task(run(30))
+            await asyncio.sleep(0.05)
+            running.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+
+    await asyncio.sleep(1.5)  # longer than a worker creating every directory takes
+    assert list(system.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_configuration_staged_past_the_deadline_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    system = tmp_path / "system"
+    system.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(system))
+    original_write = codex_process._write_config
+
+    def stalled(directory: str, files: Mapping[str, str], commit: Commit) -> None:
+        time.sleep(1.5)  # the abandoned worker goes on once the run removed its root
+        original_write(directory, files, commit)
+
+    monkeypatch.setattr(codex_process, "_write_config", stalled)
+    async with ctx.scope(
+        "test",
+        disposables=(
+            Codex(binary=write_fake_agent_codex(tmp_path), credential=CodexApiKey(value="dummy")),
+        ),
+    ):
+        with pytest.raises(CodexTimedOut, match="configuration"):
+            _ = [
+                chunk
+                async for chunk in codex_agent(
+                    "stalled", config=_config(tmp_path).updating(timeout=1.0)
+                ).call(input="hello")
+            ]
+    await asyncio.sleep(2)  # longer than the stalled worker takes
+    assert list(system.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_session_directory_preparation_past_the_deadline_ends_before_the_lock_is_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the next run of the session prepares the same directories once it holds the lock, a
+    # worker of this one must not write into them anymore
+    state = tmp_path / "state"
+    original_mkdir = Path.mkdir
+
+    def stalled(
+        self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+    ) -> None:
+        if self.parent.parent.name == "runs":  # the directories of the run, not its root
+            time.sleep(0.4)
         original_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
 
     monkeypatch.setattr(Path, "mkdir", stalled)
-    started = time.monotonic()
     async with ctx.scope(
         "test",
         disposables=(
@@ -533,10 +679,15 @@ async def test_directory_preparation_obeys_deadline(
             _ = [
                 chunk
                 async for chunk in codex_agent(
-                    "stalled", config=_config(tmp_path).updating(timeout=0.1)
-                ).call(input="hello")
+                    "stalled",
+                    sessions=CodexSessions(state_directory=str(state)),
+                    config=_config(tmp_path).updating(timeout=0.3),
+                ).call(thread=uuid4(), input="hello")
             ]
-    assert time.monotonic() - started < 0.5
+    (root,) = (state / "runs").iterdir()
+    returned = sorted(path.name for path in root.iterdir())
+    await asyncio.sleep(3)  # longer than a worker creating every directory takes
+    assert sorted(path.name for path in root.iterdir()) == returned
 
 
 @pytest.mark.asyncio

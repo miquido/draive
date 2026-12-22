@@ -5,7 +5,7 @@ from typing import Any, Literal
 from haiway import asynchronous, ctx
 
 from draive.bedrock.api import BedrockAPI
-from draive.bedrock.config import BedrockInputGuardraisConfig, BedrockOutputGuardraisConfig
+from draive.bedrock.config import BedrockInputGuardrailsConfig, BedrockOutputGuardrailsConfig
 from draive.guardrails import GuardrailsFailure, GuardrailsModerationException
 from draive.models import record_guardrails_invocation
 from draive.multimodal import Multimodal, MultimodalContent, TextContent
@@ -60,113 +60,94 @@ class BedrockGuardrails(BedrockAPI):
         content: Multimodal,
         /,
         *,
-        config: BedrockInputGuardraisConfig | None = None,
+        config: BedrockInputGuardrailsConfig | None = None,
         **extra: Any,
     ) -> None:
-        guardrails_config: BedrockInputGuardraisConfig = config or ctx.state(
-            BedrockInputGuardraisConfig
+        await self._content_verification(
+            content,
+            source="input",
+            config=config or ctx.state(BedrockInputGuardrailsConfig),
         )
-        async with ctx.scope("guardrails.invocation"):
-            record_guardrails_invocation(
-                provider="bedrock",
-                identifier=guardrails_config.guardrail_identifier,
-                version=guardrails_config.guardrail_version,
-                source="input",
-            )
-
-            content = MultimodalContent.of(content)
-            # converted within the scope - the verification runs outside of the context
-            moderated_content: list[dict[str, Any]] = self._convert_content(
-                content,
-                qualifier="query",
-            )
-            if not moderated_content:
-                return  # nothing to verify, the service rejects empty content
-
-            await self._content_input_verification(
-                content,
-                moderated_content,
-                config=guardrails_config,
-            )
-
-    @asynchronous
-    def _content_input_verification(
-        self,
-        content: MultimodalContent,
-        moderated_content: list[dict[str, Any]],
-        /,
-        *,
-        config: BedrockInputGuardraisConfig,
-        **extra: Any,
-    ) -> None:
-        response: dict[str, Any] = self._client.apply_guardrail(
-            guardrailIdentifier=config.guardrail_identifier,
-            guardrailVersion=config.guardrail_version,
-            source="INPUT",
-            content=moderated_content,
-        )
-
-        if response.get("action") == "GUARDRAIL_INTERVENED":
-            raise GuardrailsModerationException(
-                f"Content violated guardrails ({config.guardrail_identifier}) rules",
-                violations=_violations(response, default=config.guardrail_identifier),
-                content=content,
-            )
 
     async def content_output_verification(
         self,
         content: Multimodal,
         /,
         *,
-        config: BedrockOutputGuardraisConfig | None = None,
+        config: BedrockOutputGuardrailsConfig | None = None,
         **extra: Any,
     ) -> None:
-        guardrails_config: BedrockOutputGuardraisConfig = config or ctx.state(
-            BedrockOutputGuardraisConfig
+        await self._content_verification(
+            content,
+            source="output",
+            config=config or ctx.state(BedrockOutputGuardrailsConfig),
         )
+
+    async def _content_verification(
+        self,
+        content: Multimodal,
+        /,
+        *,
+        source: Literal["input", "output"],
+        config: BedrockInputGuardrailsConfig | BedrockOutputGuardrailsConfig,
+    ) -> None:
         async with ctx.scope("guardrails.invocation"):
             record_guardrails_invocation(
                 provider="bedrock",
-                identifier=guardrails_config.guardrail_identifier,
-                version=guardrails_config.guardrail_version,
-                source="output",
+                identifier=config.guardrail_identifier,
+                version=config.guardrail_version,
+                source=source,
             )
 
             content = MultimodalContent.of(content)
             # converted within the scope - the verification runs outside of the context
             moderated_content: list[dict[str, Any]] = self._convert_content(
                 content,
-                qualifier="guard_content",
+                qualifier="query" if source == "input" else "guard_content",
             )
             if not moderated_content:
                 return  # nothing to verify, the service rejects empty content
 
-            await self._content_output_verification(
+            await self._apply_guardrail(
                 content,
                 moderated_content,
-                config=guardrails_config,
+                source=source,
+                config=config,
             )
 
     @asynchronous
-    def _content_output_verification(
+    def _apply_guardrail(
         self,
         content: MultimodalContent,
         moderated_content: list[dict[str, Any]],
         /,
         *,
-        config: BedrockOutputGuardraisConfig,
-        **extra: Any,
+        source: Literal["input", "output"],
+        config: BedrockInputGuardrailsConfig | BedrockOutputGuardrailsConfig,
     ) -> None:
-        response: dict[str, Any] = self._client.apply_guardrail(
-            guardrailIdentifier=config.guardrail_identifier,
-            guardrailVersion=config.guardrail_version,
-            source="OUTPUT",
-            content=moderated_content,
-            outputScope="INTERVENTIONS",
-        )
+        response: dict[str, Any]
+        reason: str | None
+        match source:
+            case "input":
+                response = self._client.apply_guardrail(
+                    guardrailIdentifier=config.guardrail_identifier,
+                    guardrailVersion=config.guardrail_version,
+                    source="INPUT",
+                    content=moderated_content,
+                )
+                reason = None
+
+            case "output":
+                response = self._client.apply_guardrail(
+                    guardrailIdentifier=config.guardrail_identifier,
+                    guardrailVersion=config.guardrail_version,
+                    source="OUTPUT",
+                    content=moderated_content,
+                    outputScope="INTERVENTIONS",
+                )
+                reason = response.get("actionReason")
 
         if response.get("action") == "GUARDRAIL_INTERVENED":
-            reason: str | None = response.get("actionReason")
             raise GuardrailsModerationException(
                 f"Content violated guardrails ({config.guardrail_identifier}) rules"
                 if reason is None

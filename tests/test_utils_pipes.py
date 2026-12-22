@@ -6,6 +6,7 @@ import signal
 import sys
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager, suppress
+from random import Random
 from typing import Any
 
 import pytest
@@ -90,6 +91,26 @@ async def test_tail_redacts_a_secret_hidden_after_it_was_read() -> None:
 
 
 @pytest.mark.asyncio
+async def test_tail_redacts_the_end_of_a_secret_hidden_after_its_beginning_was_dropped() -> None:
+    tail = StderrTail(limit=16)
+
+    await _drained(tail, b"x" * 10 + b"LATE-SECRET" + b" and the rest")
+    tail.hide("LATE-SECRET")
+
+    assert tail.text == "*** and the rest"
+
+
+@pytest.mark.asyncio
+async def test_tail_shows_an_output_which_begins_like_the_end_of_a_secret() -> None:
+    tail = StderrTail(limit=32)
+
+    await _drained(tail, b"SECRET and the rest")
+    tail.hide("LATE-SECRET")
+
+    assert tail.text == "SECRET and the rest"
+
+
+@pytest.mark.asyncio
 async def test_tail_redacts_a_secret_split_between_reads() -> None:
     tail = StderrTail(("SECRET-VALUE",))
 
@@ -125,6 +146,7 @@ async def test_tail_redacts_a_secret_with_an_undecodable_byte_as_written() -> No
     await _drained(tail, b"a token-\xff b late-\xfe c")
 
     assert tail.text == "a *** b *** c"
+    assert tail.secrets == ("token-\udcff", "late-\udcfe")  # as they were given
 
 
 @pytest.mark.asyncio
@@ -146,6 +168,112 @@ async def test_tail_redacts_a_secret_longer_than_its_limit() -> None:
     assert tail.text == "*** done"
     assert "LIMIT" not in tail.text
     assert "SECRET" not in tail.text
+
+
+@pytest.mark.asyncio
+async def test_tail_redacts_a_secret_containing_another_one() -> None:
+    tail = StderrTail(("sk-123", "Authorization=Bearer sk-123,x-team=secret"))
+
+    await _drained(tail, b"failed: Authorization=Bearer sk-123,x-team=secret done")
+
+    assert tail.text == "failed: *** done"
+
+
+@pytest.mark.asyncio
+async def test_tail_redacts_a_split_secret_containing_one_complete_before_the_split() -> None:
+    tail = StderrTail(("sk-123", "Authorization=Bearer sk-123,x-team=secret"))
+
+    await _drained(tail, b"failed: Authorization=Bearer sk-123,x-te", b"am=secret done")
+
+    assert tail.text == "failed: *** done"
+
+
+def _expected_tail(stream: bytes, secrets: Sequence[bytes], limit: int) -> str:
+    # the last bytes of the whole output, every byte of a secret or of a beginning of one at
+    # the end covered, each run of covered bytes shown as one mask
+    covered: list[bool] = [False] * len(stream)
+    for secret in secrets:
+        for start in range(len(stream) - len(secret) + 1):
+            if stream.startswith(secret, start):
+                covered[start : start + len(secret)] = [True] * len(secret)
+
+    beginning: int = max(
+        (
+            size
+            for secret in secrets
+            for size in range(1, len(secret))
+            if stream.endswith(secret[:size])
+        ),
+        default=0,
+    )
+    covered[len(stream) - beginning :] = [True] * beginning
+
+    shown: bytearray = bytearray()
+    for position in range(max(0, len(stream) - limit), len(stream)):
+        if not covered[position]:
+            shown.append(stream[position])
+
+        elif position == max(0, len(stream) - limit) or not covered[position - 1]:
+            shown.extend(b"***")
+
+    return shown.decode(errors="replace").strip()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", range(12))
+async def test_tail_of_chunks_equals_the_redacted_tail_of_the_whole_output(seed: int) -> None:
+    random = Random(seed)
+    for _ in range(40):
+        # secrets cut from one text overlap and contain one another
+        base: str = "".join(random.choices("abc-", k=random.randint(3, 24)))
+        secrets: list[str] = []
+        for _ in range(random.randint(1, 4)):
+            start: int = random.randrange(len(base))
+            secrets.append(base[start : random.randint(start + 1, len(base))])
+
+        pieces: list[str] = []
+        for _ in range(random.randint(1, 8)):
+            match random.randrange(3):
+                case 0:
+                    pieces.append(random.choice(secrets))
+
+                case 1:
+                    start = random.randrange(len(base))
+                    pieces.append(base[start : random.randint(start + 1, len(base))])
+
+                case _:
+                    pieces.append("".join(random.choices("abc- ", k=random.randint(0, 6))))
+
+        stream: bytes = "".join(pieces).encode()
+        cuts: list[int] = sorted(
+            random.sample(range(1, len(stream) + 1), random.randint(0, min(5, len(stream))))
+        )
+        chunks: list[bytes] = [
+            stream[start:end]
+            for start, end in zip([0, *cuts], [*cuts, len(stream)], strict=True)
+            if end > start
+        ]
+        limit: int = random.choice((4, 5, 8, 11, 16, 40))
+
+        hidden: int = random.randint(0, len(secrets))
+        tail = StderrTail(secrets[:hidden], limit=limit)
+        for secret in secrets[hidden:]:
+            tail.hide(secret)
+
+        reader = asyncio.StreamReader()
+        draining = asyncio.create_task(tail.drain(reader))
+        for chunk in chunks:
+            reader.feed_data(chunk)
+            await asyncio.sleep(0)  # each chunk is read on its own
+            await asyncio.sleep(0)
+
+        reader.feed_eof()
+        await asyncio.wait_for(draining, 5)
+
+        case = f"{secrets=} {chunks=} {limit=}"
+        assert tail.text == _expected_tail(stream, [s.encode() for s in secrets], limit), case
+        for secret in secrets:
+            assert secret not in tail.text, case
 
 
 @pytest.mark.asyncio

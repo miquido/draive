@@ -4,8 +4,8 @@ import pytest
 from google.genai.errors import APIError
 from haiway import ctx
 
-from draive.gemini.utils import quota_limit
-from draive.models import ModelQuotaLimit, ModelRateLimit, model_rate_limit
+from draive.gemini.utils import api_failure, quota_limit
+from draive.models import ModelOutputFailed, ModelQuotaLimit, ModelRateLimit, model_rate_limit
 
 
 @pytest.mark.asyncio
@@ -45,3 +45,22 @@ async def test_only_explicit_zero_quota_is_non_retryable(value: Any, wrapped: bo
 )
 def test_unstructured_or_unrecognized_details_do_not_establish_zero_quota(payload: Any) -> None:
     assert quota_limit(APIError(429, payload)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        (APIError(429, {"error": {"message": "slow down"}}), ModelRateLimit),
+        (APIError(400, {"error": {"status": "RESOURCE_EXHAUSTED"}}), ModelRateLimit),
+        (APIError(1011, {"error": {"message": "Quota exceeded"}}), ModelRateLimit),
+        (APIError(503, {"error": {"message": "overloaded"}}), ModelRateLimit),
+        (APIError(400, {"error": {"status": "UNAVAILABLE"}}), ModelRateLimit),
+        (APIError(400, {"error": {"message": "bad request"}}), ModelOutputFailed),
+    ],
+)
+async def test_api_failure_translates_sdk_errors(error: APIError, expected: type) -> None:
+    async with ctx.scope("test"):
+        failure = api_failure(error, model="test")
+
+    assert isinstance(failure, expected)

@@ -1,5 +1,4 @@
-import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from itertools import chain
 from typing import Any, NoReturn, cast, final
 from uuid import UUID
@@ -7,12 +6,9 @@ from uuid import UUID
 from haiway import Paginated, Pagination, ctx
 from haiway.postgres import Postgres, PostgresConnection, PostgresRow
 
+from draive.conversation._turns import decoded_turn
 from draive.conversation.state import ConversationMemory
-from draive.conversation.types import (
-    ConversationAssistantTurn,
-    ConversationTurn,
-    ConversationUserTurn,
-)
+from draive.conversation.types import ConversationTurn
 from draive.models import ModelContext
 from draive.postgres._transaction import postgres_transaction
 
@@ -200,23 +196,6 @@ class PostgresConversationMemory:
         raise RuntimeError("PostgresConversationMemory instantiation is forbidden")
 
 
-def _turn_from_row(
-    row: PostgresRow,
-    /,
-) -> ConversationTurn:
-    payload: str = cast(str, row["payload"])
-    parsed: Mapping[str, object] = cast(Mapping[str, object], json.loads(payload))
-
-    turn_kind: object | None = parsed.get("turn")
-    if turn_kind == "user":
-        return ConversationUserTurn.from_json(payload)
-
-    if turn_kind == "assistant":
-        return ConversationAssistantTurn.from_json(payload)
-
-    raise ValueError(f"Unsupported conversation turn payload: {turn_kind}")
-
-
 async def _recall(
     *,
     thread_id: str,
@@ -239,7 +218,7 @@ async def _recall(
         thread_id,
     )
 
-    return tuple(_turn_from_row(row) for row in rows)
+    return tuple(decoded_turn(cast(str, row["payload"])) for row in rows)
 
 
 async def _fetch_turns(
@@ -303,7 +282,7 @@ async def _fetch_turns(
                 identifier ASC;
             """,  # nosec: B608
             thread_id,
-            pagination.limit,
+            pagination.limit + 1,
         )
 
     else:
@@ -360,14 +339,16 @@ async def _fetch_turns(
             """,  # nosec: B608
             thread_id,
             cursor,
-            pagination.limit,
+            pagination.limit + 1,
         )
 
+    # one row past the limit is fetched only to learn that an older page exists
+    page_rows: Sequence[PostgresRow] = rows[-pagination.limit :]
     next_token: UUID | None = None
-    if len(rows) >= pagination.limit:
-        next_token = rows[0].get_uuid("identifier", required=True)
+    if len(rows) > pagination.limit:
+        next_token = page_rows[0].get_uuid("identifier", required=True)
 
     return Paginated[ConversationTurn](
-        (_turn_from_row(row) for row in rows),
+        (decoded_turn(cast(str, row["payload"])) for row in page_rows),
         pagination=pagination.with_token(next_token),
     )

@@ -6,7 +6,7 @@ from contextlib import AbstractAsyncContextManager
 from copy import copy
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import Any, Final, Literal, cast, final
+from typing import Any, Final, Literal, final
 from uuid import UUID, uuid4
 
 from haiway import Meta, Missing, State, ctx, without_missing
@@ -214,40 +214,17 @@ class OpenAIRealtime(OpenAIAPI):
                                     if event.item.status != "completed":
                                         continue  # skip unfinished tool calls
 
-                                    arguments: Mapping[str, Any] | None
-                                    try:
-                                        decoded: Any = (
-                                            json.loads(event.item.arguments)
-                                            if event.item.arguments
-                                            else None
-                                        )
-                                        if decoded is not None and not isinstance(decoded, Mapping):
-                                            raise TypeError(
-                                                "Tool arguments have to be an object,"
-                                                f" received {type(decoded).__name__}"
-                                            )
-
-                                        arguments = cast(Mapping[str, Any] | None, decoded)
-
-                                    except Exception as exc:
-                                        raise ModelOutputInvalid(
-                                            provider="openai",
-                                            model=config.model,
-                                            reason=(
-                                                "Tool arguments decoding error - "
-                                                f"{type(exc).__name__}: {exc}"
-                                            ),
-                                        ) from exc
-
                                     call_id: str = event.item.call_id or str(uuid4())
                                     tool_calls.requested(
                                         call_id,
                                         response_id=event.response_id,
                                     )
-                                    return ModelToolRequest.of(
+                                    return ModelToolRequest.decoded(
                                         call_id,
                                         tool=event.item.name,
-                                        arguments=arguments,
+                                        arguments=event.item.arguments,
+                                        provider="openai",
+                                        model=config.model,
                                         meta={  # using predefined meta keys
                                             "identifier": event.item.id,
                                             "item_id": event.item.id,
@@ -939,7 +916,7 @@ def _prepare_session_config(
                     "type": "function",
                     "name": tool.name,
                     "description": tool.description or Missing,
-                    "parameters": tool.parameters or Missing,
+                    "parameters": tool.parameters,
                 },
                 typed=RealtimeFunctionToolParam,
             )

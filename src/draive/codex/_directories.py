@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import NamedTuple, final
 
-from draive.utils._files import remove_tree
+from draive.utils._files import private_directory, remove_tree
 
 
 @final
@@ -27,6 +27,7 @@ class Directories(NamedTuple):
                 raise OSError("Unable to clear the Codex temporary directory")
         for path in (home, config, temporary, shell_home, shell_temporary):
             private_directory(path)
+            path.chmod(0o700)  # reused directories stay private as well
         if configured is None:
             workspace = root / "workspace"
             workspace.mkdir(mode=0o700, exist_ok=True)
@@ -42,9 +43,3 @@ class Directories(NamedTuple):
             shell_home=str(shell_home),
             shell_temporary=str(shell_temporary),
         )
-
-
-def private_directory(path: Path, *, parents: bool = False, enforce: bool = True) -> None:
-    path.mkdir(mode=0o700, parents=parents, exist_ok=True)
-    if enforce:
-        path.chmod(0o700)  # reused directories stay private as well

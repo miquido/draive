@@ -53,7 +53,6 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
-    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -69,7 +68,9 @@ from draive.models import (
     model_rate_limit,
     record_model_invocation,
     record_usage_metrics,
+    request_building,
 )
+from draive.models.metrics import zero_quota
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.openai.api import OpenAIAPI
 from draive.openai.config import OpenAIResponsesConfig
@@ -106,29 +107,30 @@ class OpenAIResponses(OpenAIAPI):
                 truncation=config.truncation,
             )
 
-            # an unsupported request is prepared before the call so that it is reported
-            # as itself instead of being reported as a failed generation
-            text_config: ResponseTextConfigParam | Omit = _text_output(
-                output,
-                verbosity=config.verbosity,
-                patterns=_follows_patterns(config.model),
-            )
-
+            # prepare the request outside of the request handling
+            text_config: ResponseTextConfigParam | Omit
             input_context: list[ResponseInputItemParam]
-            try:
+            request_tool_choice: ToolChoiceFunctionParam | ToolChoiceOptions
+            request_tools: Sequence[ToolParam]
+            request_reasoning: Reasoning | Omit
+            with request_building(provider="openai", model=config.model):
+                text_config = _text_output(
+                    output,
+                    verbosity=config.verbosity,
+                    patterns=_follows_patterns(config.model),
+                )
                 input_context = list(
                     _context_to_params(
                         context,
                         vision_details=config.vision_details,
                     )
                 )
-
-            except Exception as exc:
-                raise ModelInputInvalid(
-                    provider="openai",
-                    model=config.model,
-                    reason=str(exc),
-                ) from exc
+                request_tool_choice = _tool_choice(tools)
+                request_tools = _tools_as_tool_params(
+                    tools.specification,
+                    patterns=_follows_patterns(config.model),
+                )
+                request_reasoning = _reasoning(config)
 
             terminated: bool = False
             try:
@@ -136,14 +138,11 @@ class OpenAIResponses(OpenAIAPI):
                     model=config.model,
                     instructions=instructions or omit,
                     input=input_context,
-                    tool_choice=_tool_choice(tools),
-                    tools=_tools_as_tool_params(
-                        tools.specification,
-                        patterns=_follows_patterns(config.model),
-                    ),
+                    tool_choice=request_tool_choice,
+                    tools=request_tools,
                     parallel_tool_calls=True if tools else omit,
                     text=text_config,
-                    reasoning=_reasoning(config),
+                    reasoning=request_reasoning,
                     max_output_tokens=omit
                     if config.max_output_tokens is Missing
                     else config.max_output_tokens,
@@ -221,26 +220,13 @@ class OpenAIResponses(OpenAIAPI):
 
                                     case "function_call":
                                         assert isinstance(event.item, ResponseFunctionToolCall)  # nosec: B101
-                                        try:
-                                            yield ModelToolRequest.of(
-                                                event.item.call_id,
-                                                tool=event.item.name,
-                                                arguments=(
-                                                    json.loads(event.item.arguments)
-                                                    if event.item.arguments
-                                                    else {}
-                                                ),
-                                            )
-
-                                        except Exception as exc:
-                                            raise ModelOutputInvalid(
-                                                provider="openai",
-                                                model=config.model,
-                                                reason=(
-                                                    "Tool arguments decoding error - "
-                                                    f"{type(exc).__name__}: {exc}"
-                                                ),
-                                            ) from exc
+                                        yield ModelToolRequest.decoded(
+                                            event.item.call_id,
+                                            tool=event.item.name,
+                                            arguments=event.item.arguments,
+                                            provider="openai",
+                                            model=config.model,
+                                        )
 
                                     case "image_generation_call":
                                         assert isinstance(event.item, ImageGenerationCall)  # nosec: B101
@@ -334,7 +320,7 @@ class OpenAIResponses(OpenAIAPI):
                                         raise ModelOutputLimit(
                                             provider="openai",
                                             model=config.model,
-                                            max_output_tokens=0
+                                            max_output_tokens=None
                                             if config.max_output_tokens is Missing
                                             else config.max_output_tokens,
                                         )
@@ -357,28 +343,17 @@ class OpenAIResponses(OpenAIAPI):
                         )
 
             except OpenAIRateLimitError as exc:
-                quota_capacity: int | None = None
-                for header in (
-                    "x-ratelimit-limit-requests",
-                    "x-ratelimit-limit-tokens",
-                ):
-                    value = exc.response.headers.get(header)
-                    if value is None:
-                        continue
-
-                    try:
-                        if float(value) == 0:
-                            quota_capacity = 0
-                            break
-
-                    except ValueError:
-                        continue
-
                 raise model_rate_limit(
                     provider="openai",
                     model=config.model,
                     retry_after=exc.response.headers.get("Retry-After"),
-                    quota_limit=quota_capacity,
+                    quota_limit=zero_quota(
+                        exc.response.headers,
+                        (
+                            "x-ratelimit-limit-requests",
+                            "x-ratelimit-limit-tokens",
+                        ),
+                    ),
                     error_code=exc.code or exc.type,
                 ) from exc
 
@@ -520,15 +495,7 @@ def _tool_as_tool_param(
     *,
     patterns: bool,
 ) -> ToolParam:
-    parameters: Mapping[str, Any] = (
-        tool.parameters
-        if tool.parameters is not None
-        else {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        }
-    )
+    parameters: Mapping[str, Any] = tool.parameters
     strict: bool = tool.meta.get_bool(
         "strict_parameters",
         default=False,

@@ -30,7 +30,6 @@ from draive.codex import (
     CodexWorkspaceSandbox,
     codex_agent,
 )
-from draive.codex._deadline import Deadline
 from draive.codex._directories import Directories
 from draive.codex.process import bundled_catalog
 from draive.codex.runtime import _workspace  # pyright: ignore[reportPrivateUsage]
@@ -38,6 +37,7 @@ from draive.codex.types import CodexOutputTooLarge
 from draive.multimodal import MultimodalContent, MultimodalContentPart, TextContent
 from draive.tools import Tool, Toolbox, tool
 from draive.utils import ProcessingEvent
+from draive.utils._deadline import Deadline
 from tests._codex_agent_cli import write_fake_agent_codex
 
 
@@ -482,6 +482,12 @@ async def test_bundled_catalog_is_asked_to_terminate_before_it_is_killed(tmp_pat
 @pytest.mark.asyncio
 async def test_bundled_catalog_error_output_does_not_block_the_process(tmp_path: Path) -> None:
     await _catalog(tmp_path, "noisy", timeout=5.0, limit=100_000)
+
+
+@pytest.mark.asyncio
+async def test_bundled_catalog_nested_too_deep_is_invalid(tmp_path: Path) -> None:
+    with pytest.raises(CodexProtocolError, match=r"^Invalid Codex model catalog$"):
+        await _catalog(tmp_path, "deep", timeout=10.0, limit=8_000_000)
 
 
 @pytest.mark.asyncio

@@ -1,4 +1,9 @@
-__all__ = ("verify_max_iterations",)
+__all__ = (
+    "DEFAULT_MAX_ITERATIONS",
+    "verify_max_iterations",
+)
+
+DEFAULT_MAX_ITERATIONS: int = 32
 
 
 def verify_max_iterations(

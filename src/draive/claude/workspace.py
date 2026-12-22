@@ -11,12 +11,12 @@ from haiway import Missing, State, TemporaryDirectory
 from draive.claude._storage import (
     ClaudeCodeSessionRoot,
     parent_path,
-    private_directory,
     private_temporary,
     unavailable_on_os_error,
 )
 from draive.claude.config import ClaudeCodeConfig
 from draive.claude.exceptions import ClaudeCodeUnavailable
+from draive.utils._files import private_directory
 from draive.utils._tasks import completed
 
 __all__ = (

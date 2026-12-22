@@ -11,12 +11,10 @@ from draive.models import (
     DecisionCheckAnswer,
     DecisionChoice,
     DecisionChoiceAnswer,
-    DecisionOption,
     DecisionQuestion,
     DecisionRating,
     DecisionRatingAnswer,
     DecisionSelection,
-    DecisionSelectionAnswer,
     ModelException,
     ModelInputInvalid,
     ModelOutputFailed,
@@ -24,6 +22,13 @@ from draive.models import (
     record_decision_invocation,
     record_decision_metrics,
     record_usage_metrics,
+)
+from draive.models._decision_questions import (
+    level_criterion,
+    question_key,
+    rated_level_index,
+    selection_answer,
+    selection_questions,
 )
 from draive.multimodal import ArtifactContent, Multimodal, MultimodalContent, TextContent
 from draive.resources import ResourceContent, ResourceReference
@@ -361,52 +366,20 @@ def _request_questions(
     questions: Sequence[DecisionQuestion],
     /,
 ) -> Mapping[str, Mapping[str, Any]]:
-    # questions are keyed by their position, selections are resolved as
-    # an independent noul question for each of their options
     request: dict[str, Mapping[str, Any]] = {}
     for index, question in enumerate(questions):
-        key: str = _question_key(index)
+        key: str = question_key(index)
         if isinstance(question, DecisionSelection):
-            for option_index, option in enumerate(question.options):
-                request[_option_key(key, index=option_index)] = {
+            for option_key, instructions in selection_questions(question, key=key):
+                request[option_key] = {
                     "type": "noul",
-                    "instructions": _option_instructions(question.criteria, option=option),
+                    "instructions": instructions,
                 }
 
         else:
             request[key] = _request_question(question)
 
     return request
-
-
-def _question_key(
-    index: int,
-    /,
-) -> str:
-    return f"q{index}"
-
-
-def _option_key(
-    key: str,
-    /,
-    *,
-    index: int,
-) -> str:
-    return f"{key}_{index}"
-
-
-def _option_instructions(
-    instructions: str,
-    /,
-    *,
-    option: DecisionOption,
-) -> str:
-    if option.description:
-        return (
-            f"{instructions}\n\nDoes this option apply? {option.identifier}: {option.description}"
-        )
-
-    return f"{instructions}\n\nDoes this option apply? {option.identifier}"
 
 
 def _request_question(
@@ -433,7 +406,7 @@ def _request_question(
             return {
                 "type": "score",
                 "instructions": question.criteria,
-                "criteria": [_level_criterion(level) for level in question.levels],
+                "criteria": [level_criterion(level) for level in question.levels],
             }
 
 
@@ -465,45 +438,30 @@ def _answers(
             pass
 
     return tuple(
-        _selection_answer(
+        selection_answer(
             question,
-            key=_question_key(index),
-            answers=answers,
+            key=question_key(index),
+            probability=lambda option_key: _noul_probability(answers.get(option_key)),
         )
         if isinstance(question, DecisionSelection)
         else _answer(
             question,
-            answer=answers.get(_question_key(index)),
+            answer=answers.get(question_key(index)),
         )
         for index, question in enumerate(questions)
     )
 
 
-def _selection_answer(
-    question: DecisionSelection,
+def _noul_probability(
+    answer: BasicValue | None,
     /,
-    *,
-    key: str,
-    answers: Mapping[str, BasicValue],
-) -> DecisionSelectionAnswer:
-    probabilities: dict[str, float] = {}
-    for index, option in enumerate(question.options):
-        match answers.get(_option_key(key, index=index)):
-            case {"type": "noul", "noul": float() | int() as probability}:
-                probabilities[option.identifier] = float(probability)
+) -> float | None:
+    match answer:
+        case {"type": "noul", "noul": float() | int() as probability}:
+            return float(probability)
 
-            case _:
-                raise ValueError("Decision completed without a matching noul answer")
-
-    return DecisionSelectionAnswer(
-        identifier=question.identifier,
-        selected=tuple(
-            option
-            for option in question.options
-            if probabilities[option.identifier] >= 0.5  # noqa: PLR2004
-        ),
-        meta=Meta.of({"probabilities": probabilities}),
-    )
+        case _:
+            return None
 
 
 def _answer(
@@ -567,12 +525,7 @@ def _answer(
                 _probability(probabilities.get(str(index))) for index in range(len(question.levels))
             )
             last: int = len(question.levels) - 1
-            index: int
-            if any(levels):
-                index = max(range(len(levels)), key=levels.__getitem__)
-
-            else:
-                index = min(max(round(score), 0), last)
+            index: int = rated_level_index(levels, score=score)
 
             return DecisionRatingAnswer(
                 identifier=question.identifier,
@@ -592,17 +545,6 @@ def _answer(
 
         case _:
             raise ValueError("Decision completed without a matching answer")
-
-
-def _level_criterion(
-    level: DecisionOption,
-    /,
-) -> str:
-    # score criteria are plain descriptions, the level position is its value
-    if level.description:
-        return f"{level.identifier}: {level.description}"
-
-    return level.identifier
 
 
 def _probability(

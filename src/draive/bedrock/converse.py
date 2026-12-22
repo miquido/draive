@@ -1,4 +1,3 @@
-import json
 from base64 import b64decode, b64encode
 from collections.abc import (
     Generator,
@@ -10,7 +9,7 @@ from collections.abc import (
 )
 from typing import Any, Final, Literal, TypedDict, cast
 
-from haiway import BasicValue, Missing, asynchronous, ctx
+from haiway import Missing, asynchronous, ctx
 
 from draive.bedrock.api import BedrockAPI
 from draive.bedrock.config import BedrockChatConfig
@@ -41,6 +40,7 @@ from draive.models import (
     ModelTools,
     ModelToolSpecification,
     ModelToolsSelection,
+    request_building,
 )
 from draive.models.metrics import (
     model_rate_limit,
@@ -71,7 +71,7 @@ _IMAGE_MIME_TYPES: Final[Mapping[str, str]] = {
 
 
 class BedrockConverse(BedrockAPI):
-    def completion(
+    async def completion(  # noqa: C901, PLR0912
         self,
         *,
         instructions: ModelInstructions,
@@ -81,26 +81,8 @@ class BedrockConverse(BedrockAPI):
         config: BedrockChatConfig | None = None,
         **extra: Any,
     ) -> ModelOutputStream:
-        return self._completion_stream(
-            instructions=instructions,
-            context=context,
-            tools=tools,
-            output=output,
-            config=config or ctx.state(BedrockChatConfig),
-            **extra,
-        )
-
-    async def _completion_stream(  # noqa: C901, PLR0912
-        self,
-        *,
-        instructions: ModelInstructions,
-        tools: ModelTools,
-        context: ModelContext,
-        output: ModelOutputSelection,
-        config: BedrockChatConfig,
-        **extra: Any,
-    ) -> ModelOutputStream:
         async with ctx.scope("model.invocation"):
+            config = config or ctx.state(BedrockChatConfig)
             record_model_invocation(
                 provider="bedrock",
                 model=config.model,
@@ -112,31 +94,23 @@ class BedrockConverse(BedrockAPI):
                 top_p=config.top_p,
             )
 
-            messages: list[ChatMessage]
-            try:
-                messages = _request_messages(
-                    context,
-                    output=output,
+            # prepare the request outside of the request handling
+            request_parameters: dict[str, Any]
+            with request_building(provider="bedrock", model=config.model):
+                request_parameters = _request_parameters(
+                    instructions=instructions,
+                    messages=_request_messages(
+                        context,
+                        output=output,
+                    ),
+                    tools=tools,
+                    config=config,
                 )
-
-            except Exception as exc:
-                raise ModelInputInvalid(
-                    provider="bedrock",
-                    model=config.model,
-                    reason=str(exc),
-                ) from exc
 
             # the sdk delivers an event stream object, iterated through its own iterator
             stream: Any
             try:
-                stream = await self._converse_stream(
-                    _request_parameters(
-                        instructions=instructions,
-                        messages=messages,
-                        tools=tools,
-                        config=config,
-                    )
-                )
+                stream = await self._converse_stream(request_parameters)
 
             except Exception as exc:
                 raise _request_failure(
@@ -336,30 +310,12 @@ def _accumulated_tool_request(
     *,
     model: str,
 ) -> ModelToolRequest:
-    # a tool without arguments delivers no fragment at all
-    accumulated: str = "".join(accumulator["arguments"]).strip()
-    arguments: Any
-    try:
-        arguments = json.loads(accumulated) if accumulated else None
-
-    except Exception as exc:
-        raise ModelOutputInvalid(
-            provider="bedrock",
-            model=model,
-            reason=f"Tool arguments decoding error - {type(exc).__name__}: {exc}",
-        ) from exc
-
-    if arguments is not None and not isinstance(arguments, Mapping):
-        raise ModelOutputInvalid(
-            provider="bedrock",
-            model=model,
-            reason=f"Tool arguments are not an object - {type(arguments).__name__}",
-        )
-
-    return ModelToolRequest.of(
+    return ModelToolRequest.decoded(
         accumulator["id"],
         tool=accumulator["tool"],
-        arguments=cast(Mapping[str, BasicValue] | None, arguments),
+        arguments="".join(accumulator["arguments"]),
+        provider="bedrock",
+        model=model,
     )
 
 
@@ -388,7 +344,7 @@ def _verify_stop_reason(
         raise ModelOutputLimit(
             provider="bedrock",
             model=model,
-            max_output_tokens=0 if max_output_tokens is Missing else max_output_tokens,
+            max_output_tokens=None if max_output_tokens is Missing else max_output_tokens,
         )
 
     if stop_reason in _FAILURE_STOP_REASONS:
@@ -476,10 +432,10 @@ def _request_parameters(
     if config.stop_sequences is not Missing and config.stop_sequences:
         parameters["inferenceConfig"]["stopSequences"] = config.stop_sequences
 
-    if config.guardrail_identifier is not Missing and config.guardrail_version is not Missing:
+    if config.guardrail is not Missing:
         parameters["guardrailConfig"] = {
-            "guardrailIdentifier": config.guardrail_identifier,
-            "guardrailVersion": config.guardrail_version,
+            "guardrailIdentifier": config.guardrail.identifier,
+            "guardrailVersion": config.guardrail.version,
             # the guardrail has to see the whole response to intervene on it
             "streamProcessingMode": "sync",
         }
@@ -743,21 +699,9 @@ def _json_document(value: Any) -> Any:
 
 
 def _convert_tool(tool: ModelToolSpecification) -> ChatTool:
-    input_schema: Any
-    if parameters := tool.parameters:
-        input_schema = _json_document(parameters)
-
-    else:
-        # Bedrock requires inputSchema document, provide an empty object schema when None
-        input_schema = {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        }
-
     converted: ChatTool = {
         "name": tool.name,
-        "inputSchema": {"json": input_schema},
+        "inputSchema": {"json": _json_document(tool.parameters)},
     }
 
     # Bedrock rejects an empty description, include it only when available

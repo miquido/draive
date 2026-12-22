@@ -13,6 +13,7 @@ from draive.models.metrics import (
     record_guardrails_invocation,
     record_model_invocation,
     record_usage_metrics,
+    request_building,
 )
 from draive.models.types import (
     DecisionAnswer,
@@ -147,4 +148,5 @@ __all__ = (
     "record_guardrails_invocation",
     "record_model_invocation",
     "record_usage_metrics",
+    "request_building",
 )

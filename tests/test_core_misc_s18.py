@@ -46,6 +46,64 @@ async def test_media_generation_without_output_raises_typed_exception(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["image", "audio"])
+async def test_media_generation_returns_last_output_of_its_kind(
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from draive.generation.audio.default import generate_audio
+    from draive.generation.image.default import generate_image
+    from draive.resources import ResourceContent
+    from draive.steps import Step
+
+    requested: list[Any] = []
+
+    class _Run:
+        async def run(self, *_a: Any, **_k: Any) -> MultimodalContent:
+            return MultimodalContent.of(
+                ResourceContent.of(b"first", mime_type=f"{kind}/x"),
+                ResourceContent.of(b"last", mime_type=f"{kind}/x"),
+            )
+
+    def _completion(**kwargs: Any) -> _Run:
+        requested.append(kwargs["output"])
+        return _Run()
+
+    monkeypatch.setattr(Step, "generating_completion", staticmethod(_completion))
+    generate = generate_image if kind == "image" else generate_audio
+    async with ctx.scope("test"):
+        result = await generate(instructions="", input="make it")
+
+    assert requested == [kind]
+    assert isinstance(result, ResourceContent)
+    assert result.to_bytes() == b"last"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["image", "audio"])
+async def test_media_generation_missing_output_message(
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from draive.generation.audio.default import generate_audio
+    from draive.generation.image.default import generate_image
+    from draive.steps import Step
+
+    class _Run:
+        async def run(self, *_a: Any, **_k: Any) -> MultimodalContent:
+            return MultimodalContent.of("no media")
+
+    monkeypatch.setattr(Step, "generating_completion", staticmethod(lambda **_k: _Run()))
+    generate = generate_image if kind == "image" else generate_audio
+    async with ctx.scope("test"):
+        with pytest.raises(
+            GenerationOutputMissing,
+            match=f"Generation completed without a valid {kind} output",
+        ):
+            await generate(instructions="", input="make it")
+
+
+@pytest.mark.asyncio
 async def test_rate_limit_retry_after_http_date() -> None:
     future = datetime.now(UTC) + timedelta(seconds=120)
     async with ctx.scope("test"):

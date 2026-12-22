@@ -536,6 +536,16 @@ def test_every_value_of_every_event_is_redacted(event: Any) -> None:
     assert process_module._redacted(redacted, (SECRET,)) is redacted
 
 
+def test_a_secret_containing_another_one_is_redacted_whole() -> None:
+    # the credential is a part of the telemetry header which is redacted as well
+    header = "Authorization=Bearer sk-123,x-team=secret"
+    event = events_module.ClaudeCodeText(text=f"sent {header} now", parent="p")
+
+    redacted = process_module._redacted(event, ("sk-123", header))
+
+    assert redacted == event.updating(text="sent *** now")
+
+
 def test_an_event_which_is_no_json_is_redacted_too() -> None:
     # Python reads NaN and Infinity of a line, which JSON can not write back
     event = events_module.ClaudeCodeToolUse(

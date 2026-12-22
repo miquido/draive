@@ -6,7 +6,6 @@ from haiway import Meta, MetaValues, ctx
 
 from draive.agents import Agent, AgentIdentity, AgentMessage, AgentThread
 from draive.codex._callbacks import CallbackExpired, CallbackFailed, callback_result
-from draive.codex._deadline import Deadline
 from draive.codex.config import CodexConfig
 from draive.codex.sessions import CodexSession, CodexSessions
 from draive.codex.tools import verify_tools
@@ -22,6 +21,7 @@ from draive.codex.types import (
 from draive.multimodal import MultimodalContentPart, Template, TemplatesRepository
 from draive.tools import Tool, Toolbox
 from draive.utils import ProcessingEvent
+from draive.utils._deadline import Deadline
 
 __all__ = ("codex_agent",)
 
@@ -123,6 +123,7 @@ def codex_agent(
     ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
         async with ctx.scope("agent.codex"):
             stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] | None = None
+            raised: CodexException | None = None
             try:
                 if not ctx.contains_state(CodexRunner):
                     raise CodexUnavailable("Enter a Codex disposable before calling the agent")
@@ -156,20 +157,30 @@ def codex_agent(
                 if not finished:
                     raise CodexFailed("Codex ended without a turn result")
             except CodexException as exc:
-                # failures raised while closing the stream bypass this handler on purpose:
-                # yielding during generator close is not allowed
+                raised = exc  # reported once the stream is released, see below
+            finally:
+                try:
+                    if stream is not None:
+                        await stream.aclose()
+                except Exception as cleanup:
+                    if raised is None:
+                        raise
+                    # the failure of the call is the one to report
+                    raised.add_note(f"Cleanup failed with {type(cleanup).__name__}")
+
+            if raised is not None:
+                # after the process, the session lock and the staged config are released - a
+                # consumer holding on to the event does not keep them, and nothing is yielded
+                # while the call is closed
                 ctx.record_info(attributes={"codex.failed": True})
                 yield ProcessingEvent.of(
                     "codex.failed",
                     meta={
-                        "error": type(exc).__name__,
-                        **({"kind": exc.kind} if isinstance(exc, CodexErrored) else {}),
+                        "error": type(raised).__name__,
+                        **({"kind": raised.kind} if isinstance(raised, CodexErrored) else {}),
                     },
                 )
-                raise
-            finally:
-                if stream is not None:
-                    await stream.aclose()
+                raise raised
 
     return Agent(identity, executing)
 

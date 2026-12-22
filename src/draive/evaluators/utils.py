@@ -3,10 +3,12 @@ from typing import Final, cast
 from draive.evaluation import EvaluationScore, EvaluationScoreValue
 from draive.models import (
     ModelContext,
+    ModelInput,
     ModelOutput,
     ModelToolRequest,
 )
 from draive.multimodal import Multimodal, MultimodalContent, MultimodalTag
+from draive.steps import Step
 
 __all__ = (
     "FORMAT_INSTRUCTION",
@@ -26,6 +28,11 @@ Include both the justification and the rating tags exactly once as follows:
 
 </FORMAT>\
 """  # noqa: E501
+
+_EMPTY_CONTEXT_SCORE: Final[EvaluationScore] = EvaluationScore.of(
+    0.0,
+    meta={"comment": "Input context was empty!"},
+)
 
 
 def is_empty_content(
@@ -125,3 +132,32 @@ def model_context_multimodal(
             parts.append("</CONTEXT_ELEMENT>")
 
     return MultimodalContent.of(*parts)
+
+
+async def judged(
+    instructions: str,
+    /,
+    *content: Multimodal,
+    guidelines: str | None,
+) -> EvaluationScore:
+    return extract_evaluation_result(
+        await Step.generating_completion(
+            instructions=instructions.format(
+                guidelines=f"\n<GUIDELINES>\n{guidelines}\n</GUIDELINES>\n" if guidelines else "",
+            ),
+        ).run((ModelInput.of(MultimodalContent.of(*content)),))
+    )
+
+
+def rendered_context(
+    evaluated: ModelContext,
+    /,
+    *,
+    empty: EvaluationScore = _EMPTY_CONTEXT_SCORE,
+) -> MultimodalContent | EvaluationScore:
+    rendered: MultimodalContent = model_context_multimodal(evaluated)
+
+    if is_empty_content(rendered):
+        return empty
+
+    return rendered

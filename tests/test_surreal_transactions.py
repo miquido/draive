@@ -1,14 +1,21 @@
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from types import TracebackType
 from uuid import UUID, uuid4
 
 import pytest
 import surrealdb
-from haiway import State
+from haiway import State, ctx
 from surrealdb.request_message.methods import RequestMethod
 
 from draive.surreal import SurrealClient, SurrealException
 from draive.surreal import connection as surreal_connection
-from draive.surreal.types import SurrealObject
+from draive.surreal.state import Surreal, SurrealSession
+from draive.surreal.types import (
+    SurrealObject,
+    SurrealSessionContext,
+    SurrealSessionPreparing,
+    SurrealValue,
+)
 
 
 class _SurrealTransactionItem(State):
@@ -440,3 +447,140 @@ async def test_surreal_undecodable_response_value_raises_surreal_exception(
         async with client.prepare_session() as session:
             with pytest.raises(SurrealException):
                 await session.execute("RETURN 1;")
+
+
+class _TransactionBodyError(Exception):
+    pass
+
+
+def _recording_session_contexts(
+    events: list[tuple[str, BaseException | None]],
+    *,
+    transaction_enter_error: BaseException | None = None,
+) -> tuple[SurrealSession, SurrealSessionPreparing]:
+    async def execute(
+        statement: str,
+        /,
+        *,
+        variables: Mapping[str, SurrealValue],
+    ) -> Sequence[SurrealObject]:
+        _ = statement, variables
+        return ()
+
+    class _TransactionContext:
+        async def __aenter__(self) -> SurrealSession:
+            if transaction_enter_error is not None:
+                raise transaction_enter_error
+
+            return SurrealSession(
+                statement_executing=execute,
+                transaction_preparing=lambda: pytest.fail("unexpected nested transaction"),
+            )
+
+        async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc_val: BaseException | None,
+            exc_tb: TracebackType | None,
+        ) -> None:
+            _ = exc_type, exc_tb
+            events.append(("transaction-exit", exc_val))
+
+    session = SurrealSession(
+        statement_executing=execute,
+        transaction_preparing=_TransactionContext,
+    )
+
+    class _SessionContext:
+        async def __aenter__(self) -> SurrealSession:
+            return session
+
+        async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc_val: BaseException | None,
+            exc_tb: TracebackType | None,
+        ) -> None:
+            _ = exc_type, exc_tb
+            events.append(("session-exit", exc_val))
+
+    def session_preparing(
+        namespace: str | None,
+        database: str | None,
+        user: str | None,
+        password: str | None,
+        access: str | None,
+    ) -> SurrealSessionContext:
+        _ = namespace, database, user, password, access
+        return _SessionContext()
+
+    return session, session_preparing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("within_active_session", [False, True])
+async def test_surreal_transaction_passes_block_error_to_transaction_and_session_exit(
+    within_active_session: bool,
+) -> None:
+    events: list[tuple[str, BaseException | None]] = []
+    session, session_preparing = _recording_session_contexts(events)
+    error = _TransactionBodyError()
+
+    async with ctx.scope("test", Surreal(session_preparing=session_preparing)):
+        async with ctx.scope("bound", session if within_active_session else None):
+            with pytest.raises(_TransactionBodyError) as raised:
+                async with Surreal.transaction():
+                    raise error
+
+    assert raised.value is error
+    if within_active_session:
+        # the active session is owned by the outer scope and stays open
+        assert events == [("transaction-exit", error)]
+
+    else:
+        assert events == [("transaction-exit", error), ("session-exit", error)]
+
+
+@pytest.mark.asyncio
+async def test_surreal_transaction_enter_failure_closes_prepared_session() -> None:
+    events: list[tuple[str, BaseException | None]] = []
+    error = SurrealException("begin failed")
+    _, session_preparing = _recording_session_contexts(
+        events,
+        transaction_enter_error=error,
+    )
+
+    async with ctx.scope("test", Surreal(session_preparing=session_preparing)):
+        with pytest.raises(SurrealException) as raised:
+            async with Surreal.transaction():
+                pytest.fail("the block must not run")
+
+    assert raised.value is error
+    assert events == [("session-exit", error)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("within_active_session", [False, True])
+async def test_surreal_transaction_rolls_back_when_scope_exit_fails(
+    within_active_session: bool,
+) -> None:
+    events: list[tuple[str, BaseException | None]] = []
+    session, session_preparing = _recording_session_contexts(events)
+    error = _TransactionBodyError()
+
+    async def failing_task() -> None:
+        raise error
+
+    async with ctx.scope("test", Surreal(session_preparing=session_preparing)):
+        async with ctx.scope("bound", session if within_active_session else None):
+            with pytest.raises(_TransactionBodyError) as raised:
+                async with Surreal.transaction():
+                    # the block completes, the transaction scope exit fails on the task
+                    ctx.spawn(failing_task)
+
+    assert raised.value is error
+    if within_active_session:
+        assert events == [("transaction-exit", error)]
+
+    else:
+        assert events == [("transaction-exit", error), ("session-exit", error)]

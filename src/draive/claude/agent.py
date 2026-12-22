@@ -73,6 +73,7 @@ from draive.multimodal import (
 from draive.skills import Skill
 from draive.tools import Tool, Toolbox
 from draive.utils import ProcessingEvent
+from draive.utils._deadline import Deadline
 
 __all__ = ("claude_code_agent",)
 
@@ -265,11 +266,11 @@ async def _executing(
             runner: ClaudeCodeRunner = ctx.state(ClaudeCodeRunner)
             resolved: ClaudeCodeConfig = config or ctx.state(ClaudeCodeConfig)
             # everything before the process counts, it gets what is left
-            budget: _Budget = _Budget.of(resolved.timeout)
+            deadline: Deadline = Deadline.after(resolved.timeout)
             thread: AgentThread = _current_thread()
             prepared: _Prepared = await _prepare(
                 stack,
-                budget,
+                deadline,
                 runner,
                 resolved,
                 identity=identity,
@@ -286,7 +287,7 @@ async def _executing(
                 if isinstance(event, ClaudeCodeStarted):
                     _verify_authentication(event, credential)
                     _report_started(resolved, event, tools_server=tools_server)
-                    await _record(budget, prepared.root, identity, thread)
+                    await _record(deadline, resolved.timeout, prepared.root, identity, thread)
 
                 _wake_on_rejection(event, prepared.login)
 
@@ -409,7 +410,7 @@ class _Prepared(State):
 
 async def _prepare(
     stack: AsyncExitStack,
-    budget: _Budget,
+    deadline: Deadline,
     runner: ClaudeCodeRunner,
     config: ClaudeCodeConfig,
     /,
@@ -421,22 +422,26 @@ async def _prepare(
     toolbox: Toolbox,
     message: AgentMessage,
 ) -> _Prepared:
-    text: str = await budget.within(_resolved(instructions))
+    text: str = await _within(deadline, config.timeout, _resolved(instructions))
     # held until the run is over, the next call of the thread continues it
     root: ClaudeCodeSessionRoot | None = (
         None
         if sessions is None
-        else await budget.within(
+        else await _within(
+            deadline,
+            config.timeout,
             stack.enter_async_context(
                 sessions.opened(ClaudeCodeSessions.identifier(identity.uri, thread.identifier))
-            )
+            ),
         )
     )
 
-    workspace: ClaudeCodeWorkspace = await budget.within(
+    workspace: ClaudeCodeWorkspace = await _within(
+        deadline,
+        config.timeout,
         stack.enter_async_context(
             ClaudeCodeWorkspace.prepare(config, root, protected=_protected_directories(runner))
-        )
+        ),
     )
     # every run gets a token which is valid now, a login is exited before its workspace
     login: ClaudeCodeLoginFile | None = None
@@ -444,25 +449,37 @@ async def _prepare(
     if runner.credential is not Missing:
         match runner.credential:
             case ClaudeCodeLocalLogin() as local:
-                login = await budget.within(
-                    stack.enter_async_context(ClaudeCodeLoginFile.held(local, workspace))
+                login = await _within(
+                    deadline,
+                    config.timeout,
+                    stack.enter_async_context(ClaudeCodeLoginFile.held(local, workspace)),
                 )
                 credential = login.token
 
             case ClaudeCodeApiKey() | ClaudeCodeOAuthToken() as value:
                 credential = value
 
-    tools_server: Mapping[str, BasicValue] | None = await budget.within(
-        stack.enter_async_context(_serving(toolbox, config.skills, config.stop_grace))
+    tools_server: Mapping[str, BasicValue] | None = await _within(
+        deadline,
+        config.timeout,
+        stack.enter_async_context(_serving(toolbox, config.skills, config.stop_grace)),
     )
-    if "project" in config.setting_sources and await budget.within(workspace.reaches_user_agents()):
+    if "project" in config.setting_sources and await _within(
+        deadline, config.timeout, workspace.reaches_user_agents()
+    ):
         ctx.log_warning(
             "Claude Code loads the subagents of ~/.claude of the user as the ones of"
             " the project, the working directory is within the home and outside of"
             " a git repository"
         )
 
-    session: ClaudeCodeSession = await budget.within(_session(root, workspace=workspace))
+    session: ClaudeCodeSession = await _within(
+        deadline, config.timeout, _session(root, workspace=workspace)
+    )
+    remaining: float = deadline.remaining()
+    if remaining <= 0:  # the process gets what is left
+        raise ClaudeCodeTimedOut(timeout=config.timeout)
+
     return _Prepared(
         launch=ClaudeCodeLaunch.of(
             config,
@@ -473,7 +490,7 @@ async def _prepare(
             session=session,
             credential=credential,
             tools_server=tools_server,
-            budget=budget.remaining(),
+            budget=remaining,
             base_url=None if runner.base_url is Missing else runner.base_url,
             # inside of the scope of the agent, so the run continues its trace
             trace_context=ctx.trace_context(),
@@ -490,7 +507,8 @@ async def _prepare(
 
 
 async def _record(
-    budget: _Budget,
+    deadline: Deadline,
+    timeout: float,
     root: ClaudeCodeSessionRoot | None,
     identity: AgentIdentity,
     thread: AgentThread,
@@ -498,55 +516,27 @@ async def _record(
 ) -> None:
     # only a session which Claude Code established is recorded
     if root is not None:
-        await budget.within(record_session(root, identity.uri, thread.identifier))
+        await _within(deadline, timeout, record_session(root, identity.uri, thread.identifier))
 
 
-@final
-class _Budget:
-    """The time of a call, started with it."""
+async def _within[Result](
+    deadline: Deadline,
+    timeout: float,
+    awaiting: Awaitable[Result],
+    /,
+) -> Result:
+    # everything before the process counts against the timeout of the call - cancelling a step
+    # runs the cleanup of the context managers it enters
+    limit: asyncio.Timeout = asyncio.timeout_at(deadline.at)
+    try:
+        async with limit:
+            return await awaiting
 
-    __slots__ = ("_deadline", "_timeout")
+    except TimeoutError:
+        if limit.expired():
+            raise ClaudeCodeTimedOut(timeout=timeout) from None
 
-    def __init__(
-        self,
-        deadline: float,
-        timeout: float,
-        /,
-    ) -> None:
-        self._deadline: float = deadline
-        self._timeout: float = timeout
-
-    @classmethod
-    def of(
-        cls,
-        timeout: float,
-        /,
-    ) -> _Budget:
-        return cls(asyncio.get_running_loop().time() + timeout, timeout)
-
-    def remaining(self) -> float:
-        left: float = self._deadline - asyncio.get_running_loop().time()
-        if left <= 0:
-            raise ClaudeCodeTimedOut(timeout=self._timeout)
-
-        return left
-
-    async def within[Result](
-        self,
-        awaiting: Awaitable[Result],
-        /,
-    ) -> Result:
-        # cancelling a step runs the cleanup of the context managers it enters
-        limit: asyncio.Timeout = asyncio.timeout_at(self._deadline)
-        try:
-            async with limit:
-                return await awaiting
-
-        except TimeoutError:
-            if limit.expired():
-                raise ClaudeCodeTimedOut(timeout=self._timeout) from None
-
-            raise
+        raise
 
 
 @asynccontextmanager

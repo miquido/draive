@@ -1,7 +1,9 @@
+from collections.abc import Callable, Mapping
 from typing import Any, overload
 
 from haiway import State, statemethod
 
+from draive.guardrails._translation import translated
 from draive.guardrails.metrics import guardrails_verdict
 from draive.guardrails.moderation.types import (
     GuardrailsInputModerationException,
@@ -9,7 +11,7 @@ from draive.guardrails.moderation.types import (
     GuardrailsModerationException,
     GuardrailsOutputModerationException,
 )
-from draive.guardrails.types import GuardrailsException, GuardrailsFailure
+from draive.guardrails.types import GuardrailsException
 from draive.multimodal import Multimodal, MultimodalContent
 
 __all__ = ("GuardrailsModeration",)
@@ -21,6 +23,36 @@ async def _no_moderation(
     **extra: Any,
 ) -> None:
     pass
+
+
+def _blocked[Verdict: GuardrailsModerationException](
+    verdict: type[Verdict],
+    /,
+    *,
+    label: str,
+    content: MultimodalContent,
+) -> Callable[[GuardrailsException], Verdict]:
+    def blocked(exc: GuardrailsException) -> Verdict:
+        violations: Mapping[str, float]
+        replacement: MultimodalContent | None
+        match exc:
+            case GuardrailsModerationException():
+                violations = exc.violations
+                replacement = exc.replacement
+
+            case _:  # any other guardrails exception is a single violation
+                violations = {str(exc): 1.0}
+                replacement = None
+
+        return verdict(
+            f"{label} moderation guardrails triggered: {exc}",
+            content=content,
+            violations=violations,
+            replacement=replacement,
+            meta=exc.meta,
+        )
+
+    return blocked
 
 
 class GuardrailsModeration(State):
@@ -66,41 +98,16 @@ class GuardrailsModeration(State):
             When the moderation itself fails.
         """
         content = MultimodalContent.of(content)
-        try:
-            await self._input_checking(
+
+        await translated(
+            self._input_checking(
                 content,
                 **extra,
-            )
-
-        except GuardrailsInputModerationException:
-            raise
-
-        except GuardrailsModerationException as exc:
-            raise GuardrailsInputModerationException(
-                f"Input moderation guardrails triggered: {exc}",
-                content=content,
-                violations=exc.violations,
-                replacement=exc.replacement,
-                meta=exc.meta,
-            ) from exc
-
-        except GuardrailsFailure:
-            raise
-
-        except GuardrailsException as exc:
-            raise GuardrailsInputModerationException(
-                f"Input moderation guardrails triggered: {exc}",
-                content=content,
-                violations={str(exc): 1.0},
-                meta=exc.meta,
-            ) from exc
-
-        except Exception as exc:
-            raise GuardrailsFailure(
-                f"Input moderation guardrails failed: {exc}",
-                cause=exc,
-                meta={"error_type": exc.__class__.__name__},
-            ) from exc
+            ),
+            verdict=GuardrailsInputModerationException,
+            blocked=_blocked(GuardrailsInputModerationException, label="Input", content=content),
+            failure="Input moderation guardrails failed",
+        )
 
     @overload
     @classmethod
@@ -144,41 +151,16 @@ class GuardrailsModeration(State):
             When the moderation itself fails.
         """
         content = MultimodalContent.of(content)
-        try:
-            await self._output_checking(
+
+        await translated(
+            self._output_checking(
                 content,
                 **extra,
-            )
-
-        except GuardrailsOutputModerationException:
-            raise
-
-        except GuardrailsModerationException as exc:
-            raise GuardrailsOutputModerationException(
-                f"Output moderation guardrails triggered: {exc}",
-                content=content,
-                violations=exc.violations,
-                replacement=exc.replacement,
-                meta=exc.meta,
-            ) from exc
-
-        except GuardrailsFailure:
-            raise
-
-        except GuardrailsException as exc:
-            raise GuardrailsOutputModerationException(
-                f"Output moderation guardrails triggered: {exc}",
-                content=content,
-                violations={str(exc): 1.0},
-                meta=exc.meta,
-            ) from exc
-
-        except Exception as exc:
-            raise GuardrailsFailure(
-                f"Output moderation guardrails failed: {exc}",
-                cause=exc,
-                meta={"error_type": exc.__class__.__name__},
-            ) from exc
+            ),
+            verdict=GuardrailsOutputModerationException,
+            blocked=_blocked(GuardrailsOutputModerationException, label="Output", content=content),
+            failure="Output moderation guardrails failed",
+        )
 
     _input_checking: GuardrailsModerationChecking = _no_moderation
     _output_checking: GuardrailsModerationChecking

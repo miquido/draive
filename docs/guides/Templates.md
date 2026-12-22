@@ -75,6 +75,10 @@ async def render_welcome(user_name: str) -> str:
 
 - `resolve(...)` returns a `MultimodalContent` instance, keeping non-text arguments intact.
 - `resolve_str(...)` flattens everything into text, useful for providers that only understand text.
+- `resolved(content, attribute=...)` and `resolved_str(content, attribute=...)` accept either a
+    `Template` or ready content: a template is resolved and its identifier is recorded under the
+    telemetry `attribute` (for example `input.template`), anything else is returned as it is, so
+    braces in plain text are never rendered.
 - Pass `default="..."` to fall back to inline content when the template is missing in storage.
 - If neither the storage nor `default` can satisfy a request, `TemplateMissing` is raised.
 
