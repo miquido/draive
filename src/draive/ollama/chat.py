@@ -32,6 +32,7 @@ from draive.ollama.api import OllamaAPI
 from draive.ollama.config import OllamaChatConfig
 from draive.ollama.utils import unwrap_missing
 from draive.resources import ResourceContent, ResourceReference
+from draive.resources._mime import is_text_mime_type
 from draive.utils.schema import written_format
 
 __all__ = ("OllamaChat",)
@@ -183,11 +184,11 @@ def _message_text(
     return MultimodalContent.of(
         *(
             TextContent.of(part.to_bytes().decode())
-            if isinstance(part, ResourceContent) and part.mime_type.startswith("text")
+            if isinstance(part, ResourceContent) and is_text_mime_type(part.mime_type)
             else part
             for part in content.parts
             if not isinstance(part, ResourceReference | ResourceContent)
-            or part.mime_type.startswith("text")
+            or is_text_mime_type(part.mime_type)
         )
     ).to_str()
 
@@ -199,7 +200,7 @@ def _content_images(
     images: list[Image] = []
     for resource in content.resources():
         mime_type: str = resource.mime_type or ""
-        if mime_type.startswith("text"):
+        if is_text_mime_type(mime_type):
             continue  # inlined into the message text
 
         if not mime_type.startswith("image"):

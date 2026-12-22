@@ -19,6 +19,7 @@ from draive.guardrails.types import (
 )
 from draive.multimodal import ArtifactContent, MultimodalContent, MultimodalContentPart, TextContent
 from draive.resources import ResourceContent, ResourceReference
+from draive.resources._mime import is_text_mime_type
 
 __all__ = (
     "RegexSanitizationRule",
@@ -477,7 +478,7 @@ def _sanitized_content(
                     sanitized_parts.append(part)
 
             case ResourceContent() if (
-                part.mime_type.partition(";")[0].strip().lower().startswith("text/")
+                is_text_mime_type(part.mime_type)
             ):
                 sanitized_resource: ResourceContent = _sanitized_resource(
                     part,

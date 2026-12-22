@@ -15,6 +15,7 @@ from draive.embedding import (
 )
 from draive.multimodal import TextContent
 from draive.resources import ResourceContent
+from draive.resources._mime import is_text_mime_type
 from draive.surreal.filters import prepare_filter
 from draive.surreal.state import Surreal
 from draive.surreal.types import SurrealException, SurrealObject, SurrealValue
@@ -296,7 +297,7 @@ class SurrealVectorIndex:
                     )
                     query_vector = embedded_image.vector
 
-                elif query.mime_type.startswith("text"):
+                elif is_text_mime_type(query.mime_type):
                     embedded_query = await TextEmbedding.embed(
                         b64decode(query.data).decode(),
                         **extra,
@@ -443,7 +444,7 @@ def _embedding_input(
     if not isinstance(value, ResourceContent):
         raise TypeError("Selected attribute value has to be text or resource content")
 
-    if value.mime_type.startswith("text"):
+    if is_text_mime_type(value.mime_type):
         return b64decode(value.data).decode()
 
     if not value.mime_type.startswith("image"):

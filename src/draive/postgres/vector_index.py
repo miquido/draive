@@ -33,6 +33,7 @@ from draive.embedding import (
 from draive.multimodal import TextContent
 from draive.postgres._transaction import postgres_transaction
 from draive.resources import ResourceContent
+from draive.resources._mime import is_text_mime_type
 
 __all__ = (
     "PostgresVectorIndex",
@@ -266,7 +267,7 @@ class PostgresVectorIndex:
                 case ResourceContent() if query.mime_type.startswith("image"):
                     query_vector = (await ImageEmbedding.embed(query.to_bytes(), **extra)).vector
 
-                case ResourceContent() if query.mime_type.startswith("text"):
+                case ResourceContent() if is_text_mime_type(query.mime_type):
                     query_vector = (
                         await TextEmbedding.embed(b64decode(query.data).decode(), **extra)
                     ).vector
