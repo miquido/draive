@@ -4,7 +4,6 @@ import os
 import sys
 import time
 from collections.abc import AsyncGenerator
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -24,7 +23,6 @@ from draive import (
 )
 from draive.claude import (
     ClaudeCode,
-    ClaudeCodeAccessToken,
     ClaudeCodeApiKey,
     ClaudeCodeAuthenticationFailed,
     ClaudeCodeCompacted,
@@ -359,6 +357,7 @@ async def test_a_failed_server_named_draive_without_tools_only_warns(
     ],
 )
 async def test_the_directory_of_a_login_is_protected_from_the_run(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     directory: str,
     protected: str,
@@ -369,12 +368,9 @@ async def test_the_directory_of_a_login_is_protected_from_the_run(
         launches.append(launch)
         yield ClaudeCodeStarted(session_id="s", api_key_source="none")
 
-    async def stored(_: ClaudeCodeLocalLogin, /) -> ClaudeCodeAccessToken:
-        return ClaudeCodeAccessToken(
-            value=SECRET, scopes=(), expires_at=datetime.now(UTC) + timedelta(hours=1)
-        )
-
-    monkeypatch.setattr("draive.claude.login._stored", stored)
+    # never the login of the user, nothing of it is read
+    monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     login = ClaudeCodeLocalLogin(config_directory=directory)
     async with ctx.scope(
         "test",

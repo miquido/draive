@@ -1,9 +1,11 @@
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
+from haiway import ctx
 
 from draive.claude import (
     ClaudeCodeConfig,
@@ -17,13 +19,14 @@ from draive.claude._rules import file_pattern
 from draive.claude._settings import (
     command_reads,
     credential_variables,
+    file_tool_denials,
     link_spellings,
     read_scopes,
     runtime_reads,
     spellings,
 )
 from draive.claude._storage import parent_path
-from draive.claude.workspace import CREDENTIALS_FILE, LAUNCH_PREFIX
+from draive.claude.workspace import CREDENTIALS_FILE, LAUNCH_PREFIX, ClaudeCodeWorkspace
 from tests._claude_cli import WORKSPACE, settings_of, write_fake_sandbox_tools
 
 DARWIN = pytest.mark.skipif(sys.platform != "darwin", reason="paths of macOS")
@@ -227,7 +230,7 @@ def test_allowing_the_private_directory_of_the_runs_is_refused(
     allowing: Callable[[str], ClaudeCodeConfig],
     path: str,
 ) -> None:
-    # it holds the launch directories and the credentials files of local logins within them
+    # it holds the launch directories and the roots of the other runs
     with pytest.raises(ClaudeCodeUnavailable, match="private directory"):
         ClaudeCodeLaunch.of(allowing(path), binary="/bin/claude", prompt=[], workspace=WORKSPACE)
 
@@ -321,3 +324,53 @@ def test_allowing_the_private_directory_without_a_sandbox_keeps_launches_hidden(
 
     for spelling in spellings(_PARENT):
         assert f"Read({file_pattern(spelling)}/{LAUNCH_PREFIX}*/**)" in launch.denied_tools
+
+
+@pytest.mark.asyncio
+async def test_the_file_tools_never_reach_a_credentials_file_of_the_run() -> None:
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(ClaudeCodeConfig(), None) as workspace,
+    ):
+        denied = file_tool_denials(ClaudeCodeConfig(), workspace)
+
+    path = f"//{Path(workspace.config_directory).as_posix().lstrip('/')}/.credentials.json"
+    assert f"Read({path})" in denied
+    assert f"Edit({path})" in denied
+
+
+@pytest.mark.asyncio
+async def test_the_file_tools_never_reach_a_launch_directory_without_a_sandbox() -> None:
+    config = ClaudeCodeConfig(sandbox=ClaudeCodeNoSandbox())
+    async with (
+        ctx.scope("test"),
+        ClaudeCodeWorkspace.prepare(config, None) as workspace,
+        ClaudeCodeWorkspace.prepare(config, None) as other,
+    ):
+        denied = file_tool_denials(config, workspace)
+
+    # the private files of the launch are within it - of this run and of any other one. Rules
+    # are gitignore patterns, whose `*` stays within one name
+    for tool in ("Read", "Edit"):
+        rules = _rule_patterns(denied, tool)
+        for launch in (workspace.launch_directory, other.launch_directory):
+            for spelling in {launch, os.path.realpath(launch)}:
+                assert rules.match_file(f"{spelling.lstrip('/')}/.credentials.json"), (
+                    tool,
+                    spelling,
+                    denied,
+                )
+
+        # the root of the run stays readable
+        assert not rules.match_file(f"{workspace.directory.lstrip('/')}/file"), denied
+
+
+def _rule_patterns(
+    rules: Sequence[str],
+    tool: str,
+) -> Any:
+    pathspec = pytest.importorskip("pathspec")
+    # absolute paths of rules are written with a double slash, of gitignore patterns with one
+    return pathspec.GitIgnoreSpec.from_lines(
+        [rule[len(tool) + 2 : -1] for rule in rules if rule.startswith(f"{tool}(//")]
+    )

@@ -103,6 +103,34 @@
 - `ClaudeCodeConfig` and `CodexConfig` refuse an output schema which is not one of an object with
     `Value has to be a JSON Schema of an object`, and a path which is not absolute with `Path
     '<path>' has to be absolute`; the wording of these errors differed between the two before.
+- **Breaking:** `ClaudeCodeLocalLogin` passes the login of the user through instead of copying a
+    token to a file. draive never reads, validates, copies or watches the login: each run points
+    Claude Code at the store of the login with `CLAUDE_SECURESTORAGE_CONFIG_DIR` (in the
+    environment of the run only, the run keeps its private home and configuration directory), and
+    Claude Code reads, renews and locks the login itself, so runs near expiry renew it and
+    concurrent runs share one refresh (verified with Claude Code 2.1.353). On macOS the home of the
+    run links the keychains of the user, and `~/.claude` for the default store, until the run ends,
+    and the run gets `USER`, the account of the keychain item.
+    The `config_directory` string is passed as spelled, so on macOS it has to be the one the Claude
+    Code of the user gets as `CLAUDE_CONFIG_DIR`.
+- **Breaking:** entering the `ClaudeCode` scope no longer checks a `ClaudeCodeLocalLogin`, and
+    account connectors are no longer refused before the run for want of the `user:mcp_servers`
+    scope - connectors the account can not use are reported by Claude Code once the run started.
+    `ClaudeCodeLoginUnusable` is raised from the report of Claude Code (its `authentication_failed`
+    message, as the reason) when a run's login is not logged in, expired and not renewable, or
+    rejected.
+- **Breaking:** `ClaudeCodeAccessToken` and `ClaudeCodeResolvedCredential` are removed,
+    `ClaudeCodeLaunch.credential` is a `ClaudeCodeCredential | Missing`, and
+    `ClaudeCodeWorkspace.prepare` takes `login=` (the `ClaudeCodeLocalLogin` of the run, or `None`)
+    instead of `protected=`. A launch with a local login works when its workspace was prepared with
+    that login, and fails with `ClaudeCodeUnavailable` otherwise.
+- Commands which are not sandboxed (`ClaudeCodeNoSandbox`, excluded commands) are allowed with a
+    local login and can reach the login, its refresh token included; the sandboxed `Bash` and the
+    file tools are denied the login directory (on macOS `~/Library/Keychains` as well).
+- With a local login on macOS every run creates or keeps a `Claude Code-write-check` item in the
+    login keychain of the user, and sandboxed runs create empty directories (`bridge-spawn`,
+    `daemon`, `debug`, `telemetry` and others) in the `.claude` of the run home, the `~/.claude` of
+    the user with the default store.
 
 ### Fixed
 

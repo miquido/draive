@@ -78,17 +78,18 @@ class ClaudeCodeSessionBusy(ClaudeCodeException):
 
 @final
 class ClaudeCodeLoginUnusable(ClaudeCodeUnavailable):
-    """A ``ClaudeCodeLocalLogin`` gives no valid access token - log in again.
+    """Claude Code reported the ``ClaudeCodeLocalLogin`` of a run unusable - log in again.
 
-    The stored login - its keychain item on macOS, its credentials file elsewhere - is missing,
-    unreadable or malformed, or its token has expired. draive never renews a login: logging in
-    again with ``claude /login``, or opening Claude Code so it renews the login, as the user of
-    the login is what helps. Still a ``ClaudeCodeUnavailable``.
+    The run failed after Claude Code reported it could not authenticate with the login - it is
+    not logged in, the login expired and could not be renewed, or the API rejected it. draive
+    never reads nor renews a login: logging in again with ``claude /login``, as the user of the
+    login and with its configuration directory, is what helps. Still a ``ClaudeCodeUnavailable``.
 
     Parameters
     ----------
     reason
-        Description of why the login is unusable, never carrying its tokens.
+        What Claude Code reported, i.e. ``Not logged in · Please run /login``, redacted and
+        bounded.
     """
 
     __slots__ = ()
@@ -294,9 +295,8 @@ class ClaudeCodeErrored(ClaudeCodeFailed):
 class ClaudeCodeAuthenticationFailed(ClaudeCodeErrored):
     """The API rejected the credential of the run - HTTP 401 or an authentication error.
 
-    A token of a ``ClaudeCodeLocalLogin`` which expired or was revoked while the run lasted, and
-    which was not renewed in time, fails this way - renewing the login (``claude /login`` or
-    opening Claude Code) and running again may help. Still a ``ClaudeCodeErrored``.
+    A run with a ``ClaudeCodeLocalLogin`` whose login Claude Code reports unusable fails with
+    ``ClaudeCodeLoginUnusable`` instead. Still a ``ClaudeCodeErrored``.
 
     Parameters
     ----------

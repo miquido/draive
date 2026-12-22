@@ -360,9 +360,10 @@ class ClaudeCodeAccountConnectors(State, serializable=True):
 
     Connectors are fetched at the start of every run and their tools are named
     ``mcp__claude_ai_<Name>__<tool>``, allow them with ``allowed_tools`` of the configuration -
-    nothing allows them otherwise. They need a credential declaring the ``user:mcp_servers``
-    scope, which is only a ``ClaudeCodeLocalLogin``. MCP servers of the configuration are still
-    loaded.
+    nothing allows them otherwise. They need a ``ClaudeCodeLocalLogin``, runs with other
+    credentials are refused - connectors the login can not use, i.e. without the
+    ``user:mcp_servers`` scope, are reported by Claude Code once the run started and recorded as
+    ``claude_code.connectors_unavailable``. MCP servers of the configuration are still loaded.
 
     Attributes
     ----------

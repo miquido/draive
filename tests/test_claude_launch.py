@@ -12,6 +12,7 @@ from draive.claude import (
     ClaudeCodeApiKey,
     ClaudeCodeAutoCompaction,
     ClaudeCodeConfig,
+    ClaudeCodeLocalLogin,
     ClaudeCodeNewSession,
     ClaudeCodeNoCompaction,
     ClaudeCodeNoSandbox,
@@ -28,6 +29,7 @@ from draive.claude import launch as launch_module
 from draive.claude._settings import runtime_reads
 from draive.claude._storage import parent_path
 from draive.claude.launch import ClaudeCodeLaunch
+from draive.claude.login import login_store
 from draive.claude.workspace import ClaudeCodeWorkspace
 from draive.skills import Skill
 from tests._claude_cli import (
@@ -802,13 +804,16 @@ def test_the_root_is_denied_even_when_it_is_the_home(monkeypatch: pytest.MonkeyP
     assert os.sep not in sandbox["filesystem"]["allowRead"]
 
 
-def test_protected_directories_are_hidden_from_commands_and_file_tools() -> None:
+def test_protected_directories_are_hidden_from_commands_and_file_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: False)
     config = ClaudeCodeConfig(tools=("Read", "Bash"))
     workspace = ClaudeCodeWorkspace(
         runs="/runs",
         root="/run",
         directory="/run/work",
-        protected=("/login",),
+        login=login_store(ClaudeCodeLocalLogin(config_directory="/login")),
         launch=launch_at("/run/launch"),
     )
 

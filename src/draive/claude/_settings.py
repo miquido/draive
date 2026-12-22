@@ -27,6 +27,7 @@ from draive.claude.config import (
     ClaudeCodeSkipAdditionalClaudeMd,
 )
 from draive.claude.exceptions import ClaudeCodeUnavailable
+from draive.claude.login import login_linked
 from draive.claude.tools import TOOLS_SERVER_KEY, TOOLS_SERVER_RULE
 from draive.claude.workspace import CREDENTIALS_FILE, LAUNCH_PREFIX, ClaudeCodeWorkspace
 
@@ -435,8 +436,8 @@ def read_scopes(
         *sandbox.allowed_writes,
         *config.plugin_directories,  # read only, nothing makes them writable
     )
-    # the private directory of the user holds the launch directories with the credentials files
-    # of local logins, an allowed path at or within it would open them to the run - it is never
+    # the private directory of the user holds the launch directories and the roots of the other
+    # runs, an allowed path at or within it would open them to the run - it is never
     # given by the configuration, in any spelling or case, which the rules of the file tools and
     # the file systems of macOS ignore. Only the own directories of the run lie within it
     private: tuple[str, ...] = tuple(
@@ -457,7 +458,7 @@ def read_scopes(
             if any(_reaches(folded, root) for root in private):
                 raise ClaudeCodeUnavailable(
                     f"allowed path '{path}' is or may match a path within the private directory"
-                    " of the runs, which holds their credentials and is never readable by a run"
+                    " of the runs, which holds their files and is never readable by a run"
                 )
 
     own: list[str] = [
@@ -717,8 +718,8 @@ def file_tool_denials(
         case ClaudeCodeNoSandbox():  # only what is never for the run
             denied = all_spellings(workspace.protected)
             allowed = ()
-            # the launch directories of every run, which hold the credentials files of local
-            # logins - the private directory of the user holds the readable roots of the runs too
+            # the launch directories of every run, which hold their private files - the private
+            # directory of the user holds the readable roots of the runs too
             launches = tuple(
                 f"{file_pattern(spelling)}/{LAUNCH_PREFIX}*"
                 for spelling in all_spellings((str(parent_path()),))
@@ -743,8 +744,16 @@ def file_tool_denials(
             f"Edit({file_pattern(spelling)})"
             for spelling in all_spellings(project_settings(config, workspace))
         ),
-        # the credentials of the run within its own configuration directory, which is readable -
-        # a link to its launch directory with a local login, which is denied already
+        # the links of a login within the readable home, Claude Code checks the real paths too
+        *(
+            f"{tool}({pattern})"
+            for link in (() if workspace.login is None else login_linked(workspace.home))
+            for spelling in spellings(link)
+            for pattern in hidden_patterns(normpath(spelling), ())
+            for tool in _FILE_TOOL_RULES
+        ),
+        # the store Claude Code falls back to within its own configuration directory, which is
+        # readable - never one of a login, which is reached in its own store
         *(
             f"{tool}({file_pattern(join(spelling, CREDENTIALS_FILE))})"
             # of the directory, the link itself is never followed

@@ -13,9 +13,9 @@ from haiway import Missing, TemporaryDirectory
 from draive.claude import (
     ClaudeCodeApiKey,
     ClaudeCodeConfig,
+    ClaudeCodeCredential,
     ClaudeCodeLaunch,
     ClaudeCodeNoSession,
-    ClaudeCodeResolvedCredential,
     ClaudeCodeSession,
 )
 from draive.claude._settings import file_tool_denials
@@ -44,10 +44,13 @@ variable = next(
     None,
 )
 key = os.read(int(os.environ[variable]), 4096).decode() if variable else None
-# a local login is handed over as the credentials file of the configuration directory
-credentials_path = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR", "."), ".credentials.json")
-credentials_link = os.readlink(credentials_path) if os.path.islink(credentials_path) else None
-credentials = open(credentials_path).read() if os.path.exists(credentials_path) else None
+# a local login is reached in its own store, on macOS through links of the home
+login_links = {{
+    name: os.readlink(os.path.join(os.environ["HOME"], name))
+    if os.path.islink(os.path.join(os.environ["HOME"], name))
+    else None
+    for name in (".claude", "Library/Keychains")
+}}
 arguments = sys.argv[1:]
 initialize = None
 if "--await-initialize" in arguments:
@@ -242,8 +245,7 @@ if record:
                 "line": line,
                 "key": key,
                 "variable": variable,
-                "credentials_link": credentials_link,
-                "credentials": credentials,
+                "login_links": login_links,
                 "directory": os.getcwd(),
                 "text": text,
             }},
@@ -515,6 +517,17 @@ emit(
 if scenario == "echo":
     assistant({{"type": "text", "text": "echo: " + text}})
     result(result="echo: " + text)
+
+elif scenario == "login":
+    # as Claude Code reports a login it can not use, FAKE_CLAUDE_LOGIN selects what of it
+    reported = os.environ.get("FAKE_CLAUDE_LOGIN", "synthetic,failed").split(",")
+    reason = "Not logged in · Please run /login " + (key or "")
+    if "synthetic" in reported:
+        assistant({{"type": "text", "text": reason}}, error="authentication_failed")
+    if "failed" in reported:
+        result(result=reason, is_error=True, terminal_reason="api_error")
+    else:
+        result(result="done")
 
 elif scenario == "bridge":
     # calls the draive tool FAKE_CLAUDE_BRIDGE_TOOL, answers with its text
@@ -888,7 +901,7 @@ def launch_for(
     *,
     prompt: str = "hello",
     instructions: str = "",
-    credential: ClaudeCodeResolvedCredential | Missing = ClaudeCodeApiKey(value=SECRET),  # noqa: B008
+    credential: ClaudeCodeCredential | Missing = ClaudeCodeApiKey(value=SECRET),  # noqa: B008
     session: ClaudeCodeSession = ClaudeCodeNoSession(),  # noqa: B008
     timeout: float = 30.0,
     grace: float = 2.0,

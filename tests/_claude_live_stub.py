@@ -1,12 +1,18 @@
 import asyncio
+import getpass
+import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import uuid
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Final, cast
 
+import pytest
 from haiway import ctx
 
 from draive.claude import (
@@ -61,6 +67,7 @@ class Stub:
     def __init__(self) -> None:
         self.runs: list[Run] = []
         self.requests: list[dict[str, Any]] = []
+        self.authorizations: list[str] = []  # of the requests of the model, as sent
         self._server: asyncio.Server | None = None
         self._arrivals: dict[int, set[str]] = {}
         self._released: dict[int, asyncio.Event] = {}
@@ -113,6 +120,7 @@ class Stub:
                 print("REQUEST", method, path, json.dumps(payload)[:600], file=sys.stderr)
 
             if method == "POST" and path.startswith("/v1/messages") and "count_tokens" not in path:
+                self.authorizations.append(headers.get("authorization", ""))
                 await self._messages(writer, payload)
 
             else:
@@ -387,3 +395,157 @@ def outputs(
     # its status
     parts = re.split(r"status=(\d+)\n?", outcome)
     return [(parts[index], parts[index + 1]) for index in range(0, len(parts) - 1, 2)]
+
+
+_CREDENTIALS: Final[str] = json.dumps(
+    {
+        "claudeAiOauth": {
+            "accessToken": "access-token-of-the-login",
+            "refreshToken": "refresh-token-of-the-login",
+            "scopes": ["user:inference"],
+            "expiresAt": 4_102_444_800_000,
+        }
+    }
+)
+
+
+@contextmanager
+def _throwaway_keychain(
+    home: Path,
+    service: str | None,  # the item seeded with the fake login, None for none
+    monkeypatch: pytest.MonkeyPatch,
+    /,
+) -> Generator[None]:
+    # a login keychain within ``home``, which becomes the home of the test, deleted on exit
+    keychains: Path = home / "Library" / "Keychains"
+    keychains.mkdir(parents=True)
+    keychain: Path = keychains / "login.keychain-db"
+    environment: dict[str, str] = {**os.environ, "HOME": str(home)}
+
+    def security(*arguments: str) -> str:
+        return subprocess.run(
+            ["/usr/bin/security", *arguments],
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+
+    security("create-keychain", "-p", "draive-live", str(keychain))
+    try:
+        security("set-keychain-settings", str(keychain))
+        # nothing but the throwaway keychain and the system one is reachable under this home
+        listed = {line.strip().strip('"') for line in security("list-keychains").splitlines()}
+        expected = {os.path.realpath(keychain), "/Library/Keychains/System.keychain"}
+        if {os.path.realpath(path) for path in listed if path} != expected:
+            pytest.fail(f"the keychains of the fake home are not isolated: {listed}")
+
+        if service is not None:
+            account: str = os.environ.get("USER") or getpass.getuser()
+            security(
+                "add-generic-password",
+                "-U",
+                "-a",
+                account,
+                "-s",
+                service,
+                "-w",
+                _CREDENTIALS,
+                str(keychain),
+            )
+
+        monkeypatch.setenv("HOME", str(home))
+        yield
+
+    finally:
+        security("delete-keychain", str(keychain))
+
+
+def _directory_service(
+    directory: Path,
+    /,
+) -> str:
+    return f"Claude Code-credentials-{hashlib.sha256(str(directory).encode()).hexdigest()[:8]}"
+
+
+def _no_egress(
+    monkeypatch: pytest.MonkeyPatch,
+    /,
+) -> None:
+    # with a login Claude Code also calls api.anthropic.com itself, whatever the base URL - and
+    # renews a login it rejects there. Through a proxy which refuses every connection the fake
+    # tokens never leave the machine, the stub on the loopback is reached directly
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+
+
+@contextmanager
+def fake_login(
+    directory: Path,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    /,
+) -> Generator[ClaudeCodeLocalLogin]:
+    """A login of fake tokens in ``directory``, never the login of the user.
+
+    Its ``.credentials.json`` is the store on Linux and a canary on macOS, where the login is an
+    item of a throwaway login keychain within ``home`` - which becomes the home of the test, so
+    the links of the runs lead to it. The keychain is deleted on exit.
+    """
+    _no_egress(monkeypatch)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / ".credentials.json").write_text(_CREDENTIALS)
+    login = ClaudeCodeLocalLogin(config_directory=str(directory))
+    if sys.platform != "darwin":
+        yield login
+        return
+
+    with _throwaway_keychain(home, _directory_service(directory), monkeypatch):
+        yield login
+
+
+@contextmanager
+def fake_empty_login(
+    directory: Path,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    /,
+) -> Generator[ClaudeCodeLocalLogin]:
+    """A login store of ``directory`` holding no login: no file and, on macOS, no keychain item."""
+    _no_egress(monkeypatch)
+    directory.mkdir(parents=True, exist_ok=True)
+    login = ClaudeCodeLocalLogin(config_directory=str(directory))
+    if sys.platform != "darwin":
+        yield login
+        return
+
+    with _throwaway_keychain(home, None, monkeypatch):
+        yield login
+
+
+@contextmanager
+def fake_default_login(
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    /,
+) -> Generator[ClaudeCodeLocalLogin]:
+    """A login of fake tokens in the default store of ``home``, which becomes the home of the test.
+
+    That is ``home/.claude/.credentials.json`` on Linux and the unsuffixed item of a throwaway
+    login keychain within ``home`` on macOS, deleted on exit.
+    """
+    _no_egress(monkeypatch)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    login = ClaudeCodeLocalLogin()
+    claude: Path = home / ".claude"
+    claude.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "darwin":
+        (claude / ".credentials.json").write_text(_CREDENTIALS)
+        monkeypatch.setenv("HOME", str(home))
+        yield login
+        return
+
+    with _throwaway_keychain(home, "Claude Code-credentials", monkeypatch):
+        yield login

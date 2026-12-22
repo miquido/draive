@@ -38,12 +38,13 @@ from draive.claude.config import (
     ClaudeCodeTelemetry,
 )
 from draive.claude.credentials import (
-    ClaudeCodeAccessToken,
     ClaudeCodeApiKey,
+    ClaudeCodeCredential,
+    ClaudeCodeLocalLogin,
     ClaudeCodeOAuthToken,
-    ClaudeCodeResolvedCredential,
 )
 from draive.claude.exceptions import ClaudeCodeUnavailable
+from draive.claude.login import login_environment, login_store
 from draive.claude.permissions import ClaudeCodePermissionHandling
 from draive.claude.sessions import (
     ClaudeCodeNewSession,
@@ -151,8 +152,8 @@ class ClaudeCodeLaunch(State):
         JSON Schema of the structured output, sent within the same message.
     credential
         The only credential of the run. A key or a token is handed over through a file
-        descriptor, the access token of a login is read by the process from the credentials file
-        the run prepared within its configuration directory - this is its value at the start.
+        descriptor, a local login is reached by the process in its own store - see
+        ``ClaudeCodeLocalLogin`` - and the workspace has to be prepared with it.
     timeout
         Configured limit of the call in seconds, the one reported when it is exceeded.
     budget
@@ -183,7 +184,7 @@ class ClaudeCodeLaunch(State):
     additional_directories: Sequence[str]
     plugin_directories: Sequence[str]
     output_schema: Mapping[str, BasicValue] | Missing
-    credential: ClaudeCodeResolvedCredential | Missing
+    credential: ClaudeCodeCredential | Missing
     timeout: float
     budget: float
     grace: float
@@ -238,7 +239,11 @@ class ClaudeCodeLaunch(State):
     @property
     def redactions(self) -> Sequence[str]:
         """Values redacted from anything reported out of the process output."""
-        values: list[str] = [] if self.credential is Missing else [self.credential.value]
+        values: list[str] = (
+            [self.credential.value]
+            if isinstance(self.credential, ClaudeCodeApiKey | ClaudeCodeOAuthToken)
+            else []  # nothing of a login is known
+        )
         values.extend(
             self.environment[name]
             for name in _SENSITIVE_ENV
@@ -267,7 +272,7 @@ class ClaudeCodeLaunch(State):
         workspace: ClaudeCodeWorkspace,
         instructions: str = "",
         session: ClaudeCodeSession = _NO_SESSION,
-        credential: ClaudeCodeResolvedCredential | Missing = Missing,
+        credential: ClaudeCodeCredential | Missing = Missing,
         base_url: str | None = None,
         trace_context: Mapping[str, str] | None = None,
         resource_attributes: Mapping[str, str] | None = None,
@@ -291,7 +296,8 @@ class ClaudeCodeLaunch(State):
         session
             Persistence of the run within Claude Code sessions.
         credential
-            The only credential of the run.
+            The only credential of the run, a local login is the one the workspace was prepared
+            with.
         base_url
             Custom API endpoint.
         trace_context
@@ -320,15 +326,25 @@ class ClaudeCodeLaunch(State):
         Raises
         ------
         ClaudeCodeUnavailable
-            When account connectors are enabled and the credential can not use them, the
-            configuration of connectors or ``CLAUDE.md`` can not work, or the sandbox can not
-            start for its tools missing, or the initialize request exceeds the limit of Claude
-            Code, or with ``ClaudeCodeSandbox`` a path the configuration allows the run lies
-            within the private directory of the runs - see ``prepare_settings``.
+            When account connectors are enabled and the credential is not a local login, the
+            workspace was prepared with another local login or with one while the credential
+            is not, the configuration of connectors or ``CLAUDE.md`` can not work, or the
+            sandbox can not start for its tools missing, or the initialize request exceeds the
+            limit of Claude Code, or with ``ClaudeCodeSandbox`` a path the configuration allows
+            the run lies within the private directory of the runs - see ``prepare_settings``.
         ValueError
             When ``tools_server`` is given and the configured MCP servers use the ``draive`` name.
         """
         cls.verify_connectors(config, credential)
+        # policy: the home of the run links the login it was prepared with, the environment
+        # points at its store - never another one, nor one a run with other credentials gets
+        if workspace.login != (
+            login_store(credential) if isinstance(credential, ClaudeCodeLocalLogin) else None
+        ):
+            raise ClaudeCodeUnavailable(
+                "the workspace of a run has to be prepared with its local login, and only with it"
+            )
+
         cls.verify_allowed_servers(config)
         cls.verify_claude_md(config)
         environment: Mapping[str, str] = cls.prepare_environment(
@@ -497,7 +513,7 @@ class ClaudeCodeLaunch(State):
             a path the configuration allows - the additional, plugin, ``allowed_reads`` and
             ``allowed_writes`` ones and those of ``permissions`` and ``sandbox.filesystem`` of the
             settings - is the private directory of the runs or lies within it in any spelling.
-            It holds the launch directories with the credentials of local logins.
+            It holds the launch directories and the roots of the other runs.
         """
         return settings_value(config, workspace, tools_server)
 
@@ -625,7 +641,9 @@ class ClaudeCodeLaunch(State):
         Returns
         -------
         Mapping[str, str]
-            Environment of the process, without the credential descriptor.
+            Environment of the process, without the credential descriptor. A workspace prepared
+            with a local login points the process at its store with
+            ``CLAUDE_SECURESTORAGE_CONFIG_DIR``.
         """
         environment: dict[str, str] = dict(
             ClaudeCodeLaunch.inherited_environment(parent, extra=config.inherit_env),
@@ -652,6 +670,9 @@ class ClaudeCodeLaunch(State):
         # every Bash command, see ``credential_variables``.
         if base_url:
             environment["ANTHROPIC_BASE_URL"] = base_url
+
+        if workspace.login is not None:
+            environment.update(login_environment(workspace.login))
 
         environment.update(derived_connectors(config, None).environment)
         environment.update(derived_claude_md(config, workspace).environment)
@@ -708,22 +729,25 @@ class ClaudeCodeLaunch(State):
     @staticmethod
     def verify_connectors(
         config: ClaudeCodeConfig,
-        credential: ClaudeCodeResolvedCredential | Missing,
+        credential: ClaudeCodeCredential | Missing,
         /,
     ) -> None:
         """Refuse account connectors with a credential which can not use them.
+
+        Only a local login can - whether its account allows them is reported by Claude Code
+        after the run started, as connectors it could not use.
 
         Parameters
         ----------
         config
             Configuration of the run.
         credential
-            The resolved credential of the run.
+            The credential of the run.
 
         Raises
         ------
         ClaudeCodeUnavailable
-            When connectors are enabled and the credential does not declare ``user:mcp_servers``.
+            When connectors are enabled and the credential is not a ``ClaudeCodeLocalLogin``.
         """
         match config.connectors:
             case ClaudeCodeNoConnectors():
@@ -736,14 +760,8 @@ class ClaudeCodeLaunch(State):
             raise ClaudeCodeUnavailable("account connectors need a ClaudeCodeLocalLogin credential")
 
         match credential:
-            case ClaudeCodeAccessToken(scopes=scopes) if _CONNECTORS_SCOPE in scopes:
+            case ClaudeCodeLocalLogin():
                 return
-
-            case ClaudeCodeAccessToken():
-                raise ClaudeCodeUnavailable(
-                    f"the login has no '{_CONNECTORS_SCOPE}' scope, log in again with"
-                    " `claude /login` on a claude.ai account"
-                )
 
             case ClaudeCodeApiKey() | ClaudeCodeOAuthToken():
                 raise ClaudeCodeUnavailable(

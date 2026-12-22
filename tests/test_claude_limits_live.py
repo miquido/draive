@@ -18,7 +18,6 @@ import pytest_asyncio
 from draive.claude import (
     ClaudeCodeApiKey,
     ClaudeCodeConfig,
-    ClaudeCodeLocalLogin,
     ClaudeCodePermissionAllow,
     ClaudeCodePermissionDecision,
     ClaudeCodePermissionRequest,
@@ -34,7 +33,7 @@ from draive.claude.workspace import ClaudeCodeWorkspace
 from draive.utils import _processes as processes_module
 from draive.utils._pipes import StderrTail
 from tests._claude_cli import launch_at
-from tests._claude_live_stub import Run, Stub, call, outputs
+from tests._claude_live_stub import Run, Stub, call, fake_login, outputs
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("DRAIVE_CLAUDE_SMOKE") != "1" or shutil.which("claude") is None,
@@ -441,25 +440,10 @@ async def test_an_edit_rule_never_makes_a_protected_directory_writable_to_comman
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # the login of the test directory - on macOS it would be looked up in the keychain
-    monkeypatch.setattr("draive.claude.login._keychain_platform", lambda: False)
     # Claude Code applies the allow rules of its settings to the sandbox of `Bash` as well
     login = tmp_path / "login"
     extra = tmp_path / "extra"
-    login.mkdir()
     extra.mkdir()
-    (login / ".credentials.json").write_text(
-        json.dumps(
-            {
-                "claudeAiOauth": {
-                    "accessToken": "access-token-of-the-login",
-                    "refreshToken": "refresh-token-of-the-login",
-                    "scopes": ["user:inference"],
-                    "expiresAt": 4_102_444_800_000,
-                }
-            }
-        )
-    )
     run = stub.add(
         Run(
             "RUN-WRITE",
@@ -474,14 +458,16 @@ async def test_an_edit_rule_never_makes_a_protected_directory_writable_to_comman
         )
     )
 
-    await call(
-        stub,
-        "RUN-WRITE",
-        native=("Bash", "Edit"),
-        allowed_tools=("Bash", f"Edit(//{login}/**)", f"Edit(//{login.parent}/**)"),
-        additional_directories=(str(extra),),
-        login=ClaudeCodeLocalLogin(config_directory=str(login)),
-    )
+    # a login of fake tokens, never the one of the user
+    with fake_login(login, tmp_path / "user", monkeypatch) as local:
+        await call(
+            stub,
+            "RUN-WRITE",
+            native=("Bash", "Edit"),
+            allowed_tools=("Bash", f"Edit(//{login}/**)", f"Edit(//{login.parent}/**)"),
+            additional_directories=(str(extra),),
+            login=local,
+        )
 
     statuses = [status for _, status in outputs(run.results[0])]
     assert statuses[:3] == ["0", "0", "0"], run.results  # the working, temporary, additional

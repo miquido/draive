@@ -82,7 +82,7 @@ class ClaudeCodeRunner(State):
         Implementation of the run, replace it to fake the process in tests.
     credential
         The only credential of the runs, never part of the representation of the state. A local
-        login is read for each run, which gets a credentials file of its own.
+        login is reached by each run in its own store, see ``ClaudeCodeLocalLogin``.
     base_url
         Custom API endpoint, i.e. a gateway.
     handling

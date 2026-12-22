@@ -1,10 +1,8 @@
 import asyncio
-import errno
 import json
 import os
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from functools import partial
-from pathlib import Path
 from typing import Final, NamedTuple, final
 from uuid import uuid4
 
@@ -13,6 +11,7 @@ from haiway import BasicObject, BasicValue, Missing, State, Subprocess, ctx
 from draive.claude._settings import json_value
 from draive.claude._storage import unavailable_on_os_error
 from draive.claude._wire import (
+    WireAssistant,
     WireCanUseTool,
     WireControlCancel,
     WireControlRequest,
@@ -29,13 +28,14 @@ from draive.claude._wire import (
     WireOther,
     WireSuccessResult,
     WireSuggestion,
+    WireText,
     WireUnrecognized,
     WireUnsupportedControl,
     decode_message,
 )
 from draive.claude.credentials import (
-    ClaudeCodeAccessToken,
     ClaudeCodeApiKey,
+    ClaudeCodeLocalLogin,
     ClaudeCodeOAuthToken,
 )
 from draive.claude.events import (
@@ -60,12 +60,12 @@ from draive.claude.types import (
     ClaudeCodeEnded,
     ClaudeCodeFailed,
     ClaudeCodeHandlerFailed,
+    ClaudeCodeLoginUnusable,
     ClaudeCodeOutputTooLarge,
     ClaudeCodeTimedOut,
     ClaudeCodeUnavailable,
     ClaudeCodeUnfinished,
 )
-from draive.claude.workspace import CREDENTIALS_FILE, ClaudeCodeWorkspace
 from draive.utils._deadline import Deadline
 from draive.utils._pipes import Lines, OutputOverLimit
 from draive.utils._processes import (
@@ -89,7 +89,10 @@ _SANDBOX_FAILURES: Final[tuple[str, ...]] = (
     "Sandbox is required but failed to initialize",
     "Sandbox is enabled but failed to initialize",
 )
-_SANDBOX_REASON_LIMIT: Final[int] = 300
+_REASON_LIMIT: Final[int] = 300
+# the error of the synthetic assistant message describing a login Claude Code can not use - the
+# result of such a run is reported as a success with ``is_error`` set (verified with 2.1.353)
+_LOGIN_FAILED: Final[str] = "authentication_failed"
 
 
 def _drained_within(
@@ -108,6 +111,7 @@ class _Observed(State):
     started: str | None = None
     result: ClaudeCodeResult | None = None
     commands: Sequence[str] = ()  # identifiers of the uses of `Bash`
+    login_failure: str | None = None  # what Claude Code reported of a login it can not use
 
     @property
     def session_id(self) -> str | None:
@@ -559,7 +563,7 @@ def _unconfirmed(
 ) -> ClaudeCodeUnavailable:
     return ClaudeCodeUnavailable(
         "Claude Code did not confirm it applied the initialization settings of the run, "
-        f"the prompt was not sent: {detail[:_SANDBOX_REASON_LIMIT]}"
+        f"the prompt was not sent: {detail[:_REASON_LIMIT]}"
     )
 
 
@@ -709,7 +713,7 @@ def _verify_sandbox(
     content: str = event.content.strip()
     if any(content.startswith(failure) for failure in _SANDBOX_FAILURES):
         raise ClaudeCodeUnavailable(
-            f"the sandbox of Claude Code failed to start: {content[:_SANDBOX_REASON_LIMIT]}"
+            f"the sandbox of Claude Code failed to start: {content[:_REASON_LIMIT]}"
         )
 
 
@@ -748,9 +752,22 @@ async def _control(
             await input.respond(message.request_id, error="Unsupported control request")
 
 
+def _login_failure(
+    message: WireAssistant,
+    secrets: Sequence[str],
+    /,
+) -> str:
+    text: str = next(
+        (block.text for block in message.message.content if isinstance(block, WireText)),
+        _LOGIN_FAILED,
+    )
+    return redacted(text, secrets, mask="***")[:_REASON_LIMIT]
+
+
 def _concluded(
     result: ClaudeCodeResult,
     launch: ClaudeCodeLaunch,
+    observed: _Observed,
     stop: TurnStop,
     handlers: _Handlers,
     hold: ProcessHold,
@@ -763,6 +780,15 @@ def _concluded(
 
     if stop.expired and _interrupted(result):
         raise ClaudeCodeTimedOut(timeout=launch.timeout, session_id=result.session_id)
+
+    # a login is used by Claude Code alone, only its report tells it is unusable - with other
+    # credentials the result reports the failure as it is
+    if (
+        result.failed
+        and observed.login_failure is not None
+        and isinstance(launch.credential, ClaudeCodeLocalLogin)
+    ):
+        raise ClaudeCodeLoginUnusable(f"Claude Code reported: {observed.login_failure}")
 
     # nothing follows the turn - its input ends and the process exits, also while the consumer
     # holds the result, what its tools left behind is taken before
@@ -798,12 +824,12 @@ async def run_process(
     """Run the Claude Code process and stream the events of its output.
 
     The process runs in its own session with a key or a token handed over through a file
-    descriptor only, the access token of a login through the credentials file the agent
-    prepared. The prompt is sent as a message of the ``stream-json`` input, which stays
-    open for the single turn and carries the control channel: approvals of tool uses are decided
-    by the permission handler of the launch - denied without one - and requests the integration
-    does not know are answered with an error. The output is read line by line and the error
-    output kept as a bounded tail.
+    descriptor only, a local login is reached by the process in its own store through the
+    workspace prepared with it - see ``ClaudeCodeLocalLogin``. The prompt is sent as a message
+    of the ``stream-json`` input, which stays open for the single turn and carries the control
+    channel: approvals of tool uses are decided by the permission handler of the launch - denied
+    without one - and requests the integration does not know are answered with an error. The
+    output is read line by line and the error output kept as a bounded tail.
 
     Stopping the run - closing the stream, cancellation, the deadline or a failing handler -
     interrupts the turn, which keeps the session resumable, and waits for its result for up to
@@ -832,10 +858,10 @@ async def run_process(
         failure to stop a run which failed, also by its result, or was stopped otherwise is
         logged only. Also when its files can not be
         written to the launch directory of the workspace - a workspace is meant for one run, the
-        launch files are written exclusively and those of an earlier run refuse the next. Also,
-        before anything is written or started, when the credential is the access token of a login
-        and the configuration directory does not link the credentials file of this run - only
-        runs of ``claude_code_agent`` prepare it, a launch of its own takes a key or a token.
+        launch files are written exclusively and those of an earlier run refuse the next.
+    ClaudeCodeLoginUnusable
+        When the credential is a local login and Claude Code reported it can not use it - not
+        logged in, expired and not renewed, or rejected - and the run failed.
     ClaudeCodeTimedOut
         When the budget of the run expired, also while initialization was not confirmed yet.
     ClaudeCodeOutputTooLarge
@@ -849,7 +875,6 @@ async def run_process(
     A process which ends the run before it reads the request of the denied tools, i.e. it refuses
     to start, reports a result - which is yielded as the result of the run, no prompt is sent.
     """
-    await _verify_login_linked(launch)
     with unavailable_on_os_error("Claude Code could not prepare the files of its launch"):
         for name, content in launch.files.items():
             # exclusively, readable by the user only and never through a link - the directory
@@ -860,7 +885,7 @@ async def run_process(
     credential: int | None = None  # the descriptor until the process has its own copy
     result: ClaudeCodeResult | None = None  # once yielded, the last event of the run
     try:
-        # the access token of a login is in the credentials file of the run, it has no descriptor
+        # a login is in its own store, it has no descriptor
         if isinstance(launch.credential, ClaudeCodeApiKey | ClaudeCodeOAuthToken):
             credential = _credential_pipe(launch.credential.value)
             environment[launch.credential.descriptor] = str(credential)
@@ -906,43 +931,6 @@ async def run_process(
             os.close(credential)
 
 
-async def _verify_login_linked(
-    launch: ClaudeCodeLaunch,
-    /,
-) -> None:
-    if not isinstance(launch.credential, ClaudeCodeAccessToken):
-        return  # a key or a token goes through a descriptor, a run without one needs nothing
-
-    # policy: the access token of a login is never handed over by the run, only the credentials
-    # file ``claude_code_agent`` links for it delivers the token - without that link, also with
-    # one an earlier run left behind, the process would start with no credential at all
-    with unavailable_on_os_error("Claude Code could not read the credentials link of its run"):
-        linked: bool = await asyncio.to_thread(_login_linked, launch.workspace)
-
-    if not linked:
-        raise ClaudeCodeUnavailable(
-            "the access token of a login reaches Claude Code only through the credentials file"
-            " a run of claude_code_agent prepares, a launch of its own takes an API key or an"
-            " OAuth token"
-        )
-
-
-def _login_linked(
-    workspace: ClaudeCodeWorkspace,
-    /,
-) -> bool:
-    try:
-        return os.readlink(Path(workspace.config_directory) / CREDENTIALS_FILE) == str(
-            workspace.launch.path / CREDENTIALS_FILE
-        )
-
-    except OSError as exc:
-        if exc.errno in (errno.ENOENT, errno.EINVAL):  # missing, or not a link
-            return False
-
-        raise
-
-
 async def _streamed(
     launch: ClaudeCodeLaunch,
     hold: ProcessHold,
@@ -971,6 +959,12 @@ async def _streamed(
                     await _control(message, input, handlers)
                     continue
 
+                case WireAssistant(error=error) if error == _LOGIN_FAILED:
+                    # reported by no event, the result of the run follows
+                    observed = observed.updating(
+                        login_failure=_login_failure(message, launch.redactions)
+                    )
+
                 case _:
                     pass
 
@@ -979,7 +973,7 @@ async def _streamed(
                 observed = observed.after(event)
                 _verify_sandbox(event, observed)
                 if isinstance(event, ClaudeCodeResult):
-                    _concluded(event, launch, stop, handlers, hold)
+                    _concluded(event, launch, observed, stop, handlers, hold)
 
                 yield event
 

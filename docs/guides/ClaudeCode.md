@@ -36,11 +36,11 @@ async with ctx.scope(
 Runs authenticate with the key or the token you give - never with the login of the user, unless you
 give a `ClaudeCodeLocalLogin` (see
 [Account connectors and local login](#account-connectors-and-local-login)). A key or a token is
-passed through a file descriptor, and the access token of a local login through a credentials file
-of the run, so neither is part of the arguments or the environment of the process, and the process
-has its own private home, so the sessions, keychain and settings of a logged in Claude Code are out
-of its reach. When Claude Code reports to authenticate in any other way the run is stopped, and
-entering the scope without a credential fails.
+passed through a file descriptor, so it is not part of the arguments or the environment of the
+process, and the process has its own private home, so the sessions, keychain and settings of a
+logged in Claude Code are out of its reach - a local login is the one exception, its store is
+reached on purpose. When Claude Code reports to authenticate in any other way the run is stopped,
+and entering the scope without a credential fails.
 
 The built-in plugins of Claude Code are disabled. A plugin which the organization of the account
 enforces can not be disabled by any setting - it is logged as enforced, not as a leak of the
@@ -55,7 +55,7 @@ isolation. A built-in plugin which the isolating settings do not know is logged 
 
 A credential is exactly one of the kinds - there is no pair of keys to choose between. Keys and
 tokens can not be empty or larger than 4096 bytes, so they fit the pipe they are handed over
-through; the access token read from a login has the same bounds.
+through.
 
 The `claude` executable is resolved from `binary=`, `CLAUDE_CODE_BINARY` and the `PATH`.
 
@@ -78,8 +78,9 @@ Nothing allows the tools of connectors for you - add them to `allowed_tools`, i.
 Connectors need a token with the `user:mcp_servers` scope. API keys and `claude setup-token` tokens
 never have it, so a run which asks for connectors with them fails with `ClaudeCodeUnavailable`
 instead of silently seeing no tools. A `claude /login` login of a claude.ai account does have it,
-`ClaudeCodeLocalLogin` uses it - a login without the scope fails with `ClaudeCodeUnavailable` when
-connectors are requested:
+`ClaudeCodeLocalLogin` uses it. Nothing about the login is checked before the run - connectors which
+the account can not use (a login without the scope included) are reported by Claude Code once the
+run has started, as unavailable connectors (see below):
 
 ```python
 from draive import ctx
@@ -110,49 +111,59 @@ async with ctx.scope(
 `allowed_tools` replaces the allowed set derived from `tools`, list the configured tools there too
 if they are wanted.
 
-The login has to be made on this machine, as the user the process runs as. Every run reads the login
-from where Claude Code stores it - the keychain on macOS (through `/usr/bin/security`),
-`<config directory>/.credentials.json` elsewhere - and keeps only its access token (valid for a few
-hours), the expiry and the scopes of it, never the refresh token. It writes them to a credentials
-file in its private launch directory (mode `0600`). The configuration directory of the run links
-that file as its `.credentials.json`, so the run still has its private home and configuration and
-never gets the directory of the login, which the file tools and the sandboxed `Bash` can not read -
-`Bash` under `ClaudeCodeNoSandbox` runs unconfined and can reach the stored login, the keychain on
-macOS too, wherever the permissions of the user allow it. The file tools `Read` and `Edit` are
-denied on the `.credentials.json` of the run, forked sessions never copy the link, and the link is
-removed when the run ends.
-
-While the run lasts, the stored login is read again every 15 seconds, and at once when the API
-rejects the token (a retry with HTTP 401). The file is rewritten atomically when the token, its
-expiry or its scopes changed, and Claude Code reads it before every request (as verified with Claude
-Code 2.1.346), so a login renewed meanwhile is picked up without restarting the run. Claude Code
-gives up about 1.5 seconds after the first 401, and the immediate read happens when the stream of
-the run reaches its retry event - a consumer which stops reading the stream for longer than that
-relies on the 15 second read, so a login renewed within the last 15 seconds before the rejection may
-not reach the run in time. A failure of reading or rewriting is logged and the run keeps the file as
-it is.
+The login has to be made on this machine, as the user the process runs as. draive never reads,
+validates, copies or watches it - no token of it is ever within draive. Each run points its Claude
+Code at the store of the login with `CLAUDE_SECURESTORAGE_CONFIG_DIR`, set in the environment of
+that run only, while the run keeps its private home and its own configuration directory. Claude Code
+itself reads the login there, renews it (the refresh) and locks it, so a run which starts near the
+expiry of the token renews the login for everyone, and concurrent runs share one refresh (verified
+with Claude Code 2.1.353 on macOS and Linux: two or three runs on a token about to expire sent
+exactly one refresh request). The Claude Code of the user works on the same store and lock.
 
 `config_directory` is `None` by default, the directory the Claude Code of the user uses -
-`CLAUDE_CONFIG_DIR` of the environment, `~/.claude` otherwise. On macOS it also selects the keychain
-item the way Claude Code names it: `Claude Code-credentials` without a directory and without
-`CLAUDE_CONFIG_DIR`, otherwise `Claude Code-credentials-<suffix>`, where the suffix is the first 8
-hexadecimal digits of the SHA-256 of the directory string - `config_directory` after `~` expansion,
-`CLAUDE_CONFIG_DIR` exactly as it is set. The string has to be the same one the Claude Code of the
-user gets as `CLAUDE_CONFIG_DIR`, so an explicit `"~/.claude"` does not select the default item. An
-empty `CLAUDE_CONFIG_DIR` counts as unset, as it does for Claude Code, and an empty
-`config_directory` is refused. The account of the item is `USER`, or the login name when it is not
-set.
+`CLAUDE_CONFIG_DIR` of the environment, `~/.claude` otherwise. An empty `CLAUDE_CONFIG_DIR` counts
+as unset, as it does for Claude Code, and an empty `config_directory` is refused. Only `~` of
+`config_directory` is expanded, the directory is passed exactly as spelled - on macOS Claude Code
+derives the name of the keychain item from the exact string (`Claude Code-credentials-<suffix>`,
+where the suffix is the first 8 hexadecimal digits of the SHA-256 of it), so the string has to be
+the same one the Claude Code of the user gets as `CLAUDE_CONFIG_DIR`. A different spelling of the
+same directory, `/var/...` for `/private/var/...` or an explicit `"~/.claude"` for the default,
+selects another item and the run is not logged in (verified with Claude Code 2.1.353).
 
-draive never renews the login - only the Claude Code of the user does, with `claude /login` or on
-its own when it is used. A login which is missing, unreadable, malformed or whose token has expired
-fails with `ClaudeCodeLoginUnusable`, when entering the `ClaudeCode` scope and again when a run
-starts. A run whose token expires and is not renewed in time fails with
-`ClaudeCodeAuthenticationFailed`, so keep the login renewed for as long as your longest run lasts
-(`timeout` of the configuration is its upper bound, and a run may take longer while it is being
-stopped, see [Stopping runs](#stopping-runs)). Only runs of `claude_code_agent` prepare the
-credentials file, a launch of your own (`ClaudeCodeLaunch` with `runner.running`) takes a key or a
-token only: it fails with `ClaudeCodeUnavailable` before the process starts when given the access
-token of a login, unless the configuration directory of the run links its own credentials file.
+On macOS the home of the run gets a link `Library/Keychains` to the keychains of the user, and for
+the default store a link `.claude` to `~/.claude`, where Claude Code keeps the lock of the default
+item, and the run gets `USER` of the environment, the account Claude Code looks the item up for
+(without it the run is not logged in, verified with Claude Code 2.1.353). On Linux the login lives
+in the store directory (the absolute `~/.claude` by default), so no link is made. The links are
+removed when the run ends - only while they still point where they were put, the targets are never
+touched. A home of a session which outlives its run loses the stale links of an earlier run, and
+forked sessions never copy them.
+
+**Protection.** The directory of the login, and on macOS `~/Library/Keychains` (and `~/.claude` for
+the default store), are denied to the sandboxed `Bash` and to the file tools, under their real paths
+and their spellings within the home of the run. Commands which are not sandboxed - `Bash` under
+`ClaudeCodeNoSandbox`, and the commands excluded from the sandbox - are allowed with a local login
+and **can reach the login, its long-lived refresh token included**, wherever the permissions of the
+user allow it. Do not give them to a run with a local login unless the model and its commands are
+trusted with the account.
+
+Two side effects of Claude Code on the store are not prevented. On macOS every run creates or keeps
+an item `Claude Code-write-check` (its value is `not a secret`) in the login keychain of the user.
+And a sandboxed run creates empty directories (`bridge-spawn`, `cache/model-catalog`, `child-logs`,
+`daemon`, `debug`, `file-history`, `ssh` and `telemetry`) in the `.claude` of its home, which with
+the default store on macOS is the `~/.claude` of the user (observed with Claude Code 2.1.353 after
+short runs, only their creation was checked).
+
+Entering the `ClaudeCode` scope does not check the login. A run whose Claude Code reports that it
+can not use the login fails with `ClaudeCodeLoginUnusable`, detected from the
+`authentication_failed` message of Claude Code, which gives its text as the reason - see
+[Output](#output). Nothing is renewed by draive: log in again with `claude /login`, as the user of
+the login and with the same configuration directory. `timeout` of the configuration bounds a run,
+and a run may take longer while it is being stopped, see [Stopping runs](#stopping-runs). A launch
+of your own (`ClaudeCodeLaunch` with `runner.running`) works with a local login when the workspace
+was prepared with that login (`ClaudeCodeWorkspace.prepare(..., login=...)`) - and only with it: a
+workspace prepared with another login, or with one while the credential is not a login, fails with
+`ClaudeCodeUnavailable` before the process starts.
 
 ### Filtering connectors
 
@@ -465,11 +476,11 @@ directories, plugin directories, `allowed_reads` and `allowed_writes`. Absolute 
 allowed. None of them, nor the configured working directory, may be the private directory of the
 runs (`/tmp/drv-<uid>`) or lie within it, in any spelling, nor be a glob pattern which may match a
 path there (such as `/tmp/drv-*` or `/tmp/**`, any glob syntax but `*` and `?` is taken to match):
-it holds the launch directories with the credentials files of local logins, and such a configuration
-fails with `ClaudeCodeUnavailable` before Claude Code starts - the spelling through the data volume
-of macOS (`/System/Volumes/Data/private/tmp/drv-<uid>`) included, and so does a path with a NUL
-byte. An allowed ancestor such as `/`, `/tmp` or the parent of the home keeps the private directory
-and the home hidden within it, from the commands and from the file tools, which refuse the
+it holds the launch directories and the homes of the runs, and such a configuration fails with
+`ClaudeCodeUnavailable` before Claude Code starts - the spelling through the data volume of macOS
+(`/System/Volumes/Data/private/tmp/drv-<uid>`) included, and so does a path with a NUL byte. An
+allowed ancestor such as `/`, `/tmp` or the parent of the home keeps the private directory and the
+home hidden within it, from the commands and from the file tools, which refuse the
 `/System/Volumes/Data` spelling of a denied path as well (verified with Claude Code 2.1.346 on macOS
 and Linux). Other host files are not readable by default. On macOS commands may also read the time
 zone database and the developer tools - `/usr/bin/git`, `python3`, `make` and similar are `xcrun`
@@ -994,24 +1005,23 @@ configuration which failed to load, the credential and the other secrets of the 
 from them.
 
 A failed run raises a variant of `ClaudeCodeFailed`, while a run which can not start -
-authentication, connectors, a local login, a missing `ClaudeCode` disposable - raises
-`ClaudeCodeUnavailable` instead, and its variant `ClaudeCodeLoginUnusable` when a
-`ClaudeCodeLocalLogin` gives no valid token - its stored login is missing, unreadable or malformed,
-or its token has expired - so logging in again (`claude /login` as the user of the login, or opening
-its Claude Code so it renews the login) is what helps. Each variant of `ClaudeCodeFailed` carries
-only what is known of its kind: `ClaudeCodeErrored` for an error the run reported - an API failure,
-an exhausted limit - with its `failure` (`reason`, `kind`, `subtype`, `api_error_status`,
+authentication, connectors, a missing `ClaudeCode` disposable - raises `ClaudeCodeUnavailable`
+instead. Its variant `ClaudeCodeLoginUnusable` is raised for a run with a `ClaudeCodeLocalLogin`
+once Claude Code reports it can not use the login - it is not logged in, the login expired and could
+not be renewed, or the API rejected it - with the text of Claude Code as its reason, so logging in
+again (`claude /login` as the user of the login) is what helps. Each variant of `ClaudeCodeFailed`
+carries only what is known of its kind: `ClaudeCodeErrored` for an error the run reported - an API
+failure, an exhausted limit - with its `failure` (`reason`, `kind`, `subtype`, `api_error_status`,
 `api_error_type`, `terminal_reason`) and its variant `ClaudeCodeAuthenticationFailed` when the API
-rejected the credential (HTTP 401 or `authentication_error`) - a `ClaudeCodeLocalLogin` token which
-expired or was revoked while the run lasted, and was not renewed in time, fails like that, and
-renewing the login and running again may help, `ClaudeCodeTimedOut`, `ClaudeCodeEnded` for a process
-which ended without a result (`exit_code` and a redacted tail of the error output),
-`ClaudeCodeUnfinished` for an output which ended without a result while no exit of the process is
-known - it kept running, or a custom runner ended its stream (a redacted tail of the error output),
-`ClaudeCodeHandlerFailed` when the permission handler failed (`error` is the type of its exception,
-see [Permission handling](#permission-handling)), `ClaudeCodeStructuredOutputMissing` when a run
-with an `output_schema` succeeded without its output (it is not a `ClaudeCodeErrored`, but the
-failure event reports its `kind` as `structured_output` all the same)
+rejected the credential (HTTP 401 or `authentication_error`) - an API key or a token which was
+revoked fails like that, `ClaudeCodeTimedOut`, `ClaudeCodeEnded` for a process which ended without a
+result (`exit_code` and a redacted tail of the error output), `ClaudeCodeUnfinished` for an output
+which ended without a result while no exit of the process is known - it kept running, or a custom
+runner ended its stream (a redacted tail of the error output), `ClaudeCodeHandlerFailed` when the
+permission handler failed (`error` is the type of its exception, see
+[Permission handling](#permission-handling)), `ClaudeCodeStructuredOutputMissing` when a run with an
+`output_schema` succeeded without its output (it is not a `ClaudeCodeErrored`, but the failure event
+reports its `kind` as `structured_output` all the same)
 
 - and `ClaudeCodeOutputTooLarge` (the standard output of the run exceeded `max_output_bytes`, as a
     whole or in a single line). All have the `session_id` when the run reported one. See
@@ -1252,14 +1262,14 @@ async def run(identifier: str, text: str) -> None:
     async with ctx.scope("session", disposables=(ClaudeCode(),)):
         runner = ctx.state(ClaudeCodeRunner)
         credential = runner.credential
-        # a key or a token only - a local login needs the credentials file which
-        # `claude_code_agent` prepares for each of its runs
-        if isinstance(credential, ClaudeCodeLocalLogin):
-            raise ValueError("Use claude_code_agent with a local login")
-
         async with (
             sessions.opened(identifier, timeout=30) as root,
-            ClaudeCodeWorkspace.prepare(config, root) as workspace,
+            # a local login is reached in its own store, so the workspace is prepared with it
+            ClaudeCodeWorkspace.prepare(
+                config,
+                root,
+                login=credential if isinstance(credential, ClaudeCodeLocalLogin) else None,
+            ) as workspace,
         ):
             launch = ClaudeCodeLaunch.of(
                 config,
@@ -1312,8 +1322,8 @@ itself - the token usage as the usual `model.*` metrics (provider `claude_code`)
 ## Testing
 
 `ClaudeCodeRunner` is the installed capability, replace its `running` to fake the process (a runner
-made with a `ClaudeCodeLocalLogin` credential still reads the stored login for each run of
-`claude_code_agent`, so leave the credential out in tests):
+made with a `ClaudeCodeLocalLogin` credential still points each run of `claude_code_agent` at the
+login of the user, so leave the credential out in tests):
 
 ```python
 from draive.claude import ClaudeCodeResult, ClaudeCodeRunner, ClaudeCodeSuccess, ClaudeCodeText
