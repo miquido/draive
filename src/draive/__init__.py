@@ -211,7 +211,6 @@ from draive.guardrails import (
     GuardrailsQualityVerifying,
     GuardrailsSafety,
     GuardrailsSafetyException,
-    GuardrailsSafetySanitization,
     RegexSanitizationRule,
     guardrails_regex_sanitizer,
 )
@@ -462,7 +461,6 @@ __all__: tuple[str, ...] = (
     "GuardrailsQualityVerifying",
     "GuardrailsSafety",
     "GuardrailsSafetyException",
-    "GuardrailsSafetySanitization",
     "HTTPBody",
     "HTTPBodyConsumedError",
     "HTTPClient",

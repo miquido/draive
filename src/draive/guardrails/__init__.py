@@ -19,7 +19,6 @@ from draive.guardrails.quality import (
 from draive.guardrails.safety import (
     GuardrailsSafety,
     GuardrailsSafetyException,
-    GuardrailsSafetySanitization,
     RegexSanitizationRule,
     guardrails_regex_sanitizer,
 )
@@ -42,7 +41,6 @@ __all__ = (
     "GuardrailsQualityVerifying",
     "GuardrailsSafety",
     "GuardrailsSafetyException",
-    "GuardrailsSafetySanitization",
     "RegexSanitizationRule",
     "guardrails_regex_sanitizer",
 )
