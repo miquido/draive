@@ -74,7 +74,7 @@ def _compatible(
     ):
         return character
 
-    # every character of an NFKC form is its own NFKC form: this folds only spaces and dashes
+    # the parts of an NFKC form take the other folds as well (spaces and dashes in practice)
     return "".join(_folded(part) for part in normalized)
 
 

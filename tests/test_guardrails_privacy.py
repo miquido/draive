@@ -855,6 +855,29 @@ async def test_regex_pii_unfolded_characters_stay_apart(text: str, redacted: str
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    (
+        # a dash after the domain which does not continue it ends the address
+        ("mail john.doe@example.com\u2014I will reply", "mail [EMAIL_1]\u2014I will reply"),
+        ("john.doe@example.com\u2013 thanks", "[EMAIL_1]\u2013 thanks"),
+        ("john.doe@example.com\u2212x", "[EMAIL_1]\u2212x"),
+        ("john.doe@example.com- ascii", "[EMAIL_1]- ascii"),
+        ("john.doe@example.com-", "[EMAIL_1]-"),
+        # a dash continuing the domain keeps it whole
+        ("john.doe@example.com-mail.org", "[EMAIL_1]"),
+        ("john.doe@co-op.example", "[EMAIL_1]"),
+    ),
+)
+async def test_regex_pii_email_ends_before_a_dash(text: str, redacted: str) -> None:
+    result = await _detected(text)
+
+    assert result.content.to_str() == redacted
+    assert result.restore is not None
+    assert (await result.restore(result.content)).to_str() == text
+
+
+@pytest.mark.asyncio
 async def test_regex_pii_does_not_join_lines() -> None:
     text = "4111\n1111\u20281111\u20291111"
 

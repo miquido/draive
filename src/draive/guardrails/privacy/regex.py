@@ -28,8 +28,9 @@ _ASCII_ALNUM: frozenset[str] = frozenset(string.ascii_letters + string.digits)
 _EMAIL: re.Pattern[str] = re.compile(
     r"(?<![A-Za-z0-9._%+-])"
     r"[A-Za-z0-9._%+-]++@[A-Za-z0-9-]++(?:\.[A-Za-z0-9-]++)*\.[A-Za-z]{2,}"
-    # a trailing dot ending a sentence is not a further character of the domain
-    r"(?![A-Za-z0-9-]|\.[A-Za-z0-9-])"
+    # a trailing dot ending a sentence, or a dash (a folded one included) which does not
+    # continue the domain, is not a further character of it
+    r"(?![A-Za-z0-9]|-[A-Za-z0-9-]*\.[A-Za-z0-9]|\.[A-Za-z0-9-])"
 )
 # cards and IBANs are found as maximal runs of groups, each run matched once and never
 # backtracked; candidates are the parts of a run from a group boundary to a group boundary
