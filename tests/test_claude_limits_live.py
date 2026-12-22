@@ -27,7 +27,10 @@ from draive.claude import (
     ClaudeCodeSuccess,
 )
 from draive.claude._settings import file_tool_denials
-from draive.claude.launch import ClaudeCodeLaunch
+from draive.claude.launch import (
+    ClaudeCodeLaunch,
+    _prepare_arguments,  # pyright: ignore[reportPrivateUsage]
+)
 from draive.claude.process import run_process
 from draive.claude.workspace import ClaudeCodeWorkspace
 from draive.utils import _processes as processes_module
@@ -162,7 +165,7 @@ async def test_a_run_with_allowed_paths_deep_within_a_hidden_directory_starts(
             directory=str(work),
             launch=launch_at(str(root / "runs" / "one" / "launch")),
         )
-        arguments = ClaudeCodeLaunch._prepare_arguments(config)
+        arguments = _prepare_arguments(config)
         assert sum(len(argument) + 1 for argument in arguments) < _ARGMAX // 10
         # the rules are the reason for this layout - they fit no argument nor settings file
         rules = list(file_tool_denials(config, workspace))

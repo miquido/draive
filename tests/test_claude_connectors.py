@@ -18,7 +18,13 @@ from draive.claude import (
     ClaudeCodeUnavailable,
     claude_code_agent,
 )
-from draive.claude.launch import ClaudeCodeLaunch
+from draive.claude._settings import settings_value
+from draive.claude.launch import (
+    ClaudeCodeLaunch,
+    _prepare_environment,  # pyright: ignore[reportPrivateUsage]
+    _verify_allowed_servers,  # pyright: ignore[reportPrivateUsage]
+    _verify_connectors,  # pyright: ignore[reportPrivateUsage]
+)
 from draive.claude.login import login_store
 from tests._claude_cli import (
     WORKSPACE,
@@ -43,7 +49,7 @@ def _isolated_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def _environment(
     config: ClaudeCodeConfig,
 ) -> Any:
-    return ClaudeCodeLaunch._prepare_environment(config, workspace=WORKSPACE, parent={})
+    return _prepare_environment(config, workspace=WORKSPACE, parent={})
 
 
 def test_connectors_are_off_by_default() -> None:
@@ -108,16 +114,12 @@ def test_a_local_login_has_no_descriptor_and_nothing_to_redact() -> None:
 )
 def test_account_connectors_refuse_credentials_other_than_a_local_login(credential: Any) -> None:
     with pytest.raises(ClaudeCodeUnavailable):
-        ClaudeCodeLaunch._verify_connectors(
-            ClaudeCodeConfig(connectors=ClaudeCodeAccountConnectors()), credential
-        )
+        _verify_connectors(ClaudeCodeConfig(connectors=ClaudeCodeAccountConnectors()), credential)
 
 
 def test_connectors_are_accepted_with_a_local_login_whatever_it_allows() -> None:
     # Claude Code reports the connectors the login can not use once the run started
-    ClaudeCodeLaunch._verify_connectors(
-        ClaudeCodeConfig(connectors=ClaudeCodeAccountConnectors()), LOGIN
-    )
+    _verify_connectors(ClaudeCodeConfig(connectors=ClaudeCodeAccountConnectors()), LOGIN)
     ClaudeCodeLaunch.of(
         ClaudeCodeConfig(connectors=ClaudeCodeAccountConnectors()),
         binary="/bin/claude",
@@ -132,7 +134,7 @@ def test_connectors_are_accepted_with_a_local_login_whatever_it_allows() -> None
     [ClaudeCodeApiKey(value="sk-ant-api03-key"), LOGIN, Missing],
 )
 def test_no_connectors_accept_any_credential(credential: Any) -> None:
-    ClaudeCodeLaunch._verify_connectors(ClaudeCodeConfig(), credential)
+    _verify_connectors(ClaudeCodeConfig(), credential)
 
 
 @pytest.mark.asyncio
@@ -153,7 +155,7 @@ def test_launches_refuse_connectors_with_a_credential_other_than_a_login() -> No
 
 
 def _settings(config: ClaudeCodeConfig) -> Any:
-    return ClaudeCodeLaunch._prepare_settings(config, workspace=WORKSPACE)
+    return settings_value(config, WORKSPACE, None)
 
 
 def test_connectors_have_no_filters_by_default() -> None:
@@ -210,9 +212,7 @@ def test_the_tools_server_is_allowed_next_to_the_allowed_connectors() -> None:
     )
     tools_server = {"type": "http", "url": "http://127.0.0.1:1/mcp"}
 
-    allowed = ClaudeCodeLaunch._prepare_settings(
-        config, tools_server=tools_server, workspace=WORKSPACE
-    )["allowedMcpServers"]
+    allowed = settings_value(config, WORKSPACE, tools_server)["allowedMcpServers"]
     servers = mcp_servers_of(
         config, tools_server=tools_server, credential=LOGIN, workspace=LOGIN_WORKSPACE
     )
@@ -309,7 +309,7 @@ def test_servers_which_an_allowlist_can_not_name_are_refused_with_allowed_connec
     )
 
     with pytest.raises(ClaudeCodeUnavailable, match="can not be allowed"):
-        ClaudeCodeLaunch._verify_allowed_servers(config)
+        _verify_allowed_servers(config)
 
     with pytest.raises(ClaudeCodeUnavailable, match="can not be allowed"):
         ClaudeCodeLaunch.of(
@@ -322,13 +322,13 @@ def test_servers_which_an_allowlist_can_not_name_are_refused_with_allowed_connec
 
 
 def test_any_server_name_is_fine_without_an_allowlist() -> None:
-    ClaudeCodeLaunch._verify_allowed_servers(
+    _verify_allowed_servers(
         ClaudeCodeConfig(
             connectors=ClaudeCodeAccountConnectors(),
             mcp_servers={"my server": {"type": "http", "url": "https://x.example"}},
         )
     )
-    ClaudeCodeLaunch._verify_allowed_servers(
+    _verify_allowed_servers(
         ClaudeCodeConfig(mcp_servers={"my server": {"type": "http", "url": "https://x.example"}})
     )
 

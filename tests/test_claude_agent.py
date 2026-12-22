@@ -14,6 +14,8 @@ from haiway.helpers import processes as haiway_processes
 
 from draive import (
     Agent,
+    AgentException,
+    AgentMessage,
     ResourceContent,
     ResourceReference,
     Template,
@@ -28,6 +30,7 @@ from draive.claude import (
     ClaudeCodeCompacted,
     ClaudeCodeConfig,
     ClaudeCodeErrored,
+    ClaudeCodeException,
     ClaudeCodeFailed,
     ClaudeCodeFailure,
     ClaudeCodeLocalLogin,
@@ -223,7 +226,12 @@ async def test_agent_runs_isolated_with_its_instructions(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_template_instructions_are_resolved(tmp_path: Path) -> None:
+async def test_template_instructions_are_resolved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records: list[dict[str, Any]] = []
+    _record_infos(monkeypatch, records)
     setup = _Setup(tmp_path)
     agent = claude_code_agent("coder", instructions=Template.of("coder_rules"))
 
@@ -231,6 +239,22 @@ async def test_template_instructions_are_resolved(tmp_path: Path) -> None:
         await _call(agent)
 
     assert setup.recorded()["instructions"] == "templated rules"
+    assert {"attributes": {"instructions.template": "coder_rules"}} in records
+
+
+@pytest.mark.asyncio
+async def test_a_call_without_a_thread_is_refused(tmp_path: Path) -> None:
+    setup = _Setup(tmp_path)
+    agent = claude_code_agent("coder")
+
+    async with setup.scope():
+        # ``Agent`` binds the thread of every call, only its executor runs without one
+        stream = agent._executing(AgentMessage.of("hello"))  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(AgentException, match="AgentThread is not available") as failure:
+            await anext(stream)
+
+    # the failure every agent raises, not one of a Claude Code run
+    assert not isinstance(failure.value, ClaudeCodeException)
 
 
 @pytest.mark.asyncio

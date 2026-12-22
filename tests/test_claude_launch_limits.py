@@ -16,7 +16,11 @@ import pytest
 from haiway import Missing
 
 from draive.claude import ClaudeCodeConfig, ClaudeCodeSandbox
-from draive.claude.launch import ClaudeCodeLaunch
+from draive.claude.launch import (
+    ClaudeCodeLaunch,
+    _prepare_arguments,  # pyright: ignore[reportPrivateUsage]
+    _prepare_environment,  # pyright: ignore[reportPrivateUsage]
+)
 from draive.claude.workspace import ClaudeCodeWorkspace
 from tests._claude_cli import launch_at
 
@@ -234,7 +238,7 @@ STRESS: Sequence[Any] = (
 
 
 def _arguments(scenario: Scenario) -> Sequence[str]:
-    return ClaudeCodeLaunch._prepare_arguments(scenario.config)
+    return _prepare_arguments(scenario.config)
 
 
 def _launch(scenario: Scenario) -> ClaudeCodeLaunch:
@@ -248,9 +252,7 @@ def _launch(scenario: Scenario) -> ClaudeCodeLaunch:
 
 
 def _environment(scenario: Scenario) -> Mapping[str, str]:
-    return ClaudeCodeLaunch._prepare_environment(
-        scenario.config, workspace=scenario.workspace, parent={}
-    )
+    return _prepare_environment(scenario.config, workspace=scenario.workspace, parent={})
 
 
 def _flags(arguments: Sequence[str]) -> set[str]:
@@ -339,7 +341,7 @@ def test_content_of_the_configuration_never_appears_on_the_command_line(tmp_path
     )
     arguments = launch.arguments
     request = json.dumps(launch.initialize_request())
-    environment = ClaudeCodeLaunch._prepare_environment(config, workspace=workspace, parent={})
+    environment = _prepare_environment(config, workspace=workspace, parent={})
 
     for kind, marker in SENTINELS.items():
         assert not any(marker in argument for argument in arguments), kind

@@ -33,6 +33,9 @@ from draive.claude import (
     claude_code_agent,
 )
 from draive.claude._wire import WireAssistant, WireAssistantContent, WireText
+from draive.claude.launch import (
+    _prepare_environment,  # pyright: ignore[reportPrivateUsage]
+)
 from draive.claude.login import login_environment, login_store
 from draive.claude.process import (
     _login_failure,  # pyright: ignore[reportPrivateUsage]
@@ -235,9 +238,7 @@ def test_the_account_of_the_keychain_item_comes_from_the_inherited_environment(
     monkeypatch.setenv("USER", "process-user")
     workspace = WORKSPACE.updating(login=login_store(ClaudeCodeLocalLogin(config_directory="/l")))
 
-    environment = ClaudeCodeLaunch._prepare_environment(
-        ClaudeCodeConfig(), workspace=workspace, parent=parent
-    )
+    environment = _prepare_environment(ClaudeCodeConfig(), workspace=workspace, parent=parent)
 
     assert environment.get("USER") == expected
 

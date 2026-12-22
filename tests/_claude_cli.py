@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
-from haiway import Missing, TemporaryDirectory
+from haiway import BasicValue, Missing, TemporaryDirectory
 
 from draive.claude import (
     ClaudeCodeApiKey,
@@ -18,7 +18,11 @@ from draive.claude import (
     ClaudeCodeNoSession,
     ClaudeCodeSession,
 )
-from draive.claude._settings import file_tool_denials
+from draive.claude._settings import file_tool_denials, settings_value
+from draive.claude.launch import (
+    _prepare_arguments,  # pyright: ignore[reportPrivateUsage]
+    _prepare_files,  # pyright: ignore[reportPrivateUsage]
+)
 from draive.claude.workspace import ClaudeCodeWorkspace
 
 SECRET = "sk-ant-api03-secret-credential"
@@ -1006,7 +1010,7 @@ def prepare_arguments(
     **arguments: Any,
 ) -> Sequence[str]:
     """Arguments of a launch."""
-    return ClaudeCodeLaunch._prepare_arguments(config, **arguments)
+    return _prepare_arguments(config, **arguments)
 
 
 def launch_files(
@@ -1016,7 +1020,7 @@ def launch_files(
     workspace: ClaudeCodeWorkspace = WORKSPACE,
 ) -> Mapping[str, str]:
     """Contents of the files of a launch by their names."""
-    return ClaudeCodeLaunch._prepare_files(config, workspace=workspace)
+    return _prepare_files(config, workspace=workspace)
 
 
 def denials_of(
@@ -1035,10 +1039,14 @@ def rules_of(
     /,
     *,
     workspace: ClaudeCodeWorkspace = WORKSPACE,
-    **arguments: Any,
+    tools_server: Mapping[str, BasicValue] | None = None,
 ) -> list[str]:
     """Permission rules (``allow`` or ``deny``) of the settings of a launch."""
-    return settings_of(config, workspace=workspace, **arguments).get("permissions", {}).get(key, [])
+    return (
+        settings_of(config, workspace=workspace, tools_server=tools_server)
+        .get("permissions", {})
+        .get(key, [])
+    )
 
 
 def settings_of(
@@ -1046,10 +1054,10 @@ def settings_of(
     /,
     *,
     workspace: ClaudeCodeWorkspace = WORKSPACE,
-    **arguments: Any,
+    tools_server: Mapping[str, BasicValue] | None = None,
 ) -> Any:
     """Settings of a launch."""
-    return ClaudeCodeLaunch._prepare_settings(config, workspace=workspace, **arguments)
+    return settings_value(config, workspace, tools_server)
 
 
 def mcp_servers_of(

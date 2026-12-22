@@ -137,15 +137,17 @@
 - **Breaking:** the static helpers of `ClaudeCodeLaunch` used only to build a launch -
     `prepare_settings`, `prepare_files`, `prepare_arguments`, `prepare_environment`,
     `inherited_environment`, `verify_connectors`, `verify_sandbox`, `verify_claude_md` and
-    `verify_allowed_servers` - are private; build a launch with `ClaudeCodeLaunch.of`.
+    `verify_allowed_servers` - are removed from it; build a launch with `ClaudeCodeLaunch.of`.
 - A Claude Code call whose session state directory is accessible by its group or others records
     the `claude_code.state_directory_open` attribute on every such call instead of logging a
     warning once a process.
 - **Breaking:** `Tool.parameters` is a `ModelToolParametersSpecification`, no longer optional, as
     `ModelToolFunctionSpecification.parameters` is.
-- A Claude Code agent call without a bound `AgentThread` fails with the `AgentException` the other
-    agents raise instead of `ClaudeCodeException`, and template instructions of a Claude Code agent
-    record the `instructions.template` attribute, as other agents do.
+- **Breaking:** a Claude Code agent call without a bound `AgentThread` fails with the
+    `AgentException` the other agents raise instead of `ClaudeCodeException`, and no longer reports
+    `claude_code.failed` for it.
+- Template instructions of a Claude Code agent record the `instructions.template` attribute, as
+    other agents do.
 
 ### Fixed
 
