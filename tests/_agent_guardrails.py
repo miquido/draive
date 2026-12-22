@@ -78,14 +78,14 @@ class Checks:
 
 
 def moderation(
-    input: Checks,  # noqa: A002
-    output: Checks,
+    incoming: Checks,
+    outgoing: Checks,
     mode: GuardrailsMode = "blocking",
 ) -> GuardrailsModeration:
     return GuardrailsModeration(
-        input_checking=input.assessing,
+        input_checking=incoming.assessing,
         input_mode=mode,
-        output_checking=output.assessing,
+        output_checking=outgoing.assessing,
         output_mode=mode,
     )
 
