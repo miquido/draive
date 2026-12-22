@@ -1,12 +1,11 @@
-from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from types import CoroutineType
 from typing import Any, ClassVar, Self, final
-from uuid import UUID
 
 from haiway import ContextMissing, ContextStateMissing, Disposable, Meta, MetaValues, State, ctx
 
 from draive._constant import class_constant
+from draive.agents._volatile import VolatileThreads
 from draive.agents.types import (
     AgentException,
     AgentMemoryPreparing,
@@ -69,6 +68,8 @@ class AgentMemory(State):
         initial: ModelContext = (),
         *,
         threads_limit: int | None = None,
+        queue_limit: int | None = 128,
+        turn_timeout: float | None = 600.0,
         meta: Meta | MetaValues | None = None,
     ) -> Self:
         """Create an in-process memory keyed by executing agent URI and thread.
@@ -81,17 +82,29 @@ class AgentMemory(State):
         context, exactly as provided. Concurrent remembers within the same
         agent and thread overwrite each other; the last writer wins.
 
+        The memory provides turns: one execution at a time owns an agent-thread
+        entry, others wait in order. Unfinished work and queued messages are kept
+        until a later turn takes them or ``discard`` drops the unfinished work.
+
         Parameters
         ----------
         initial: ModelContext, default=()
             Initial context for new agent-thread entries.
         threads_limit : int | None, default=None
             Maximum number of agent-thread entries retained at once. When
-            exceeded, the least recently prepared or remembered entry is
-            evicted together with its context. Preparing or remembering an
-            entry refreshes its recency; recalling it does not. ``None``
-            disables eviction - memory then grows unboundedly with the number
-            of entries for the lifetime of the process.
+            exceeded, the least recently used entry is evicted together with
+            its context. Preparing, remembering or finishing an entry and
+            queuing its message refreshes its recency; recalling it does not.
+            Entries with unfinished work, queued messages or an active turn are
+            never evicted, the limit is exceeded when there are no others.
+            ``None`` disables eviction - memory then grows unboundedly with the
+            number of entries for the lifetime of the process.
+        queue_limit : int | None, default=128
+            Maximum number of messages queued in a single entry. ``None``
+            disables the limit.
+        turn_timeout : float | None, default=600.0
+            Maximum time in seconds to wait for a turn. ``None`` disables the
+            limit.
         meta : Meta | MetaValues | None, default=None
             Additional metadata attached to the resulting memory instance.
 
@@ -103,52 +116,33 @@ class AgentMemory(State):
             when the process exits and is not shared across processes;
             intended for local development, tests, and single-process
             deployments.
+
+        Raises
+        ------
+        ValueError
+            Raised when any of the limits is not a positive finite number.
         """
-        if threads_limit is not None and threads_limit <= 0:
-            raise ValueError("threads_limit must be a positive integer")
-
-        initial_context: ModelContext = tuple(initial)
-        memory: OrderedDict[tuple[str, UUID], ModelContext] = OrderedDict()
-
-        async def prepare(
-            thread: AgentThread,
-            instructions: ModelInstructions,
-            **extra: Any,
-        ) -> None:
-            key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
-            if key in memory:
-                memory.move_to_end(key)
-
-            else:
-                memory[key] = initial_context
-
-            while threads_limit is not None and len(memory) > threads_limit:
-                memory.popitem(last=False)
-
-        async def recall(
-            thread: AgentThread,
-            context: ModelContext,
-            **extra: Any,
-        ) -> ModelContext:
-            return (*memory.get((thread.agent_uri, thread.identifier), initial_context), *context)
-
-        async def remember(
-            thread: AgentThread,
-            context: ModelContext,
-            **extra: Any,
-        ) -> None:
-            key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
-            memory[key] = tuple(context)
-            memory.move_to_end(key)
-
-            while threads_limit is not None and len(memory) > threads_limit:
-                memory.popitem(last=False)
-
+        threads: VolatileThreads = VolatileThreads(
+            initial,
+            threads_limit=threads_limit,
+            queue_limit=queue_limit,
+            turn_timeout=turn_timeout,
+        )
         return cls(
-            preparing=prepare,
-            recalling=recall,
-            remembering=remember,
+            preparing=threads.prepare,
+            recalling=threads.recall,
+            remembering=threads.remember,
             meta=Meta.of(meta),
+            turns=AgentMemoryTurns(
+                acquiring=threads.acquire,
+                releasing=threads.release,
+                beginning=threads.begin,
+                receiving=threads.receive,
+                recording=threads.record,
+                finishing=threads.finish,
+                enqueuing=threads.enqueue,
+                discarding=threads.discard,
+            ),
         )
 
     _preparing: AgentMemoryPreparing
