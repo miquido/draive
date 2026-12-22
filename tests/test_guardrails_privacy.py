@@ -1,7 +1,9 @@
 import asyncio
 import inspect
 import random
+import sys
 import time
+import tracemalloc
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -15,6 +17,7 @@ from draive.guardrails import (
     GuardrailsPrivacyException,
     guardrails_regex_pii_detector,
 )
+from draive.guardrails._normalization import NormalizedText
 from draive.guardrails.types import (
     GuardrailsAssessment,
     GuardrailsException,
@@ -785,13 +788,33 @@ async def test_regex_pii_not_phones(text: str) -> None:
         ),
         # a match covers the whole of a character expanding to several
         ("\ufb01nance@example.com", "[EMAIL_1]"),
-        # U+2100 is "a/c": the email starts or ends inside it
-        ("mail \u2100john@example.com now", "mail [EMAIL_1] now"),
-        ("mail john@example.co\u2100 now", "mail [EMAIL_1] now"),
-        # both emails take U+2100, they become one span
-        ("a@b.example\u2100d@e.example", "[EMAIL_1]"),
-        # U+2474 is "(1)", an area code of the phone number
-        ("call \u2474 600 700 800", "call [PHONE_1]"),
+        # U+0149 is "\u02bcn" and U+0140 "l\u00b7": the email starts or ends inside them
+        ("mail \u0149john@example.com now", "mail [EMAIL_1] now"),
+        ("mail john@example.co\u0140 now", "mail [EMAIL_1] now"),
+        # symbols that are not letters stay: U+2100 "a/c" and U+2474 "(1)" are not folded
+        ("a@b.example\u2100d@e.example", "[EMAIL_1]\u2100[EMAIL_2]"),
+        ("call \u2474 600 700 800", "call \u2474 [PHONE_1]"),
+        # format and other invisible characters are dropped
+        ("card 4111\u200b1111\u200b1111\u200b1111 x", "card [CARD_1] x"),
+        ("card 4\u200b111 1111 1111 1111", "card [CARD_1]"),
+        ("mail jo\u200bhn@exam\u200bple.com now", "mail [EMAIL_1] now"),
+        ("4111\u00ad1111\u00ad1111\u00ad1111", "[CARD_1]"),
+        ("4111\u20601111\ufeff1111\ufe0f1111", "[CARD_1]"),
+        ("a\U000e0041@b.example \U000e0100x", "[EMAIL_1] \U000e0100x"),
+        # decimal digits of other scripts
+        (
+            "card \u0664\u0661\u0661\u0661 \u0661\u0661\u0661\u0661 "
+            "\u0661\u0661\u0661\u0661 \u0661\u0661\u0661\u0661 x",
+            "card [CARD_1] x",
+        ),
+        ("call +\u096a\u096e 600 700 800", "call [PHONE_1]"),
+        # dashes and the minus sign
+        ("4111\u20131111\u20131111\u20131111", "[CARD_1]"),
+        ("4111\u20111111\u20111111\u20111111", "[CARD_1]"),
+        ("call 600\u2212700\u2212800", "call [PHONE_1]"),
+        # tabs are spaces
+        ("4111\t1111\t1111\t1111", "[CARD_1]"),
+        ("4111 \t1111\t\u00a01111\t\t1111", "[CARD_1]"),
         # combining sequences are not composed across characters
         ("e\u0301 a@b.example \u1100\u1161", "e\u0301 [EMAIL_1] \u1100\u1161"),
     ),
@@ -802,6 +825,85 @@ async def test_regex_pii_matches_normalized_text(text: str, redacted: str) -> No
     assert result.content.to_str() == redacted
     assert result.restore is not None
     assert (await result.restore(result.content)).to_str() == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    (
+        # superscripts, subscripts, circled numbers, roman numerals and modifier letters are
+        # other characters than the letters and digits they show, they do not join a value
+        ("mail a@b.com\u00b9", "mail [EMAIL_1]\u00b9"),
+        ("mail a@b.com\u2460 x", "mail [EMAIL_1]\u2460 x"),
+        ("card 4111111111111111\u00b9 here", "card [CARD_1]\u00b9 here"),
+        ("card 4111 1111 1111 1111\u00b2 here", "card [CARD_1]\u00b2 here"),
+        ("card 4111 1111 1111 1111\u2460 here", "card [CARD_1]\u2460 here"),
+        ("card 4111 1111 1111 1111\u2081 here", "card [CARD_1]\u2081 here"),
+        ("card 4111 1111 1111 1111\u2163 here", "card [CARD_1]\u2163 here"),
+        ("IBAN DE89370400440532013000\u1d2c x", "IBAN [IBAN_1]\u1d2c x"),
+        ("IBAN DE89 3704 0044 0532 0130 00\u2460", "IBAN [IBAN_1]\u2460"),
+        ("call 600 700 800\u00b2", "call [PHONE_1]\u00b2"),
+        ("call \u207a48 600 700 800", "call \u207a[PHONE_1]"),
+    ),
+)
+async def test_regex_pii_unfolded_characters_stay_apart(text: str, redacted: str) -> None:
+    result = await _detected(text)
+
+    assert result.content.to_str() == redacted
+    assert result.restore is not None
+    assert (await result.restore(result.content)).to_str() == text
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_does_not_join_lines() -> None:
+    text = "4111\n1111\u20281111\u20291111"
+
+    result = await _detected(text)
+
+    assert result.content.to_str() == text
+
+
+def test_normalized_text_is_read_only() -> None:
+    normalized = NormalizedText("a\u00a0b")
+
+    with pytest.raises(AttributeError):
+        setattr(normalized, "text", "x")  # noqa: B010
+
+    assert normalized.text == "a b"
+
+
+def test_normalized_text_merges_spans_sharing_a_character() -> None:
+    # U+FB01 is "fi": both spans take it, the merged span keeps the first payload
+    normalized = NormalizedText("x \ufb01 y")
+
+    assert normalized.text == "x fi y"
+    assert list(normalized.original_spans(((2, 3, "f"), (3, 4, "i"), (5, 6, "y")))) == [
+        (2, 3, "f"),
+        (4, 5, "y"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        "\ufdfa" * 200_000,
+        "\ufb01x" * 200_000,
+        "4111 1111 a@b.example " * 20_000,
+        "\u00a0\u200b" * 200_000,
+    ),
+)
+def test_normalized_text_memory_is_proportional_to_the_copy(text: str) -> None:
+    tracemalloc.start()
+    try:
+        normalized = NormalizedText(text)
+        _, peak = tracemalloc.get_traced_memory()
+
+    finally:
+        tracemalloc.stop()
+
+    # no bookkeeping per character of the copy, at most a segment and a piece per character
+    # of the text when every other one is folded
+    assert peak < 2 * (sys.getsizeof(normalized.text) + sys.getsizeof(text)) + 24 * len(text)
 
 
 @pytest.mark.asyncio

@@ -252,17 +252,7 @@ def _detected_spans(
             violated.add(category.rule)
             spans.append((start, end, category))
 
-    original_spans: MutableSequence[tuple[int, int, _Matched | _Checked]] = []
-    for start, end, category in sorted(spans, key=lambda span: span[0]):
-        original_start, original_end = normalized.original_span(start, end)
-        if original_spans and original_start < original_spans[-1][1]:
-            # both spans end inside one character expanding to several, they share it
-            original_spans[-1] = (original_spans[-1][0], original_end, original_spans[-1][2])
-
-        else:
-            original_spans.append((original_start, original_end, category))
-
-    return original_spans
+    return tuple(normalized.original_spans(sorted(spans, key=lambda span: span[0])))
 
 
 def _restoring(
@@ -389,11 +379,15 @@ def guardrails_regex_pii_detector() -> GuardrailsRedacting:
     miss, stays unredacted and is still checked by the later categories. Findings have no
     score.
 
-    Matching runs on a copy of each text with every character NFKC-normalized on its own
-    (full-width digits and letters, ligatures and other compatibility forms become their
-    plain forms), every Unicode space separator an ASCII space and runs of spaces collapsed
-    into one. A violation redacts the whole characters of the original text it came from;
-    spans sharing one character become one span. Text outside violations stays as written.
+    Matching runs on a copy of each text with every character folded on its own: invisible
+    format and default-ignorable characters (zero-width spaces, joiners, soft hyphens, variation
+    selectors, tags) are dropped, space separators and tabs become a space, decimal digits of
+    every script ASCII digits, dashes and the minus sign a hyphen-minus, and other characters
+    their NFKC form (full-width letters and digits, ligatures and other compatibility forms),
+    except superscripts, subscripts and characters that are not letters but would become letters
+    or digits (circled numbers, fractions, roman numerals); runs of spaces collapse into one,
+    line breaks stay. A violation redacts the whole characters of the original text it came
+    from; spans sharing one character become one span. Text outside violations stays as written.
 
     Every violation is replaced by a numbered placeholder such as ``[EMAIL_1]``, counted per
     category in order of first occurrence and skipping placeholders the content already
