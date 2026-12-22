@@ -103,6 +103,7 @@ answer: str = await TextGeneration.generate(
 - Repeating an `AgentMessage` (same `identifier`) does not add it twice; an answered one raises `AgentMessageHandled`. `Agent.call` creates a new message each time.
 - An agent reaching itself on its thread raises `AgentReentrant`; `send`/`resume`/`discard` raise `AgentUnsupported` for `Agent.steps`, Claude Code and Codex agents and memories without turns.
 - Turns are exclusive within one memory instance only: one instance and one process per thread. Keep the agent URI stable (`AgentIdentity.of("agent://support", name=...)`) to continue after a restart.
+- `Agent.generative(...)` and `Agent.from_skill(...)` accept `guardrails=AgentGuardrails(input=, tools=, output=)`, ordered guardrails States run on messages (before storing), tool results (before storing or the model) and final answers (after streaming, before storing). Nothing is checked without it, States bound in the scope are not used; `Agent.steps`, Claude Code and Codex agents don't take it. A blocked or failed (`GuardrailsFailure`, in any mode) message or answer raises; a blocked or unchecked tool result becomes a fixed error for the model. Callers may already have received text that is then blocked or redacted. Instructions, metadata, events, reasoning, tool requests, text beside them and stored content are not checked. An agent used as a tool hands the parent its raw stream, so set the parent's `tools`.
 - `Agent.from_skill(...)` takes a lazy `Skill` (`Skill.from_directory(...)`, `Skill.of(...)`): it reads nothing when created, loads `await skill.instructions()` at the start of every turn (the turn fails when they can't be loaded or verified) and adds a `read_resource(path)` tool; each such tool caps its reads of a dynamic (remote) skill at 16 MiB for its lifetime.
 - Import agent primitives from `draive` when possible: `Agent`, `AgentIdentity`, `AgentMemory`, `AgentMemoryTurns`, `AgentMessage`, `AgentsGroup` and the errors above.
 
@@ -265,9 +266,10 @@ async with ctx.scope(
 
 ## Guardrails
 Guardrail checks are explicit calls on State bound in the scope; an unbound check raises
-`ContextStateMissing`. Every State requires a mode: `blocking` raises, `recording` only records,
-`redacting` (safety, privacy) hands onward redacted content. Clients register no guardrails State,
-bind their moderation methods.
+`ContextStateMissing`. Nothing runs them on its own, except agents given `guardrails=` in
+`Agent.generative` / `Agent.from_skill` (see Agents API). Every State requires a mode:
+`blocking` raises, `recording` only records, `redacting` (safety, privacy) hands onward redacted
+content. Clients register no guardrails State, bind their moderation methods.
 
 ```python
 from draive import GuardrailsModeration, GuardrailsSafety, ctx

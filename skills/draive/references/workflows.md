@@ -120,6 +120,23 @@ async with ctx.scope("app", *model_state):
   `AgentThread.of(identifier, *, agent_uri=, meta=)` - both identifier and `agent_uri` are
   required. `Agent.noop(identity)` is a placeholder implementation.
 
+### Guardrails of default agents
+
+`Agent.generative` / `from_skill` take `guardrails=AgentGuardrails(input=(...), tools=(...),
+output=(...))`, ordered guardrails States (see Guardrails below), each getting what the previous one
+returned - put redaction before moderation. Not for `Agent.steps`, Claude Code or Codex. Without it
+nothing is checked; States bound in the scope are not picked up.
+
+- `input` (`respond`/`send`, before storing) and `output` (final answer, after streaming, before
+  storing): a block raises the kind exception, a broken backend `GuardrailsFailure` in any mode.
+  A blocked answer stays unfinished work: retry, or `discard` if it always fails.
+- `tools` (each result): a block or failed check gives the model a fixed error, the turn goes on.
+  `handling="output"` results run `tools` then `output` and are handled the same way.
+- The caller may already have received blocked or redacted text. Instructions, metadata, events,
+  reasoning, tool requests, text beside them and stored content are not checked.
+- Regex PII placeholders (`[EMAIL_1]`) are numbered per content and never restored by the agent.
+- An agent used as a tool hands the parent its streamed text unredacted: set the parent's `tools`.
+
 ### Turns, send, resume, discard
 
 For `generative`/`from_skill` agents with a memory providing turns (`volatile`, Postgres):
@@ -360,5 +377,6 @@ async with ctx.scope(
   `guardrails.violation`, `guardrails.near_miss` events - rule ids and scores, never content.
 - `GuardrailsQualityVerification.of(...)` takes a prepared evaluator or evaluator scenario
   (`providers-and-data.md`); an errored evaluation is a `GuardrailsFailure`, not a quality verdict.
-- Guardrails are explicit calls - nothing in steps/agents/conversation invokes them. Call
-  `check_input` before and `check_output` after the model.
+- Guardrails are explicit calls - nothing in steps/conversation invokes them, and agents only run
+  those passed as `guardrails=` to `Agent.generative` / `from_skill`. Otherwise call `check_input`
+  before and `check_output` after the model.

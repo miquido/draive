@@ -550,7 +550,178 @@ All of them subclass `AgentException`.
 | `AgentUnsupported`    | `send`, `resume`, `discard`    | The agent lacks the operation or its memory has no turns.           |
 | `AgentTurnLost`       | turn operations of a memory    | The call does not own the turn.                                     |
 
-## 4. Preserve Thread And Metadata
+## 4. Check Content With Guardrails
+
+`Agent.generative(...)` and `Agent.from_skill(...)` accept `guardrails=AgentGuardrails(...)`, which
+runs [guardrails](./Basics.md#guardrails) at three points, with and without memory turns:
+
+- `input` - each message of `respond` and `send`, before it is stored or waits for a turn,
+- `tools` - each tool result, error results included, before it is stored or passed to the model,
+- `output` - each final answer, after it was streamed and before it is stored.
+
+Only the guardrails given here run. Without the argument nothing is checked, and guardrails bound in
+the scope are not picked up. `Agent.steps(...)`, Claude Code and Codex agents do not take it.
+
+```python
+from draive import (
+    Agent,
+    AgentGuardrails,
+    GuardrailsModeration,
+    GuardrailsPrivacy,
+    GuardrailsSafety,
+    ctx,
+    guardrails_regex_pii_detector,
+    tool,
+)
+from draive.openai import OpenAI, OpenAIResponsesConfig
+
+
+openai = OpenAI()
+personal_data = GuardrailsPrivacy(mode="redacting", detecting=guardrails_regex_pii_detector())
+injection = GuardrailsSafety(mode="blocking")
+moderation = GuardrailsModeration(
+    input_checking=openai.content_moderation,
+    input_mode="blocking",
+    output_checking=openai.content_moderation,
+    output_mode="blocking",
+)
+
+
+@tool(description="Read the latest ticket of the customer")
+async def latest_ticket() -> str:
+    return "Reported by ann@example.com: the printer is offline"
+
+
+assistant: Agent = Agent.generative(
+    agent="support",
+    instructions="You are a concise support assistant.",
+    tools=[latest_ticket],
+    guardrails=AgentGuardrails(
+        input=(personal_data, injection, moderation),
+        tools=(personal_data, injection),
+        output=(personal_data, moderation),
+    ),
+)
+
+
+async with ctx.scope(
+    "support",
+    OpenAIResponsesConfig(model="gpt-5.5"),
+    disposables=(openai,),
+):
+    async for chunk in assistant.call(input="What is the state of my ticket?"):
+        print(chunk)
+```
+
+### What Happens At Each Point
+
+| Point    | Pass                                    | Block                                                                                                   | Failed check                                              |
+| -------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `input`  | The returned content is stored.         | `respond` or `send` raises the exception of the guardrail; nothing is stored, no model is called.       | The same with `GuardrailsFailure`.                        |
+| `tools`  | The returned content reaches the model. | The model gets a fixed error in place of the result; the turn goes on.                                  | The same, the error says the result could not be checked. |
+| `output` | The returned content is stored.         | `respond` or `resume` raises the exception of the guardrail after the stream; the answer is not stored. | The same with `GuardrailsFailure`.                        |
+
+`recording` mode lets the content through, so it counts as a pass. A failed check, for example when
+a backend is down, is not a finding: it stops a message or an answer in `recording` mode too. The
+fixed errors say that the tool finished and that the call should not be repeated. They name neither
+the rule nor the content.
+
+The guardrails of a point run one after another in the given order, each on what the previous one
+returned. The order therefore decides what a provider sees: list redaction before moderation, and
+the moderation backend gets the redacted text. `GuardrailsModeration` checks messages and tool
+results as input and answers as output.
+
+A tool with `handling="output"` produces a tool result which is also an answer. It is checked as a
+tool result, by the `tools` and then the `output` guardrails. When the check does not pass, it is
+not the answer: the model gets the error and can answer another way, unless another tool of the same
+round produced the output. The caller has already seen the streamed text.
+
+Not checked: instructions, metadata, processing events, reasoning, tool requests with their
+arguments, text the model writes beside tool requests, and content stored earlier.
+
+### Blocked And Redacted Answers
+
+The answer is streamed while it is generated and checked at its end, so the caller can already have
+received text which is then blocked or redacted. To show nothing of a blocked answer, collect the
+stream and show it only after it ended without an error.
+
+```python
+from draive import Agent, AgentMessage, ProcessingEvent
+from draive.multimodal import MultimodalContent
+
+
+async def checked_reply(
+    agent: Agent,
+    message: AgentMessage,
+) -> MultimodalContent:
+    # a blocked answer raises here, before anything is shown
+    return MultimodalContent.of(
+        *[
+            chunk
+            async for chunk in agent.respond(message)
+            if not isinstance(chunk, ProcessingEvent)
+        ]
+    )
+```
+
+This does not cover everything. A redacted answer differs from the streamed one without a signal:
+the stream holds the original, the history holds the redacted text without the reasoning. A blocked
+result of a `handling="output"` tool raises nothing, and its text stays in the stream.
+
+With memory turns, a blocked answer leaves its messages as
+[unfinished work](#continue-unfinished-work). A retry asks the model again and can pass. Input which
+always leads to a blocked answer fails every later turn of the thread until you
+[discard](#discard-work-which-keeps-failing) that work.
+
+### Numbered Placeholders
+
+The regex PII detector numbers placeholders within one content, so they can stand for different
+values in different messages of one conversation, and the model cannot tell them apart:
+
+```text
+"Write to ann@example.com"  is stored as  "Write to [EMAIL_1]"
+"Copy bob@example.com"      is stored as  "Copy [EMAIL_1]"
+```
+
+The agent never restores them.
+
+### Agents Used As Tools
+
+An [agent used as a tool](#6-expose-agents-as-tools) hands its parent agent the text it streamed,
+blocked and unredacted text included, whatever its own guardrails decided afterwards. The `tools`
+guardrails of the parent check this text, so give the parent the ones it needs.
+
+```python
+from draive import Agent, AgentGuardrails, AgentsGroup
+
+
+researcher: Agent = Agent.generative(
+    agent="researcher",
+    description="Collects background information",
+    instructions="Collect the facts needed for the task.",
+    guardrails=AgentGuardrails(output=(personal_data,)),  # `personal_data` as above
+)
+
+coordinator: Agent = Agent.generative(
+    agent="coordinator",
+    instructions="Delegate research first, then answer.",
+    tools=[AgentsGroup.of(researcher).as_tool()],
+    guardrails=AgentGuardrails(tools=(personal_data,)),
+)
+```
+
+### Latency And Logs
+
+A point adds the sum of the durations of its guardrails: once per message, once per tool result
+(parallel tools are checked concurrently) and once per answer, before its stream ends. Give backends
+a timeout, because a check of a tool result or an answer holds the turn.
+
+The agent loop does not log checked content. The exceptions for a message or an answer can carry it
+as an attribute (`content` of safety, moderation and quality exceptions), and the message of a
+`GuardrailsFailure` contains the error text of the backend, which scopes log when the exception
+leaves them.
+
+## 5. Preserve Thread And Metadata
 
 `Agent.call(...)` automatically reuses the current `AgentThread` when present. That allows nested
 agent calls to share a logical thread and metadata.
@@ -602,7 +773,7 @@ This matters when agents call other agents. Nested calls inherit the active thre
 default, which makes it easier to correlate delegation chains in observability and preserve request
 context without global state.
 
-## 5. Expose Agents As Tools
+## 6. Expose Agents As Tools
 
 `AgentsGroup` lets one agent delegate work to another using the same tool infrastructure used for
 regular model tools.
@@ -676,7 +847,7 @@ tools: list[Tool] = [
 ]
 ```
 
-## 6. Choose Response vs Output Handling
+## 7. Choose Response vs Output Handling
 
 Both `Agent.as_tool(...)` and `AgentsGroup.as_tool(...)` support two delegation modes through the
 `handling=` argument.
@@ -716,7 +887,7 @@ immediately, and the tool still finishes by returning a `ModelToolResponse` with
 Choose this mode when delegation should feel like a transfer of control rather than a background
 lookup.
 
-## 7. Typical Multi-Agent Pattern
+## 8. Typical Multi-Agent Pattern
 
 ```python
 from draive import Agent, AgentsGroup
@@ -754,7 +925,7 @@ This pattern works well when:
 Keep the specialized agents narrow. `AgentsGroup` is most useful when each delegated agent has a
 clear role and the coordinator can select among them by name from the generated tool schema.
 
-## 8. When To Use Each API
+## 9. When To Use Each API
 
 - Prefer `Agent.steps(...)` for deterministic pipelines, typed artifacts, and explicit control.
 - Try `Agent.generative(...)` for prompt-first, tool-aware model agents.
@@ -772,7 +943,7 @@ Avoid using `Agent.generative(...)` as a substitute for persistent chat history.
 only within one request while tools are being resolved; use `memory=` when prior turns should be
 recalled across requests.
 
-## 9. Public Types
+## 10. Public Types
 
 The public agents API exported from `draive` includes:
 
@@ -780,6 +951,8 @@ The public agents API exported from `draive` includes:
 - `AgentDiscarding`
 - `AgentException`
 - `AgentExecuting`
+- `AgentGuardrail`
+- `AgentGuardrails`
 - `AgentIdentity`
 - `AgentMailboxFull`
 - `AgentMemory`

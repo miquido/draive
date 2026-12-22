@@ -107,8 +107,10 @@ Use `load_env()` during startup when credentials are stored in `.env`.
 
 ## Guardrails
 
-Guardrails are explicit checks of content. Steps, agents and conversations don't run them, call them
-where your application needs them. Each kind is a `State`:
+Guardrails are explicit checks of content. Steps and conversations don't run them, call them where
+your application needs them. The exception is `Agent.generative` and `Agent.from_skill`, which run
+the ones given in their [`guardrails` argument](./Agents.md#4-check-content-with-guardrails). Each
+kind is a `State`:
 
 | State                           | Check                         | Modes                                | Returns                      |
 | ------------------------------- | ----------------------------- | ------------------------------------ | ---------------------------- |
