@@ -236,7 +236,6 @@ def test_the_account_of_the_keychain_item_comes_from_the_inherited_environment(
 ) -> None:
     # the environment a launch inherits from is the one the account is taken from as well
     _macos(monkeypatch)
-    monkeypatch.setenv("USER", "process-user")
     workspace = WORKSPACE.updating(login=login_store(ClaudeCodeLocalLogin(config_directory="/l")))
 
     with patch.dict(os.environ, parent, clear=True):

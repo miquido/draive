@@ -156,11 +156,11 @@ the home of the user, keeps them denied. On macOS paths are compared ignoring th
 form, as its file systems do; on Linux they are compared exactly as written, so keep the store on a
 case-sensitive file system there. On a case-insensitive one - Windows drives under WSL (drvfs),
 vfat, CIFS shares, ext4 directories with casefold - an allowed path naming the store in another
-letter case is not refused and opens the store to commands. Commands which are not sandboxed -
-`Bash` under `ClaudeCodeNoSandbox`, and the commands excluded from the sandbox - are allowed with a
-local login and **can reach the login, its long-lived refresh token included**, wherever the
-permissions of the user allow it. Do not give them to a run with a local login unless the model and
-its commands are trusted with the account.
+letter case or unicode form is not refused and opens the store to commands. Commands which are not
+sandboxed - `Bash` under `ClaudeCodeNoSandbox`, and the commands excluded from the sandbox - are
+allowed with a local login and **can reach the login, its long-lived refresh token included**,
+wherever the permissions of the user allow it. Do not give them to a run with a local login unless
+the model and its commands are trusted with the account.
 
 Two side effects of Claude Code on the store are not prevented. On macOS every run creates or keeps
 an item `Claude Code-write-check` (its value is `not a secret`) in the login keychain of the user.
