@@ -1,6 +1,7 @@
 import base64
 import re
 from collections.abc import Callable, MutableSequence, MutableSet, Sequence
+from contextlib import suppress
 from typing import Any, Final, final
 
 from haiway import ctx
@@ -382,15 +383,25 @@ def _sanitized_text(
     return sanitized_text
 
 
-def _charset(
-    mime_type: str,
-) -> str:
-    for parameter in mime_type.split(";")[1:]:
-        key, _, value = parameter.partition("=")
-        if key.strip().lower() == "charset":
-            return value.strip().strip('"')
+# consumers hand text resources to the model decoded as UTF-8 whatever charset they declare,
+# so text in any other charset would be checked as other text than the model reads
+_UTF8_CHARSETS: Final[frozenset[str]] = frozenset({"utf-8", "utf8", "us-ascii", "ascii"})
 
-    return "utf-8"
+
+def _utf8_text(
+    resource: ResourceContent,
+) -> str | None:
+    for parameter in resource.mime_type.split(";")[1:]:
+        key, _, value = parameter.partition("=")
+        if key.strip().lower() == "charset" and (
+            value.strip().strip('"').lower() not in _UTF8_CHARSETS
+        ):
+            return None
+
+    with suppress(ValueError):  # invalid base64 or UTF-8
+        return resource.to_bytes().decode()
+
+    return None
 
 
 def _sanitized_resource(
@@ -400,17 +411,15 @@ def _sanitized_resource(
     violated: MutableSet[str],
     rejected: MutableSet[str],
 ) -> ResourceContent:
-    charset: str = _charset(resource.mime_type)
-    try:
-        text: str = resource.to_bytes().decode(charset)
-
-    except (ValueError, LookupError) as exc:
+    # failures are raised outside the handlers and carry fresh causes: the codec errors hold the
+    # attacker-chosen bytes and charset name of the resource
+    text: str | None = _utf8_text(resource)
+    if text is None:
         # passing the part unread would report unverified text as safe
         raise GuardrailsFailure(
-            "Regex safety sanitizer cannot read a text resource in its charset",
-            cause=exc,
-            meta={"error_type": exc.__class__.__name__},
-        ) from exc
+            "Regex safety sanitizer reads text resources only as valid UTF-8",
+            cause=UnicodeError("Text resource is not valid UTF-8"),
+        )
 
     sanitized_text: str = _sanitized_text(
         text,
@@ -421,20 +430,16 @@ def _sanitized_resource(
     if sanitized_text == text:
         return resource
 
-    try:
-        encoded: bytes = sanitized_text.encode(charset)
+    with suppress(UnicodeEncodeError):  # a mask with a lone surrogate
+        return ResourceContent.of(
+            sanitized_text.encode(),
+            mime_type=resource.mime_type,
+            meta=resource.meta,
+        )
 
-    except ValueError as exc:
-        raise GuardrailsFailure(
-            "Regex safety sanitizer cannot encode a masked text resource in its charset",
-            cause=exc,
-            meta={"error_type": exc.__class__.__name__},
-        ) from exc
-
-    return ResourceContent.of(
-        encoded,
-        mime_type=resource.mime_type,
-        meta=resource.meta,
+    raise GuardrailsFailure(
+        "Regex safety sanitizer cannot encode a masked text resource as UTF-8",
+        cause=UnicodeError("Masked text resource is not encodable as UTF-8"),
     )
 
 
@@ -513,11 +518,11 @@ def guardrails_regex_sanitizer(
     Build a regex-based guardrail sanitizer for a specific rule set.
 
     The sanitizer applies every rule, in order, to every text part and to the text of every
-    ``ResourceContent`` with a ``text/*`` MIME type, decoded in the charset it declares or
-    UTF-8, each rule to the text masked by the rules before it. A rule with an accepted match
+    ``ResourceContent`` with a ``text/*`` MIME type, decoded as UTF-8 the way the model
+    receives it, each rule to the text masked by the rules before it. A rule with an accepted match
     is a violation, a rule whose matches were all rejected by its validator is a near miss;
     neither has a score. Accepted matches of rules with a mask are replaced by the mask, a
-    masked text resource re-encoded with the same MIME type and meta; other parts pass
+    masked text resource re-encoded as UTF-8 with the same MIME type and meta; other parts pass
     unchecked and unchanged. It logs nothing.
 
     Parameters
@@ -534,8 +539,9 @@ def guardrails_regex_sanitizer(
     Raises
     ------
     GuardrailsFailure
-        From the returned sanitizer, when a ``text/*`` resource cannot be decoded in its
-        charset, or its masked text cannot be encoded back, in every mode.
+        From the returned sanitizer, in every mode, when a ``text/*`` resource declares a
+        charset other than UTF-8 or ASCII, is not valid UTF-8, or its masked text cannot be
+        encoded back. The failure carries nothing of the resource.
     """
 
     assert len(rules) == len({rule.identifier for rule in rules})  # nosec: B101

@@ -103,8 +103,8 @@ capitals.
 | D-31 | OQ-18, shortest international phone number                  | "At least 8 digits": a number starting with `+` has at least 8 digits.                                                                                                                                                                                                                                                                                                          | user (round 3 of this document)                    | 2026-12-22 |
 | D-32 | Bedrock basis                                               | Bedrock basis: no live check for now; the Bedrock backend follows the AWS API reference and botocore service model (replaces the live check D-22 asked for).                                                                                                                                                                                                                    | user (via coordinator, 2026-12-22)                 | 2026-12-22 |
 | D-33 | Q-1, failed card or IBAN check and later categories         | "Failed check frees text": a card or IBAN candidate that fails its check, with no passing run inside it (D-34), is a near miss and does not claim its text: later categories still examine those characters. Only violations (verified matches, and every email and phone match) claim text.                                                                                    | user (round 4 of this document)                    | 2026-12-22 |
-| D-34 | Q-2, a card or IBAN next to other digits or words           | "Try shorter runs": when a maximal card or IBAN run fails its check, the runs inside it that start and end at group boundaries and satisfy the length rules are tried, and the passing ones are redacted (non-overlapping; the longest first, then the leftmost). The run is a near miss only when none passes. The scan stays linear in the text length.                       | user (round 4 of this document)                    | 2026-12-22 |
-| D-35 | Q-3, text files in the safety sanitizer                     | "Read text files, pass rest": `text/*` resources are checked and masked like text; other parts pass unchecked. A `text/*` resource whose data is not valid UTF-8 (or the charset the part declares, if the type supports it) fails the check with `GuardrailsFailure`; this failure was decided by the subtask manager, not the user: fail closed rather than pass unread text. | user (round 4 of this document)                    | 2026-12-22 |
+| D-34 | Q-2, a card or IBAN next to other digits or words           | "Try shorter runs": when a maximal card or IBAN run fails its check, the runs inside it that start and end at group boundaries and satisfy the length rules are tried; the union of passing candidates within a run, merged into one placeholder, is redacted. The run is a near miss only when none passes. The scan stays linear in the text length.                          | user (round 4 of this document)                    | 2026-12-22 |
+| D-35 | Q-3, text files in the safety sanitizer                     | "Read text files, pass rest": `text/*` resources are decoded as UTF-8, the way draive's adapters hand them to the model, checked and masked like text; other parts pass unchecked. A declared charset other than UTF-8 or ASCII, or invalid UTF-8, fails the check with `GuardrailsFailure`; decided by the subtask manager after a security review, not the user: fail closed. | user (round 4 of this document)                    | 2026-12-22 |
 | D-36 | Q-4, score of Bedrock grounding near misses                 | "Keep the score": contextual grounding near misses keep the entry's score and threshold; every other Bedrock near miss has no score.                                                                                                                                                                                                                                            | user (round 4 of this document)                    | 2026-12-22 |
 
 ## Context and scope
@@ -1208,11 +1208,11 @@ pattern matched only where its validator rejected the match.
 **Statement:** The redaction content of the regex safety sanitizer MUST replace each accepted match
 of a rule with a mask by that mask, rules applied in their order. It MUST treat a `ResourceContent`
 whose MIME type is `text/*` as a text part: FR-40, FR-41 and FR-43 apply to its decoded text, and
-the masked text is encoded again as a `ResourceContent` with the same MIME type and meta. Its data
-MUST be decoded as UTF-8, or the charset the part declares where the type supports one; data that
-does not decode MUST raise `GuardrailsFailure`, in every mode. Every other part (images, audio,
-other files, `ResourceReference`, which is never fetched, and artifacts) MUST pass unchecked and
-unchanged.
+the masked text is encoded again as UTF-8 in a `ResourceContent` with the same MIME type and meta.
+Its data MUST be decoded as UTF-8; a resource declaring a `charset` other than UTF-8 or ASCII, or
+whose data is not valid UTF-8, MUST raise `GuardrailsFailure`, in every mode, carrying nothing of
+the resource. Every other part (images, audio, other files, `ResourceReference`, which is never
+fetched, and artifacts) MUST pass unchecked and unchanged.
 
 **Rationale:** D-3; keeps `guardrails/safety/regex.py:382-401`. D-35: a text file is text the model
 reads; text that cannot be read fails closed.
@@ -1224,8 +1224,8 @@ reads; text that cannot be read fails closed.
 1. Given that text in a `text/plain` resource, then `role_override_injection` is a violation and the
     redaction content holds a `text/plain` resource with the same meta whose decoded data holds the
     mask.
-1. Given a `text/plain` resource whose data is not valid UTF-8 and declares no other charset, then
-    the check raises `GuardrailsFailure` in every mode.
+1. Given a `text/plain` resource whose data is not valid UTF-8, or one declaring `charset=utf-16`,
+    then the check raises `GuardrailsFailure` in every mode.
 1. Given an `image/png` resource or a `ResourceReference`, then the redaction content holds it
     unchanged and the sanitizer reports no finding for it.
 
@@ -1424,8 +1424,8 @@ and redact its text (FR-63).
 separated by one space or `-` each, not adjacent to a further digit or letter, and as a card
 candidate a run of 12 to 19 digits that starts and ends at group boundaries of a card run. When the
 whole card run is a candidate passing the Luhn check, it is the match. Otherwise the detector MUST
-try the candidates inside the run and match the passing ones, without overlap, preferring the
-longest, then the leftmost. The scan MUST take time linear in the text length.
+try the candidates inside the run and match the union of passing candidates within a run, merged
+into one placeholder. The scan MUST take time linear in the text length.
 
 **Rationale:** D-29; D-34: a card next to other digits (a CVV, an expiry date, a year) is still
 found. A candidate is at most 19 digits long, which bounds the work at each group.
@@ -1447,8 +1447,8 @@ upper-case letters or digits, separated by single spaces, not adjacent to a furt
 and as an IBAN candidate a run that starts and ends at group boundaries of an IBAN run and holds two
 upper-case letters, two digits and 1 to 30 upper-case letters or digits, at most 34 characters
 without spaces. When the whole IBAN run is a candidate passing the mod-97 check, it is the match.
-Otherwise the detector MUST try the candidates inside the run and match the passing ones, without
-overlap, preferring the longest, then the leftmost. The scan MUST take time linear in the text
+Otherwise the detector MUST try the candidates inside the run and match the union of passing
+candidates within a run, merged into one placeholder. The scan MUST take time linear in the text
 length.
 
 **Rationale:** The IBAN structure of [R-4](#references): country code, two check digits, a BBAN, up

@@ -194,21 +194,33 @@ def _checked_spans(
 ) -> Iterator[tuple[int, int]]:
     for run in category.run.finditer(text):
         checked: bool = False
-        # longest first and then leftmost: the caller takes each span not overlapping one taken
-        passing: MutableSequence[tuple[int, int, int]] = []
+        # the union of the passing candidates: overlapping or touching ones merge into one span,
+        # so a candidate passing by chance next to a real number cannot leave a part of it open;
+        # candidates come in order of their start, so the span merged last is the only open one
+        merged: tuple[int, int] | None = None
         for start, end, value in _run_candidates(text, run, category):
             if 1 in claimed[start:end]:
                 continue  # an earlier category reported this span
 
             checked = True
-            if category.verified(value):
-                passing.append((-len(value), start, end))
+            if not category.verified(value):
+                continue
 
-        if checked and not passing:
+            if merged is None:
+                merged = (start, end)
+
+            elif start <= merged[1]:
+                merged = (merged[0], max(merged[1], end))
+
+            else:
+                yield merged
+                merged = (start, end)
+
+        if merged is not None:
+            yield merged
+
+        elif checked:
             missed.add(category.rule)  # no candidate of the run passed, left unredacted
-
-        for _, start, end in sorted(passing):
-            yield start, end
 
 
 def _detected_spans(
@@ -231,7 +243,7 @@ def _detected_spans(
 
         for start, end in violations:
             if 1 in claimed[start:end]:
-                continue  # an earlier category or a longer span of the run reported this span
+                continue  # an earlier category or candidate reported this span
 
             claimed[start:end] = b"\x01" * (end - start)
             violated.add(category.rule)
@@ -359,9 +371,10 @@ def guardrails_regex_pii_detector() -> GuardrailsRedacting:
     order: a span one category reports as a violation is not checked by the later ones. A
     card number must pass the Luhn check and an IBAN its mod-97 check. Cards and IBANs are
     checked as runs of groups and as every part of such a run from a group boundary to a
-    group boundary; the passing parts are violations, the longest taken first and then the
-    leftmost. A run with no passing part is a near miss, stays unredacted and is still
-    checked by the later categories. Findings have no score.
+    group boundary; the union of the passing parts is the violation, overlapping or touching
+    parts merged into one span with one placeholder. A run with no passing part is a near
+    miss, stays unredacted and is still checked by the later categories. Findings have no
+    score.
 
     Every violation is replaced by a numbered placeholder such as ``[EMAIL_1]``, counted per
     category in order of first occurrence and skipping placeholders the content already

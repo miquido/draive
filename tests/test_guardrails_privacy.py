@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import random
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -604,10 +605,9 @@ async def test_regex_pii_spans_go_to_the_first_category(
         ("card 4111 1111 1111 1111 12/27", "card [CARD_1] 12/27", "pii:card"),
         ("2026 4111 1111 1111 1111", "2026 [CARD_1]", "pii:card"),
         ("4111-1111-1111-1111-1", "[CARD_1]-1", "pii:card"),
-        # the longest passing run wins over a shorter one starting further left
-        ("1000 4111 1111 1111 1111", "1000 [CARD_1]", "pii:card"),
-        # of passing runs of equal length the leftmost wins
-        ("4111 1111 1111 1111 0002", "[CARD_1] 0002", "pii:card"),
+        # overlapping passing runs merge into one span
+        ("1000 4111 1111 1111 1111", "[CARD_1]", "pii:card"),
+        ("4111 1111 1111 1111 0002", "[CARD_1]", "pii:card"),
         # a group adjacent to a letter is never part of a card
         ("x2026 4111 1111 1111 1111", "x2026 [CARD_1]", "pii:card"),
         ("DE89 3704 0044 0532 0130 00 BIC COBADEFFXXX", "[IBAN_1] BIC COBADEFFXXX", "pii:iban"),
@@ -627,6 +627,62 @@ async def test_regex_pii_redacts_passing_runs_inside_a_failed_one(
     assert result.assessment.findings == {rule: GuardrailsViolation(score=None)}
     assert result.restore is not None
     assert (await result.restore(result.content)).to_str() == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    (
+        # 0178 6483 4820 3417 passes by chance and overlaps the card 4820 3417 6848 7876
+        ("ref 0178 6483 4820 3417 6848 7876 ok", "ref [CARD_1] ok"),
+        # 2028 4566 7124 7912 passes by chance and overlaps the card 4566 7124 7912 0881
+        ("paid 2028 4566 7124 7912 0881 thanks", "paid [CARD_1] thanks"),
+        # passing parts apart from each other keep their own placeholders
+        ("4111 1111 1111 1111 1 4111 1111 1111 1111", "[CARD_1] 1 [CARD_1]"),
+    ),
+)
+async def test_regex_pii_merges_overlapping_passing_runs(text: str, redacted: str) -> None:
+    result = await _detected(text)
+
+    assert result.content.to_str() == redacted
+    assert result.assessment.findings == {"pii:card": GuardrailsViolation(score=None)}
+    assert result.restore is not None
+    assert (await result.restore(result.content)).to_str() == text
+
+
+def _luhn_completed(digits: str) -> str:
+    for check in "0123456789":
+        reversed_digits = (digits + check)[::-1]
+        total = sum(int(digit) for digit in reversed_digits[::2]) + sum(
+            sum(divmod(int(digit) * 2, 10)) for digit in reversed_digits[1::2]
+        )
+        if total % 10 == 0:
+            return digits + check
+
+    raise AssertionError("unreachable: one check digit always completes the number")
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_redacts_every_digit_of_a_card_among_digit_groups() -> None:
+    generator = random.Random(20261222)  # nosec: B311
+    for _ in range(2_000):
+        card = _luhn_completed("".join(generator.choices("0123456789", k=15)))
+        before = [f"{generator.randrange(10_000):04d}" for _ in range(generator.randrange(4))]
+        after = [f"{generator.randrange(10_000):04d}" for _ in range(generator.randrange(4))]
+        groups = [*before, card[0:4], card[4:8], card[8:12], card[12:16], *after]
+        text = "ref " + " ".join(groups) + " ok"
+
+        result = await _detected(text)
+
+        assert result.restore is not None
+        # every group left in the text is unredacted, every placeholder stands for its groups
+        covered: list[bool] = []
+        for token in result.content.to_str().split(" ")[1:-1]:
+            original = (await result.restore(MultimodalContent.of(token))).to_str()
+            covered.extend([original != token] * len(original.split(" ")))
+
+        assert covered[len(before) : len(before) + 4] == [True] * 4, text
+        assert (await result.restore(result.content)).to_str() == text
 
 
 @pytest.mark.asyncio

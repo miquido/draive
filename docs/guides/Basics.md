@@ -236,8 +236,9 @@ async with ctx.scope(
 rules target prompt injection. A `RegexSanitizationRule` with a `mask` is redacted by replacing the
 match, a rule with `mask=None` can't be redacted.
 
-File parts with a `text/*` MIME type are checked like text, and masked in redacting mode. A text
-file which is not valid UTF-8 fails the check with `GuardrailsFailure`. Images, audio, other files,
+File parts with a `text/*` MIME type are read as UTF-8, the way the model receives them, checked
+like text, and masked in redacting mode. A text file declaring a charset other than UTF-8 or ASCII,
+or which is not valid UTF-8, fails the check with `GuardrailsFailure`. Images, audio, other files,
 resource references and artifacts pass unchecked.
 
 ```python

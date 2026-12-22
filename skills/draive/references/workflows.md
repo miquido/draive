@@ -302,7 +302,8 @@ async with ctx.scope(
   `guardrails_regex_sanitizer(rules=(RegexSanitizationRule(identifier=, pattern=re.compile(..),
   mask="***" | None, validator=None),))` - `mask=None` cannot be redacted; identifiers must be
   unique. Masks apply only in redacting mode. `text/*` file parts are checked like text (and
-  masked in redacting mode), a non-UTF-8 text file fails the check; images, audio, other files,
+  masked in redacting mode), read as UTF-8: a text file declaring another charset than UTF-8/ASCII
+  or not valid UTF-8 fails the check; images, audio, other files,
   links and artifacts pass unchecked.
 - `guardrails_regex_pii_detector()` finds emails, phones, cards (12-19 digits, Luhn) and IBANs
   (mod-97) as `pii:email|phone|card|iban`, replaces them with `[EMAIL_1]`-style placeholders and
