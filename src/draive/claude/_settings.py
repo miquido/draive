@@ -349,6 +349,7 @@ def runtime_reads() -> tuple[str, ...]:
         "/etc/localtime",
         "/etc/ssl",
         "/etc/ld.so.cache",
+        "/etc/alternatives",  # Debian links default tools through it, `cc` among them
         "/etc/zshenv",
         "/etc/zprofile",
         "/etc/zshrc",
@@ -439,9 +440,11 @@ def read_scopes(
     # the private directory of the user holds the launch directories and the roots of the other
     # runs, an allowed path at or within it would open them to the run - it is never
     # given by the configuration, in any spelling or case, which the rules of the file tools and
-    # the file systems of macOS ignore. Only the own directories of the run lie within it
+    # the file systems of macOS ignore. Only the own directories of the run lie within it. Nor is
+    # the store of a login - an allowed read at or within a denied path opens it to commands
     private: tuple[str, ...] = tuple(
-        normpath(spelling).casefold() for spelling in spellings(str(parent_path()))
+        normpath(spelling).casefold()
+        for spelling in all_spellings((str(parent_path()), *workspace.protected))
     )
     if not is_linux():
         # the data volume of macOS spells the system a second way, no link resolves it -
@@ -458,7 +461,7 @@ def read_scopes(
             if any(_reaches(folded, root) for root in private):
                 raise ClaudeCodeUnavailable(
                     f"allowed path '{path}' is or may match a path within the private directory"
-                    " of the runs, which holds their files and is never readable by a run"
+                    " of the runs or the store of the login, which are never readable by a run"
                 )
 
     own: list[str] = [

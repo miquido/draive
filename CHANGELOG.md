@@ -150,6 +150,13 @@
     instead of haiway's `ContextStateMissing`.
 - Template instructions of Claude Code and Codex agents record the `instructions.template`
     attribute, as other agents do.
+- **Breaking:** with `ClaudeCodeSandbox` and a local login, a path the configuration allows the
+    run (allowed reads or writes, additional or plugin directories, the working directory, in any
+    spelling, case or matching pattern) at or within the store of the login, or the keychains of
+    the user on macOS, fails the run with `ClaudeCodeUnavailable`, as one reaching the private
+    directory of the runs does. Before, such a path opened the login to the file tools and `Bash`.
+- Sandboxed Claude Code commands on Linux may read `/etc/alternatives`, through which Debian links
+    default tools such as `cc`; before, a `cargo` build failed to find its linker.
 
 ### Fixed
 

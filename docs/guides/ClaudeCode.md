@@ -148,7 +148,11 @@ in its home, where the link of the default store belongs, is removed and replace
 
 **Protection.** The directory of the login, and on macOS `~/Library/Keychains` (and `~/.claude` for
 the default store), are denied to the sandboxed `Bash` and to the file tools, under their real paths
-and their spellings within the home of the run. Commands which are not sandboxed - `Bash` under
+and their spellings within the home of the run. With `ClaudeCodeSandbox` a path the configuration
+allows the run (see [Sandboxing](#sandboxing)) which is one of them, lies within one or is a glob
+pattern which may match a path there fails with `ClaudeCodeUnavailable` before Claude Code starts -
+an allowed path at or within a denied one would open it to commands. An allowed ancestor, such as
+the home of the user, keeps them denied. Commands which are not sandboxed - `Bash` under
 `ClaudeCodeNoSandbox`, and the commands excluded from the sandbox - are allowed with a local login
 and **can reach the login, its long-lived refresh token included**, wherever the permissions of the
 user allow it. Do not give them to a run with a local login unless the model and its commands are
@@ -487,21 +491,23 @@ runs (`/tmp/drv-<uid>`) or lie within it, in any spelling, nor be a glob pattern
 path there (such as `/tmp/drv-*` or `/tmp/**`, any glob syntax but `*` and `?` is taken to match):
 it holds the launch directories and the homes of the runs, and such a configuration fails with
 `ClaudeCodeUnavailable` before Claude Code starts - the spelling through the data volume of macOS
-(`/System/Volumes/Data/private/tmp/drv-<uid>`) included, and so does a path with a NUL byte. An
-allowed ancestor such as `/`, `/tmp` or the parent of the home keeps the private directory and the
-home hidden within it, from the commands and from the file tools, which refuse the
-`/System/Volumes/Data` spelling of a denied path as well (verified with Claude Code 2.1.346 on macOS
-and Linux). Other host files are not readable by default. On macOS commands may also read the time
-zone database and the developer tools - `/usr/bin/git`, `python3`, `make` and similar are `xcrun`
-shims reading the selected developer directory through `/var/select`, so the selected Xcode or
-Command Line Tools are readable (`xcrun` still warns it can not write its cache within the temporary
-directory of the user, the commands run). The links of the root (`/etc`, `/var`, `/tmp`) are
-readable as links only, `/var` does not make `/private/var` readable, and every allowed path is
-spelled through them as well. Toolchains outside the runtime roots, such as `/opt/homebrew`, need an
-explicit `allowed_reads` entry. The default rules of `Read`, `Grep` and `Glob` cover plugin
-directories and `allowed_reads` as well; editing tools stay scoped to the working and additional
-directories. Use `denied_reads` to narrow access or a container for additional isolation.
-`ClaudeCodeSandbox` opens up or narrows the defaults, every field is empty by default:
+(`/System/Volumes/Data/private/tmp/drv-<uid>`) included, and so does a path with a NUL byte. The
+same holds for the store of a local login, see
+[Account connectors and local login](#account-connectors-and-local-login). An allowed ancestor such
+as `/`, `/tmp` or the parent of the home keeps the private directory and the home hidden within it,
+from the commands and from the file tools, which refuse the `/System/Volumes/Data` spelling of a
+denied path as well (verified with Claude Code 2.1.346 on macOS and Linux). Other host files are not
+readable by default. On macOS commands may also read the time zone database and the developer tools
+\- `/usr/bin/git`, `python3`, `make` and similar are `xcrun` shims reading the selected developer
+directory through `/var/select`, so the selected Xcode or Command Line Tools are readable (`xcrun`
+still warns it can not write its cache within the temporary directory of the user, the commands
+run). The links of the root (`/etc`, `/var`, `/tmp`) are readable as links only, `/var` does not
+make `/private/var` readable, and every allowed path is spelled through them as well. Toolchains
+outside the runtime roots, such as `/opt/homebrew`, need an explicit `allowed_reads` entry. The
+default rules of `Read`, `Grep` and `Glob` cover plugin directories and `allowed_reads` as well;
+editing tools stay scoped to the working and additional directories. Use `denied_reads` to narrow
+access or a container for additional isolation. `ClaudeCodeSandbox` opens up or narrows the
+defaults, every field is empty by default:
 
 ```python
 ClaudeCodeConfig(

@@ -333,7 +333,7 @@ class ClaudeCodeLaunch(State):
             sandbox can not start for its tools missing, or the initialize request exceeds the
             limit of Claude Code, or with ``ClaudeCodeSandbox`` a path the configuration allows
             the run lies within the private directory of the runs, which holds the launch
-            directories and the roots of the other runs.
+            directories and the roots of the other runs, or within the store of a local login.
         ValueError
             When ``tools_server`` is given and the configured MCP servers use the ``draive`` name.
         """

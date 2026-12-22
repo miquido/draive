@@ -86,6 +86,17 @@ def test_developer_tool_reads_are_a_matter_of_macos_only(monkeypatch: pytest.Mon
     assert command_reads() == ()
 
 
+def test_linux_commands_read_the_default_tools_of_debian(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `/usr/bin/cc` is `/etc/alternatives/cc`, a link to the compiler - without it cargo finds no
+    # linker in a sandboxed command, verified in a Debian container
+    monkeypatch.setattr(settings_module, "is_linux", lambda: True)
+    config = ClaudeCodeConfig(tools=("Bash",), sandbox=ClaudeCodeSandbox())
+
+    assert "/etc/alternatives" in settings_of(config)["sandbox"]["filesystem"]["allowRead"]
+
+
 @DARWIN
 def test_links_of_the_path_are_spelled_on_macos() -> None:
     assert "/etc" in link_spellings(("/etc/hosts",))
