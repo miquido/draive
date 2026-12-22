@@ -245,6 +245,8 @@
 
 ### Fixed
 
+- The regex PII detector redacts an email address followed by a dash which does not continue its
+    domain (`john@example.com- ok`, `john@example.com—ok`); it was left unredacted.
 - OpenAI moderation of content with nothing to send, such as hidden artifacts only, makes no
     request and returns an empty assessment, as Mistral does; it sent an empty input.
 - Mistral and Ollama treat a resource as text only for the `text/` MIME type, ignoring case and
