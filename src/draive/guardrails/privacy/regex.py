@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator, Mapping, MutableSequence, Mutabl
 from itertools import accumulate
 from typing import Any, NamedTuple
 
+from draive.guardrails._normalization import NormalizedText
 from draive.guardrails.types import (
     GuardrailsAssessment,
     GuardrailsFailure,
@@ -224,11 +225,13 @@ def _checked_spans(
 
 
 def _detected_spans(
-    text: str,
+    original: str,
     *,
     violated: MutableSet[str],
     missed: MutableSet[str],
 ) -> Sequence[tuple[int, int, _Matched | _Checked]]:
+    normalized: NormalizedText = NormalizedText(original)
+    text: str = normalized.text
     # only violations claim their span: text failing a check stays open to later categories
     claimed: bytearray = bytearray(len(text))
     spans: MutableSequence[tuple[int, int, _Matched | _Checked]] = []
@@ -249,7 +252,17 @@ def _detected_spans(
             violated.add(category.rule)
             spans.append((start, end, category))
 
-    return sorted(spans, key=lambda span: span[0])
+    original_spans: MutableSequence[tuple[int, int, _Matched | _Checked]] = []
+    for start, end, category in sorted(spans, key=lambda span: span[0]):
+        original_start, original_end = normalized.original_span(start, end)
+        if original_spans and original_start < original_spans[-1][1]:
+            # both spans end inside one character expanding to several, they share it
+            original_spans[-1] = (original_spans[-1][0], original_end, original_spans[-1][2])
+
+        else:
+            original_spans.append((original_start, original_end, category))
+
+    return original_spans
 
 
 def _restoring(
@@ -376,10 +389,16 @@ def guardrails_regex_pii_detector() -> GuardrailsRedacting:
     miss, stays unredacted and is still checked by the later categories. Findings have no
     score.
 
+    Matching runs on a copy of each text with every character NFKC-normalized on its own
+    (full-width digits and letters, ligatures and other compatibility forms become their
+    plain forms), every Unicode space separator an ASCII space and runs of spaces collapsed
+    into one. A violation redacts the whole characters of the original text it came from;
+    spans sharing one character become one span. Text outside violations stays as written.
+
     Every violation is replaced by a numbered placeholder such as ``[EMAIL_1]``, counted per
     category in order of first occurrence and skipping placeholders the content already
-    holds; equal values share a placeholder. The returned restore puts the original values
-    back in place of its own placeholders and leaves everything else unchanged; it is
+    holds; values written the same share a placeholder. The returned restore puts the original
+    values back in place of its own placeholders and leaves everything else unchanged; it is
     ``None`` when nothing was redacted. The detector never logs or records content.
 
     Returns

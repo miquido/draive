@@ -474,12 +474,10 @@ async def test_regex_pii_restore_is_repeatable_concurrently(telemetry: _Telemetr
         ("4111 1111 1111 1111 110", {"pii:card": GuardrailsViolation}),
         # 11 digits are no card, only a phone number
         ("41111111111", {"pii:phone": GuardrailsViolation}),
-        # double separators split the run, leaving a 12 digit candidate failing Luhn, which
-        # frees those digits for the phone check
-        (
-            "4111  1111 1111 1111",
-            {"pii:card": GuardrailsNearMiss, "pii:phone": GuardrailsViolation},
-        ),
+        # runs of spaces count as one space
+        ("4111  1111 1111 1111", {"pii:card": GuardrailsViolation}),
+        # double dashes split the run, leaving a 12 digit candidate failing Luhn, which frees
+        # those digits for the phone check
         (
             "4111--1111-1111-1111",
             {"pii:card": GuardrailsNearMiss, "pii:phone": GuardrailsViolation},
@@ -727,6 +725,7 @@ async def test_regex_pii_not_emails(text: str) -> None:
         "+48 (22) 123 45 67",
         "(22)123.45.67",
         "600.700.800",
+        "600  700 800",
         # dots are no card separators, so 15 digits stay a phone number
         "123.456.789.012.345",
         "+123.456.789.012.345",
@@ -748,7 +747,6 @@ async def test_regex_pii_phones(text: str) -> None:
         "22.12.2026",
         "+4860070",
         "+1234567",
-        "600  700 800",
         "600 700 800x",
         "x600700800",
         "(1) (2) 3 4 5 6 7 8 9",
@@ -757,6 +755,69 @@ async def test_regex_pii_phones(text: str) -> None:
 )
 async def test_regex_pii_not_phones(text: str) -> None:
     assert await _findings(text) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    (
+        (
+            "card \uff14\uff11\uff11\uff11 \uff11\uff11\uff11\uff11 \uff11\uff11\uff11\uff11 "
+            "\uff11\uff11\uff11\uff11 end",
+            "card [CARD_1] end",
+        ),
+        ("4111\u00a01111\u00a01111\u00a01111", "[CARD_1]"),
+        ("4111\u202f1111\u20091111\u30001111", "[CARD_1]"),
+        # the only space separator NFKC leaves as it is
+        ("4111\u16801111\u16801111\u16801111", "[CARD_1]"),
+        ("4111  1111 \u00a0 1111\u00a0\u00a01111", "[CARD_1]"),
+        ("\uff24\uff25\uff18\uff19 3704 0044 0532 0130 00", "[IBAN_1]"),
+        ("+\uff14\uff18 600\u00a0700\u00a0800", "[PHONE_1]"),
+        (
+            "mail \uff4a\uff4f\uff48\uff4e\uff20\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45"
+            "\uff0e\uff43\uff4f\uff4d now",
+            "mail [EMAIL_1] now",
+        ),
+        # text outside the matches stays as written
+        (
+            "a\u00a0\u00a0b \uff14\uff12 \ufb01le: a@b.example \u00a0 x\u2474",
+            "a\u00a0\u00a0b \uff14\uff12 \ufb01le: [EMAIL_1] \u00a0 x\u2474",
+        ),
+        # a match covers the whole of a character expanding to several
+        ("\ufb01nance@example.com", "[EMAIL_1]"),
+        # U+2100 is "a/c": the email starts or ends inside it
+        ("mail \u2100john@example.com now", "mail [EMAIL_1] now"),
+        ("mail john@example.co\u2100 now", "mail [EMAIL_1] now"),
+        # both emails take U+2100, they become one span
+        ("a@b.example\u2100d@e.example", "[EMAIL_1]"),
+        # U+2474 is "(1)", an area code of the phone number
+        ("call \u2474 600 700 800", "call [PHONE_1]"),
+        # combining sequences are not composed across characters
+        ("e\u0301 a@b.example \u1100\u1161", "e\u0301 [EMAIL_1] \u1100\u1161"),
+    ),
+)
+async def test_regex_pii_matches_normalized_text(text: str, redacted: str) -> None:
+    result = await _detected(text)
+
+    assert result.content.to_str() == redacted
+    assert result.restore is not None
+    assert (await result.restore(result.content)).to_str() == text
+
+
+@pytest.mark.asyncio
+async def test_regex_pii_restores_original_spelling() -> None:
+    # 4111 1111 1111 1111 in full-width digits with no-break spaces
+    full_width = "\u00a0".join(("\uff14\uff11\uff11\uff11", *("\uff11" * 4,) * 3))
+    result = await _detected(f"{full_width} / 4111 1111 1111 1111 / {full_width}")
+
+    assert result.content.to_str() == "[CARD_1] / [CARD_2] / [CARD_1]"
+    assert result.assessment.findings == {"pii:card": GuardrailsViolation(score=None)}
+    assert result.restore is not None
+    restored = await result.restore(MultimodalContent.of("pay with [CARD_1]"))
+    assert restored.to_str() == f"pay with {full_width}"
+    assert (await result.restore(result.content)).to_str() == (
+        f"{full_width} / 4111 1111 1111 1111 / {full_width}"
+    )
 
 
 @pytest.mark.asyncio

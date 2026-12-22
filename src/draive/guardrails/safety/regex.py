@@ -7,6 +7,7 @@ from typing import Any, Final, final
 from haiway import ctx
 from haiway.types import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 
+from draive.guardrails._normalization import NormalizedText
 from draive.guardrails.types import (
     GuardrailsAssessment,
     GuardrailsFailure,
@@ -42,8 +43,9 @@ class RegexSanitizationRule:
         Replacement text of an accepted match in the redaction, ``None`` when the rule
         cannot be redacted.
     validator : Callable[[re.Match[str], str], bool] or None, optional
-        Optional predicate invoked to confirm the match is a violation. A rejected match
-        makes the rule a near miss when no other match of the rule is accepted.
+        Optional predicate invoked with the match and the normalized text it was found in to
+        confirm the match is a violation. A rejected match makes the rule a near miss when no
+        other match of the rule is accepted.
     """
 
     __slots__ = (
@@ -358,29 +360,34 @@ def _sanitized_text(
     rejected: MutableSet[str],
 ) -> str:
     sanitized_text: str = text
+    # each rule sees the text masked by the rules before it
+    normalized: NormalizedText = NormalizedText(sanitized_text)
     for rule in rules:
+        segments: MutableSequence[str] = []
+        position: int = 0
+        for match in rule.pattern.finditer(normalized.text):
+            if rule.validator is not None and not rule.validator(match, normalized.text):
+                rejected.add(rule.identifier)
+                continue
 
-        def _replacement(
-            match: re.Match[str],
-            *,
-            current_rule: RegexSanitizationRule = rule,
-            working_text: str = sanitized_text,
-        ) -> str:
-            if current_rule.validator is not None and not current_rule.validator(
-                match,
-                working_text,
-            ):
-                rejected.add(current_rule.identifier)
-                return match.group(0)
+            violated.add(rule.identifier)
+            if rule.mask is None:
+                continue
 
-            violated.add(current_rule.identifier)
-            if current_rule.mask is None:
-                return match.group(0)
+            start, end = normalized.original_span(*match.span())
+            if start < position:
+                # both matches take one character expanding to several, one mask covers them
+                position = max(position, end)
+                continue
 
-            return current_rule.mask
+            segments.append(sanitized_text[position:start])
+            segments.append(rule.mask)
+            position = end
 
-        # each rule sees the text masked by the rules before it
-        sanitized_text = rule.pattern.sub(_replacement, sanitized_text)
+        if segments:
+            segments.append(sanitized_text[position:])
+            sanitized_text = "".join(segments)
+            normalized = NormalizedText(sanitized_text)
 
     return sanitized_text
 
@@ -477,9 +484,7 @@ def _sanitized_content(
                 else:
                     sanitized_parts.append(part)
 
-            case ResourceContent() if (
-                is_text_mime_type(part.mime_type)
-            ):
+            case ResourceContent() if is_text_mime_type(part.mime_type):
                 sanitized_resource: ResourceContent = _sanitized_resource(
                     part,
                     rules=rules,
@@ -521,11 +526,15 @@ def guardrails_regex_sanitizer(
 
     The sanitizer applies every rule, in order, to every text part and to the text of every
     ``ResourceContent`` with a ``text/*`` MIME type, decoded as UTF-8 the way the model
-    receives it, each rule to the text masked by the rules before it. A rule with an accepted match
+    receives it, each rule to the text masked by the rules before it. Rules match against a
+    copy of the text with every character NFKC-normalized on its own (full-width letters,
+    ligatures and other compatibility forms become their plain forms), every Unicode space
+    separator an ASCII space and runs of spaces collapsed into one. A rule with an accepted match
     is a violation, a rule whose matches were all rejected by its validator is a near miss;
-    neither has a score. Accepted matches of rules with a mask are replaced by the mask, a
-    masked text resource re-encoded as UTF-8 with the same MIME type and meta; other parts pass
-    unchecked and unchanged. It logs nothing.
+    neither has a score. An accepted match of a rule with a mask replaces the whole characters
+    of the original text it came from, matches sharing one character with one mask; the rest
+    of the text stays as written. A masked text resource is re-encoded as UTF-8 with the same
+    MIME type and meta; other parts pass unchecked and unchanged. It logs nothing.
 
     Parameters
     ----------
