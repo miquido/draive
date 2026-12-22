@@ -205,7 +205,7 @@ _PARENT = str(parent_path())
         pytest.param(_PARENT, id="parent"),
         pytest.param(f"{_PARENT}/", id="parent-slash"),
         pytest.param(f"/{_PARENT}/../{os.path.basename(_PARENT)}", id="parent-spelled"),
-        pytest.param(_PARENT.upper(), id="parent-case"),
+        pytest.param(_PARENT.upper(), id="parent-case", marks=DARWIN),
         pytest.param(f"{_PARENT}/{LAUNCH_PREFIX}abc", id="launch"),
         pytest.param(f"{_PARENT}/{LAUNCH_PREFIX}abc/{CREDENTIALS_FILE}", id="credentials"),
         pytest.param(f"/private{_PARENT}", id="parent-real", marks=DARWIN),
@@ -244,6 +244,23 @@ def test_allowing_the_private_directory_of_the_runs_is_refused(
     # it holds the launch directories and the roots of the other runs
     with pytest.raises(ClaudeCodeUnavailable, match="private directory"):
         ClaudeCodeLaunch.of(allowing(path), binary="/bin/claude", prompt=[], workspace=WORKSPACE)
+
+
+def test_on_linux_another_case_of_the_private_directory_is_a_distinct_path(
+    monkeypatch: pytest.MonkeyPatch,
+    sandbox_tools: None,
+) -> None:
+    # Linux compares names exactly as written, the private directory stays denied
+    monkeypatch.setattr(settings_module, "is_linux", lambda: True)
+    config = ClaudeCodeConfig(
+        tools=("Read", "Bash"), sandbox=ClaudeCodeSandbox(allowed_reads=(_PARENT.upper(),))
+    )
+
+    ClaudeCodeLaunch.of(config, binary="/bin/claude", prompt=[], workspace=WORKSPACE)
+
+    filesystem = settings_of(config)["sandbox"]["filesystem"]
+    assert _PARENT.upper() in filesystem["allowRead"]
+    assert _PARENT in filesystem["denyRead"]
 
 
 @pytest.mark.parametrize(
