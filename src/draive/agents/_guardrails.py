@@ -117,13 +117,17 @@ async def checked_response(
 
         return response.updating(content=content)
 
-    except GuardrailsException as exc:
+    except Exception as exc:  # whatever fails the check, the result of a finished call is withheld
         # only the type - the exception can hold the content or the text of a backend error
         ctx.log_warning(
             f"Withheld the result of tool `{request.tool}` request [{request.identifier}]"
             f" due to {type(exc).__name__}"
         )
-        withheld = _UNCHECKED_RESULT if isinstance(exc, GuardrailsFailure) else _BLOCKED_RESULT
+        withheld = (
+            _BLOCKED_RESULT
+            if isinstance(exc, GuardrailsException) and not isinstance(exc, GuardrailsFailure)
+            else _UNCHECKED_RESULT
+        )
 
     return ModelToolResponse(
         identifier=response.identifier,

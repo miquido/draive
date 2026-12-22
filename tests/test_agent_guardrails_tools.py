@@ -9,6 +9,7 @@ from haiway import ctx
 
 from draive.agents import Agent, AgentGuardrails, AgentIdentity, AgentMemory
 from draive.agents._loop import generative_turn
+from draive.guardrails import GuardrailsSafety
 from draive.models import (
     ModelContext,
     ModelInput,
@@ -353,6 +354,22 @@ async def test_result_not_passing_is_withheld(
     assert (
         "GuardrailsSafetyException" if expected is BLOCKED_RESULT else "GuardrailsFailure"
     ) in record.getMessage()
+    assert not records_holding(SECRET, caplog)
+
+
+@pytest.mark.asyncio
+async def test_result_is_withheld_when_its_check_breaks(caplog: pytest.LogCaptureFixture) -> None:
+    async def broken(content: MultimodalContent, /, **extra: Any) -> Any:
+        return None  # not a result of a backend, fails outside of the error handling of the check
+
+    memory, thread = AgentMemory.volatile(), uuid4()
+    model = ScriptedModel((REQUEST_A,), (text("done"),))
+    guardrails = AgentGuardrails(tools=(GuardrailsSafety(mode="blocking", sanitization=broken),))
+    async with ctx.scope("test", model.state):
+        agent = guarded(memory, guardrails, lookup)
+        assert await collected(agent.respond(message("start", thread))) == "done"
+
+    assert model.contexts[-1][-1] == ModelInput.of(withheld(REQUEST_A, UNCHECKED_RESULT))
     assert not records_holding(SECRET, caplog)
 
 
