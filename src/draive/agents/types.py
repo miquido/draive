@@ -704,8 +704,8 @@ class AgentMemoryBeginning(Protocol):
     is removed when its work is closed or dropped. An implementation which ignores it closes
     a rejected message, which is then sent again with every later request.
 
-    Messages are the same when the ``identifier`` in their metadata is the same UUID,
-    a message without one is always new.
+    Messages are the same when the ``identifier`` in their metadata is the same canonical text
+    of a UUID, as agents store it. A message without one is always new.
     """
 
     async def __call__(
