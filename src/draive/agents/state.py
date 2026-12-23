@@ -5,6 +5,7 @@ from typing import Any, ClassVar, Self, final
 from haiway import ContextMissing, ContextStateMissing, Disposable, Meta, MetaValues, State, ctx
 
 from draive._constant import class_constant
+from draive.agents._turns import DEFAULT_QUEUE_LIMIT, DEFAULT_TURN_TIMEOUT
 from draive.agents._volatile import VolatileThreads
 from draive.agents.types import (
     AgentException,
@@ -70,8 +71,8 @@ class AgentMemory(State):
         initial: ModelContext = (),
         *,
         threads_limit: int | None = None,
-        queue_limit: int | None = 128,
-        turn_timeout: float | None = 600.0,
+        queue_limit: int | None = DEFAULT_QUEUE_LIMIT,
+        turn_timeout: float | None = DEFAULT_TURN_TIMEOUT,
         meta: Meta | MetaValues | None = None,
     ) -> Self:
         """Create an in-process memory keyed by executing agent URI and thread.
@@ -87,6 +88,7 @@ class AgentMemory(State):
         The memory provides turns: one execution at a time owns an agent-thread
         entry, others wait in order. Unfinished work and queued messages are kept
         until a later turn takes them or ``discard`` drops the unfinished work.
+        Use an instance within a single event loop.
 
         Parameters
         ----------
@@ -191,7 +193,8 @@ class AgentMemory(State):
             repeated use - one-shot disposables would fail on the second memory
             operation. They must also support overlapping use: operations of
             different threads can overlap, and so can those of one thread, when
-            a message is queued during a turn or one turn follows another.
+            a message is queued or another call prepares the memory during a turn,
+            or one turn follows another.
 
         Returns
         -------
@@ -260,6 +263,19 @@ class AgentMemory(State):
             turns=turns_bound(self._turns) if self._turns is not None else None,
         )
 
+    @property
+    def supports_turns(self) -> bool:
+        """Whether the memory provides turns.
+
+        Returns
+        -------
+        bool
+            ``False`` when ``begin`` and ``finish`` only recall and remember the
+            context, while continuing, queuing and discarding raise
+            ``AgentUnsupported``.
+        """
+        return self._turns is not None
+
     async def prepare(
         self,
         thread: AgentThread,
@@ -268,16 +284,19 @@ class AgentMemory(State):
     ) -> Sequence[Tool] | None:
         """Prepare memory for a turn based on agent instructions.
 
-        Called lazily before each turn. Implementations must be idempotent
-        per agent and thread - only the memory implementation knows whether
-        an agent-thread pair is already prepared.
+        Called before each turn is granted, so it can run while another call
+        owns the turn of the thread, and for a turn which is never granted.
+        Implementations must be idempotent per agent and thread - only the
+        memory implementation knows whether an agent-thread pair is already
+        prepared.
 
         Parameters
         ----------
         thread : AgentThread
             Executing agent thread scope the preparation is applied to.
         instructions : ModelInstructions
-            Resolved instructions of the agent utilizing the memory.
+            Instructions of the agent utilizing the memory, resolved before the
+            turn is granted.
         **extra : Any
             Additional implementation-specific arguments forwarded to the
             underlying prepare callable.
@@ -476,6 +495,8 @@ class AgentMemory(State):
             Raised when called from within the current turn of the thread.
         AgentMessageHandled
             Raised when the message has already been answered.
+        AgentTurnLost
+            Raised when the turn has ended before its context was resolved.
         AgentUnsupported
             Raised when there is no message and the memory has no turns.
         """
@@ -506,9 +527,11 @@ class AgentMemory(State):
         thread: AgentThread,
         **extra: Any,
     ) -> Sequence[ModelInput]:
-        """Take messages queued since the turn began or last received them.
+        """Take all of the queued messages into the turn.
 
-        Without turns there are never any.
+        Those are the messages queued since the turn began or last took them, and
+        the ones ``begin`` left queued as its message was already a part of the
+        unfinished work. Without turns there are never any.
 
         Parameters
         ----------
@@ -541,7 +564,8 @@ class AgentMemory(State):
     ) -> None:
         """Store items produced by the turn.
 
-        Without turns it has no effect.
+        They are kept as unfinished work until ``finish`` stores the context of the
+        turn or ``discard`` drops them. Without turns it has no effect.
 
         Parameters
         ----------
@@ -714,6 +738,8 @@ class AgentMemory(State):
             Raised when the turn was not granted in time.
         AgentReentrant
             Raised when called from within the current turn of the thread.
+        AgentTurnLost
+            Raised when the turn has ended before the work was dropped.
         AgentUnsupported
             Raised when the memory has no turns.
         """
@@ -738,11 +764,6 @@ def current_thread() -> AgentThread:
             " operations require an active agent thread bound in scope, e.g. by running"
             " within an Agent."
         ) from exc
-
-
-def has_turns(memory: AgentMemory, /) -> bool:
-    # internal to the default loop on purpose, turns are not a part of the public interface
-    return getattr(memory, "_turns", None) is not None
 
 
 async def _prepare(

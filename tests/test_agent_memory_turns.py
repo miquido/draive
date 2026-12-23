@@ -221,6 +221,7 @@ def test_turn_protocols_are_exported_from_agents_only() -> None:
 async def test_operations_use_turns() -> None:
     turns = _Turns()
     memory = turns.memory()
+    assert memory.supports_turns
     thread = _thread()
     message = _input("message")
 
@@ -271,6 +272,7 @@ async def test_memory_without_turns_uses_recall_and_remember(with_ctx: bool) -> 
     if with_ctx:
         memory = memory.with_ctx(_Marker(label="marker"))
 
+    assert not memory.supports_turns
     thread = _thread()
     message = _input("message")
     # turns are not exclusive - a second one begins while the first is not finished
@@ -300,6 +302,7 @@ async def test_memory_without_turns_uses_recall_and_remember(with_ctx: bool) -> 
 
 @pytest.mark.asyncio
 async def test_disabled_memory_has_no_turns() -> None:
+    assert not AgentMemory.disabled.supports_turns
     with pytest.raises(AgentUnsupported):
         await AgentMemory.disabled.begin(_thread(), None)
 

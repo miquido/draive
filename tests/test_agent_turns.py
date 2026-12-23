@@ -780,7 +780,7 @@ async def test_interrupted_calls_are_reported_or_rerun(
         ),
         element(following),
     )
-    (record,) = [item for item in caplog.records if "interrupted work" in item.getMessage()]
+    (record,) = [item for item in caplog.records if "Interrupted" in item.getMessage()]
     assert record.levelno == logging.INFO
     assert IDENTITY.uri in record.getMessage()
     assert str(thread) in record.getMessage()
@@ -788,7 +788,33 @@ async def test_interrupted_calls_are_reported_or_rerun(
     assert not [item for item in caplog.records if "secret" in item.getMessage()]
 
 
-# a turn with nothing interrupted does not log it
+# nothing tells the loop about it, the context equals the one of a new message
+@pytest.mark.parametrize("repeated", [True, False])
+@pytest.mark.asyncio
+async def test_turn_after_a_failed_completion_logs_the_continuation(
+    repeated: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    memory, thread = AgentMemory.volatile(), uuid4()
+    model = ScriptedModel((Interruption(),), (text("done"),))
+    start = message("secret-message", thread)
+    async with ctx.scope("test", model.state):
+        agent = agent_with(memory)
+        with pytest.raises(Interruption):
+            await collected(agent.respond(start))
+
+        assert not [item for item in caplog.records if "unfinished work" in item.getMessage()]
+        await collected(agent.respond(start if repeated else message("following", thread)))
+
+    (record,) = [item for item in caplog.records if "unfinished work" in item.getMessage()]
+    assert record.levelno == logging.INFO
+    assert IDENTITY.uri in record.getMessage()
+    assert str(thread) in record.getMessage()
+    assert not [item for item in caplog.records if "secret" in item.getMessage()]
+
+
+# neither a new message nor queued ones continue anything
 @pytest.mark.asyncio
 async def test_new_turn_logs_no_continuation(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
@@ -797,9 +823,11 @@ async def test_new_turn_logs_no_continuation(caplog: pytest.LogCaptureFixture) -
     async with ctx.scope("test", model.state):
         agent = agent_with(memory, lookup)
         await collected(agent.respond(message("1", thread)))
+        await agent.send(message("sent", thread))
         await collected(agent.respond(message("2", thread)))
 
-    assert not [item for item in caplog.records if "interrupted work" in item.getMessage()]
+    messages = [item.getMessage() for item in caplog.records]
+    assert not [item for item in messages if "unfinished work" in item or "Interrupted" in item]
 
 
 @pytest.mark.asyncio

@@ -4,16 +4,20 @@ from itertools import chain, islice
 from typing import Any, NamedTuple, final
 from uuid import UUID
 
-from haiway import ctx
-
 from draive.agents._turns import (
+    AgentQueueLimit,
     AgentTurnsGate,
+    TurnBegun,
+    TurnRefused,
     answered_split,
-    is_answered,
     is_stored,
+    log_continued,
+    log_discarded,
+    message_handled,
     message_identifier,
+    turn_beginning,
 )
-from draive.agents.types import AgentMailboxFull, AgentMessageHandled, AgentThread
+from draive.agents.types import AgentThread
 from draive.models._context import ContextItem, context_merged
 from draive.models.types import (
     ModelContext,
@@ -59,13 +63,10 @@ class VolatileThreads:
         if threads_limit is not None and threads_limit <= 0:
             raise ValueError("threads_limit must be a positive integer")
 
-        if queue_limit is not None and queue_limit <= 0:
-            raise ValueError("queue_limit must be a positive integer")
-
         self._gate: AgentTurnsGate = AgentTurnsGate(timeout=turn_timeout)
         self._initial: _VolatileThread = _VolatileThread(snapshot=tuple(initial))
         self._threads_limit: int | None = threads_limit
-        self._queue_limit: int | None = queue_limit
+        self._queue_limit: AgentQueueLimit = AgentQueueLimit(queue_limit)
         # least recently used first
         self._threads: OrderedDict[tuple[str, UUID], _VolatileThread] = OrderedDict()
 
@@ -124,28 +125,16 @@ class VolatileThreads:
         self._gate.ensure_owned(thread)
         key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
         stored: _VolatileThread = self._threads.get(key, self._initial)
-        snapshot, journal = answered_split(stored.snapshot, stored.journal)
-        queue: Sequence[ModelInput] = stored.queue
-        identifier: str | None = message_identifier(message) if message is not None else None
-        if identifier is not None and is_answered(identifier, snapshot):
-            self._store(key, _VolatileThread(snapshot, journal, queue))
-            raise AgentMessageHandled(
-                f"Message {identifier} of agent {thread.agent_uri} thread {thread.identifier}"
-                " has already been answered"
-            )
+        match turn_beginning(stored.snapshot, stored.journal, stored.queue, message):
+            case TurnRefused() as refused:
+                self._store(key, _VolatileThread(refused.snapshot, refused.journal, stored.queue))
+                raise message_handled(thread, refused.identifier)
 
-        # a turn repeating its message can end without a completion working on the queue
-        if identifier is None or not is_stored(identifier, journal):
-            journal = (*journal, *queue)
-            queue = ()
-
-        if message is not None and (
-            identifier is None or not is_stored(identifier, chain(snapshot, journal))
-        ):
-            journal = (*journal, message)
-
-        self._store(key, _VolatileThread(snapshot, journal, queue))
-        return context_merged(snapshot, journal)
+            case TurnBegun() as begun:
+                queue: Sequence[ModelInput] = () if begun.taken else stored.queue
+                self._store(key, _VolatileThread(begun.snapshot, begun.work, queue))
+                log_continued(thread, begun)
+                return context_merged(begun.snapshot, begun.work)
 
     async def receive(
         self,
@@ -199,12 +188,7 @@ class VolatileThreads:
             identifier,
             chain(stored.snapshot, stored.journal, stored.queue),
         ):
-            if self._queue_limit is not None and len(stored.queue) >= self._queue_limit:
-                raise AgentMailboxFull(
-                    f"Queue of agent {thread.agent_uri} thread {thread.identifier}"
-                    f" already holds {self._queue_limit} messages"
-                )
-
+            self._queue_limit.ensure_free(thread, queued=len(stored.queue))
             self._store(key, stored._replace(queue=(*stored.queue, message)))
 
         self._refresh(key)
@@ -221,11 +205,7 @@ class VolatileThreads:
         snapshot, dropped = answered_split(stored.snapshot, stored.journal)
         self._store(key, _VolatileThread(snapshot, (), stored.queue))
         self._evict(key)
-        if dropped:
-            ctx.log_info(
-                f"Discarded {len(dropped)} items of unfinished work"
-                f" of agent {thread.agent_uri} thread {thread.identifier}"
-            )
+        log_discarded(thread, dropped)
 
     def _store(
         self,

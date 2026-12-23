@@ -321,6 +321,9 @@ class Agent:
         ----------
         skill : Skill
             Skill providing discovery metadata, instructions, and resources.
+        identity : AgentIdentity | None, default=None
+            Identity of the agent. When omitted, it is created from the name,
+            description and metadata of the skill.
         tools : Toolbox | Iterable[Tool], default=Toolbox.empty
             Additional tools available while handling requests.
         memory : AgentMemory, default=AgentMemory.disabled
@@ -344,7 +347,7 @@ class Agent:
             redacted.
         meta : Meta | MetaValues | None, default=None
             Additional metadata merged with the skill metadata and attached to
-            the agent identity.
+            the created identity, not used with an explicit ``identity``.
 
         Returns
         -------
@@ -692,6 +695,11 @@ class Agent:
         stored in the thread is not stored again. Guardrails of the agent check the message
         here, before it is stored, and not again in the turn taking it.
 
+        The turn taking the message runs with the ``AgentThread`` of the ``respond`` or
+        ``resume`` call owning it. Metadata of the message is stored with it, but tools
+        called to answer it get ``AgentThread.meta`` of that call, not of the sender. Mind
+        it when tools authorize by that metadata.
+
         Parameters
         ----------
         message : AgentMessage
@@ -752,7 +760,8 @@ class Agent:
         Raises
         ------
         AgentUnsupported
-            Raised when the agent can't continue threads or its memory has no turns.
+            Raised by the call when the agent can't continue threads, by the stream
+            when its memory has no turns.
         AgentThreadBusy
             Raised when the turn was not granted in time.
         AgentReentrant
@@ -761,6 +770,9 @@ class Agent:
             Raised when guardrails block an answer, as ``GuardrailsFailure`` when they
             fail to check it in any mode.
         """
+        if self._resuming is None:
+            raise self._unsupported("resume")
+
         return self._stream(
             thread=thread,
             meta=meta,
@@ -833,12 +845,9 @@ class Agent:
         *,
         thread: UUID,
         meta: Meta | MetaValues | None,
-        executing: AgentResuming | None,
+        executing: AgentResuming,
         activity: str,
     ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
-        if executing is None:
-            raise self._unsupported("resume")
-
         agent_thread: AgentThread = self._thread(thread, meta=meta)
         async with ctx.scope(f"agent.{self.identity.name}", agent_thread):
             ctx.log_info(f"Agent {self.identity.name} {activity} within thread {thread}")

@@ -48,6 +48,7 @@ class _Server:
         finished: int = 0,
         stored: bool = False,
         queued: int = 0,
+        looked_up: bool = True,
         failing_at: int | None = None,
         failure: BaseException | None = None,
     ) -> None:
@@ -58,7 +59,9 @@ class _Server:
         self._snapshot = snapshot
         self._queue = queue
         self._finished = finished
-        self._state = {"stored": stored, "queued": queued}
+        self._state: Mapping[str, Any] | None = (
+            {"stored": stored, "queued": queued} if looked_up else None
+        )
         self._failing_at = failing_at
         self._failure = failure if failure is not None else PostgresException("failed")
         self.connection = PostgresConnection(
@@ -116,8 +119,17 @@ class _Server:
         elif step.startswith("SELECT identifier, kind, item::TEXT"):
             kinds = {ModelInput: "input", ModelOutput: "output", ModelToolResponse: "response"}
             rows = [
-                {"identifier": identifier, "kind": kinds[type(item)], "item": item.to_json()}
-                for identifier, item in self._journal
+                {
+                    "identifier": identifier,
+                    "kind": kinds[type(item)],
+                    "item": item.to_json(),
+                    "queued": queued,
+                }
+                for items, queued in (
+                    (self._journal, False),
+                    ([(uuid4(), item) for item in self._queue], True),
+                )
+                for identifier, item in items
             ]
 
         elif step.startswith("WITH queued"):
@@ -127,7 +139,7 @@ class _Server:
             rows = [{"identifier": uuid4()} for _ in range(self._finished)]
 
         elif step.startswith("SELECT EXISTS"):
-            rows = [self._state]
+            rows = [self._state] if self._state is not None else []
 
         else:
             pytest.fail(f"unexpected statement: {step}")
@@ -509,6 +521,17 @@ async def test_enqueue_of_a_stored_message() -> None:
         "kind": "input",
         "meta": {"identifier": str(m.meta.identifier)},
     }
+
+
+# nothing tells if the message is stored, it must not get lost silently
+@pytest.mark.asyncio
+async def test_enqueue_without_the_looked_up_state() -> None:
+    server = _Server(looked_up=False)
+    async with ctx.scope("test", server.connection):
+        with pytest.raises(PostgresException):
+            await PostgresAgentMemory.instance().enqueue(_thread(), _message("m"))
+
+    assert server.steps[-1] == "rollback"
 
 
 # only a canonical identifier is recognized, others can repeat and can't name a row

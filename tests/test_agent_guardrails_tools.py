@@ -7,7 +7,14 @@ from uuid import uuid4
 import pytest
 from haiway import ctx
 
-from draive.agents import Agent, AgentGuardrails, AgentIdentity, AgentMemory
+from draive.agents import (
+    Agent,
+    AgentGuardrails,
+    AgentIdentity,
+    AgentMemory,
+    AgentMessage,
+    AgentMessageHandled,
+)
 from draive.agents._loop import generative_turn
 from draive.guardrails import GuardrailsSafety
 from draive.models import (
@@ -348,12 +355,15 @@ async def test_result_not_passing_is_withheld(
     assert responses.tool_responses[0] == withheld(REQUEST_A, expected)
     assert model.contexts[-1] == context[:-1]
     assert SECRET not in dumped(((responses,),))
-    (record,) = [item for item in caplog.records if "[a]" in item.getMessage()]
-    assert record.levelno == logging.WARNING
-    assert "`lookup`" in record.getMessage()
-    assert (
-        "GuardrailsSafetyException" if expected is BLOCKED_RESULT else "GuardrailsFailure"
-    ) in record.getMessage()
+    records = [item for item in caplog.records if "Withheld" in item.getMessage()]
+    assert len(records) == (1 if expected is BLOCKED_RESULT else len(requests))
+    # nothing else, the identifier of the request is a text of the model
+    error = "GuardrailsSafetyException" if expected is BLOCKED_RESULT else "GuardrailsFailure"
+    warning = f"] Withheld the result of tool `lookup` due to {error}"
+    for record in records:
+        assert record.levelno == logging.WARNING
+        assert record.getMessage().endswith(warning)
+
     assert not records_holding(SECRET, caplog)
 
 
@@ -513,6 +523,61 @@ async def test_direct_output_run_again_is_checked() -> None:
         )
 
     assert len(model.contexts) == 1
+
+
+async def _interrupted(memory: AgentMemory, start: AgentMessage) -> ModelContext:
+    # the first of the calls did not end, the output of the second one was streamed already
+    requests = ModelOutput.of(OUTPUT_A, OUTPUT_B)
+    execution = probe(start.thread)
+    await memory.begin(execution, element(start))
+    await memory.record(execution, requests, response(OUTPUT_B, "output of b"))
+    memory.release(execution)
+    return (element(start), requests)
+
+
+@tool(name="handover", handling="output", interruption="rerun")
+async def repeatable_handover(key: str) -> str:
+    return f"output of {key}"
+
+
+@pytest.mark.parametrize("guard", [False, True])
+@pytest.mark.asyncio
+async def test_direct_output_run_again_follows_the_recorded_one(guard: bool) -> None:
+    memory, start, model = AgentMemory.volatile(), message("start", uuid4()), ScriptedModel()
+    guardrails = AgentGuardrails(tools=(Checks().privacy(),)) if guard else None
+    result = f"output of {REDACTED if guard else SECRET}"
+    async with ctx.scope("test", model.state):
+        begun = await _interrupted(memory, start)
+        # the message is answered by this very call, so repeating it is not refused
+        agent = guarded(memory, guardrails, repeatable_handover)
+        assert await collected(agent.respond(start)) == f"output of {SECRET}"
+        assert await history(memory, start.thread) == (
+            *begun,
+            ModelInput.of(response(OUTPUT_A, result), response(OUTPUT_B, "output of b")),
+            ModelOutput.of(
+                MultimodalContent.of(
+                    *direct_output(OUTPUT_B, "output of b").content.parts,
+                    *direct_output(OUTPUT_A, result).content.parts,
+                )
+            ),
+        )
+
+
+# what was streamed is not a part of the answer, all of which was given before
+@pytest.mark.asyncio
+async def test_repeated_message_is_refused_when_the_output_run_again_is_withheld() -> None:
+    memory, start, model = AgentMemory.volatile(), message("start", uuid4()), ScriptedModel()
+    async with ctx.scope("test", model.state):
+        begun = await _interrupted(memory, start)
+        guardrails = AgentGuardrails(tools=(Checks().safety(),))
+        with pytest.raises(AgentMessageHandled):
+            await collected(guarded(memory, guardrails, repeatable_handover).respond(start))
+
+        assert await stored(memory, start.thread) == (
+            *begun,
+            ModelInput.of(withheld(OUTPUT_A, BLOCKED_RESULT), response(OUTPUT_B, "output of b")),
+            direct_output(OUTPUT_B, "output of b"),
+        )
 
 
 @pytest.mark.asyncio

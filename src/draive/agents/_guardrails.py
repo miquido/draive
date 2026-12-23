@@ -1,6 +1,6 @@
-from asyncio import CancelledError, Task, current_task
+from asyncio import CancelledError
 from collections.abc import Sequence
-from typing import Any, Final, Literal
+from typing import Final, Literal
 
 from haiway import ctx
 
@@ -15,6 +15,7 @@ from draive.guardrails import (
 )
 from draive.models import ModelOutput, ModelToolHandling, ModelToolRequest, ModelToolResponse
 from draive.multimodal import MultimodalContent
+from draive.utils._tasks import cancellation_requested
 
 __all__ = (
     "checked_content",
@@ -50,8 +51,7 @@ async def checked_content(
         return content
 
     except CancelledError:
-        task: Task[Any] | None = current_task()
-        if task is not None and task.cancelling() > 0:
+        if cancellation_requested():
             raise  # actual cancellation of the call, propagate
 
         # The backend awaited something cancelled. Merged streams of tools take it for an end of
@@ -118,11 +118,9 @@ async def checked_response(
         return response.updating(content=content)
 
     except Exception as exc:  # whatever fails the check, the result of a finished call is withheld
-        # only the type - the exception can hold the content or the text of a backend error
-        ctx.log_warning(
-            f"Withheld the result of tool `{request.tool}` request [{request.identifier}]"
-            f" due to {type(exc).__name__}"
-        )
+        # only the type - the exception can hold the content or the text of a backend error,
+        # the identifier of the request is any text of the model
+        ctx.log_warning(f"Withheld the result of tool `{request.tool}` due to {type(exc).__name__}")
         withheld = (
             _BLOCKED_RESULT
             if isinstance(exc, GuardrailsException) and not isinstance(exc, GuardrailsFailure)

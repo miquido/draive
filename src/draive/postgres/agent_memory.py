@@ -1,26 +1,32 @@
 import json
-from collections.abc import AsyncGenerator, MutableSequence, Sequence, Set
+from collections.abc import AsyncGenerator, Iterable, MutableSequence, Sequence, Set
 from contextlib import asynccontextmanager
 from hashlib import sha256
 from typing import Any, NamedTuple, NoReturn, final
 from uuid import UUID, uuid4
 
 from haiway import Meta, MetaValues, ctx
-from haiway.postgres import Postgres, PostgresConnection, PostgresRow
+from haiway.postgres import Postgres, PostgresConnection, PostgresException, PostgresRow
 
 from draive.agents import (
-    AgentMailboxFull,
     AgentMemory,
     AgentMemoryTurns,
-    AgentMessageHandled,
     AgentThread,
 )
 from draive.agents._turns import (
+    DEFAULT_QUEUE_LIMIT,
+    DEFAULT_TURN_TIMEOUT,
+    AgentQueueLimit,
     AgentTurnsGate,
+    TurnBegun,
+    TurnRefused,
     answered_split,
-    is_answered,
     is_stored,
+    log_continued,
+    log_discarded,
+    message_handled,
     message_identifier,
+    turn_beginning,
 )
 from draive.models import (
     ModelContext,
@@ -167,8 +173,8 @@ class PostgresAgentMemory:
     @staticmethod
     def instance(
         *,
-        queue_limit: int | None = 128,
-        turn_timeout: float | None = 600.0,
+        queue_limit: int | None = DEFAULT_QUEUE_LIMIT,
+        turn_timeout: float | None = DEFAULT_TURN_TIMEOUT,
         meta: Meta | MetaValues | None = None,
     ) -> AgentMemory:
         """Create memory operations backed by PostgreSQL.
@@ -176,7 +182,8 @@ class PostgresAgentMemory:
         The executing agent is resolved per operation from the provided
         ``AgentThread``, so a single memory instance can serve multiple
         agents - recalled and remembered context is isolated per agent URI
-        and thread. Turns are exclusive within the returned instance only.
+        and thread. Turns are exclusive within the returned instance only,
+        use it within a single event loop.
 
         Parameters
         ----------
@@ -269,11 +276,8 @@ class _PostgresThreads:
         queue_limit: int | None,
         turn_timeout: float | None,
     ) -> None:
-        if queue_limit is not None and queue_limit <= 0:
-            raise ValueError("queue_limit must be a positive integer")
-
         self._gate: AgentTurnsGate = AgentTurnsGate(timeout=turn_timeout)
-        self._queue_limit: int | None = queue_limit
+        self._queue_limit: AgentQueueLimit = AgentQueueLimit(queue_limit)
 
     async def acquire(
         self,
@@ -296,29 +300,32 @@ class _PostgresThreads:
         **extra: Any,
     ) -> ModelContext:
         self._gate.ensure_owned(thread)
-        identifier: str | None = message_identifier(message) if message is not None else None
         async with _locked_transaction(thread) as connection:
-            snapshot, journal = await _answered_moved(connection, thread)
-            answered: bool = identifier is not None and is_answered(identifier, snapshot)
-            if not answered:
-                await _claim_journal(connection, thread)
-                # a turn repeating its message can end without a completion working on the queue
-                if identifier is None or not is_stored(identifier, journal):
-                    journal = (*journal, *await _take_queue(connection, thread))
-
-                if message is not None and (
-                    identifier is None or not is_stored(identifier, (*snapshot, *journal))
-                ):
-                    await _append(connection, thread, message, execution=thread.execution)
-                    journal = (*journal, message)
-
-        if answered:  # raised only now, the moved answer has to be committed
-            raise AgentMessageHandled(
-                f"Message {identifier} of agent {thread.agent_uri} thread {thread.identifier}"
-                " has already been answered"
+            stored: ModelContext = await _latest_snapshot(connection, thread)
+            pending: Sequence[PostgresRow] = await _pending(connection, thread)
+            journal: Sequence[_JournalRow] = _journal(pending)
+            beginning: TurnBegun | TurnRefused = turn_beginning(
+                stored,
+                tuple(row.item for row in journal),
+                _messages(row for row in pending if row.get_bool("queued", required=True)),
+                message,
             )
+            await _move_answered(connection, thread, journal, beginning.snapshot, beginning.journal)
+            if isinstance(beginning, TurnBegun):
+                await _claim_journal(connection, thread)
+                if beginning.taken:
+                    await _take_queue(connection, thread)
 
-        return context_merged(snapshot, journal)
+                if beginning.message is not None:
+                    await _append(connection, thread, beginning.message, execution=thread.execution)
+
+        match beginning:
+            case TurnRefused():  # raised only now, the moved answer has to be committed
+                raise message_handled(thread, beginning.identifier)
+
+            case TurnBegun():
+                log_continued(thread, beginning)
+                return context_merged(beginning.snapshot, beginning.work)
 
     async def receive(
         self,
@@ -446,18 +453,16 @@ class _PostgresThreads:
                 if identifier is not None
                 else None,
             )
-            if state is None or state.get_bool("stored", required=True):
-                return
-
-            if (
-                self._queue_limit is not None
-                and state.get_int("queued", required=True) >= self._queue_limit
-            ):
-                raise AgentMailboxFull(
-                    f"Queue of agent {thread.agent_uri} thread {thread.identifier}"
-                    f" already holds {self._queue_limit} messages"
+            if state is None:  # nothing tells if the message is stored
+                raise PostgresException(
+                    f"Looking up the queue of agent {thread.agent_uri}"
+                    f" thread {thread.identifier} returned no row"
                 )
 
+            if state.get_bool("stored", required=True):
+                return
+
+            self._queue_limit.ensure_free(thread, queued=state.get_int("queued", required=True))
             await _append(connection, thread, message, execution=None)
 
     async def discard(
@@ -467,7 +472,10 @@ class _PostgresThreads:
     ) -> None:
         self._gate.ensure_owned(thread)
         async with _locked_transaction(thread) as connection:
-            _, dropped = await _answered_moved(connection, thread)
+            stored: ModelContext = await _latest_snapshot(connection, thread)
+            journal: Sequence[_JournalRow] = _journal(await _pending(connection, thread))
+            snapshot, dropped = answered_split(stored, tuple(row.item for row in journal))
+            await _move_answered(connection, thread, journal, snapshot, dropped)
             await connection.execute(
                 """
                 DELETE FROM
@@ -484,11 +492,7 @@ class _PostgresThreads:
                 thread.identifier,
             )
 
-        if dropped:
-            ctx.log_info(
-                f"Discarded {len(dropped)} items of unfinished work"
-                f" of agent {thread.agent_uri} thread {thread.identifier}"
-            )
+        log_discarded(thread, dropped)
 
 
 @asynccontextmanager
@@ -516,18 +520,18 @@ def _lock_key(
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
-async def _answered_moved(
+async def _move_answered(
     connection: PostgresConnection,
     thread: AgentThread,
+    journal: Sequence[_JournalRow],
+    snapshot: ModelContext,
+    unfinished: Sequence[ContextItem],
     /,
-) -> tuple[ModelContext, Sequence[ContextItem]]:
-    """Move the answered part of the journal to the snapshot, returns both afterwards."""
-    stored: ModelContext = await _latest_snapshot(connection, thread)
-    rows: Sequence[_JournalRow] = await _journal(connection, thread)
-    snapshot, journal = answered_split(stored, tuple(row.item for row in rows))
+) -> None:
+    """Store the result of the split of the journal, unless it has moved nothing."""
     # the split keeps the very same objects, equal items are told apart by their identity
-    kept: Set[int] = {id(item) for item in journal}
-    moved: Sequence[UUID] = tuple(row.identifier for row in rows if id(row.item) not in kept)
+    kept: Set[int] = {id(item) for item in unfinished}
+    moved: Sequence[UUID] = tuple(row.identifier for row in journal if id(row.item) not in kept)
     if moved:
         await _store_snapshot(connection, thread, snapshot)
         await connection.execute(
@@ -547,21 +551,19 @@ async def _answered_moved(
             moved,
         )
 
-    return (snapshot, journal)
 
-
-async def _journal(
+async def _pending(
     connection: PostgresConnection,
     thread: AgentThread,
     /,
-) -> Sequence[_JournalRow]:
-    rows: MutableSequence[_JournalRow] = []
-    for row in await connection.fetch(
+) -> Sequence[PostgresRow]:
+    return await connection.fetch(
         """
         SELECT
             identifier,
             kind,
-            item::TEXT
+            item::TEXT,
+            execution IS NULL AS queued
 
         FROM
             agent_memory_pending
@@ -570,15 +572,31 @@ async def _journal(
             agent_uri = $1::TEXT
         AND
             thread_id = $2::UUID
-        AND
-            execution IS NOT NULL
 
         ORDER BY
             position ASC;
         """,
         thread.agent_uri,
         thread.identifier,
-    ):
+    )
+
+
+def _messages(
+    rows: Iterable[PostgresRow],
+    /,
+) -> Sequence[ModelInput]:
+    return tuple(ModelInput.from_json(row.get_str("item", required=True)) for row in rows)
+
+
+def _journal(
+    pending: Sequence[PostgresRow],
+    /,
+) -> Sequence[_JournalRow]:
+    rows: MutableSequence[_JournalRow] = []
+    for row in pending:
+        if row.get_bool("queued", required=True):
+            continue
+
         content: str = row.get_str("item", required=True)
         item: ContextItem
         match row.get_str("kind", required=True):
@@ -696,7 +714,7 @@ async def _take_queue(
         thread.identifier,
         thread.execution,
     )
-    return tuple(ModelInput.from_json(row.get_str("item", required=True)) for row in rows)
+    return _messages(rows)
 
 
 async def _append(

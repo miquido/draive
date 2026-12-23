@@ -1,13 +1,16 @@
 from asyncio import AbstractEventLoop, Future, TimerHandle, get_running_loop
 from collections import OrderedDict
 from collections.abc import Iterable, MutableMapping, MutableSequence, Sequence
+from itertools import chain
 from math import isfinite
-from typing import final
+from typing import Final, NamedTuple, final
 from uuid import UUID
 
 from haiway import BasicValue, ctx
 
 from draive.agents.types import (
+    AgentMailboxFull,
+    AgentMessageHandled,
     AgentReentrant,
     AgentThread,
     AgentThreadBusy,
@@ -17,12 +20,24 @@ from draive.models._context import ContextItem, context_merged
 from draive.models.types import ModelContext, ModelInput, ModelOutput
 
 __all__ = (
+    "DEFAULT_QUEUE_LIMIT",
+    "DEFAULT_TURN_TIMEOUT",
+    "AgentQueueLimit",
     "AgentTurnsGate",
+    "TurnBegun",
+    "TurnRefused",
     "answered_split",
     "is_answered",
     "is_stored",
+    "log_continued",
+    "log_discarded",
+    "message_handled",
     "message_identifier",
+    "turn_beginning",
 )
+
+DEFAULT_QUEUE_LIMIT: Final[int] = 128
+DEFAULT_TURN_TIMEOUT: Final[float] = 600.0
 
 
 @final
@@ -163,6 +178,71 @@ def _expire(
     )
 
 
+@final
+class AgentQueueLimit:
+    """Limit of messages queued in a single thread."""
+
+    __slots__ = ("_limit",)
+
+    def __init__(
+        self,
+        limit: int | None,
+        /,
+    ) -> None:
+        if limit is not None and limit <= 0:
+            raise ValueError("queue_limit must be a positive integer")
+
+        self._limit: int | None = limit
+
+    def ensure_free(
+        self,
+        thread: AgentThread,
+        /,
+        *,
+        queued: int,
+    ) -> None:
+        if self._limit is not None and queued >= self._limit:
+            raise AgentMailboxFull(
+                f"Queue of agent {thread.agent_uri} thread {thread.identifier}"
+                f" already holds {self._limit} messages"
+            )
+
+
+def message_handled(
+    thread: AgentThread,
+    identifier: str,
+    /,
+) -> AgentMessageHandled:
+    return AgentMessageHandled(
+        f"Message {identifier} of agent {thread.agent_uri} thread {thread.identifier}"
+        " has already been answered"
+    )
+
+
+def log_continued(
+    thread: AgentThread,
+    begun: TurnBegun,
+    /,
+) -> None:
+    if begun.journal:
+        ctx.log_info(
+            f"Continuing {len(begun.journal)} items of unfinished work"
+            f" of agent {thread.agent_uri} thread {thread.identifier}"
+        )
+
+
+def log_discarded(
+    thread: AgentThread,
+    items: Sequence[ContextItem],
+    /,
+) -> None:
+    if items:
+        ctx.log_info(
+            f"Discarded {len(items)} items of unfinished work"
+            f" of agent {thread.agent_uri} thread {thread.identifier}"
+        )
+
+
 def message_identifier(
     message: ModelInput,
     /,
@@ -202,12 +282,63 @@ def is_answered(
     return False
 
 
+class TurnRefused(NamedTuple):
+    """The message is already answered. Snapshot and journal are to be stored, nothing else."""
+
+    snapshot: ModelContext
+    journal: Sequence[ContextItem]
+    identifier: str
+
+
+class TurnBegun(NamedTuple):
+    snapshot: ModelContext
+    journal: Sequence[ContextItem]  # work left by previous turns
+    taken: Sequence[ModelInput]  # the whole queue or nothing, follows the journal
+    message: ModelInput | None  # only when it is not stored yet, follows the taken queue
+
+    @property
+    def work(self) -> Sequence[ContextItem]:
+        """The journal to go on with."""
+        added: Sequence[ModelInput] = () if self.message is None else (self.message,)
+        return (*self.journal, *self.taken, *added)
+
+
+def turn_beginning(
+    snapshot: ModelContext,
+    journal: Sequence[ContextItem],
+    queue: Sequence[ModelInput],
+    message: ModelInput | None,
+    /,
+) -> TurnBegun | TurnRefused:
+    """Decide what beginning a turn changes, memories only store it."""
+    snapshot, journal = answered_split(snapshot, journal)
+    identifier: str | None = message_identifier(message) if message is not None else None
+    if identifier is None:
+        return TurnBegun(snapshot, journal, queue, message)
+
+    if is_answered(identifier, snapshot):
+        return TurnRefused(snapshot, journal, identifier)
+
+    if is_stored(identifier, journal):
+        # a turn repeating its message can end without a completion working on the queue
+        return TurnBegun(snapshot, journal, (), None)
+
+    if is_stored(identifier, chain(snapshot, queue)):
+        return TurnBegun(snapshot, journal, queue, None)
+
+    return TurnBegun(snapshot, journal, queue, message)
+
+
 def answered_split(
     snapshot: ModelContext,
     journal: Sequence[ContextItem],
     /,
 ) -> tuple[ModelContext, Sequence[ContextItem]]:
-    """Move the answered part of the journal to the snapshot, keeping their merge equal."""
+    """Move the answered part of the journal to the snapshot, keeping their merge equal.
+
+    Items of the returned journal are the very same objects as given, so a caller can match
+    them by identity.
+    """
     # Merging keeps outputs in order, those of the journal after those of the snapshot,
     # so the answered part ends with the last final output of the journal, if any.
     end: int = len(journal)

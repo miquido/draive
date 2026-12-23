@@ -49,7 +49,7 @@ def test_protocols_are_exported_as_their_sibling(name: str) -> None:
     assert getattr(draive, name) is getattr(draive.agents, name)
 
 
-# IF: each operation runs its callable with the thread of the agent bound in scope
+# each operation runs its callable with the thread of the agent bound in scope
 @pytest.mark.asyncio
 async def test_operations_run_with_the_thread_in_scope() -> None:
     threads: MutableSequence[AgentThread] = []
@@ -115,35 +115,41 @@ def _steps_agent() -> Agent:
     )
 
 
+# an agent without the operation refuses the call itself, one with it depends on its memory
 @pytest.mark.parametrize(
-    "create",
+    ("create", "resuming"),
     [
-        lambda: claude_code_agent("claude"),
-        lambda: codex_agent("codex"),
-        lambda: Agent.noop("noop"),
-        lambda: AgentsGroup.of(IDENTITY)._agents[IDENTITY.uri],
-        _steps_agent,
-        lambda: agent_with(AgentMemory.disabled),
-        lambda: agent_with(AgentMemory(recalling=_recalling, remembering=_remembering)),
+        (lambda: claude_code_agent("claude"), False),
+        (lambda: codex_agent("codex"), False),
+        (lambda: Agent.noop("noop"), False),
+        (lambda: AgentsGroup.of(IDENTITY)._agents[IDENTITY.uri], False),
+        (_steps_agent, False),
+        (lambda: agent_with(AgentMemory.disabled), True),
+        (lambda: agent_with(AgentMemory(recalling=_recalling, remembering=_remembering)), True),
     ],
     ids=["claude", "codex", "noop", "placeholder", "steps", "disabled", "custom"],
 )
 @pytest.mark.asyncio
-async def test_operations_are_unsupported(create: Callable[[], Agent]) -> None:
+async def test_operations_are_unsupported(create: Callable[[], Agent], resuming: bool) -> None:
     agent, thread = create(), uuid4()
     async with ctx.scope("test", ScriptedModel().state):
         with pytest.raises(AgentUnsupported):
             await agent.send(message("sent", thread))
 
-        stream = agent.resume(thread=thread)  # raises when consumed
-        with pytest.raises(AgentUnsupported):
-            await anext(stream)
+        if resuming:
+            stream = agent.resume(thread=thread)
+            with pytest.raises(AgentUnsupported):
+                await anext(stream)
+
+        else:
+            with pytest.raises(AgentUnsupported):
+                agent.resume(thread=thread)
 
         with pytest.raises(AgentUnsupported):
             await agent.discard(thread=thread)
 
 
-# IF: the identifier of the message replaces one in its metadata, for pipelines as well
+# the identifier of the message replaces one in its metadata, for pipelines as well
 @pytest.mark.parametrize("operation", ["respond", "send", "steps"])
 @pytest.mark.asyncio
 async def test_message_is_stored_with_its_identifier(operation: str) -> None:
@@ -196,6 +202,43 @@ async def test_send_does_not_wait_for_the_running_turn() -> None:
         assert not task.done()
         unblocked.set()
         assert await task == "12"
+
+
+# tools called for a sent message get the metadata of the call owning the turn
+@pytest.mark.parametrize("running", [True, False])
+@pytest.mark.asyncio
+async def test_sent_message_is_answered_with_the_metadata_of_the_turn(running: bool) -> None:
+    memory, thread = AgentMemory.volatile(), uuid4()
+    sent = AgentMessage.of("sent", thread=thread, meta={"user": "sender"})
+    metadata: MutableSequence[Meta] = []
+
+    @tool
+    async def lookup(key: str) -> str:
+        metadata.append(ctx.state(AgentThread).meta)
+        return "result"
+
+    agent = agent_with(memory, lookup)
+
+    async def send() -> None:
+        await agent.send(sent)
+
+    # with a running turn the tool is called only once the sent message has joined it
+    model = ScriptedModel(
+        *(((send, text("first")),) if running else ()),
+        (REQUEST_A,),
+        (text("done"),),
+    )
+    async with ctx.scope("test", model.state):
+        if running:
+            start = AgentMessage.of("start", thread=thread, meta={"user": "owner"})
+            await collected(agent.respond(start))
+
+        else:
+            await send()
+            await collected(agent.resume(thread=thread, meta={"user": "owner"}))
+
+    assert element(sent) in model.contexts[-1]
+    assert metadata == [Meta.of({"user": "owner"})]
 
 
 @pytest.mark.asyncio

@@ -1,17 +1,16 @@
-from asyncio import CancelledError, Lock, Task, current_task
-from collections.abc import AsyncGenerator, Sequence
-from typing import Any, final
+from asyncio import CancelledError, Lock
+from collections.abc import AsyncGenerator, MutableSequence, Sequence
+from typing import final
 
 from haiway import ctx
 
 from draive.agents._guardrails import checked_output, checked_response
-from draive.agents._turns import is_answered, message_identifier
-from draive.agents.state import AgentMemory, has_turns
+from draive.agents._turns import is_answered, message_handled, message_identifier
+from draive.agents.state import AgentMemory
 from draive.agents.types import (
     AgentException,
     AgentGuardrails,
     AgentIdentity,
-    AgentMessageHandled,
     AgentThread,
 )
 from draive.models._context import (
@@ -44,6 +43,7 @@ from draive.tools._round import (
 )
 from draive.tools.toolbox import request_handling, reruns_interrupted
 from draive.utils import ProcessingEvent
+from draive.utils._tasks import cancellation_requested
 
 __all__ = ("generative_turn",)
 
@@ -91,8 +91,7 @@ class _Turn:
                 await self._memory.record(self._thread, item)
 
             except CancelledError as exc:
-                task: Task[Any] | None = current_task()
-                if task is not None and task.cancelling() > 0:
+                if cancellation_requested():
                     raise  # actual cancellation of the turn, propagate
 
                 # The memory awaited something cancelled. Merged streams take it for an end of
@@ -136,14 +135,21 @@ class _Turn:
         self,
         streamed: ModelOutput,
         /,
+        *,
+        recorded: Sequence[MultimodalContentPart],
     ) -> None:
         if not self._guardrails.tools and not self._guardrails.output:
             return await self.record(streamed)
 
         # what was streamed is not checked, the responses recorded before are
-        parts: Sequence[MultimodalContentPart] = recorded_direct_output(self._toolbox, self.context)
-        if parts:  # otherwise the responses are left to the model
-            await self.record(ModelOutput.of(MultimodalContent.of(*parts)))
+        added: MutableSequence[MultimodalContentPart] = [
+            *recorded_direct_output(self._toolbox, self.context)
+        ]
+        for part in recorded:  # it goes first, whatever the order of requests is
+            added.remove(part)
+
+        if recorded or added:  # otherwise the responses are left to the model
+            await self.record(ModelOutput.of(MultimodalContent.of(*recorded, *added)))
 
     async def finish(self) -> bool:
         """Tells if the turn has ended, otherwise there are new messages to answer."""
@@ -182,7 +188,7 @@ async def generative_turn(
         round_stream: AsyncGenerator[_OutputItem]
         # without turns there is no interrupted work, a completion always follows the message
         unfinished: bool = True
-        if has_turns(memory):
+        if memory.supports_turns:
             round_stream = _continued_round(turn, message, thread=thread, toolbox=toolbox)
             try:
                 async for item in round_stream:
@@ -238,28 +244,29 @@ async def _continued_round(
 ) -> AsyncGenerator[_OutputItem]:
     # Completes the round the previous turn was interrupted in, if any.
     emitted: bool = False
-    if _last_requests(turn.context):
-        _log_continuation(turn.context, thread=thread, toolbox=toolbox)
+    if _last_output(turn.context).tool_requests:
+        recorded: Sequence[MultimodalContentPart] = recorded_direct_output(toolbox, turn.context)
+        _log_interrupted_calls(turn.context, thread=thread, toolbox=toolbox)
         tools_stream: AsyncGenerator[_OutputItem] = _recorded_round(
             turn,
             resumed_round(toolbox, turn.context, recording=turn.record_response),
+            recorded=recorded,
         )
         try:
             async for item in tools_stream:
-                emitted = emitted or isinstance(item, MultimodalContentPart)
                 yield item
 
         finally:
             await tools_stream.aclose()
 
+        # not what was streamed, guardrails could have withheld it
+        emitted = _last_output(turn.context).content != MultimodalContent.of(*recorded)
+
     # The memory refuses a message with a stored answer. The answer could also be only due,
     # as the output of a tool recorded before the interruption, which is not emitted again.
     identifier: str | None = message_identifier(message) if message is not None else None
     if identifier is not None and not emitted and is_answered(identifier, turn.context):
-        raise AgentMessageHandled(
-            f"Message {identifier} of agent {thread.agent_uri} thread {thread.identifier}"
-            " has already been answered"
-        )
+        raise message_handled(thread, identifier)
 
 
 async def _completion_round(
@@ -303,6 +310,7 @@ async def _completion_round(
     tools_stream: AsyncGenerator[_OutputItem] = _recorded_round(
         turn,
         tools_round(toolbox, requests, recording=turn.record_response),
+        recorded=(),
     )
     try:
         async for item in tools_stream:
@@ -318,12 +326,14 @@ async def _recorded_round(
     turn: _Turn,
     tools_stream: AsyncGenerator[ToolsRoundItem],
     /,
+    *,
+    recorded: Sequence[MultimodalContentPart],  # direct output from before the round
 ) -> AsyncGenerator[_OutputItem]:
     try:
         async for item in tools_stream:
             match item:
                 case ModelOutput():
-                    await turn.record_direct_output(item)
+                    await turn.record_direct_output(item, recorded=recorded)
 
                 case ModelInput():
                     pass  # each of its responses was recorded when its tool ended
@@ -339,15 +349,14 @@ def _is_unfinished(context: ModelContext, /) -> bool:
     return not isinstance(context_continuation(context), ContextComplete)
 
 
-def _last_requests(context: ModelContext, /) -> Sequence[ModelToolRequest]:
-    for element in reversed(context):
-        if isinstance(element, ModelOutput):
-            return element.tool_requests
+def _last_output(context: ModelContext, /) -> ModelOutput:
+    return next(
+        (element for element in reversed(context) if isinstance(element, ModelOutput)),
+        ModelOutput.of(),
+    )
 
-    return ()
 
-
-def _log_continuation(
+def _log_interrupted_calls(
     context: ModelContext,
     /,
     *,
@@ -360,6 +369,6 @@ def _log_continuation(
     )
     rerun: int = sum(reruns_interrupted(toolbox, request) for request in interrupted)
     ctx.log_info(
-        f"Continuing interrupted work of agent {thread.agent_uri} thread {thread.identifier}"
-        f" - calls reported: {len(interrupted) - rerun}, rerun: {rerun}"
+        f"Interrupted tool calls of agent {thread.agent_uri} thread {thread.identifier}"
+        f" - reported: {len(interrupted) - rerun}, rerun: {rerun}"
     )

@@ -12,7 +12,7 @@ from collections.abc import (
     Sequence,
 )
 from itertools import chain
-from typing import Any, ClassVar, Literal, Self, final, overload
+from typing import ClassVar, Literal, Self, final, overload
 
 from haiway import (
     BasicValue,
@@ -44,6 +44,7 @@ from draive.tools.types import (
     ToolsSuggesting,
 )
 from draive.utils import ProcessingEvent
+from draive.utils._tasks import cancellation_requested
 
 __all__ = (
     "ToolResponseRecording",
@@ -386,8 +387,7 @@ class Toolbox(State):
                 )
 
             except asyncio.CancelledError as exc:
-                current_task: asyncio.Task[Any] | None = asyncio.current_task()
-                if current_task is not None and current_task.cancelling() > 0:
+                if cancellation_requested():
                     raise  # actual cancellation of the handling, propagate
 
                 # the tool awaited something cancelled, the handling itself is still active

@@ -173,7 +173,8 @@ class AgentTurnLost(AgentException):
     Raises
     ------
     AgentTurnLost
-        Raised when the calling execution does not own the turn, nothing was changed.
+        Raised when beginning, receiving, recording, finishing or discarding while the
+        calling execution does not own the turn, nothing was changed.
     """
 
 
@@ -462,10 +463,10 @@ class AgentDiscarding(Protocol):
 class AgentMemoryPreparing(Protocol):
     """Runtime contract implemented by ``AgentMemory`` prepare callables.
 
-    Called lazily at the start of each turn. Implementations must be
-    idempotent per agent and thread - preparation may run once per turn and
-    only the memory implementation knows whether an agent-thread pair is
-    already prepared.
+    Called before each turn is granted, so it can run while another call owns
+    the turn of the thread, and for a turn which is never granted.
+    Implementations must be idempotent per agent and thread - only the memory
+    implementation knows whether an agent-thread pair is already prepared.
 
     Returns
     -------
@@ -488,9 +489,8 @@ class AgentMemoryPreparing(Protocol):
             implementations key state by the executing agent (``agent_uri``)
             together with the thread ``identifier``.
         instructions : ModelInstructions
-            Instructions of the agent utilizing the memory, resolved for the
-            current turn. Resolution happens independently of the completion
-            using the same instructions.
+            Instructions of the agent utilizing the memory, resolved before
+            the turn is granted. Completions of the turn use the same ones.
         **extra : Any
             Additional implementation-specific arguments.
 
@@ -587,7 +587,10 @@ class AgentMemoryAcquiring(Protocol):
     """Runtime contract implemented by ``AgentMemoryTurns`` acquire callables.
 
     A thread has one owner of its turn at a time, waiting executions are granted
-    the turn in the order in which they started waiting.
+    the turn in the order in which they started waiting. A call running inside of
+    the turn would wait for itself: when the owner is the ``execution`` of the thread
+    or one of its ``enclosing`` executions, implementations must raise
+    ``AgentReentrant`` instead of waiting.
     """
 
     async def __call__(
@@ -614,7 +617,8 @@ class AgentMemoryAcquiring(Protocol):
         AgentThreadBusy
             Raised when the turn was not granted in time.
         AgentReentrant
-            Raised when the call runs inside of the current turn.
+            Raised when the owner of the turn is the calling execution or one
+            enclosing it.
         """
         ...
 
@@ -653,8 +657,36 @@ class AgentMemoryReleasing(Protocol):
 class AgentMemoryBeginning(Protocol):
     """Runtime contract implemented by ``AgentMemoryTurns`` begin callables.
 
-    Implementations store everything or nothing. Work which was already answered
-    joins the stored context first, also when the message is rejected.
+    Implementations store everything or nothing. Unfinished work are the items recorded
+    and the messages taken since the context was last stored, in the order of storing them.
+
+    The resulting context is the stored one with the unfinished work added item by item.
+    A round is the last output with the inputs after it:
+
+    - A ``ModelInput`` goes to the end.
+    - A ``ModelToolResponse`` joins the input placed directly after the output of the
+      round, ahead of messages which came in the meantime. That input holds responses in
+      the order of requests of the output, followed by its other content, and is created
+      by the first response. A response to no request of the output, or to one already
+      answered, is skipped. Requests sharing an identifier take one response each.
+    - A ``ModelOutput`` goes to the end and starts the next round, except for the direct
+      output of tools. That one has nothing but content, each part of it with
+      the identifier of a request of the round under ``request`` in its metadata. It goes
+      directly after the input with responses, other messages of the round stay behind it.
+
+    A message is answered when a final output, a ``ModelOutput`` without tool requests, was
+    stored after it and follows it in that context. Beginning a turn:
+
+    1. The unfinished work up to its last final output joins the stored context, also when
+       the message is then rejected. Messages of that work which stay behind the output
+       are not answered by it, they remain unfinished work.
+    2. A message which is already answered is rejected with ``AgentMessageHandled``.
+    3. Queued messages move to the end of the unfinished work. The queue is left alone
+       when the given message is already a part of the unfinished work.
+    4. The message is added to the end of the unfinished work, unless it is already stored.
+
+    Messages are the same when the ``identifier`` in their metadata is the same UUID,
+    a message without one is always new.
     """
 
     async def __call__(
