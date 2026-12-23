@@ -787,8 +787,8 @@ async def test_rejected_message_is_dropped(
         assert await _stored(connection, thread) == (history, (c, m, REJECTED_REQUEST), ())
 
         following = thread_of(thread)  # after a restart
-        assert await PostgresAgentMemory.instance().begin(following, n) == (*history, c, n)
-        assert await _stored(connection, thread) == (history, (c, n), ())
+        assert await PostgresAgentMemory.instance().begin(following, n) == (*history, n)
+        assert await _stored(connection, thread) == (history, (n,), ())
         assert await _snapshots(connection, thread) == 1
 
 

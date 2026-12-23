@@ -15,6 +15,7 @@ from haiway import ContextMissing, Meta, MetaValues, State, TypeSpecification, c
 
 from draive.agents._guardrails import checked_content
 from draive.agents._loop import ANSWER_EVENT, generative_turn
+from draive.agents._turns import BackgroundStart
 from draive.agents.state import AgentMemory, current_thread
 from draive.agents.types import (
     AgentDiscarding,
@@ -231,8 +232,8 @@ class Agent:
             at a time and each step is stored when it happens. A turn failing
             with an error or abandoned mid-stream keeps its finished steps.
             ``resume`` or ``respond`` with the same message continues them,
-            another message closes them and ``discard`` drops them. A message
-            rejected by the provider before any output is dropped by another
+            another message closes them and ``discard`` drops them. Messages
+            rejected by the provider before any output are dropped by another
             message. With any other memory context is remembered only when the
             turn completes and its output stream is fully consumed. Tools returned by
             ``memory.prepare`` extend ``tools`` for the duration of the turn,
@@ -343,8 +344,8 @@ class Agent:
             at a time and each step is stored when it happens. A turn failing
             with an error or abandoned mid-stream keeps its finished steps.
             ``resume`` or ``respond`` with the same message continues them,
-            another message closes them and ``discard`` drops them. A message
-            rejected by the provider before any output is dropped by another
+            another message closes them and ``discard`` drops them. Messages
+            rejected by the provider before any output are dropped by another
             message. With any other memory context is remembered only when the
             turn completes and its output stream is fully consumed. Tools returned by
             ``memory.prepare`` extend ``tools`` for the duration of the turn,
@@ -631,7 +632,8 @@ class Agent:
         work. Any other message closes that work: what was finished stays in the history
         as a stopped request, and only the message and those queued by ``send`` are answered.
         When the last attempt at that work failed with ``ModelInputInvalid`` and there is no
-        output yet, its message is dropped and does not stay in the history.
+        output yet, all messages of the rejected request are dropped, those queued by ``send``
+        included, and do not stay in the history.
         An ``agent.answer`` event precedes each answer of the stream after the first one.
 
         Guardrails of the agent check the message before anything is stored or waited for,
@@ -773,9 +775,9 @@ class Agent:
 
         It waits for a running turn. Messages the unfinished work had taken are dropped
         with it, while the ones still queued and everything already answered are kept.
-        Use it when the stored work should not stay in the history as a stopped request,
-        or when a provider rejected a request with several messages: only the one given to
-        ``respond`` is dropped by the next message, sent ones are queued again.
+        Use it when the stored work should not stay in the history as a stopped request, for
+        example when it has a tool result the provider rejects. Rejected messages without any
+        output are dropped by the next message on their own.
 
         Parameters
         ----------
@@ -1100,16 +1102,17 @@ async def _background_turn(
 ) -> None:
     _running.set(running)  # visible in this task only
     try:
-        agent_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = agent.resume(
-            thread=message.thread,
-            meta=message.meta,
-        )
-        try:
-            async for _ in agent_stream:
-                pass  # answers are in the history
+        with ctx.updating(BackgroundStart(message=message.identifier)):
+            agent_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = agent.resume(
+                thread=message.thread,
+                meta=message.meta,
+            )
+            try:
+                async for _ in agent_stream:
+                    pass  # answers are in the history
 
-        finally:
-            await agent_stream.aclose()
+            finally:
+                await agent_stream.aclose()
 
     except Exception as exc:
         # raised it would fail the outer scope, its text could quote the content

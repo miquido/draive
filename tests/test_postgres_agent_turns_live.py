@@ -39,7 +39,10 @@ from tests._postgres_live import (
 )
 from tests.test_agent_interruptions import (
     no_corrections,
+    test_all_messages_of_a_rejected_request_are_dropped,
     test_another_message_closes_unfinished_work,
+    test_background_start_after_a_rejection,
+    test_background_start_continues_other_work,
     test_closed_after_the_last_response,
     test_closed_while_a_tool_streams,
     test_closing_work_on_sent_messages_only,
@@ -51,8 +54,6 @@ from tests.test_agent_interruptions import (
     test_interrupted_while_the_model_streams,
     test_interrupted_while_tools_run,
     test_interrupted_while_waiting_for_the_turn,
-    test_messages_joining_a_rejected_retry_are_kept,
-    test_messages_sent_to_a_rejected_request_wait_again,
     test_queued_messages_stay_queued,
     test_random_turns_lose_and_repeat_nothing,
     test_rejected_message_failing_otherwise_is_not_dropped,
@@ -61,7 +62,6 @@ from tests.test_agent_interruptions import (
     test_rejected_work_with_anything_done_is_closed,
     test_rejection_outlasts_a_refused_message,
     test_sent_message_rejected_after_an_answer,
-    test_single_sent_message_rejected_is_dropped,
 )
 from tests.test_agent_sending_tool import (
     test_agents_sending_to_each_other_in_parallel_end,
@@ -74,13 +74,17 @@ from tests.test_agent_sending_tool import (
     test_message_sent_while_the_receiver_ends,
     test_nested_sender_does_not_hold_its_caller,
     test_started_receiver_can_ask_the_sender,
+    test_started_receiver_drops_a_rejected_message,
 )
 
 # these run here with the memories defined below
 __all__ = (
     "no_corrections",
     "test_agents_sending_to_each_other_in_parallel_end",
+    "test_all_messages_of_a_rejected_request_are_dropped",
     "test_another_message_closes_unfinished_work",
+    "test_background_start_after_a_rejection",
+    "test_background_start_continues_other_work",
     "test_busy_receiver_answers_in_its_running_turn",
     "test_cancelled_outer_scope_ends_the_receiver",
     "test_chain_of_started_turns_is_limited",
@@ -99,8 +103,6 @@ __all__ = (
     "test_interrupted_while_tools_run",
     "test_interrupted_while_waiting_for_the_turn",
     "test_message_sent_while_the_receiver_ends",
-    "test_messages_joining_a_rejected_retry_are_kept",
-    "test_messages_sent_to_a_rejected_request_wait_again",
     "test_nested_sender_does_not_hold_its_caller",
     "test_queued_messages_stay_queued",
     "test_random_turns_lose_and_repeat_nothing",
@@ -110,8 +112,8 @@ __all__ = (
     "test_rejected_work_with_anything_done_is_closed",
     "test_rejection_outlasts_a_refused_message",
     "test_sent_message_rejected_after_an_answer",
-    "test_single_sent_message_rejected_is_dropped",
     "test_started_receiver_can_ask_the_sender",
+    "test_started_receiver_drops_a_rejected_message",
 )
 
 pytestmark = [

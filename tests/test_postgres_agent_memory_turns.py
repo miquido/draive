@@ -510,14 +510,14 @@ async def test_begin_drops_a_rejected_message(caplog: pytest.LogCaptureFixture) 
         sent=(sent,),
     )
     async with ctx.scope("test", server.connection):
-        assert await PostgresAgentMemory.instance().begin(_thread(), new) == (*history, sent, new)
+        assert await PostgresAgentMemory.instance().begin(_thread(), new) == (*history, new)
 
     assert server.named("INSERT INTO agent_memory (") == []
     ((*_, deleted),) = server.named("DELETE")
-    assert deleted == tuple(server.journal_rows[1:])
+    assert deleted == tuple(server.journal_rows)
     assert (server.steps[0], server.steps[-1]) == ("begin", "commit")
     assert server.steps.count("begin") == 1
-    assert [r for r in caplog.records if "Dropped 1 rejected" in r.getMessage()]
+    assert [r for r in caplog.records if "Dropped 2 rejected" in r.getMessage()]
     assert not [r for r in caplog.records if "secret" in r.getMessage()]
 
 

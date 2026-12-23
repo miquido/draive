@@ -156,7 +156,7 @@ async def test_failed_recall_after_a_rejection_loses_nothing() -> None:
         model.extend((text("done"),))
         assert await collected(agent.respond(new)) == "done"
 
-    begun = (element(sent), element(late), element(new))
+    begun = (element(late), element(new))
     assert storage.recalls == [begun] * 3
     assert storage.elements[thread] == [*begun, answer("done")]
 

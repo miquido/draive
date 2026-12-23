@@ -46,6 +46,7 @@ from tests._agent_turns import (
     message,
     probe,
     raising_on,
+    rejection,
     request,
     text,
 )
@@ -326,6 +327,30 @@ async def test_failure_of_the_receiver_is_logged_only(
         async with ctx.scope("test", team.state):
             output = await collected(team.agents["receiver"].resume(thread=thread))
             assert output == "worked"
+
+
+# nobody waits for a started turn, so nobody would know that the thread needs a discard
+@pytest.mark.asyncio
+async def test_started_receiver_drops_a_rejected_message(memories: MemoryFactory) -> None:
+    thread = uuid4()
+    team = _Team(
+        memories(),
+        sender=[
+            *(
+                script
+                for content in ("bad", "good")
+                for script in (_send("1", "receiver", content), (text("sent"),))
+            )
+        ],
+        receiver=[(rejection(),), (text("worked"),)],
+    )
+    async with timeout(10):
+        for _ in range(2):  # the scope waits for the receiver on exit
+            async with ctx.scope("test", team.state):
+                await collected(team.agents["sender"].respond(message("go", thread)))
+
+    async with ctx.scope("test"):
+        assert await _texts(memories(), thread, "receiver") == ["good", "worked"]
 
 
 @pytest.mark.asyncio

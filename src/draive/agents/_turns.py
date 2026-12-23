@@ -6,7 +6,7 @@ from math import isfinite
 from typing import Final, NamedTuple, final
 from uuid import UUID
 
-from haiway import BasicValue, ctx
+from haiway import BasicValue, State, ctx
 
 from draive.agents.types import (
     AgentMailboxFull,
@@ -39,6 +39,7 @@ __all__ = (
     "REJECTED_REQUEST",
     "AgentQueueLimit",
     "AgentTurnsGate",
+    "BackgroundStart",
     "TurnBegun",
     "TurnRefused",
     "answered_split",
@@ -385,6 +386,26 @@ def ensure_not_answered(
         raise message_handled(thread, identifier)
 
 
+@final
+class BackgroundStart(State):
+    """Bound around a turn which was started in the background by a message queued before.
+
+    It continues the work of the thread, but nobody asked to repeat a rejected request.
+    """
+
+    message: UUID
+
+    @classmethod
+    def by_any(
+        cls,
+        queue: Sequence[ModelInput],
+        /,
+    ) -> bool:
+        # A message already taken by another turn is not a new one, that turn could have been
+        # rejected with it. Turns within the started one use other messages.
+        return ctx.contains_state(cls) and is_stored(str(ctx.state(cls).message), queue)
+
+
 class TurnRefused(NamedTuple):
     """The message is already answered. Snapshot and journal are to be stored, nothing else."""
 
@@ -424,7 +445,12 @@ def turn_beginning(
     snapshot, journal = answered_split(snapshot, journal)
     # a rejection is only how the last attempt ended, the next one can end otherwise
     work: Sequence[ContextItem] = tuple(item for item in journal if not _is_rejection(item))
+    # nothing tells which of the messages was the cause, another one gives up all of them
+    rejected: bool = len(work) < len(journal) and all(isinstance(item, ModelInput) for item in work)
     if message is None:
+        if rejected and BackgroundStart.by_any(queue):
+            return TurnBegun(snapshot, (), queue, None, dropped=len(work))
+
         return TurnBegun(snapshot, work, queue, None)
 
     identifier: str | None = message_identifier(message)
@@ -436,11 +462,12 @@ def turn_beginning(
             # a turn repeating its message can end without a completion working on the queue
             return TurnBegun(snapshot, work, (), None)
 
+    dropped: int = 0
+    if rejected:
+        dropped = len(work)
+        work = ()
+
     # another message does not continue the work, messages which were only sent wait again
-    rejected: ContextItem | None = (
-        _rejected_message(work, own=own) if len(work) < len(journal) else None
-    )
-    work = tuple(item for item in work if item is not rejected)
     sent: Sequence[ModelInput] = tuple(
         item for item in work if isinstance(item, ModelInput) and item is not own
     )
@@ -458,23 +485,8 @@ def turn_beginning(
         taken,
         message,
         closed=len(closed),
-        dropped=0 if rejected is None else 1,
+        dropped=dropped,
     )
-
-
-def _rejected_message(
-    work: Sequence[ContextItem],
-    /,
-    *,
-    own: ModelInput | None,
-) -> ContextItem | None:
-    """The message to drop as the cause of a rejection, if the work has nothing but messages."""
-    if not all(isinstance(item, ModelInput) for item in work):
-        return None
-
-    # Nothing tells which one of several was the cause. The message of the turn is given up, sent
-    # ones only when there was no other.
-    return next((item for item in work if item is own or len(work) == 1), None)
 
 
 def _closed(
