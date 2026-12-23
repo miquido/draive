@@ -9,7 +9,7 @@ import httpx
 import openai
 import pytest
 from botocore.exceptions import ClientError
-from haiway import LoggerObservability, ctx
+from haiway import LoggerObservability, State, ctx
 from mistralai.client.errors import SDKError
 
 from draive.bedrock.config import BedrockInputGuardrailsConfig, BedrockOutputGuardrailsConfig
@@ -17,10 +17,12 @@ from draive.bedrock.guardrails import BedrockGuardrails
 from draive.evaluation import (
     Evaluator,
     EvaluatorResult,
+    EvaluatorSuiteCase,
     PreparedEvaluator,
     PreparedEvaluatorScenario,
     evaluator,
     evaluator_scenario,
+    evaluator_suite,
 )
 from draive.guardrails import (
     GuardrailsFailure,
@@ -149,6 +151,26 @@ async def _broken_scenario(value: MultimodalContent) -> Sequence[EvaluatorResult
     raise _chained_error()
 
 
+class _Case(State):
+    value: str = "case"
+
+
+@evaluator_suite(_Case, name="suite", storage=(EvaluatorSuiteCase(parameters=_Case()),))
+async def _broken_suite(parameters: _Case) -> Sequence[EvaluatorResult]:
+    raise _chained_error()
+
+
+@evaluator_scenario(name="scenario_of_suite")
+async def _scenario_of_broken_suite(value: MultimodalContent) -> Sequence[EvaluatorResult]:
+    result = await _broken_suite()
+    return tuple(
+        item
+        for case in result.results
+        for item in case.results
+        if isinstance(item, EvaluatorResult)
+    )
+
+
 @evaluator_scenario(name="scenario")
 async def _scenario_of_broken_evaluator(value: MultimodalContent) -> Sequence[EvaluatorResult]:
     return (await _broken_evaluator(value),)
@@ -158,6 +180,7 @@ _EVALUATIONS = (
     (_broken_evaluator.prepared(), "Evaluator `broken`"),
     (_broken_scenario.prepared(), "Evaluator scenario `broken_scenario`"),
     (_scenario_of_broken_evaluator.prepared(), "Evaluator `broken`"),
+    (_scenario_of_broken_suite.prepared(), "Evaluator suite `suite` case"),
     (
         Evaluator.average(_broken_evaluator.prepared(), threshold=1.0),
         "Evaluator `broken`",
