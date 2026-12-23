@@ -1,6 +1,6 @@
 from asyncio import AbstractEventLoop, Future, TimerHandle, get_running_loop
 from collections import OrderedDict
-from collections.abc import Iterable, MutableMapping, MutableSequence, MutableSet, Sequence
+from collections.abc import Iterable, Mapping, MutableMapping, MutableSequence, MutableSet, Sequence
 from itertools import chain
 from math import isfinite
 from typing import Final, NamedTuple, final
@@ -51,6 +51,18 @@ class _Turn:
         self.owner: UUID = owner
         # calls waiting for the turn by their grant, in order
         self.waiters: OrderedDict[Future[None], AgentThread] = OrderedDict()
+
+    def line(self) -> tuple[Sequence[UUID], Mapping[UUID, int]]:
+        # the owner with the calls waiting behind it, and for each execution having calls
+        # within it in the line, how many are ahead of the last of them
+        line: MutableSequence[UUID] = [self.owner]
+        within: MutableMapping[UUID, int] = {}
+        for waiter, waiting in self.waiters.items():
+            if not waiter.done():  # otherwise it is about to leave
+                within.update(dict.fromkeys(waiting.enclosing, len(line)))
+                line.append(waiting.execution)
+
+        return (line, within)
 
 
 @final
@@ -144,28 +156,29 @@ class AgentTurnsGate:
         turn: _Turn,
         /,
     ) -> bool:
-        # Tells if the turn can't end before the call does. A turn ends after the calls made
-        # within it, each of those waiting for a turn gets it after its current owner ends.
-        # Only a new wait can close a circle, so it is enough to look before waiting: a call has
-        # nothing within it until it is granted. Waiters ahead wait for the same owner.
+        # Tells if the call would wait for itself. It gets the turn after the owner and everyone
+        # ahead in line end, and a call ends after all calls made within it do. Looking only
+        # before a wait is enough: a granted turn makes nobody wait for more than before.
         if not thread.enclosing:
             return turn.owner == thread.execution  # nothing else waits for the call
 
-        owners: MutableSequence[UUID] = [turn.owner]
+        # executions to end ahead of the calls waiting within an execution
+        awaited: MutableMapping[UUID, MutableSequence[UUID]] = {}
+        for other in self._turns.values():
+            line, within = other.line()
+            for execution, position in within.items():
+                awaited.setdefault(execution, []).extend(line[:position])
+
+        pending: MutableSequence[UUID] = [*turn.line()[0]]
         checked: MutableSet[UUID] = set()
-        while owners:
-            owner: UUID = owners.pop()
-            if owner == thread.execution or owner in thread.enclosing:
+        while pending:
+            execution: UUID = pending.pop()
+            if execution == thread.execution or execution in thread.enclosing:
                 return True
 
-            if owner not in checked:
-                checked.add(owner)
-                owners.extend(
-                    other.owner
-                    for other in self._turns.values()
-                    for waiter, waiting in other.waiters.items()
-                    if owner in waiting.enclosing and not waiter.done()
-                )
+            if execution not in checked:
+                checked.add(execution)
+                pending.extend(awaited.get(execution, ()))
 
         return False
 

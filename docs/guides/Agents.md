@@ -400,8 +400,10 @@ can work with older ones.
 Agents calling each other on one thread can end up waiting in a circle: two agents running in
 parallel each call the other one. The call which would close the circle raises `AgentReentrant` at
 once, and the others go on. This works for agents sharing one memory instance. Separate instances do
-not know the waits of each other, there only `turn_timeout` ends the wait. A task started by a tool
-counts as a part of the call it was started in, even when nothing waits for it.
+not know the waits of each other, there only `turn_timeout` ends the wait. The same goes for a loop
+consuming the stream of an agent when a call made inside it reaches that agent through others. A
+task started by a tool counts as a part of the call it was started in, even when nothing waits for
+it.
 
 A turn lasts until its stream ends or is closed, so consume it fully or close it, for example with
 `contextlib.aclosing`. Do not call `respond` or `call` for the same thread from inside the loop

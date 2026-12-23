@@ -72,6 +72,45 @@ async def test_circle_through_a_turn_handed_over_is_refused() -> None:
         await waiting[1]
 
 
+# `preparing=` of a memory can start calls before the turn of the call is granted
+@pytest.mark.asyncio
+async def test_circle_through_a_call_still_in_line_is_refused() -> None:
+    memory, thread = AgentMemory.volatile(turn_timeout=None), uuid4()
+    owner, call = _call("a", thread), _call("a", thread)
+    await memory.begin(owner, None)
+    waiting = create_task(memory.begin(call, None))
+    await sleep(0)
+    async with timeout(1):
+        with pytest.raises(AgentReentrant):
+            await memory.begin(_call("a", thread, call), None)
+
+        memory.release(owner)
+        await waiting
+
+
+@pytest.mark.asyncio
+async def test_longer_circle_through_a_call_still_in_line_is_refused() -> None:
+    memory, thread = AgentMemory.volatile(turn_timeout=None), uuid4()
+    owner, other, call = _call("a", thread), _call("b", thread), _call("a", thread)
+    for item in (owner, other):
+        await memory.begin(item, None)
+
+    # `other` waits for its own call, which is in line behind `call`
+    waiting = []
+    for item in (call, _call("a", thread, other)):
+        waiting.append(create_task(memory.begin(item, None)))
+        await sleep(0)
+
+    async with timeout(1):
+        with pytest.raises(AgentReentrant):
+            await memory.begin(_call("b", thread, call), None)
+
+        memory.release(owner)
+        await waiting[0]
+        memory.release(call)
+        await waiting[1]
+
+
 @pytest.mark.parametrize("ended", ["cancelled", "released"])
 @pytest.mark.asyncio
 async def test_ended_wait_closes_no_circle(ended: str) -> None:
@@ -167,6 +206,14 @@ async def test_random_calls_end_and_only_circles_are_refused(seed: int) -> None:
         for _ in range(random.randint(0, 3)):
             await sleep(0)
 
+        # some calls start others before they wait, and await them within the turn
+        early = [create_task(run(*within, call)) for _ in range(len(within) < 4)]
+        if early and random.random() < 0.7:
+            await early.pop()
+
+        else:
+            await sleep(0)
+
         line = lines.setdefault((call.agent_uri, call.identifier), [])
         line.append(call)
         try:
@@ -175,10 +222,12 @@ async def test_random_calls_end_and_only_circles_are_refused(seed: int) -> None:
         except AgentReentrant:
             assert not _granted(call, lines)
             line.remove(call)
+            await gather(*early)
             return
 
         assert line[0] is call
         try:
+            await gather(*early)
             for _ in range(random.randint(0, 2)):  # rounds of parallel calls
                 if len(within) < 4:
                     await gather(*(run(*within, call) for _ in range(random.randint(0, 2))))
