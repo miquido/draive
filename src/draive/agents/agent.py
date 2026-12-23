@@ -630,8 +630,8 @@ class Agent:
         thread. Repeating a message which was not answered yet continues its unfinished
         work. Any other message closes that work: what was finished stays in the history
         as a stopped request, and only the message and those queued by ``send`` are answered.
-        When the provider rejected the request of that work with ``ModelInputInvalid`` before
-        any output, its message is dropped and does not stay in the history.
+        When the last attempt at that work failed with ``ModelInputInvalid`` and there is no
+        output yet, its message is dropped and does not stay in the history.
         An ``agent.answer`` event precedes each answer of the stream after the first one.
 
         Guardrails of the agent check the message before anything is stored or waited for,

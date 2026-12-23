@@ -59,6 +59,7 @@ from tests.test_agent_interruptions import (
     test_rejected_message_is_dropped_by_another,
     test_rejected_message_is_retried,
     test_rejected_work_with_anything_done_is_closed,
+    test_rejection_outlasts_a_refused_message,
     test_sent_message_rejected_after_an_answer,
     test_single_sent_message_rejected_is_dropped,
 )
@@ -107,6 +108,7 @@ __all__ = (
     "test_rejected_message_is_dropped_by_another",
     "test_rejected_message_is_retried",
     "test_rejected_work_with_anything_done_is_closed",
+    "test_rejection_outlasts_a_refused_message",
     "test_sent_message_rejected_after_an_answer",
     "test_single_sent_message_rejected_is_dropped",
     "test_started_receiver_can_ask_the_sender",

@@ -764,11 +764,12 @@ async def test_rejected_message_is_retried(memories: MemoryFactory, resumed: boo
 
 # a retry which was accepted, or failed otherwise, is not a rejected one anymore
 @pytest.mark.parametrize("failure", [(Interruption(),), (text("partial"), Interruption())])
-@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize(("own", "resumed"), [(False, True), (True, True), (True, False)])
 @pytest.mark.asyncio
 async def test_rejected_message_failing_otherwise_is_not_dropped(
     memories: MemoryFactory,
     own: bool,
+    resumed: bool,
     failure: Script,
 ) -> None:
     thread = uuid4()
@@ -780,8 +781,9 @@ async def test_rejected_message_failing_otherwise_is_not_dropped(
 
         agent = agent_with(memories())
         await _rejected(agent.respond(first) if own else agent.resume(thread=thread))
+        agent = agent_with(memories())
         with pytest.raises(Interruption):
-            await collected(agent_with(memories()).resume(thread=thread))
+            await collected(agent.resume(thread=thread) if resumed else agent.respond(first))
 
         assert await collected(agent_with(memories()).respond(second)) == "done"
         kept = closed(first) if own else (element(first),)
@@ -908,6 +910,22 @@ async def test_sent_message_rejected_after_an_answer(memories: MemoryFactory) ->
         assert await history(memories(), thread) == (*model.contexts[-1], answer("done"))
         with pytest.raises(AgentMessageHandled):
             await collected(agent_with(memories()).respond(start))
+
+
+# refusing an answered message is no attempt at the rejected one
+@pytest.mark.asyncio
+async def test_rejection_outlasts_a_refused_message(memories: MemoryFactory) -> None:
+    thread = uuid4()
+    start, first, second = (message(name, thread) for name in ("start", "first", "second"))
+    model = ScriptedModel((text("started"),), (rejection(),), (text("done"),))
+    async with ctx.scope("test", model.state):
+        await collected(agent_with(memories()).respond(start))
+        await _rejected(agent_with(memories()).respond(first))
+        with pytest.raises(AgentMessageHandled):
+            await collected(agent_with(memories()).respond(start))
+
+        assert await collected(agent_with(memories()).respond(second)) == "done"
+        assert model.contexts[-1] == (element(start), answer("started"), element(second))
 
 
 class _RandomTurns:
