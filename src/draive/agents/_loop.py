@@ -7,8 +7,7 @@ from haiway import ctx
 from draive.agents._guardrails import checked_output, checked_response
 from draive.agents._turns import (
     REJECTED_REQUEST,
-    is_answered,
-    message_handled,
+    ensure_not_answered,
     message_identifier,
 )
 from draive.agents.state import AgentMemory, current_thread
@@ -69,11 +68,10 @@ class _Turn:
         "_guardrails",
         "_memory",
         "_recording",
-        "_thread",
-        "_toolbox",
         "answered",
         "context",
-        "emitted",
+        "thread",
+        "toolbox",
     )
 
     def __init__(
@@ -86,19 +84,17 @@ class _Turn:
         guardrails: AgentGuardrails,
     ) -> None:
         self._memory: AgentMemory = memory
-        self._thread: AgentThread = thread
-        self._toolbox: Toolbox = toolbox
+        self.thread: AgentThread = thread
+        self.toolbox: Toolbox = toolbox
         self._guardrails: AgentGuardrails = guardrails
         # tools of a round end concurrently, while resources of a memory can be exclusive
         self._recording: Lock = Lock()
         self.context: ModelContext = context
-        # whether anything of this turn was passed to the caller
-        self.emitted: bool = False
         # whether an answer has ended behind it, the next one is another
         self.answered: bool = False
 
     async def receive(self) -> None:
-        messages: Sequence[ModelInput] = await self._memory.receive(self._thread)
+        messages: Sequence[ModelInput] = await self._memory.receive(self.thread)
         self.context = context_merged(self.context, messages)
 
     async def record(
@@ -108,12 +104,12 @@ class _Turn:
     ) -> None:
         async with self._recording:
             try:
-                await self._memory.record(self._thread, item)
+                await self._memory.record(self.thread, item)
 
             except CancelledError as exc:
                 # merged streams take it for an end of their source, the turn would go on
                 # without the item
-                _ensure_requested(exc, thread=self._thread)
+                _ensure_requested(exc, thread=self.thread)
                 raise
 
             self.context = context_merged(self.context, (item,))
@@ -124,8 +120,8 @@ class _Turn:
 
         except Exception as exc:  # the caller gets the rejection itself
             ctx.log_warning(
-                f"Recording a rejected request of agent {self._thread.agent_uri}"
-                f" thread {self._thread.identifier} failed: {type(exc).__qualname__}"
+                f"Recording a rejected request of agent {self.thread.agent_uri}"
+                f" thread {self.thread.identifier} failed: {type(exc).__qualname__}"
             )
 
     def holds(
@@ -167,7 +163,7 @@ class _Turn:
                 self._guardrails,
                 request,
                 response,
-                handling=request_handling(self._toolbox, request),
+                handling=request_handling(self.toolbox, request),
             )
 
         await self.record(response)
@@ -186,7 +182,7 @@ class _Turn:
 
         # what was produced is not checked, the responses recorded before are
         added: MutableSequence[MultimodalContentPart] = [
-            *recorded_direct_output(self._toolbox, self.context)
+            *recorded_direct_output(self.toolbox, self.context)
         ]
         for part in recorded:  # it goes first, whatever the order of requests is
             added.remove(part)
@@ -211,7 +207,7 @@ class _Turn:
 
     async def finish(self) -> bool:
         """Tells if the turn has ended, otherwise there are new messages to answer."""
-        messages: Sequence[ModelInput] = await self._memory.finish(self._thread, self.context)
+        messages: Sequence[ModelInput] = await self._memory.finish(self.thread, self.context)
         self.context = context_merged(self.context, messages)
         return not messages
 
@@ -251,7 +247,7 @@ async def generative_turn(
             # without turns there is no interrupted work, a completion always follows the message
             unfinished: bool = True
             if memory.supports_turns:
-                round_stream = _continued_round(turn, message, thread=thread, toolbox=toolbox)
+                round_stream = _continued_round(turn, message)
                 try:
                     async for item in round_stream:
                         yield item
@@ -312,30 +308,30 @@ async def _continued_round(
     turn: _Turn,
     message: ModelInput | None,
     /,
-    *,
-    thread: AgentThread,
-    toolbox: Toolbox,
 ) -> AsyncGenerator[StepOutputChunk]:
     # Completes the round the previous turn was interrupted in, if any.
     emitted: bool = False
     if _last_output(turn.context).tool_requests:
-        recorded: Sequence[MultimodalContentPart] = recorded_direct_output(toolbox, turn.context)
+        recorded: Sequence[MultimodalContentPart] = recorded_direct_output(
+            turn.toolbox, turn.context
+        )
         continuation: ContextContinuation = context_continuation(turn.context)
         # none when all of them have ended, then only what follows them is missing
         interrupted: Sequence[ModelToolRequest] = (
             continuation.requests if isinstance(continuation, ContextAwaitingTools) else ()
         )
         if interrupted:
-            rerun: int = sum(reruns_interrupted(toolbox, request) for request in interrupted)
+            rerun: int = sum(reruns_interrupted(turn.toolbox, request) for request in interrupted)
             ctx.log_info(
-                f"Interrupted tool calls of agent {thread.agent_uri} thread {thread.identifier}"
+                f"Interrupted tool calls of agent {turn.thread.agent_uri}"
+                f" thread {turn.thread.identifier}"
                 f" - reported: {len(interrupted) - rerun}, rerun: {rerun}"
             )
 
         tools_stream: AsyncGenerator[StepOutputChunk] = _recorded_round(
             turn,
             resumed_round(
-                toolbox,
+                turn.toolbox,
                 interrupted,
                 recorded=recorded,
                 recording=turn.record_response,
@@ -358,9 +354,8 @@ async def _continued_round(
 
     # The memory refuses a message with a stored answer. The answer could also be only due,
     # as the output of a tool recorded before the interruption, which is not emitted again.
-    identifier: str | None = message_identifier(message) if message is not None else None
-    if identifier is not None and not emitted and is_answered(identifier, turn.context):
-        raise message_handled(thread, identifier)
+    if not emitted:
+        ensure_not_answered(message, turn.context, thread=turn.thread)
 
 
 async def _requested_round(
@@ -398,6 +393,9 @@ async def _recorded_round(
     # Content is always passed on before it is stored as an answer, or an interruption between
     # them would lose it.
     completing: bool = recorded is None
+    # an answer completed here counts even when empty, one only stored now was passed on by
+    # the interrupted turn
+    answering: bool = completing
     held: MutableSequence[StepOutputChunk] = []
     try:
         async for item in round_stream:
@@ -416,16 +414,12 @@ async def _recorded_round(
 
                     completing = False
                     for chunk in remaining:
-                        turn.emitted = True
+                        answering = True
                         yield chunk
 
                     if output is not None:
                         await turn.record(output)
-                        # an answer completed here counts even when empty, one only stored now
-                        # was passed on by the interrupted turn
-                        turn.answered = not output.tool_requests and (
-                            recorded is None or turn.emitted
-                        )
+                        turn.answered = answering and not output.tool_requests
 
                 case ModelInput():
                     pass  # each response was recorded when its tool ended
@@ -437,7 +431,7 @@ async def _recorded_round(
                     held.append(item)  # direct output is emitted from the responses instead
 
                 case _:
-                    turn.emitted = True
+                    answering = True
                     yield item
 
     finally:

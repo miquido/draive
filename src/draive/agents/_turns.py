@@ -42,6 +42,7 @@ __all__ = (
     "TurnBegun",
     "TurnRefused",
     "answered_split",
+    "ensure_not_answered",
     "is_answered",
     "is_stored",
     "log_begun",
@@ -371,6 +372,18 @@ def is_answered(
         stored = stored or _is_message(element, identifier)
 
     return False
+
+
+def ensure_not_answered(
+    message: ModelInput | None,
+    context: ModelContext,
+    /,
+    *,
+    thread: AgentThread,
+) -> None:
+    identifier: str | None = message_identifier(message) if message is not None else None
+    if identifier is not None and is_answered(identifier, context):
+        raise message_handled(thread, identifier)
 
 
 class TurnRefused(NamedTuple):

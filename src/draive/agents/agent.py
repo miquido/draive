@@ -161,16 +161,7 @@ class Agent:
             return  # do not emit anything
             yield  # converts to AsyncGenerator
 
-        identity: AgentIdentity
-        if isinstance(agent, str):
-            identity = AgentIdentity.of(
-                name=agent,
-                description=description,
-                meta=meta,
-            )
-
-        else:
-            identity = agent
+        identity: AgentIdentity = _identity(agent, description=description, meta=meta)
 
         return cls(
             identity=identity,
@@ -274,16 +265,7 @@ class Agent:
             When running the agent exceeds ``max_iterations`` completion iterations.
         """
         verify_max_iterations(max_iterations)
-        identity: AgentIdentity
-        if isinstance(agent, str):
-            identity = AgentIdentity.of(
-                name=agent,
-                description=description,
-                meta=meta,
-            )
-
-        else:
-            identity = agent
+        identity: AgentIdentity = _identity(agent, description=description, meta=meta)
 
         async def resolve_instructions() -> ModelInstructions:
             return await TemplatesRepository.resolved_str(
@@ -530,16 +512,7 @@ class Agent:
         and ``discard`` raise ``AgentUnsupported``.
         """
 
-        identity: AgentIdentity
-        if isinstance(agent, str):
-            identity = AgentIdentity.of(
-                name=agent,
-                description=description,
-                meta=meta,
-            )
-
-        else:
-            identity = agent
+        identity: AgentIdentity = _identity(agent, description=description, meta=meta)
 
         pipeline: Step = Step.sequence(step, *steps)
 
@@ -971,6 +944,23 @@ class Agent:
         )
 
 
+def _identity(
+    agent: AgentIdentity | str,
+    /,
+    *,
+    description: str,
+    meta: Meta | MetaValues | None,
+) -> AgentIdentity:
+    if isinstance(agent, AgentIdentity):
+        return agent
+
+    return AgentIdentity.of(
+        name=agent,
+        description=description,
+        meta=meta,
+    )
+
+
 def agent_sending_tool(
     resolve: Callable[[str | None], Agent],
     /,
@@ -1028,55 +1018,35 @@ def agent_sending_tool(
             yield TextContent.of(await _sent_message(selected, message))
             return
 
-        answer_stream: AsyncGenerator[ToolOutputChunk] = _answered_message(
-            selected,
-            message,
-            answer_optional="answer" in properties and selected.supports_background,
-        )
+        agent_stream: AsyncGenerator[ToolOutputChunk] = selected.call(input=message)
         try:
-            async for chunk in answer_stream:
-                yield chunk
+            async for chunk in agent_stream:
+                if isinstance(chunk, ProcessingEvent) and chunk.event == ANSWER_EVENT:
+                    yield TextContent.of("\n\n")  # the answers become a single content
+
+                else:
+                    yield chunk
+
+        except AgentThreadBusy as exc:
+            raise ToolError(
+                "The agent is busy with other work of this conversation and did not take the"
+                " message in time. Try again later or go on without it."
+            ) from exc
+
+        except AgentReentrant as exc:
+            raise ToolError(
+                "The agent can't answer, its current work waits for you to finish."
+                + (
+                    " Send the message again with `answer` set to false or go on without it."
+                    if "answer" in properties and selected.supports_background
+                    else " Do not repeat the call, go on without it."
+                )
+            ) from exc
 
         finally:
-            await answer_stream.aclose()
+            await agent_stream.aclose()
 
     return agent_send
-
-
-async def _answered_message(
-    agent: Agent,
-    message: str,
-    /,
-    *,
-    answer_optional: bool,
-) -> AsyncGenerator[ToolOutputChunk]:
-    agent_stream: AsyncGenerator[ToolOutputChunk] = agent.call(input=message)
-    try:
-        async for chunk in agent_stream:
-            if isinstance(chunk, ProcessingEvent) and chunk.event == ANSWER_EVENT:
-                yield TextContent.of("\n\n")  # the answers become a single content
-
-            else:
-                yield chunk
-
-    except AgentThreadBusy as exc:
-        raise ToolError(
-            "The agent is busy with other work of this conversation and did not take the message"
-            " in time. Try again later or go on without it."
-        ) from exc
-
-    except AgentReentrant as exc:
-        raise ToolError(
-            "The agent can't answer, its current work waits for you to finish."
-            + (
-                " Send the message again with `answer` set to false or go on without it."
-                if answer_optional
-                else " Do not repeat the call, go on without it."
-            )
-        ) from exc
-
-    finally:
-        await agent_stream.aclose()
 
 
 async def _sent_message(

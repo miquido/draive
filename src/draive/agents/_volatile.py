@@ -10,7 +10,7 @@ from draive.agents._turns import (
     TurnBegun,
     TurnRefused,
     answered_split,
-    is_answered,
+    ensure_not_answered,
     is_stored,
     log_begun,
     log_discarded,
@@ -99,10 +99,8 @@ class VolatileThreads:
         instructions: ModelInstructions,
         **extra: Any,
     ) -> None:
-        key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
-        self._threads.setdefault(key, self._initial)
-        self._refresh(key)
-        self._evict(key)
+        self._threads.setdefault(_key(thread), self._initial)
+        self._used(thread)
 
     async def recall(
         self,
@@ -110,8 +108,7 @@ class VolatileThreads:
         context: ModelContext,
         **extra: Any,
     ) -> ModelContext:
-        key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
-        return (*self._threads.get(key, self._initial).snapshot, *context)
+        return (*self.stored(thread).snapshot, *context)
 
     async def remember(
         self,
@@ -119,10 +116,8 @@ class VolatileThreads:
         context: ModelContext,
         **extra: Any,
     ) -> None:
-        key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
-        self._threads[key] = self._threads.get(key, self._initial)._replace(snapshot=tuple(context))
-        self._refresh(key)
-        self._evict(key)
+        self._threads[_key(thread)] = self.stored(thread)._replace(snapshot=tuple(context))
+        self._used(thread)
 
     async def acquire(
         self,
@@ -135,7 +130,7 @@ class VolatileThreads:
         thread: AgentThread,
     ) -> None:
         if self._gate.release(thread):
-            self._evict((thread.agent_uri, thread.identifier))
+            self._evict(thread)
 
     async def begin(
         self,
@@ -143,7 +138,6 @@ class VolatileThreads:
         message: ModelInput | None,
     ) -> ModelContext:
         self._gate.ensure_owned(thread)
-        key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
         stored: _VolatileThread = self.stored(thread)
         match turn_beginning(
             stored.snapshot,
@@ -154,7 +148,7 @@ class VolatileThreads:
         ):
             case TurnRefused() as refused:
                 self._store(
-                    key,
+                    thread,
                     stored._replace(snapshot=refused.snapshot, journal=refused.journal),
                 )
                 raise message_handled(thread, refused.identifier)
@@ -162,7 +156,7 @@ class VolatileThreads:
             case TurnBegun() as begun:
                 queue: Sequence[ModelInput] = () if begun.taken else stored.queue
                 own: ModelInput | None = stored.message if begun.message is None else begun.message
-                self._store(key, _VolatileThread(begun.snapshot, begun.work, queue, own))
+                self._store(thread, _VolatileThread(begun.snapshot, begun.work, queue, own))
                 log_begun(thread, begun)
                 return context_merged(begun.snapshot, begun.work)
 
@@ -171,9 +165,8 @@ class VolatileThreads:
         thread: AgentThread,
     ) -> Sequence[ModelInput]:
         self._gate.ensure_owned(thread)
-        key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
         stored: _VolatileThread = self.stored(thread)
-        self._store(key, stored._replace(journal=(*stored.journal, *stored.queue), queue=()))
+        self._store(thread, stored._replace(journal=(*stored.journal, *stored.queue), queue=()))
         return stored.queue
 
     async def record(
@@ -182,9 +175,8 @@ class VolatileThreads:
         *items: ModelOutput | ModelToolResponse,
     ) -> None:
         self._gate.ensure_owned(thread)
-        key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
         stored: _VolatileThread = self.stored(thread)
-        self._store(key, stored._replace(journal=(*stored.journal, *items)))
+        self._store(thread, stored._replace(journal=(*stored.journal, *items)))
 
     async def finish(
         self,
@@ -192,14 +184,12 @@ class VolatileThreads:
         context: ModelContext,
     ) -> Sequence[ModelInput]:
         self._gate.ensure_owned(thread)
-        key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
-        queue: Sequence[ModelInput] = self._threads.get(key, self._initial).queue
-        self._store(key, _VolatileThread(snapshot=tuple(context), journal=queue))
+        queue: Sequence[ModelInput] = self.stored(thread).queue
+        self._store(thread, _VolatileThread(snapshot=tuple(context), journal=queue))
         if not queue:
             self._gate.release(thread)
 
-        self._refresh(key)
-        self._evict(key)
+        self._used(thread)
         return queue
 
     async def enqueue(
@@ -207,7 +197,6 @@ class VolatileThreads:
         thread: AgentThread,
         message: ModelInput,
     ) -> None:
-        key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
         stored: _VolatileThread = self.stored(thread)
         identifier: str | None = message_identifier(message)
         if identifier is None or not is_stored(
@@ -217,21 +206,19 @@ class VolatileThreads:
             self._queue_limit.ensure_free(thread, queued=len(stored.queue))
             # an object of its own, the same message can also be given to a turn
             queued: ModelInput = ModelInput.of(*message.input, meta=message.meta)
-            self._store(key, stored._replace(queue=(*stored.queue, queued)))
+            self._store(thread, stored._replace(queue=(*stored.queue, queued)))
 
-        self._refresh(key)
-        self._evict(key)
+        self._used(thread)
 
     async def discard(
         self,
         thread: AgentThread,
     ) -> None:
         self._gate.ensure_owned(thread)
-        key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
         stored: _VolatileThread = self.stored(thread)
         snapshot, dropped = answered_split(stored.snapshot, stored.journal)
-        self._store(key, _VolatileThread(snapshot, (), stored.queue))
-        self._evict(key)
+        self._store(thread, _VolatileThread(snapshot, (), stored.queue))
+        self._evict(thread)
         log_discarded(thread, dropped)
 
     def ensure_owned(
@@ -244,7 +231,7 @@ class VolatileThreads:
         self,
         thread: AgentThread,
     ) -> _VolatileThread:
-        return self._threads.get((thread.agent_uri, thread.identifier), self._initial)
+        return self._threads.get(_key(thread), self._initial)
 
     def replace(
         self,
@@ -261,38 +248,41 @@ class VolatileThreads:
             or not is_stored(identifier, changed.journal)
         )
         current: _VolatileThread = changed._replace(queue=(*changed.queue, *added))
-        key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
         if current.snapshot or current.journal or current.queue:
-            self._threads[key] = current
+            self._threads[_key(thread)] = current
 
         else:
-            self._threads.pop(key, None)
+            self._threads.pop(_key(thread), None)
 
         return changed
 
     def _store(
         self,
-        key: tuple[str, UUID],
+        thread: AgentThread,
         stored: _VolatileThread,
     ) -> None:
         # an unknown thread stays unknown when there is nothing to store
-        if stored != self._threads.get(key, self._initial):
-            self._threads[key] = stored
+        if stored != self.stored(thread):
+            self._threads[_key(thread)] = stored
 
-    def _refresh(
+    def _used(
         self,
-        key: tuple[str, UUID],
+        thread: AgentThread,
     ) -> None:
+        key: tuple[str, UUID] = _key(thread)
         if key in self._threads:
             self._threads.move_to_end(key)
 
+        self._evict(thread)
+
     def _evict(
         self,
-        current: tuple[str, UUID],
+        thread: AgentThread,
     ) -> None:
         if self._threads_limit is None or len(self._threads) <= self._threads_limit:
             return
 
+        current: tuple[str, UUID] = _key(thread)
         evicted: Sequence[tuple[str, UUID]] = tuple(
             islice(
                 (
@@ -308,6 +298,10 @@ class VolatileThreads:
         )
         for key in evicted:
             del self._threads[key]
+
+
+def _key(thread: AgentThread, /) -> tuple[str, UUID]:
+    return (thread.agent_uri, thread.identifier)
 
 
 @final
@@ -362,7 +356,7 @@ class RecalledThreads:
         added: ModelInput | None = beginning.message if isinstance(beginning, TurnBegun) else None
         if beginning.snapshot:
             ended: ModelContext = await self._recalling(thread, beginning.snapshot)
-            _ensure_not_answered(added, ended, thread=thread)
+            ensure_not_answered(added, ended, thread=thread)
             await self._remembering(thread, ended)
             # messages the closed work had taken wait again, a failure below must not lose them
             waiting: Sequence[ModelInput] = (
@@ -388,7 +382,7 @@ class RecalledThreads:
             thread,
             context_merged((), beginning.work),
         )
-        _ensure_not_answered(added, context, thread=thread)
+        ensure_not_answered(added, context, thread=thread)
         self._pending.replace(
             thread,
             stored,
@@ -420,15 +414,3 @@ class RecalledThreads:
 
         self._pending.release(thread)
         return ()
-
-
-def _ensure_not_answered(
-    message: ModelInput | None,
-    context: ModelContext,
-    /,
-    *,
-    thread: AgentThread,
-) -> None:
-    identifier: str | None = message_identifier(message) if message is not None else None
-    if identifier is not None and is_answered(identifier, context):
-        raise message_handled(thread, identifier)

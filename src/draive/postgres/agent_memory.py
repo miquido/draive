@@ -1,5 +1,5 @@
 import json
-from collections.abc import AsyncGenerator, Iterable, MutableSequence, Sequence, Set
+from collections.abc import AsyncGenerator, MutableSequence, Sequence, Set
 from contextlib import asynccontextmanager
 from hashlib import sha256
 from typing import Any, NamedTuple, NoReturn, final
@@ -21,7 +21,6 @@ from draive.agents._turns import (
     TurnBegun,
     TurnRefused,
     answered_split,
-    is_stored,
     log_begun,
     log_discarded,
     message_handled,
@@ -303,12 +302,11 @@ class _PostgresThreads:
         self._gate.ensure_owned(thread)
         async with _locked_transaction(thread) as connection:
             stored: ModelContext = await _latest_snapshot(connection, thread)
-            pending: Sequence[PostgresRow] = await _pending(connection, thread)
-            journal: Sequence[_JournalRow] = _journal(pending)
+            journal, queue = await _pending(connection, thread)
             beginning: TurnBegun | TurnRefused = turn_beginning(
                 stored,
                 tuple(row.item for row in journal),
-                _messages(row for row in pending if row.get_bool("queued", required=True)),
+                queue,
                 message,
                 own=next(
                     (
@@ -484,9 +482,11 @@ class _PostgresThreads:
         self._gate.ensure_owned(thread)
         async with _locked_transaction(thread) as connection:
             stored: ModelContext = await _latest_snapshot(connection, thread)
-            journal: Sequence[_JournalRow] = _journal(await _pending(connection, thread))
+            journal, _ = await _pending(connection, thread)
             snapshot, dropped = answered_split(stored, tuple(row.item for row in journal))
-            await _move_settled(connection, thread, journal, stored, snapshot, dropped)
+            if snapshot != stored:  # has the answered part, all of the work is deleted below
+                await _store_snapshot(connection, thread, snapshot)
+
             await connection.execute(
                 """
                 DELETE FROM
@@ -570,8 +570,9 @@ async def _pending(
     connection: PostgresConnection,
     thread: AgentThread,
     /,
-) -> Sequence[PostgresRow]:
-    return await connection.fetch(
+) -> tuple[Sequence[_JournalRow], Sequence[ModelInput]]:
+    """Unfinished work and the queue, in order."""
+    rows: Sequence[PostgresRow] = await connection.fetch(
         """
         SELECT
             identifier,
@@ -594,24 +595,9 @@ async def _pending(
         thread.agent_uri,
         thread.identifier,
     )
-
-
-def _messages(
-    rows: Iterable[PostgresRow],
-    /,
-) -> Sequence[ModelInput]:
-    return tuple(ModelInput.from_json(row.get_str("item", required=True)) for row in rows)
-
-
-def _journal(
-    pending: Sequence[PostgresRow],
-    /,
-) -> Sequence[_JournalRow]:
-    rows: MutableSequence[_JournalRow] = []
-    for row in pending:
-        if row.get_bool("queued", required=True):
-            continue
-
+    journal: MutableSequence[_JournalRow] = []
+    queue: MutableSequence[ModelInput] = []
+    for row in rows:
         content: str = row.get_str("item", required=True)
         item: ContextItem
         match row.get_str("kind", required=True):
@@ -627,7 +613,11 @@ def _journal(
             case other:
                 raise ValueError(f"Unsupported agent memory pending item: {other}")
 
-        rows.append(
+        if isinstance(item, ModelInput) and row.get_bool("queued", required=True):
+            queue.append(item)
+            continue
+
+        journal.append(
             _JournalRow(
                 row.get_uuid("identifier", required=True),
                 item,
@@ -635,7 +625,7 @@ def _journal(
             )
         )
 
-    return rows
+    return (journal, queue)
 
 
 async def _claim_journal(
@@ -735,7 +725,7 @@ async def _take_queue(
         thread.identifier,
         thread.execution,
     )
-    return _messages(rows)
+    return tuple(ModelInput.from_json(row.get_str("item", required=True)) for row in rows)
 
 
 async def _append(
@@ -754,7 +744,7 @@ async def _append(
             # Only the canonical text is recognized when the message is repeated. Any other
             # identifier can be stored repeatedly, so it can't identify the row.
             text: str | None = message_identifier(item)
-            if text is not None and is_stored(text, (item,)):
+            if text is not None and item.meta.get("identifier") == text:
                 identifier = UUID(text)
 
         case ModelOutput():
