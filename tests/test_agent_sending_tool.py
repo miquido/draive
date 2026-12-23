@@ -3,7 +3,7 @@
 The tests take the memory from the ``memories`` fixture, as those of ``test_agent_interruptions``.
 """
 
-from asyncio import CancelledError, Event, create_task, timeout
+from asyncio import CancelledError, Event, create_task, sleep, timeout
 from collections.abc import (
     AsyncGenerator,
     Awaitable,
@@ -522,3 +522,73 @@ async def test_message_is_only_stored_without_an_outer_scope() -> None:
 
     sender = Agent(identity=AgentIdentity.of(name="sender"), executing=executing)
     assert await collected(sender.respond(message("go", uuid4()))) == STORED
+
+
+# the scope of a stream is current in the loop consuming it, but it is not the outer one
+
+
+@pytest.mark.asyncio
+async def test_message_sent_within_a_consuming_loop_to_the_consumed_agent() -> None:
+    memory, thread = AgentMemory.volatile(turn_timeout=None), uuid4()
+    team = _Team(
+        memory,
+        sender=[_send("1", "receiver", "more"), (text("sent"),)],
+        receiver=[(text("on"), text("e")), (text("two"),)],
+    )
+    received: MutableSequence[str] = []
+    async with timeout(5):
+        async with ctx.scope("test", team.state):
+            async for chunk in team.agents["receiver"].respond(message("own", thread)):
+                if not received:
+                    sender = team.agents["sender"]
+                    assert await collected(sender.respond(message("go", thread))) == "sent"
+
+                if isinstance(chunk, MultimodalContentPart):
+                    received.append(chunk.to_str())
+
+    assert received == ["on", "e", "two"]
+    async with ctx.scope("test"):
+        assert await _texts(memory, thread, "receiver") == ["own", "one", "more", "two"]
+
+
+@pytest.mark.asyncio
+async def test_closing_a_consumed_stream_does_not_end_the_receiver() -> None:
+    memory, thread, closed = AgentMemory.volatile(), uuid4(), Event()
+    team = _Team(
+        memory,
+        consumed=[(text("one"), text("two"))],
+        sender=[_send("1", "receiver", "work"), (text("sent"),)],
+        receiver=[(closed, text("worked"))],
+    )
+    async with timeout(5):
+        async with ctx.scope("test", team.state):
+            stream = team.agents["consumed"].respond(message("own", thread))
+            await anext(stream)
+            assert await collected(team.agents["sender"].respond(message("go", thread))) == "sent"
+            await stream.aclose()
+            closed.set()
+
+    async with ctx.scope("test"):
+        assert await _texts(memory, thread, "receiver") == ["work", "worked"]
+
+
+@pytest.mark.asyncio
+async def test_message_is_only_stored_when_the_outer_scope_has_ended() -> None:
+    memory, thread, ended = AgentMemory.volatile(), uuid4(), Event()
+    team = _Team(
+        memory,
+        sender=[(ended, *_send("1", "receiver", "work")), (text("sent"),)],
+        receiver=[(text("worked"),)],
+    )
+    async with timeout(5):
+        async with ctx.scope("test", team.state):
+            outliving = create_task(collected(team.agents["sender"].respond(message("go", thread))))
+            await sleep(0)  # let it start within the scope
+
+        ended.set()
+        assert await outliving == "sent"
+        (told,) = team.responses("sender")
+        assert (told.status, told.content.to_str()) == ("success", STORED)
+        async with ctx.scope("test", team.state):
+            output = await collected(team.agents["receiver"].resume(thread=thread))
+            assert output == "worked"

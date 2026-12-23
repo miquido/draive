@@ -67,6 +67,7 @@ class _Turn:
         "_toolbox",
         "answered",
         "context",
+        "emitted",
     )
 
     def __init__(
@@ -85,7 +86,9 @@ class _Turn:
         # tools of a round end concurrently, while resources of a memory can be exclusive
         self._recording: Lock = Lock()
         self.context: ModelContext = context
-        # whether the caller already received an answer of this turn, the next one is another
+        # whether anything of this turn was passed to the caller
+        self.emitted: bool = False
+        # whether an answer has ended behind it, the next one is another
         self.answered: bool = False
 
     async def receive(self) -> None:
@@ -354,7 +357,6 @@ async def _recorded_round(
     # them would lose it.
     completing: bool = recorded is None
     held: MutableSequence[StepOutputChunk] = []
-    emitted: bool = False
     try:
         async for item in round_stream:
             match item:
@@ -372,12 +374,12 @@ async def _recorded_round(
 
                     completing = False
                     for chunk in remaining:
-                        emitted = True
+                        turn.emitted = True
                         yield chunk
 
                     if output is not None:
                         await turn.record(output)
-                        turn.answered = emitted and not output.tool_requests
+                        turn.answered = turn.emitted and not output.tool_requests
 
                 case ModelInput():
                     pass  # each response was recorded when its tool ended
@@ -389,7 +391,7 @@ async def _recorded_round(
                     held.append(item)  # direct output is emitted from the responses instead
 
                 case _:
-                    emitted = True
+                    turn.emitted = True
                     yield item
 
     finally:

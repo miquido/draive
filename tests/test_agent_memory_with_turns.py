@@ -287,3 +287,25 @@ async def test_ended_turns_take_no_space() -> None:
 
     assert memory._turns is not None
     assert not memory._turns.receiving.__self__._threads
+
+
+@pytest.mark.asyncio
+async def test_message_sent_while_a_turn_begins_with_it_is_stored_once() -> None:
+    storage, thread, model = _Appending(), uuid4(), ScriptedModel((text("one"),))
+    beginning, sent = Event(), Event()
+
+    async def recalling(thread: AgentThread, context: ModelContext, **extra: Any) -> ModelContext:
+        beginning.set()
+        await sent.wait()
+        return await storage.recalling(thread, context)
+
+    memory = AgentMemory(recalling=recalling, remembering=storage.remembering).with_turns()
+    agent, given = agent_with(memory), message("given", thread)
+    async with timeout(5), ctx.scope("test", model.state):
+        responding = create_task(collected(agent.respond(given)))
+        await beginning.wait()
+        await agent.send(given)
+        sent.set()
+        assert await responding == "one"
+
+    assert storage.elements[thread] == [element(given), answer("one")]

@@ -91,6 +91,23 @@ async def test_event_precedes_each_further_answer(held: bool) -> None:
 
 
 @pytest.mark.asyncio
+async def test_empty_answers_keep_the_boundaries() -> None:
+    memory, thread = AgentMemory.volatile(), uuid4()
+    start, second, third = (message(name, thread) for name in ("start", "second", "third"))
+    agent = agent_with(memory, lookup)
+    model = ScriptedModel(
+        (text("checking"), LOOKUP),
+        (lambda: agent.send(second),),
+        (lambda: agent.send(third),),
+        (text("done"),),
+    )
+    async with ctx.scope("test", model.state):
+        received = await _received(agent.respond(start))
+
+    assert received == ["checking", (str(second.identifier),), (str(third.identifier),), "done"]
+
+
+@pytest.mark.asyncio
 async def test_no_event_without_an_answer_before_it() -> None:
     memory, thread = AgentMemory.volatile(), uuid4()
     model = ScriptedModel((OUTPUT,), (text("first"),))

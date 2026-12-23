@@ -67,8 +67,6 @@ _MAX_BACKGROUND_CHAIN: Final[int] = 8
 class _Running(NamedTuple):
     # executions of respond and resume whose code is running, outermost first
     enclosing: Sequence[UUID] = ()
-    # context the outermost of the calls was made in, tasks spawned there outlive the calls
-    outer: Context | None = None
     # turns started in the background one by another up to here
     chain: int = 0
 
@@ -78,6 +76,11 @@ class _Running(NamedTuple):
 # reaching itself. This variable is set only while a single step of the driven stream runs and never
 # while its consumer does, tasks started by the step inherit it with their context.
 _running: ContextVar[_Running] = ContextVar("AgentRunning", default=_Running())  # noqa: B039
+
+# Context the outermost of the open streams was started in, tasks spawned there outlive all of them.
+# Unlike the above it is visible to consumers of the streams, just as their scopes are: a task
+# spawned in the scope of a stream by its consumer would hold the stream, which can hold the task.
+_outer_context: ContextVar[Context | None] = ContextVar("AgentOuterContext", default=None)
 
 
 @final
@@ -244,9 +247,8 @@ class Agent:
         guardrails : AgentGuardrails | None, default=None
             Guardrails run on messages, tool results and final answers. Without
             them nothing is checked, those bound in the scope are not used. An
-            answer is streamed while it is generated and checked at its end, so
-            the caller can already have received text that is then blocked or
-            redacted.
+            answer is held until it was checked, unless ``output_streaming`` is
+            set.
         meta : Meta | MetaValues | None, default=None
             Additional metadata attached to the agent identity.
 
@@ -361,9 +363,8 @@ class Agent:
         guardrails : AgentGuardrails | None, default=None
             Guardrails run on messages, tool results and final answers. Without
             them nothing is checked, those bound in the scope are not used. An
-            answer is streamed while it is generated and checked at its end, so
-            the caller can already have received text that is then blocked or
-            redacted.
+            answer is held until it was checked, unless ``output_streaming`` is
+            set.
         meta : Meta | MetaValues | None, default=None
             Additional metadata merged with the skill metadata and attached to
             the created identity, not used with an explicit ``identity``.
@@ -849,19 +850,17 @@ class Agent:
         activity: str,
     ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
         agent_thread: AgentThread = self._thread(thread, meta=meta)
-        outer: Context | None = _running.get().outer
-        if outer is None:
-            outer = copy_context()  # before entering any scope of the agent
-
+        outer: Context | None = _outer_context.get()
+        calling: Context = copy_context()  # before entering any scope of the agent
         async with ctx.scope(f"agent.{self.identity.name}", agent_thread):
             ctx.log_info(f"Agent {self.identity.name} {activity} within thread {thread}")
             execution_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = executing()
+            _outer_context.set(outer if outer is not None else calling)
             try:
                 while True:
                     try:
                         chunk: MultimodalContentPart | ProcessingEvent = await _executed_within(
                             agent_thread.execution,
-                            outer,
                             anext(execution_stream),
                         )
 
@@ -871,11 +870,14 @@ class Agent:
                     yield chunk
 
             finally:
-                await _executed_within(
-                    agent_thread.execution,
-                    outer,
-                    execution_stream.aclose(),
-                )
+                try:
+                    await _executed_within(
+                        agent_thread.execution,
+                        execution_stream.aclose(),
+                    )
+
+                finally:
+                    _outer_context.set(outer)
 
     def as_tool(
         self,
@@ -1095,19 +1097,19 @@ async def _sent_message(
     # waits for it and does nothing when no work is left.
     running: _Running = _running.get()
     if running.chain < _MAX_BACKGROUND_CHAIN:
-        outer: Context = running.outer if running.outer is not None else copy_context()
+        outer: Context | None = _outer_context.get()
         try:
-            outer.run(
+            (outer if outer is not None else copy_context()).run(
                 ctx.spawn,
                 _background_turn,
                 agent,
                 message,
-                _Running(outer=outer, chain=running.chain + 1),
+                _Running(chain=running.chain + 1),
             )
             return "The message was sent. The agent works on it, its answer will not reach you."
 
-        except ContextMissing:
-            pass  # the outermost agent was called without any scope, nothing could wait for it
+        except ContextMissing, RuntimeError:
+            pass  # no scope was there or it has already ended, nothing could wait for the turn
 
     return (
         "The message was stored, but no work was started for it. The agent reads it in its"
@@ -1213,12 +1215,11 @@ async def _visible_output(
 
 async def _executed_within[Result](
     execution: UUID,
-    outer: Context,
     operation: Awaitable[Result],
     /,
 ) -> Result:
     running: _Running = _running.get()
-    _running.set(_Running((*running.enclosing, execution), outer, running.chain))
+    _running.set(_Running((*running.enclosing, execution), running.chain))
     try:
         return await operation
 

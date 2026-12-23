@@ -314,6 +314,8 @@ Implement `AgentMemoryTurns` as described below when they have to survive.
 - `remember` gets the whole context of a turn, once, when the turn ends. Messages sent while it runs
     wait for the next turn. When it fails, or another message closes unfinished work, the next turn
     first recalls and remembers that work, then begins.
+- Store all of the context or nothing in `remember`. When it stores and then fails or is cancelled
+    before it returns, the next turn gives it the same work once more.
 - An answered message is refused only while the recalled history holds it with its `identifier`.
     Otherwise repeating it asks it again. `send` checks only what is queued or unfinished.
 
@@ -975,9 +977,11 @@ Mind that:
     chain, not the number of turns: an agent sending to several others starts all of them.
 - The turn starts in the process of the sender. Turns are exclusive within one memory instance, so
     do not send to a thread whose turns run in another process.
+- When you call an agent inside the loop consuming the stream of another one, the turn belongs to
+    the scope in which you called the other one.
 - A tool used outside of an agent, in a `Conversation` for example, has no such outer scope. The
     call there lasts until the background turn has ended. When the outermost agent is called without
-    any scope, the message is only stored.
+    any scope, or that scope has already ended, the message is only stored.
 - A call interrupted before its confirmation was stored is reported to the model as one which may
     have run, like any other tool. The message may have been delivered by then.
 

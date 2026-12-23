@@ -253,7 +253,13 @@ class VolatileThreads:
         changed: _VolatileThread,
     ) -> _VolatileThread:
         """Replace what was known before a suspension, keeping messages queued since then."""
-        added: Sequence[ModelInput] = self.stored(thread).queue[len(known.queue) :]
+        added: Sequence[ModelInput] = tuple(
+            message
+            for message in self.stored(thread).queue[len(known.queue) :]
+            # the turn could be beginning with the very same message
+            if (identifier := message_identifier(message)) is None
+            or not is_stored(identifier, changed.journal)
+        )
         current: _VolatileThread = changed._replace(queue=(*changed.queue, *added))
         key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
         if current.snapshot or current.journal or current.queue:
