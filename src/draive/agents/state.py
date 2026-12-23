@@ -182,7 +182,8 @@ class AgentMemory(State):
 
         ``remember`` gets the whole context of a turn once, when the turn ends. When the
         next turn begins it is also called for work closed by another message, or
-        answered but not remembered, with a context recalled for that work.
+        answered but not remembered, with a context recalled for that work. It is not
+        called for a dropped message.
 
         Parameters
         ----------
@@ -510,7 +511,8 @@ class AgentMemory(State):
 
         Waits for the turn, then stores the message and returns the stored context
         with all of the unfinished work. Work on another message is closed first, it
-        stays in the context as a request which was not answered. The turn has to be
+        stays in the context as a request which was not answered. A message rejected by
+        the provider before anything was done for it is dropped instead. The turn has to be
         ended by ``finish`` or ``release`` afterwards, it is already released when this
         method raises. Without turns it recalls the context for the message.
 

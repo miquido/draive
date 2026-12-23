@@ -323,6 +323,7 @@ class _PostgresThreads:
                 connection,
                 thread,
                 journal,
+                stored,
                 beginning.snapshot,
                 beginning.work if isinstance(beginning, TurnBegun) else beginning.journal,
             )
@@ -485,7 +486,7 @@ class _PostgresThreads:
             stored: ModelContext = await _latest_snapshot(connection, thread)
             journal: Sequence[_JournalRow] = _journal(await _pending(connection, thread))
             snapshot, dropped = answered_split(stored, tuple(row.item for row in journal))
-            await _move_settled(connection, thread, journal, snapshot, dropped)
+            await _move_settled(connection, thread, journal, stored, snapshot, dropped)
             await connection.execute(
                 """
                 DELETE FROM
@@ -534,16 +535,19 @@ async def _move_settled(
     connection: PostgresConnection,
     thread: AgentThread,
     journal: Sequence[_JournalRow],
+    stored: ModelContext,
     snapshot: ModelContext,
     unfinished: Sequence[ContextItem],
     /,
 ) -> None:
-    """Store the snapshot which took over answered or closed work, unless there is none."""
+    """Delete what is not unfinished anymore, storing the snapshot when it took over any."""
     # what is unfinished stays the very same objects, equal items are told apart by their identity
     kept: Set[int] = {id(item) for item in unfinished}
     moved: Sequence[UUID] = tuple(row.identifier for row in journal if id(row.item) not in kept)
     if moved:
-        await _store_snapshot(connection, thread, snapshot)
+        if snapshot != stored:  # a dropped message leaves it as it was
+            await _store_snapshot(connection, thread, snapshot)
+
         await connection.execute(
             """
             DELETE FROM

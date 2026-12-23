@@ -41,6 +41,7 @@ from draive.agents import (
     AgentMessageHandled,
     AgentThread,
 )
+from draive.agents._turns import REJECTED_REQUEST
 from draive.models import ModelContext, ModelInput, ModelOutput, ModelToolResponse
 from draive.models._context import ContextItem, context_merged
 from draive.multimodal import MultimodalContent
@@ -767,6 +768,28 @@ async def test_answered_work_joins_the_history(
         assert await _snapshots(connection, thread) == 1
 
 
+# the rejection is read back by another instance, no snapshot equal to the previous is added
+async def test_rejected_message_is_dropped(
+    database: Database,
+    connection: asyncpg.Connection,
+) -> None:
+    async with database_scope(database):
+        thread = thread_of()
+        m, c, n = message("m"), message("c"), message("n")
+        history = (message("old"), output("old"))
+        memory = PostgresAgentMemory.instance()
+        await memory.remember(thread, history)
+        await memory.enqueue(thread, c)
+        await memory.begin(thread, m)
+        await memory.record(thread, REJECTED_REQUEST)
+        assert await _stored(connection, thread) == (history, (c, m, REJECTED_REQUEST), ())
+
+        following = thread_of(thread)  # after a restart
+        assert await PostgresAgentMemory.instance().begin(following, n) == (*history, c, n)
+        assert await _stored(connection, thread) == (history, (c, n), ())
+        assert await _snapshots(connection, thread) == 1
+
+
 @pytest.mark.parametrize("operation", ["begin", "discard"])
 async def test_messages_behind_a_direct_output(
     database: Database,
@@ -1231,6 +1254,7 @@ class _Comparison:
                 response("a"),
                 response("b"),
                 direct_output("a"),
+                REJECTED_REQUEST,
             )
         )
 

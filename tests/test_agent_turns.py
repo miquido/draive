@@ -21,7 +21,13 @@ from draive.agents import (
     AgentThread,
     AgentThreadBusy,
 )
-from draive.models import ModelContext, ModelInput, ModelOutput, ModelToolResponse
+from draive.models import (
+    ModelContext,
+    ModelInput,
+    ModelInputInvalid,
+    ModelOutput,
+    ModelToolResponse,
+)
 from draive.models._context import context_merged, interruption_response
 from draive.multimodal import MultimodalContent, TextContent
 from draive.tools import Tool, tool
@@ -44,6 +50,7 @@ from tests._agent_turns import (
     message,
     probe,
     raising_on,
+    rejection,
     request,
     response,
     stored,
@@ -900,6 +907,72 @@ async def test_turn_after_a_failed_completion_logs_the_continuation(
     assert IDENTITY.uri in record.getMessage()
     assert str(thread) in record.getMessage()
     assert not [item for item in caplog.records if "secret" in item.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_dropping_a_rejected_message_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
+    memory, thread = AgentMemory.volatile(), uuid4()
+    model = ScriptedModel((rejection(),), (text("done"),))
+    async with ctx.scope("test", model.state):
+        agent = agent_with(memory)
+        with pytest.raises(ModelInputInvalid):
+            await collected(agent.respond(message("secret-message", thread)))
+
+        caplog.clear()
+        await collected(agent.respond(message("following", thread)))
+
+    (record,) = [item for item in caplog.records if "rejected messages" in item.getMessage()]
+    assert record.levelno == logging.INFO
+    assert "Dropped 1 rejected messages" in record.getMessage()
+    assert IDENTITY.uri in record.getMessage()
+    assert str(thread) in record.getMessage()
+    assert not [item for item in caplog.records if "secret" in item.getMessage()]
+
+
+# the caller gets the rejection, the work is closed as any other
+@pytest.mark.parametrize("failure", [Interruption("secret-failure"), CancelledError()])
+@pytest.mark.asyncio
+async def test_rejection_which_is_not_recorded(
+    failure: BaseException,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    memory, thread = AgentMemory.volatile(), uuid4()
+    model = ScriptedModel((rejection(),), (text("done"),))
+    first, second = message("secret-message", thread), message("second", thread)
+
+    async def failing(item: Any) -> None:
+        raise failure
+
+    async with ctx.scope("test", model.state):
+        with pytest.raises(ModelInputInvalid):
+            await collected(agent_with(hooked(memory, recording=failing)).respond(first))
+
+        (record,) = [item for item in caplog.records if "rejected request" in item.getMessage()]
+        assert record.levelno == logging.WARNING
+        assert not record.exc_info
+        assert "secret" not in record.getMessage()
+        assert await collected(agent_with(memory).respond(second)) == "done"
+        assert model.contexts[-1] == (*closed(first), element(second))
+
+
+@pytest.mark.asyncio
+async def test_cancellation_while_a_rejection_is_recorded() -> None:
+    memory, thread, reached = AgentMemory.volatile(), uuid4(), Event()
+
+    async def endless(item: Any) -> None:
+        reached.set()
+        await Event().wait()
+
+    async with ctx.scope("test", ScriptedModel((rejection(),)).state), timeout(5):
+        agent = agent_with(hooked(memory, recording=endless))
+        task = create_task(collected(agent.respond(message("start", thread))))
+        await reached.wait()
+        task.cancel()
+        with pytest.raises(CancelledError):
+            await task
+
+        await stored(memory, thread)  # the turn is free
 
 
 @pytest.mark.asyncio

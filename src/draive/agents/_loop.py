@@ -5,7 +5,12 @@ from typing import Final, final
 from haiway import ctx
 
 from draive.agents._guardrails import checked_output, checked_response
-from draive.agents._turns import is_answered, message_handled, message_identifier
+from draive.agents._turns import (
+    REJECTED_REQUEST,
+    is_answered,
+    message_handled,
+    message_identifier,
+)
 from draive.agents.state import AgentMemory, current_thread
 from draive.agents.types import (
     AgentException,
@@ -24,6 +29,7 @@ from draive.models._context import (
 from draive.models.types import (
     ModelContext,
     ModelInput,
+    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputSelection,
@@ -111,6 +117,16 @@ class _Turn:
                 raise
 
             self.context = context_merged(self.context, (item,))
+
+    async def record_rejection(self) -> None:
+        try:
+            await self.record(REJECTED_REQUEST)
+
+        except Exception as exc:  # the caller gets the rejection itself
+            ctx.log_warning(
+                f"Recording a rejected request of agent {self._thread.agent_uri}"
+                f" thread {self._thread.identifier} failed: {type(exc).__qualname__}"
+            )
 
     def holds(
         self,
@@ -260,14 +276,17 @@ async def generative_turn(
 
                     round_stream = _recorded_round(
                         turn,
-                        completion_round(
-                            instructions=resolved_instructions,
-                            toolbox=toolbox,
-                            context=turn.context,
-                            output=output,
-                            iteration=iteration,
-                            extra={},
-                            recording=turn.record_response,
+                        _requested_round(
+                            turn,
+                            completion_round(
+                                instructions=resolved_instructions,
+                                toolbox=toolbox,
+                                context=turn.context,
+                                output=output,
+                                iteration=iteration,
+                                extra={},
+                                recording=turn.record_response,
+                            ),
                         ),
                         recorded=None,
                     )
@@ -342,6 +361,29 @@ async def _continued_round(
     identifier: str | None = message_identifier(message) if message is not None else None
     if identifier is not None and not emitted and is_answered(identifier, turn.context):
         raise message_handled(thread, identifier)
+
+
+async def _requested_round(
+    turn: _Turn,
+    round_stream: AsyncGenerator[RoundItem],
+    /,
+) -> AsyncGenerator[RoundItem]:
+    # Stores that the request was rejected. Only ahead of the first item, as later there is
+    # already output and the error can also come from a tool.
+    received: bool = False
+    try:
+        async for item in round_stream:
+            received = True
+            yield item
+
+    except ModelInputInvalid:
+        if not received:
+            await turn.record_rejection()
+
+        raise
+
+    finally:
+        await round_stream.aclose()
 
 
 async def _recorded_round(

@@ -26,6 +26,7 @@ from draive.agents import (
     AgentThreadBusy,
     AgentTurnLost,
 )
+from draive.agents._turns import REJECTED_REQUEST
 from draive.models import ModelContext, ModelInput, ModelOutput, ModelToolResponse
 from draive.multimodal import MultimodalContent
 from draive.postgres import PostgresAgentMemory
@@ -504,6 +505,29 @@ async def test_continuing_is_logged(continued: bool, caplog: pytest.LogCaptureFi
 
     (record,) = [r for r in caplog.records if "1 items of unfinished" in r.getMessage()]
     assert ("Continuing 1" if continued else "Closed 1") in record.getMessage()
+
+
+# deleted with the rejection in the transaction of begin, the history did not change
+@pytest.mark.asyncio
+async def test_begin_drops_a_rejected_message(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
+    history = (_message("old"), _output("old"))
+    sent, rejected, new = _message("sent"), _message("secret"), _message("new")
+    server = _Server(
+        snapshot=history,
+        journal=(sent, rejected, REJECTED_REQUEST),
+        sent=(sent,),
+    )
+    async with ctx.scope("test", server.connection):
+        assert await PostgresAgentMemory.instance().begin(_thread(), new) == (*history, sent, new)
+
+    assert server.named("INSERT INTO agent_memory (") == []
+    ((*_, deleted),) = server.named("DELETE")
+    assert deleted == tuple(server.journal_rows[1:])
+    assert (server.steps[0], server.steps[-1]) == ("begin", "commit")
+    assert server.steps.count("begin") == 1
+    assert [r for r in caplog.records if "Dropped 1 rejected" in r.getMessage()]
+    assert not [r for r in caplog.records if "secret" in r.getMessage()]
 
 
 # a repeated message is not stored, one in the journal leaves the queue alone

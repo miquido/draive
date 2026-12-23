@@ -30,6 +30,7 @@ from draive.models import (
     GenerativeModel,
     ModelContext,
     ModelInput,
+    ModelInputInvalid,
     ModelOutput,
     ModelOutputChunk,
     ModelToolRequest,
@@ -135,6 +136,10 @@ def closed(of: AgentMessage, *items: ModelInput | ModelOutput) -> ModelContext:
 
 def text(value: str) -> TextContent:
     return TextContent.of(value)
+
+
+def rejection() -> ModelInputInvalid:
+    return ModelInputInvalid(provider="scripted", model="scripted", reason="secret-reason")
 
 
 def answer(value: str) -> ModelOutput:

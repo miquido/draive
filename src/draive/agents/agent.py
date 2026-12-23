@@ -240,9 +240,10 @@ class Agent:
             at a time and each step is stored when it happens. A turn failing
             with an error or abandoned mid-stream keeps its finished steps.
             ``resume`` or ``respond`` with the same message continues them,
-            another message closes them and ``discard`` drops them. With any other
-            memory context is remembered only when the turn completes and its
-            output stream is fully consumed. Tools returned by
+            another message closes them and ``discard`` drops them. A message
+            rejected by the provider before any output is dropped by another
+            message. With any other memory context is remembered only when the
+            turn completes and its output stream is fully consumed. Tools returned by
             ``memory.prepare`` extend ``tools`` for the duration of the turn,
             replacing provided tools using the same names.
         output : ModelOutputSelection, default="auto"
@@ -360,9 +361,10 @@ class Agent:
             at a time and each step is stored when it happens. A turn failing
             with an error or abandoned mid-stream keeps its finished steps.
             ``resume`` or ``respond`` with the same message continues them,
-            another message closes them and ``discard`` drops them. With any other
-            memory context is remembered only when the turn completes and its
-            output stream is fully consumed. Tools returned by
+            another message closes them and ``discard`` drops them. A message
+            rejected by the provider before any output is dropped by another
+            message. With any other memory context is remembered only when the
+            turn completes and its output stream is fully consumed. Tools returned by
             ``memory.prepare`` extend ``tools`` for the duration of the turn,
             replacing provided tools using the same names.
         output : ModelOutputSelection, default="auto"
@@ -626,7 +628,7 @@ class Agent:
 
         Each call creates a new message. To repeat one after a failure use ``respond``
         with the same ``AgentMessage`` or ``resume`` the thread, calling again with the
-        same input closes the unfinished work and starts it anew.
+        same input closes or drops the unfinished work and starts it anew.
 
         Parameters
         ----------
@@ -655,6 +657,8 @@ class Agent:
         thread. Repeating a message which was not answered yet continues its unfinished
         work. Any other message closes that work: what was finished stays in the history
         as a stopped request, and only the message and those queued by ``send`` are answered.
+        When the provider rejected the request of that work with ``ModelInputInvalid`` before
+        any output, its message is dropped and does not stay in the history.
         An ``agent.answer`` event precedes each answer of the stream after the first one.
 
         Guardrails of the agent check the message before anything is stored or waited for,
@@ -796,8 +800,9 @@ class Agent:
 
         It waits for a running turn. Messages the unfinished work had taken are dropped
         with it, while the ones still queued and everything already answered are kept.
-        Use it when the stored work should not stay in the history, for example when
-        a provider rejects its content.
+        Use it when the stored work should not stay in the history as a stopped request,
+        or when a provider rejected a request with several messages: only the one given to
+        ``respond`` is dropped by the next message, sent ones are queued again.
 
         Parameters
         ----------

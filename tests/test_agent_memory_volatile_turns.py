@@ -27,7 +27,7 @@ from draive.agents import (
     AgentThreadBusy,
     AgentTurnLost,
 )
-from draive.agents._turns import AgentTurnsGate, answered_split
+from draive.agents._turns import REJECTED_REQUEST, AgentTurnsGate, answered_split
 from draive.agents._volatile import VolatileThreads
 from draive.models import (
     ModelContext,
@@ -1071,6 +1071,30 @@ async def test_failing_turns_are_closed(discarded: bool) -> None:
         assert await memory.begin(thread, None) == (*snapshot, messages[-1])
 
 
+# a message of the history can be the one which is asked, there is nothing to drop then
+@pytest.mark.asyncio
+async def test_rejected_message_of_the_history_stays() -> None:
+    memory, thread, asked, new = AgentMemory.volatile(), _thread(), _message("m"), _message("n")
+    await memory.remember(thread, (asked,))
+    assert await memory.begin(thread, asked) == (asked,)
+    await memory.record(thread, REJECTED_REQUEST)
+    assert _stored(memory, thread) == ((asked,), (REJECTED_REQUEST,), ())
+    memory.release(thread)
+    assert await memory.begin(thread, new) == (asked, new)
+    assert _stored(memory, thread) == ((asked,), (new,), ())
+
+
+@pytest.mark.asyncio
+async def test_discard_drops_a_rejected_message() -> None:
+    memory, thread, queued = AgentMemory.volatile(), _thread(), _message("queued")
+    await memory.begin(thread, _message("m"))
+    await memory.record(thread, REJECTED_REQUEST)
+    memory.release(thread)
+    await memory.enqueue(thread, queued)
+    await memory.discard(thread)
+    assert _stored(memory, thread) == ((), (), (queued,))
+
+
 @pytest.mark.asyncio
 async def test_discard_keeps_the_queue() -> None:
     memory = AgentMemory.volatile()
@@ -1547,11 +1571,15 @@ def test_answered_split_is_exact(snapshot: ModelContext) -> None:
         lambda _: _direct_output("a"),
         lambda index: _output(f"o{index}"),
         lambda _: ModelOutput.of(),  # falsy
+        lambda _: REJECTED_REQUEST,
     )
     for length in range(5):
         for selected in product(kinds, repeat=length):
             journal = tuple(kind(index) for index, kind in enumerate(selected))
             merged = context_merged(snapshot, journal)
+            assert merged == context_merged(
+                snapshot, (item for item in journal if item is not REJECTED_REQUEST)
+            )
             moved, remaining = answered_split(snapshot, journal)
             # nothing the merge kept is lost, reordered or duplicated
             assert context_merged(moved, remaining) == merged

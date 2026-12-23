@@ -13,7 +13,7 @@ from draive.agents import (
     AgentMessageHandled,
     AgentThread,
 )
-from draive.models import ModelContext, ModelInput
+from draive.models import ModelContext, ModelInput, ModelInputInvalid
 from draive.multimodal import MultimodalContent
 from tests._agent_turns import (
     Interruption,
@@ -27,6 +27,7 @@ from tests._agent_turns import (
     element,
     message,
     probe,
+    rejection,
     text,
 )
 from tests.test_agent_interruptions import (
@@ -43,7 +44,15 @@ from tests.test_agent_interruptions import (
     test_interrupted_while_the_model_streams,
     test_interrupted_while_tools_run,
     test_interrupted_while_waiting_for_the_turn,
+    test_messages_joining_after_the_rejection_are_kept,
+    test_messages_sent_to_a_rejected_request_wait_again,
     test_random_turns_lose_and_repeat_nothing,
+    test_rejected_message_failing_otherwise_is_dropped,
+    test_rejected_message_is_dropped_by_another,
+    test_rejected_message_is_retried,
+    test_rejected_work_with_anything_done_is_closed,
+    test_sent_message_rejected_after_an_answer,
+    test_single_sent_message_rejected_is_dropped,
 )
 
 # these run here with the memories defined below
@@ -61,7 +70,15 @@ __all__ = (
     "test_interrupted_while_the_model_streams",
     "test_interrupted_while_tools_run",
     "test_interrupted_while_waiting_for_the_turn",
+    "test_messages_joining_after_the_rejection_are_kept",
+    "test_messages_sent_to_a_rejected_request_wait_again",
     "test_random_turns_lose_and_repeat_nothing",
+    "test_rejected_message_failing_otherwise_is_dropped",
+    "test_rejected_message_is_dropped_by_another",
+    "test_rejected_message_is_retried",
+    "test_rejected_work_with_anything_done_is_closed",
+    "test_sent_message_rejected_after_an_answer",
+    "test_single_sent_message_rejected_is_dropped",
 )
 
 _BLOCK = ModelInput.of(MultimodalContent.of("what is known"), meta={"composed": True})
@@ -77,6 +94,7 @@ class _Appending:
         self.elements: MutableMapping[UUID, MutableSequence[Any]] = {}
         self.recalls: MutableSequence[ModelContext] = []
         self.failing: bool = False
+        self.unavailable: bool = False
         self._limit: int | None = recalled
         self._known: MutableMapping[tuple[str, UUID], int] = {}
 
@@ -84,6 +102,9 @@ class _Appending:
         self, thread: AgentThread, context: ModelContext, **extra: Any
     ) -> ModelContext:
         self.recalls.append(context)
+        if self.unavailable:
+            raise Interruption
+
         elements = self.elements.get(thread.identifier, [])
         if self._limit is not None:
             elements = [_BLOCK, *elements[max(0, len(elements) - self._limit) :]]
@@ -206,6 +227,33 @@ async def test_failed_remember_is_repeated() -> None:
         model.extend((text("second"),))
         assert await collected(agent.resume(thread=thread)) == "second"
         assert model.contexts[-1] == (element(start), answer("first"), element(sent))
+
+
+# a dropped message needs neither of them
+@pytest.mark.asyncio
+async def test_failed_recall_after_a_rejection_loses_nothing() -> None:
+    storage, thread, model = _Appending(), uuid4(), ScriptedModel((rejection(),))
+    agent = agent_with(storage.memory())
+    sent, late, new = (message(name, thread) for name in ("sent", "late", "new"))
+    async with ctx.scope("test", model.state):
+        await agent.send(sent)
+        with pytest.raises(ModelInputInvalid):
+            await collected(agent.respond(message("rejected", thread)))
+
+        await agent.send(late)
+        storage.recalls.clear()
+        storage.unavailable = storage.failing = True
+        for _ in range(2):
+            with pytest.raises(Interruption):
+                await collected(agent.respond(new))
+
+        storage.unavailable = storage.failing = False
+        model.extend((text("done"),))
+        assert await collected(agent.respond(new)) == "done"
+
+    begun = (element(sent), element(late), element(new))
+    assert storage.recalls == [begun] * 3
+    assert storage.elements[thread] == [*begun, answer("done")]
 
 
 # messages sent while the memory recalls or remembers at the beginning of a turn stay queued

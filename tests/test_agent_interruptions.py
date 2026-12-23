@@ -7,7 +7,14 @@ The tests take the memory from the ``memories`` fixture and observe threads only
 
 from asyncio import CancelledError, Event, Task, create_task, sleep, timeout
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterator, MutableSequence, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Iterator,
+    MutableSequence,
+    Sequence,
+)
 from random import Random
 from typing import Any
 from uuid import UUID, uuid4
@@ -16,16 +23,19 @@ import pytest
 from haiway import ctx
 
 from draive.agents import (
+    Agent,
     AgentException,
+    AgentGuardrails,
     AgentMemory,
     AgentMessage,
     AgentMessageHandled,
     AgentThreadBusy,
 )
-from draive.models import ModelContext, ModelInput, ModelOutput
+from draive.models import ModelContext, ModelInput, ModelInputInvalid, ModelOutput
 from draive.models._context import interruption_response
 from draive.multimodal import TextContent
 from draive.tools import Tool, tool
+from tests._agent_guardrails import Checks, guarded
 from tests._agent_turns import (
     Interruption,
     MemoryFactory,
@@ -43,6 +53,7 @@ from tests._agent_turns import (
     is_response_of,
     message,
     raising_on,
+    rejection,
     request,
     response,
     stored,
@@ -682,6 +693,210 @@ async def test_closing_work_on_sent_messages_only(memories: MemoryFactory) -> No
         ModelInput.of(response(REQUEST_A, "result of a")),
     ]
     assert (again, last) == (element(sent), element(following))
+
+
+async def _rejected(stream: AsyncGenerator[Any]) -> None:
+    with pytest.raises(ModelInputInvalid):
+        await collected(stream)
+
+
+# the provider would reject the message in every later request as well
+@pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.asyncio
+async def test_rejected_message_is_dropped_by_another(memories: MemoryFactory, prior: bool) -> None:
+    thread = uuid4()
+    start, first, second = (message(name, thread) for name in ("start", "first", "second"))
+    before: ModelContext = (element(start), answer("started")) if prior else ()
+    model = ScriptedModel((text("started"),))
+    async with ctx.scope("test", model.state):
+        if prior:
+            await collected(agent_with(memories()).respond(start))
+
+        model.replace((rejection(),), (text("done"),), (text("again"),))
+        await _rejected(agent_with(memories()).respond(first))
+        assert await collected(agent_with(memories()).respond(second)) == "done"
+        assert model.contexts[-2:] == [(*before, element(first)), (*before, element(second))]
+        after = (*before, element(second), answer("done"))
+        assert await history(memories(), thread) == after
+
+        # it is not stored anymore, so it is a new one
+        assert await collected(agent_with(memories()).respond(first)) == "again"
+        assert await history(memories(), thread) == (*after, element(first), answer("again"))
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+@pytest.mark.asyncio
+async def test_rejected_message_is_retried(memories: MemoryFactory, resumed: bool) -> None:
+    thread = uuid4()
+    first, second = message("first", thread), message("second", thread)
+
+    def retry() -> AsyncGenerator[Any]:
+        agent = agent_with(memories())
+        return agent.resume(thread=thread) if resumed else agent.respond(first)
+
+    model = ScriptedModel((rejection(),), (rejection(),), (Interruption(),))
+    async with ctx.scope("test", model.state):
+        await _rejected(agent_with(memories()).respond(first))
+        await _rejected(retry())
+        with pytest.raises(Interruption):
+            await collected(retry())
+
+        model.extend((text("accepted"),), (text("done"),))
+        assert await collected(retry()) == "accepted"
+        assert model.contexts == [(element(first),)] * 4
+        assert await history(memories(), thread) == (element(first), answer("accepted"))
+
+        assert await collected(agent_with(memories()).respond(second)) == "done"
+        assert await history(memories(), thread) == (
+            *(element(first), answer("accepted")),
+            *(element(second), answer("done")),
+        )
+
+
+# it stays a rejected one, whatever a retry fails with
+@pytest.mark.asyncio
+async def test_rejected_message_failing_otherwise_is_dropped(memories: MemoryFactory) -> None:
+    thread = uuid4()
+    model = ScriptedModel((rejection(),), (Interruption(),), (text("done"),))
+    async with ctx.scope("test", model.state):
+        await _rejected(agent_with(memories()).respond(message("first", thread)))
+        with pytest.raises(Interruption):
+            await collected(agent_with(memories()).resume(thread=thread))
+
+        second = message("second", thread)
+        assert await collected(agent_with(memories()).respond(second)) == "done"
+        assert model.contexts[-1] == (element(second),)
+
+
+@pytest.mark.parametrize(
+    "case", ["streamed", "held", "tools", "tools after a rejection", "another failure"]
+)
+@pytest.mark.asyncio
+async def test_rejected_work_with_anything_done_is_closed(
+    memories: MemoryFactory,
+    case: str,
+) -> None:
+    thread = uuid4()
+    first, second = message("first", thread), message("second", thread)
+    guardrails = AgentGuardrails(output=(Checks().safety(),)) if case == "held" else None
+
+    def agent() -> Agent:
+        return guarded(memories(), guardrails, *_tools([]))
+
+    done: ModelContext = ()
+    model = ScriptedModel()
+    async with ctx.scope("test", model.state):
+        match case:
+            case "streamed" | "held":
+                model.extend((text("partial"), rejection()))
+
+            case "another failure":
+                model.extend((Interruption(),))
+
+            case _:
+                done = (
+                    ModelOutput.of(REQUEST_A),
+                    ModelInput.of(response(REQUEST_A, "result of a")),
+                )
+                if case == "tools after a rejection":
+                    model.extend((rejection(),))
+                    await _rejected(agent().respond(first))
+
+                model.extend((REQUEST_A,), (rejection(),))
+
+        with pytest.raises((ModelInputInvalid, Interruption)):
+            await collected(agent().respond(first))
+
+        model.extend((text("done"),))
+        assert await collected(agent().respond(second)) == "done"
+        assert model.contexts[-1] == (*closed(first, *done), element(second))
+        assert await history(memories(), thread) == (*model.contexts[-1], answer("done"))
+
+
+# only the message of the turn is given up, whichever of them was the cause
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.asyncio
+async def test_messages_sent_to_a_rejected_request_wait_again(
+    memories: MemoryFactory,
+    own: bool,
+) -> None:
+    thread = uuid4()
+    question, one, two, late, new = (
+        message(name, thread) for name in ("question", "one", "two", "late", "new")
+    )
+    model = ScriptedModel((rejection(),), (text("all"),))
+    async with ctx.scope("test", model.state):
+        agent = agent_with(memories())
+        await agent.send(one)
+        await agent.send(two)
+        await _rejected(agent.respond(question) if own else agent.resume(thread=thread))
+        await agent_with(memories()).send(late)
+        assert await collected(agent_with(memories()).respond(new)) == "all"
+        assert model.contexts[-1] == tuple(element(item) for item in (one, two, late, new))
+        assert await history(memories(), thread) == (*model.contexts[-1], answer("all"))
+
+
+@pytest.mark.asyncio
+async def test_single_sent_message_rejected_is_dropped(memories: MemoryFactory) -> None:
+    thread = uuid4()
+    sent, late, new = (message(name, thread) for name in ("sent", "late", "new"))
+    model = ScriptedModel((rejection(),), (text("both"),), (text("again"),))
+    async with ctx.scope("test", model.state):
+        await agent_with(memories()).send(sent)
+        await _rejected(agent_with(memories()).resume(thread=thread))
+        await agent_with(memories()).send(late)
+        assert await collected(agent_with(memories()).respond(new)) == "both"
+        assert model.contexts[-1] == (element(late), element(new))
+
+        await agent_with(memories()).send(sent)
+        assert await collected(agent_with(memories()).resume(thread=thread)) == "again"
+        assert model.contexts[-1][-1] == element(sent)
+
+
+# rejected along with the others only when the work was tried again
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.asyncio
+async def test_messages_joining_after_the_rejection_are_kept(
+    memories: MemoryFactory,
+    own: bool,
+) -> None:
+    thread = uuid4()
+    first, late, new = (message(name, thread) for name in ("first", "late", "new"))
+    model = ScriptedModel((rejection(),), (rejection(),), (text("both"),))
+    async with ctx.scope("test", model.state):
+        if not own:
+            await agent_with(memories()).send(first)
+
+        agent = agent_with(memories())
+        await _rejected(agent.respond(first) if own else agent.resume(thread=thread))
+        await agent_with(memories()).send(late)
+        await _rejected(agent_with(memories()).resume(thread=thread))
+        assert model.contexts[-1] == (element(first), element(late))
+        assert await collected(agent_with(memories()).respond(new)) == "both"
+        assert model.contexts[-1] == (element(late), element(new))
+
+
+@pytest.mark.asyncio
+async def test_sent_message_rejected_after_an_answer(memories: MemoryFactory) -> None:
+    thread = uuid4()
+    start, sent, new = (message(name, thread) for name in ("start", "sent", "new"))
+
+    async def send() -> None:
+        await agent_with(memories()).send(sent)
+
+    model = ScriptedModel((send, text("started")), (rejection(),), (text("done"),))
+    async with ctx.scope("test", model.state):
+        await _rejected(agent_with(memories()).respond(start))
+        assert await collected(agent_with(memories()).respond(new)) == "done"
+        answered = (element(start), answer("started"))
+        assert model.contexts == [
+            (element(start),),
+            (*answered, element(sent)),
+            (*answered, element(new)),
+        ]
+        assert await history(memories(), thread) == (*model.contexts[-1], answer("done"))
+        with pytest.raises(AgentMessageHandled):
+            await collected(agent_with(memories()).respond(start))
 
 
 class _RandomTurns:

@@ -1,7 +1,7 @@
 from asyncio import AbstractEventLoop, Future, TimerHandle, get_running_loop
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, MutableMapping, MutableSequence, MutableSet, Sequence
-from itertools import chain
+from itertools import chain, takewhile
 from math import isfinite
 from typing import Final, NamedTuple, final
 from uuid import UUID
@@ -24,12 +24,19 @@ from draive.models._context import (
     context_merged,
     interruption_response,
 )
-from draive.models.types import ModelContext, ModelContextElement, ModelInput, ModelOutput
+from draive.models.types import (
+    ModelContext,
+    ModelContextElement,
+    ModelInput,
+    ModelOutput,
+    ModelToolResponse,
+)
 from draive.multimodal import MultimodalContent
 
 __all__ = (
     "DEFAULT_QUEUE_LIMIT",
     "DEFAULT_TURN_TIMEOUT",
+    "REJECTED_REQUEST",
     "AgentQueueLimit",
     "AgentTurnsGate",
     "TurnBegun",
@@ -56,6 +63,15 @@ _CLOSED_REQUEST: Final[ModelInput] = ModelInput.of(
 _CLOSED_OUTPUT: Final[ModelOutput] = ModelOutput.of(
     MultimodalContent.of("[Stopped before this request was answered]"),
     meta={"closed": True},
+)
+# Recorded when a provider rejects a request ahead of any output, recognized by the metadata.
+# It answers no tool request, so merging skips it and no context ever has it.
+REJECTED_REQUEST: Final[ModelToolResponse] = ModelToolResponse.of(
+    "agent.request.rejected",
+    tool="agent",
+    status="error",
+    content=MultimodalContent.empty,
+    meta={"rejected": True},
 )
 
 
@@ -299,6 +315,12 @@ def log_begun(
             f" of agent {thread.agent_uri} thread {thread.identifier}"
         )
 
+    if begun.dropped:
+        ctx.log_info(
+            f"Dropped {begun.dropped} rejected messages"
+            f" of agent {thread.agent_uri} thread {thread.identifier}"
+        )
+
 
 def log_discarded(
     thread: AgentThread,
@@ -365,6 +387,7 @@ class TurnBegun(NamedTuple):
     taken: Sequence[ModelInput]  # the whole queue or nothing, after those of the closed work
     message: ModelInput | None  # only when it is not stored yet, follows the taken queue
     closed: int = 0  # items of the closed work, now in the snapshot
+    dropped: int = 0  # messages of a rejected request, now nowhere
 
     @property
     def work(self) -> Sequence[ContextItem]:
@@ -400,18 +423,55 @@ def turn_beginning(
             return TurnBegun(snapshot, journal, (), None)
 
     # another message does not continue the work, messages which were only sent wait again
+    rejected: ModelInput | None = _rejected_message(journal, own=own)
+    work: Sequence[ContextItem] = tuple(
+        item for item in journal if item is not rejected and not _is_rejection(item)
+    )
     sent: Sequence[ModelInput] = tuple(
-        item for item in journal if isinstance(item, ModelInput) and item is not own
+        item for item in work if isinstance(item, ModelInput) and item is not own
     )
     closed: Sequence[ContextItem] = tuple(
-        item for item in journal if not isinstance(item, ModelInput) or item is own
+        item for item in work if not isinstance(item, ModelInput) or item is own
     )
     snapshot = _closed(snapshot, closed)
     taken: Sequence[ModelInput] = (*sent, *queue)
     if identifier is not None and is_stored(identifier, chain(snapshot, taken)):
         message = None
 
-    return TurnBegun(snapshot, (), taken, message, closed=len(closed))
+    return TurnBegun(
+        snapshot,
+        (),
+        taken,
+        message,
+        closed=len(closed),
+        dropped=0 if rejected is None else 1,
+    )
+
+
+def _rejected_message(
+    journal: Sequence[ContextItem],
+    /,
+    *,
+    own: ModelInput | None,
+) -> ModelInput | None:
+    """The message to drop as the cause of a rejection, if the work has nothing but messages."""
+    if not any(_is_rejection(item) for item in journal) or not all(
+        isinstance(item, ModelInput) or _is_rejection(item) for item in journal
+    ):
+        return None
+
+    # messages behind the first rejection joined later
+    request: Sequence[ContextItem] = tuple(takewhile(lambda item: not _is_rejection(item), journal))
+    # Nothing tells which one of several was the cause. The message of the turn is given up, sent
+    # ones only when there was no other.
+    return next(
+        (
+            item
+            for item in request
+            if isinstance(item, ModelInput) and (item is own or len(request) == 1)
+        ),
+        None,
+    )
 
 
 def _closed(
@@ -505,6 +565,13 @@ def _is_message(
 ) -> bool:
     # callers can store any value as the identifier, it is compared as is
     return isinstance(item, ModelInput) and item.meta.get("identifier") == identifier
+
+
+def _is_rejection(
+    item: ContextItem,
+    /,
+) -> bool:
+    return isinstance(item, ModelToolResponse) and item.meta.get("rejected") is True
 
 
 def _is_final_output(

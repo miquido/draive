@@ -313,7 +313,8 @@ Implement `AgentMemoryTurns` as described below when they have to survive.
     history in any form: whole, shortened or summarized.
 - `remember` gets the whole context of a turn, once, when the turn ends. Messages sent while it runs
     wait for the next turn. When it fails, or another message closes unfinished work, the next turn
-    first recalls and remembers that work, then begins.
+    first recalls and remembers that work, then begins. A dropped rejected message is never passed
+    to it.
 - Store all of the context or nothing in `remember`. When it stores and then fails or is cancelled
     before it returns, the next turn gives it the same work once more.
 - An answered message is refused only while the recalled history holds it with its `identifier`.
@@ -350,6 +351,13 @@ on the thread.
     message closes the work first, as described in
     [Continue Unfinished Work](#continue-unfinished-work). Store which messages came from the queue,
     they return to its front.
+- When a provider rejects a request before any output, the agent records a mark: a
+    `ModelToolResponse` with `rejected` set to `True` in its `meta`. Store it like any other item.
+    It answers no tool request, so the merge described below leaves it out. When the work to close
+    holds only messages and such marks, do not close it, drop the
+    [rejected message](#rejected-messages) and the marks. The messages ahead of the first mark were
+    in the rejected request, later ones only joined the work. A memory which ignores the mark closes
+    the work, and every later request then has the rejected message in it.
 - `beginning` then adds the queued messages to the unfinished work, and the given message after them
     unless it is stored already. When the message is already part of the unfinished work, the queue
     is left alone.
@@ -531,10 +539,11 @@ not kept. What happens to that work depends on the next call:
     message when the failure came before it was stored, where `resume` would have nothing to do.
 - `resume(thread=...)` continues it without a message and answers queued messages. It emits nothing
     which was stored before, and its stream is empty when there is nothing left to do.
-- `respond` with another message closes it and answers only the new message.
+- `respond` with another message closes it and answers only the new message. A message the provider
+    [rejected](#rejected-messages) is dropped instead.
 
-`Agent.call(...)` creates a new message every time, so calling it again after a failure closes the
-earlier attempt and starts anew.
+`Agent.call(...)` creates a new message every time, so calling it again after a failure closes or
+drops the earlier attempt and starts anew.
 
 Closed work stays in the history: its message, the finished model outputs and tool results, an
 interruption error for each call without a result, and the fixed text
@@ -561,6 +570,26 @@ async def check_status(thread: UUID) -> None:
             print(chunk)
 ```
 
+### Rejected Messages
+
+A provider can reject the message itself, such as an unsupported file. The turn then fails with
+`ModelInputInvalid`, and every later request holding that message would fail as well. So when a
+request was rejected before any output, and the unfinished work has no model output or tool result,
+the next other message drops the rejected one instead of closing its work. The thread goes on
+without it, and it does not appear in the history.
+
+- `respond` with the same message and `resume` still send it again. When it is accepted, the history
+    looks as if it had never been rejected. A turn
+    [started in the background](#wait-for-the-answer-or-just-send) is resumed, so it drops nothing.
+- The message is dropped whatever the provider rejected. The cause can also be the history, the
+    instructions or the tools, and then the next request fails too.
+- Work with a model output or a tool result is closed as described above, and so is work rejected
+    only after a part of the output was streamed.
+- When the rejected request held several messages, only the one given to `respond` is dropped. Those
+    which came from `send` are queued again, as nothing tells which one was the cause. A message
+    from `send` is dropped when it was the only one in the request. Messages which joined after the
+    rejection are kept.
+
 ### Repeated Messages
 
 Each new `AgentMessage` gets its own `identifier`. Delivering a message with the same identifier
@@ -572,7 +601,8 @@ again repeats it instead of adding another one:
 - `send` of a message which is already stored returns without storing it.
 
 A message whose work was closed was not answered: `respond` or `send` with it asks it again as a new
-one. In the history its `identifier` is replaced with `closed_identifier`.
+one. In the history its `identifier` is replaced with `closed_identifier`. A dropped rejected
+message is not stored at all, so it is a new one too.
 
 The check looks for the message in the stored history. Compacting or summarizing the history so that
 the message is gone ends the protection for it. The identifier is stored in the metadata of the
@@ -609,14 +639,18 @@ async def order_status(order: str) -> str:
 with the messages that work had taken, those queued by `send` included. Answered history and still
 queued messages are kept.
 
-It is not needed to go on with something else, as another message closes the work. Closed work stays
-in the history though, and is sent to the model with it. Use `discard` when it should not, above all
-when a provider rejects the message itself, such as an unsupported file: once closed, it would make
-every later request of the thread fail. `ModelInputInvalid` tells that a request was rejected. It
-can also be caused by the history, instructions or tools, where discarding does not help.
+It is not needed to go on with something else, as another message closes the work or drops a
+rejected message. Use `discard` in these cases:
+
+- The work should not stay in the history as a stopped request. Call it before another message
+    closes the work, closed work is a part of the history and is not dropped. This includes work
+    rejected with `ModelInputInvalid` because of a tool result: once closed, it would make every
+    later request fail.
+- A rejected request held several messages and one from `send` was the cause. Another message would
+    queue it again. `discard` drops all messages the unfinished work had taken.
 
 ```python
-from draive import AgentMessage, ModelInputInvalid
+from draive import AgentMessage
 
 
 async def reply(message: AgentMessage) -> None:
@@ -624,14 +658,14 @@ async def reply(message: AgentMessage) -> None:
         async for chunk in assistant.respond(message):
             print(chunk)
 
-    except ModelInputInvalid:
-        # before another message puts the rejected one in the history
+    except Exception:
+        # before another message puts the failed work in the history
         await assistant.discard(thread=message.thread)
         raise
 ```
 
-Unfinished work of a thread nobody returns to stays stored until a turn continues or closes it or
-`discard` drops it.
+Unfinished work of a thread nobody returns to stays stored until a turn continues, closes or drops
+it or `discard` does.
 
 ### Errors
 
