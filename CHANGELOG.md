@@ -151,6 +151,10 @@
 - Such an agent which reaches its own thread from within its turn raises `AgentReentrant`, and so
     does a call closing a circle of agents sharing a memory which wait for each other. Pass another
     `thread` to the inner call.
+- The tools of `Agent.as_tool` and `AgentsGroup.as_tool` take `message` instead of `task`. With
+    `handling="response"` they are named `agent_<name>_send` and `agent_send` (were
+    `agent_<name>_request` and `agent_request`) and require `answer` when an agent behind them has a
+    memory with turns.
 - The default URI of an agent is `agent://<percent-encoded name>` instead of a random one, so its
     stored threads are found after a restart. Agents with the same name which share a memory now
     share their threads; give them different names or an explicit `AgentIdentity.of(uri, name=...)`.
@@ -186,6 +190,10 @@
 - A default agent answering several messages in one stream, as `send` can make it do, emits an
     `agent.answer` event with their identifiers before each answer after the first. An agent used
     as a tool separates them with an empty line.
+- Tools made from agents let the model choose by `answer` if a call waits for the other agent or only
+    sends the message. An idle receiver starts working in the background then, within the scope the
+    outermost agent was called in. `Agent.supports_background` tells if an agent can receive so. See
+    [Agents](docs/guides/Agents.md#wait-for-the-answer-or-just-send).
 - `AgentMemory` gains `turns=` (`AgentMemoryTurns` and its protocols) with `begin`, `receive`,
     `record`, `finish`, `release`, `enqueue` and `discard`. `AgentMemory.volatile` and
     `PostgresAgentMemory.instance` provide turns and accept `queue_limit` (128) and `turn_timeout`;

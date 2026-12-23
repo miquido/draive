@@ -218,14 +218,17 @@ Memory steps (`recall_step(**extra)`, `remember_step(**extra)`) need an `AgentTh
 group = AgentsGroup.of(researcher, reviewer)          # *Agent | AgentIdentity; unique names and URIs (ValueError)
 coordinator = Agent.generative(
     agent="coordinator", instructions="Delegate research, then answer.",
-    tools=[group.as_tool()],                          # tool `agent_request(agent: name, task: str)`
+    tools=[group.as_tool()],                          # tool `agent_send(agent, message, answer: bool)`
 )
 researcher.as_tool(handling="output")                 # single agent as tool; name=/description=/meta=
 async for chunk in group.call("researcher", input="..."): ...   # name or URI
 ```
 
 `handling="response"` (default) feeds the result back to the caller's loop; `"output"` streams the
-delegate's output straight to the user. An `AgentIdentity` in the group is a placeholder: calling it
+delegate's output straight to the user (tool `agent_handover(agent, message)`, always waits). With
+`answer=false` the model only sends: the message joins the receiver's running turn or starts one in
+the background, owned by the scope the outermost agent was called in; the answer stays in the
+receiver's history. The argument exists only when a receiver has a memory with turns. An `AgentIdentity` in the group is a placeholder: calling it
 raises `AgentUnavailable` until `group.bind(agent)` (same URI; unknown URI -> `AgentException`).
 Recreate generated tools after renaming agents.
 

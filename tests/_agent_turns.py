@@ -196,9 +196,10 @@ def hooked(
     recording: Callable[[Recorded], Awaitable[None]] = _nothing,
     recorded: Callable[[Recorded], Awaitable[None]] = _nothing,
     finishing: Callable[[ModelContext], Awaitable[None]] = _nothing,
+    finished: Callable[[Sequence[ModelInput]], Awaitable[None]] = _nothing,
     receiving: Callable[[Sequence[ModelInput]], Awaitable[None]] = _nothing,
 ) -> AgentMemory:
-    """The memory calling back before and after records, before finish and after receive."""
+    """The memory calling back before and after records, around finish and after receive."""
 
     async def acquiring(thread: AgentThread) -> None:
         pass  # part of begin and discard
@@ -213,7 +214,9 @@ def hooked(
 
     async def finish(thread: AgentThread, context: ModelContext) -> Sequence[ModelInput]:
         await finishing(context)
-        return await memory.finish(thread, context)
+        messages: Sequence[ModelInput] = await memory.finish(thread, context)
+        await finished(messages)
+        return messages
 
     async def receive(thread: AgentThread) -> Sequence[ModelInput]:
         messages: Sequence[ModelInput] = await memory.receive(thread)
@@ -280,8 +283,8 @@ async def assert_mutual_delegation_ends(memory: AgentMemory) -> None:
             yield text(f"{instructions} done")
 
         elif instructions == "lead":
-            yield request("1", "agent_request", agent="first", task="outer")
-            yield request("2", "agent_request", agent="second", task="outer")
+            yield request("1", "agent_send", agent="first", message="outer", answer=True)
+            yield request("2", "agent_send", agent="second", message="outer", answer=True)
 
         elif last.content.to_str() == "inner":
             yield text(f"{instructions} helped")
@@ -289,7 +292,7 @@ async def assert_mutual_delegation_ends(memory: AgentMemory) -> None:
         else:
             await both.wait()
             other = {"first": "second", "second": "first"}[instructions]
-            yield request("3", "agent_request", agent=other, task="inner")
+            yield request("3", "agent_send", agent=other, message="inner", answer=True)
 
     group = AgentsGroup.of(AgentIdentity.of(name="first"), AgentIdentity.of(name="second"))
     for name in ("first", "second"):

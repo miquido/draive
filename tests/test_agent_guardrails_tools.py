@@ -677,7 +677,7 @@ async def test_repeated_message_is_refused_when_the_output_run_again_is_empty() 
 @pytest.mark.asyncio
 async def test_agent_used_as_a_tool_hands_over_what_it_streamed(streaming: bool) -> None:
     model = ScriptedModel(
-        (request("i", "agent_inner_request", task="go"),), (text(SECRET),), (text("done"),)
+        (request("i", "agent_inner_send", message="go"),), (text(SECRET),), (text("done"),)
     )
     inner = Agent.generative(
         AgentIdentity.of(name="inner"),

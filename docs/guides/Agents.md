@@ -444,7 +444,8 @@ once, and the others go on. This works for agents sharing one memory instance. S
 not know the waits of each other, there only `turn_timeout` ends the wait. The same goes for a loop
 consuming the stream of an agent when a call made inside it reaches that agent through others. A
 task started by a tool counts as a part of the call it was started in, even when nothing waits for
-it.
+it. Only a turn started by a [message sent without waiting](#wait-for-the-answer-or-just-send) does
+not.
 
 A turn lasts until its stream ends or is closed, so consume it fully or close it, for example with
 `contextlib.aclosing`. Do not call `respond` or `call` for the same thread from inside the loop
@@ -898,17 +899,87 @@ writer: Agent = Agent.generative(
 )
 ```
 
-The generated tool takes:
+The generated tool is named `agent_send` (`agent_<name>_send` for a single agent) and takes:
 
-- `agent`: selected agent name,
-- `task`: plain-text request sent to that agent.
+- `agent`: selected agent name, not present in the tool of a single agent,
+- `message`: plain text sent to that agent,
+- `answer`: `true` to wait for the answer, `false` to only send the message. It is left out when
+    none of the agents has a memory with turns, the call always waits then.
 
-A delegated call uses the thread of the caller. With a memory with turns, parallel tool calls to one
+The message goes to the thread of the caller. With a memory with turns, parallel tool calls to one
 agent wait for each other, and one which waits longer than `turn_timeout` returns an error to the
 model. An agent which reaches itself, directly or through other agents, on the same thread raises
 `AgentReentrant`, and so does a call closing a circle of agents waiting for each other. Tools made
 with `as_tool()` tell the model in both cases, as a tool error, what happened and what it can do
-instead.
+instead, such as sending the message without waiting.
+
+### Wait For The Answer Or Just Send
+
+The model decides it on each call. Tell it in the instructions when your agents need a rule.
+
+- With `answer` set to `true` the call lasts until the other agent has finished, and returns its
+    answer. It fits work whose result the sender needs to go on.
+- With `answer` set to `false` the call confirms at once that the message was sent. It fits
+    information, and work whose result the sender does not need. The answer stays in the history of
+    the receiver and never reaches the sender. An agent which should report back has to send a
+    message itself, so let the message say to whom.
+
+A message sent without waiting joins the running turn of the receiver, as one of `Agent.send` does.
+When no turn is running, one is started in the background, unlike with `Agent.send`. More precisely,
+the receiver is resumed: unfinished work left on its thread is continued with the message. That also
+covers a turn which had taken the message and failed or was cancelled.
+
+The background turn is not a part of the sender's turn, which ends without waiting for it. It
+belongs to the scope in which you called the outermost agent, so its exit waits for the turn, and
+cancelling it cancels the turn. A failure is logged with its type and does not reach the sender. The
+work stays unfinished in the memory of the receiver.
+
+```python
+from draive import Agent, AgentIdentity, AgentMemory, AgentsGroup, ctx
+from draive.openai import OpenAI, OpenAIResponsesConfig
+
+
+memory: AgentMemory = AgentMemory.volatile()
+team: AgentsGroup = AgentsGroup.of(
+    AgentIdentity.of(name="editor", description="Writes the article"),
+    AgentIdentity.of(name="archivist", description="Keeps notes on all decisions"),
+)
+for name, instructions in (
+    ("editor", "Write what you are asked for. Tell the archivist about each decision."),
+    ("archivist", "Note what you are told."),
+):
+    team.bind(
+        Agent.generative(
+            name,
+            instructions=instructions,
+            tools=[team.as_tool()],
+            memory=memory,
+        )
+    )
+
+async with ctx.scope(
+    "article",
+    OpenAIResponsesConfig(model="gpt-5.5"),
+    disposables=(OpenAI(),),
+):
+    async for chunk in team.call("editor", input="Write a title for a text about tea"):
+        print(chunk)
+
+    # the editor has ended, leaving the scope waits for the archivist
+```
+
+Mind that:
+
+- Agents answering each other with new messages could go on without end. After 8 turns started one
+    by another the next message is only stored, and the tool says so. It limits the length of a
+    chain, not the number of turns: an agent sending to several others starts all of them.
+- The turn starts in the process of the sender. Turns are exclusive within one memory instance, so
+    do not send to a thread whose turns run in another process.
+- A tool used outside of an agent, in a `Conversation` for example, has no such outer scope. The
+    call there lasts until the background turn has ended. When the outermost agent is called without
+    any scope, the message is only stored.
+- A call interrupted before its confirmation was stored is reported to the model as one which may
+    have run, like any other tool. The message may have been delivered by then.
 
 `AgentsGroup` has no `send`, `resume` or `discard`; call those on the agent itself.
 
@@ -986,6 +1057,9 @@ This behaves like a `handling="output"` tool. Output chunks from the selected ag
 immediately, and the tool still finishes by returning a `ModelToolResponse` with
 `handling="output"`.
 
+The tool is named `agent_handover` (`agent_<name>_handover` for a single agent). It has no `answer`
+argument, as the answer of the selected agent becomes the final one.
+
 Choose this mode when delegation should feel like a transfer of control rather than a background
 lookup.
 
@@ -1011,7 +1085,7 @@ coordinator: Agent = Agent.generative(
     agent="coordinator",
     description="Routes tasks between specialized agents",
     instructions=(
-        "Use `agent_request` to delegate work to the specialized agents. "
+        "Use `agent_send` to delegate work to the specialized agents. "
         "Combine their results into one final answer."
     ),
     tools=[AgentsGroup.of(researcher, reviewer).as_tool()],

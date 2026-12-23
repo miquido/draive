@@ -143,8 +143,8 @@ async def test_parallel_calls_of_an_agent_take_turns() -> None:
     inner_identity = AgentIdentity.of(uri="agent://inner", name="inner")
     inner = agent_with(memory, identity=inner_identity)
     calls = (
-        request("1", "agent_inner_request", task="one"),
-        request("2", "agent_inner_request", task="two"),
+        request("1", "agent_inner_send", message="one"),
+        request("2", "agent_inner_send", message="two"),
     )
     model.extend(calls, (text("first"),), (text("second"),), (text("done"),))
     async with ctx.scope("test", model.state):
@@ -240,8 +240,8 @@ async def test_parallel_call_waiting_too_long_gets_an_error() -> None:
 
     model.extend(
         (
-            request("1", "agent_inner_request", task="one"),
-            request("2", "agent_inner_request", task="two"),
+            request("1", "agent_inner_send", message="one"),
+            request("2", "agent_inner_send", message="two"),
         ),
         (timed_out, text("slow")),
         (text("done"),),
@@ -256,7 +256,7 @@ async def test_parallel_call_waiting_too_long_gets_an_error() -> None:
     assert (first.status, first.content.to_str()) == ("success", "slow")
     assert second.status == "error"
     assert second.content.to_str() == (
-        "<error>The agent is busy with other work of this conversation and did not take the task"
+        "<error>The agent is busy with other work of this conversation and did not take the message"
         " in time. Try again later or go on without it.</error>"
     )
 
@@ -308,7 +308,7 @@ async def test_agent_reaching_itself_through_another(another_thread: bool) -> No
 
     middle = agent_with(memory, back, identity=AgentIdentity.of(name="middle"))
     outer = agent_with(memory, middle.as_tool())
-    model.extend((request("1", "agent_middle_request", task="go"),), (request("2", "back"),))
+    model.extend((request("1", "agent_middle_send", message="go"),), (request("2", "back"),))
     if another_thread:
         model.extend((text("inner"),))
 
@@ -335,8 +335,8 @@ async def test_agent_tool_reaching_its_caller_tells_the_model() -> None:
     outer = agent_with(memory, middle.as_tool())
     group.bind(outer)
     model.extend(
-        (request("1", "agent_middle_request", task="go"),),
-        (request("2", "agent_request", agent=IDENTITY.name, task="again"),),
+        (request("1", "agent_middle_send", message="go"),),
+        (request("2", "agent_send", agent=IDENTITY.name, message="again"),),
         (text("middle"),),
         (text("outer"),),
     )
@@ -348,8 +348,8 @@ async def test_agent_tool_reaching_its_caller_tells_the_model() -> None:
     (refused,) = returned.tool_responses
     assert (refused.status, refused.content.to_str()) == (
         "error",
-        "<error>The agent can't take the task, its current work waits for you to finish."
-        " Do not repeat the call, go on without it.</error>",
+        "<error>The agent can't answer, its current work waits for you to finish."
+        " Send the message again with `answer` set to false or go on without it.</error>",
     )
 
 
@@ -843,7 +843,7 @@ async def test_interrupted_calls_are_reported_or_rerun(
         REQUEST_A,
         request("r", "repeatable", key="secret-argument"),
         request("m", "removed"),
-        request("i", "agent_inner_request", task="go"),
+        request("i", "agent_inner_send", message="go"),
     )
     start = message("secret-message", thread)
     model.extend(requests)

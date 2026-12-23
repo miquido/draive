@@ -459,7 +459,7 @@ async def test_message_blocked_by_an_agent_used_as_a_tool() -> None:
         instructions="",
         guardrails=AgentGuardrails(input=(Checks().safety(),)),
     )
-    model.extend((request("i", "agent_inner_request", task=SECRET),), (text("done"),))
+    model.extend((request("i", "agent_inner_send", message=SECRET),), (text("done"),))
     async with ctx.scope("test", model.state):
         outer = agent_with(AgentMemory.volatile(), inner.as_tool())
         assert await collected(outer.respond(message("start", thread))) == "done"

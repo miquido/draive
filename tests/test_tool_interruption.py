@@ -161,7 +161,7 @@ async def test_agent_tools_are_reported(
         if exposing == "agent"
         else AgentsGroup.of(agent).as_tool(handling=handling)
     )
-    request = _request("1", target.name, agent="worker", task="work")
+    request = _request("1", target.name, agent="worker", message="work")
 
     assert target.interruption == "report"
     assert await _resumed(Toolbox.of(target), request) == [interruption_response(request)]

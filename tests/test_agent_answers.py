@@ -124,7 +124,7 @@ async def test_answers_of_an_agent_used_as_a_tool_are_separated(
     )
     arguments = {"agent": "inner"} if grouped else {}
     model = ScriptedModel(
-        (request("i", "ask", task="go", **arguments),),
+        (request("i", "ask", message="go", **arguments),),
         (send, text("first")),
         (text("second"),),
         (text("done"),),

@@ -3,14 +3,15 @@ from collections.abc import (
     Awaitable,
     Callable,
     Iterable,
+    Mapping,
     Sequence,
 )
-from contextvars import ContextVar
+from contextvars import Context, ContextVar, copy_context
 from re import sub
-from typing import Any, NoReturn, Self, final, overload
+from typing import Any, Final, NamedTuple, NoReturn, Self, final, overload
 from uuid import UUID, uuid4
 
-from haiway import Meta, MetaValues, ctx
+from haiway import ContextMissing, Meta, MetaValues, TypeSpecification, ctx
 
 from draive.agents._guardrails import checked_content
 from draive.agents._loop import ANSWER_EVENT, generative_turn
@@ -21,6 +22,7 @@ from draive.agents.types import (
     AgentGuardrail,
     AgentGuardrails,
     AgentIdentity,
+    AgentMailboxFull,
     AgentMessage,
     AgentReentrant,
     AgentResuming,
@@ -54,18 +56,28 @@ from draive.utils.limits import DEFAULT_MAX_ITERATIONS, verify_max_iterations
 
 __all__ = (
     "Agent",
-    "delegated_task",
+    "agent_sending_tool",
 )
 
-# Executions of respond and resume whose code is running, outermost first. AgentThread can't tell
-# that: a scope entered by a generator stays visible to its consumer between the chunks, so a
-# consumer starting another call there would look like the agent reaching itself. This variable is
-# set only while a single step of the driven stream runs and never while its consumer does,
-# tasks started by the step inherit it with their context.
-_enclosing_executions: ContextVar[Sequence[UUID]] = ContextVar(
-    "AgentEnclosingExecutions",
-    default=(),
-)
+# How many turns can follow each other when each is started in the background by a message sent
+# from the previous one. Agents answering each other that way would never end otherwise.
+_MAX_BACKGROUND_CHAIN: Final[int] = 8
+
+
+class _Running(NamedTuple):
+    # executions of respond and resume whose code is running, outermost first
+    enclosing: Sequence[UUID] = ()
+    # context the outermost of the calls was made in, tasks spawned there outlive the calls
+    outer: Context | None = None
+    # turns started in the background one by another up to here
+    chain: int = 0
+
+
+# AgentThread can't tell what is running: a scope entered by a generator stays visible to its
+# consumer between the chunks, so a consumer starting another call there would look like the agent
+# reaching itself. This variable is set only while a single step of the driven stream runs and never
+# while its consumer does, tasks started by the step inherit it with their context.
+_running: ContextVar[_Running] = ContextVar("AgentRunning", default=_Running())  # noqa: B039
 
 
 @final
@@ -623,30 +635,7 @@ class Agent:
         AsyncGenerator[MultimodalContentPart | ProcessingEvent]
             Stream of output chunks emitted by the agent.
         """
-        current: AgentThread | None
-        if ctx.contains_state(AgentThread):
-            current = ctx.state(AgentThread)
-
-        else:
-            current = None
-
-        identifier: UUID
-        if thread is not None:
-            identifier = thread
-
-        elif current is not None:
-            identifier = current.identifier
-
-        else:
-            identifier = uuid4()
-
-        return self.respond(
-            AgentMessage(
-                thread=identifier,
-                content=MultimodalContent.of(input),
-                meta=current.meta.merged_with(meta) if current is not None else Meta.of(meta),
-            ),
-        )
+        return self.respond(_message_within(thread, input=input, meta=meta))
 
     def respond(
         self,
@@ -841,7 +830,7 @@ class Agent:
             identifier=identifier,
             agent_uri=self.identity.uri,
             meta=Meta.of(meta),
-            enclosing=_enclosing_executions.get(),
+            enclosing=_running.get().enclosing,
         )
 
     def _unsupported(
@@ -860,6 +849,10 @@ class Agent:
         activity: str,
     ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
         agent_thread: AgentThread = self._thread(thread, meta=meta)
+        outer: Context | None = _running.get().outer
+        if outer is None:
+            outer = copy_context()  # before entering any scope of the agent
+
         async with ctx.scope(f"agent.{self.identity.name}", agent_thread):
             ctx.log_info(f"Agent {self.identity.name} {activity} within thread {thread}")
             execution_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = executing()
@@ -868,6 +861,7 @@ class Agent:
                     try:
                         chunk: MultimodalContentPart | ProcessingEvent = await _executed_within(
                             agent_thread.execution,
+                            outer,
                             anext(execution_stream),
                         )
 
@@ -879,6 +873,7 @@ class Agent:
             finally:
                 await _executed_within(
                     agent_thread.execution,
+                    outer,
                     execution_stream.aclose(),
                 )
 
@@ -890,7 +885,15 @@ class Agent:
         handling: ModelToolHandling = "response",
         meta: Meta | MetaValues | None = None,
     ) -> Tool:
-        """Expose the agent as a callable tool.
+        """Expose the agent as a tool sending messages to it.
+
+        With ``"response"`` handling the model decides by the ``answer`` argument of each
+        call if it waits for the answer. When it does not, the call returns at once and
+        the answer stays in the history of the agent: a running turn of the thread takes
+        the message, otherwise a turn is started in the background. That turn belongs to
+        the scope the outermost agent was called in, which waits for it on exit, and its
+        failure is only logged. Agents without memory turns have no ``answer`` argument,
+        the call always waits. It does so with ``"output"`` handling as well.
 
         Parameters
         ----------
@@ -908,65 +911,37 @@ class Agent:
         Returns
         -------
         Tool
-            Tool forwarding its ``task`` input to the agent.
+            Tool forwarding its ``message`` input to the agent.
         """
-        if name is None:
-            name = _agent_tool_name(
-                self.identity.name,
-                handling=handling,
-            )
-
-        if description is None:
-            match handling:
-                case "response":
-                    description = (
-                        f"Request the {self.identity.name} agent to perform a task for you.\n"
-                        f"\n{self.identity.description}"
-                    )
-
-                case "output":
-                    description = (
-                        f"Hand over your task to the {self.identity.name} agent.\n"
-                        f"\n{self.identity.description}"
-                    )
-
-        task_description: str
+        tool_name: str = sub(r"[^A-Za-z0-9_-]+", "_", self.identity.name).strip("_-")
+        action: str
         match handling:
             case "response":
-                task_description = "Task to be performed by the agent"
+                tool_name = f"agent_{tool_name}_send"
+                action = f"Send a message to the {self.identity.name} agent."
 
             case "output":
-                task_description = "Task to be handed over to the agent"
+                tool_name = f"agent_{tool_name}_handover"
+                action = f"Hand over your task to the {self.identity.name} agent."
 
-        @tool(
-            name=name,
-            description=description,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "task": {
-                        "type": "string",
-                        "description": task_description,
-                    },
-                },
-                "required": ("task",),
-                "additionalProperties": False,
-            },
+        return agent_sending_tool(
+            lambda _: self,
+            name=name if name is not None else tool_name,
+            description=(
+                description
+                if description is not None
+                else f"{action}\n\n{self.identity.description}"
+            ),
+            selection={},
+            answer_optional=self.supports_background,
             handling=handling,
             meta=meta,
         )
-        async def agent_request(
-            task: str,
-        ) -> AsyncGenerator[ToolOutputChunk]:
-            task_stream: AsyncGenerator[ToolOutputChunk] = delegated_task(self, task)
-            try:
-                async for chunk in task_stream:
-                    yield chunk
 
-            finally:
-                await task_stream.aclose()
-
-        return agent_request
+    @property
+    def supports_background(self) -> bool:
+        """Tells if the agent can take messages without a caller waiting for the answer."""
+        return self._sending is not None and self._resuming is not None
 
     def __setattr__(
         self,
@@ -988,13 +963,86 @@ class Agent:
         )
 
 
-async def delegated_task(
-    agent: Agent,
-    task: str,
+def agent_sending_tool(
+    resolve: Callable[[str | None], Agent],
     /,
+    *,
+    name: str,
+    description: str,
+    selection: Mapping[str, TypeSpecification],  # of the agent, empty for a fixed one
+    answer_optional: bool,
+    handling: ModelToolHandling,
+    meta: Meta | MetaValues | None,
+) -> Tool:
+    properties: dict[str, TypeSpecification] = {
+        **selection,
+        "message": {
+            "type": "string",
+            "description": (
+                "Message to the agent, with everything it has to know"
+                if handling == "response"
+                else "Task to be handed over to the agent"
+            ),
+        },
+    }
+    if answer_optional and handling == "response":
+        properties["answer"] = {
+            "type": "boolean",
+            "description": (
+                "Whether to wait for an answer of the agent."
+                " true - the call lasts until the agent has finished and returns its answer,"
+                " use it when you need the answer to go on."
+                " false - the message is only sent and the call returns at once, the agent works"
+                " on it on its own and its answer never reaches you, use it to inform the agent"
+                " or to have something done without knowing the result."
+            ),
+        }
+
+    @tool(
+        name=name,
+        description=description,
+        parameters={
+            "type": "object",
+            "properties": properties,
+            "required": tuple(properties),
+            "additionalProperties": False,
+        },
+        handling=handling,
+        meta=meta,
+    )
+    async def agent_send(
+        message: str,
+        answer: bool = True,
+        agent: str | None = None,
+    ) -> AsyncGenerator[ToolOutputChunk]:
+        selected: Agent = resolve(agent)
+        if not answer:
+            yield TextContent.of(await _sent_message(selected, message))
+            return
+
+        answer_stream: AsyncGenerator[ToolOutputChunk] = _answered_message(
+            selected,
+            message,
+            answer_optional="answer" in properties and selected.supports_background,
+        )
+        try:
+            async for chunk in answer_stream:
+                yield chunk
+
+        finally:
+            await answer_stream.aclose()
+
+    return agent_send
+
+
+async def _answered_message(
+    agent: Agent,
+    message: str,
+    /,
+    *,
+    answer_optional: bool,
 ) -> AsyncGenerator[ToolOutputChunk]:
-    # the output of a tool delegating to the agent
-    agent_stream: AsyncGenerator[ToolOutputChunk] = agent.call(input=task)
+    agent_stream: AsyncGenerator[ToolOutputChunk] = agent.call(input=message)
     try:
         async for chunk in agent_stream:
             if isinstance(chunk, ProcessingEvent) and chunk.event == ANSWER_EVENT:
@@ -1005,31 +1053,114 @@ async def delegated_task(
 
     except AgentThreadBusy as exc:
         raise ToolError(
-            "The agent is busy with other work of this conversation and did not take the task"
+            "The agent is busy with other work of this conversation and did not take the message"
             " in time. Try again later or go on without it."
         ) from exc
 
     except AgentReentrant as exc:
         raise ToolError(
-            "The agent can't take the task, its current work waits for you to finish."
-            " Do not repeat the call, go on without it."
+            "The agent can't answer, its current work waits for you to finish."
+            + (
+                " Send the message again with `answer` set to false or go on without it."
+                if answer_optional
+                else " Do not repeat the call, go on without it."
+            )
         ) from exc
 
     finally:
         await agent_stream.aclose()
 
 
-def _agent_tool_name(
-    agent_name: str,
-    *,
-    handling: ModelToolHandling,
+async def _sent_message(
+    agent: Agent,
+    content: str,
+    /,
 ) -> str:
-    match handling:
-        case "response":
-            return f"agent_{sub(r'[^A-Za-z0-9_-]+', '_', agent_name).strip('_-')}_request"
+    if not agent.supports_background:
+        raise ToolError(
+            "The agent can only be called with `answer` set to true, the message was not sent."
+        )
 
-        case "output":
-            return f"agent_{sub(r'[^A-Za-z0-9_-]+', '_', agent_name).strip('_-')}_handover"
+    message: AgentMessage = _message_within(None, input=content, meta=None)
+    try:
+        await agent.send(message)
+
+    except AgentMailboxFull as exc:
+        raise ToolError(
+            "The agent has too many waiting messages, this one was not sent."
+            " Try again later or go on without it."
+        ) from exc
+
+    # Always, a running turn could have ended just before the message was stored. The started one
+    # waits for it and does nothing when no work is left.
+    running: _Running = _running.get()
+    if running.chain < _MAX_BACKGROUND_CHAIN:
+        outer: Context = running.outer if running.outer is not None else copy_context()
+        try:
+            outer.run(
+                ctx.spawn,
+                _background_turn,
+                agent,
+                message,
+                _Running(outer=outer, chain=running.chain + 1),
+            )
+            return "The message was sent. The agent works on it, its answer will not reach you."
+
+        except ContextMissing:
+            pass  # the outermost agent was called without any scope, nothing could wait for it
+
+    return (
+        "The message was stored, but no work was started for it. The agent reads it in its"
+        " current turn or when it is called the next time, its answer will not reach you."
+    )
+
+
+async def _background_turn(
+    agent: Agent,
+    message: AgentMessage,
+    running: _Running,
+    /,
+) -> None:
+    _running.set(running)  # visible in this task only
+    try:
+        agent_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = agent.resume(
+            thread=message.thread,
+            meta=message.meta,
+        )
+        try:
+            async for _ in agent_stream:
+                pass  # answers are in the history
+
+        finally:
+            await agent_stream.aclose()
+
+    except Exception as exc:
+        # raised it would fail the outer scope, its text could quote the content
+        ctx.log_error(
+            f"Background turn of agent {agent.identity.uri} thread {message.thread}"
+            f" failed: {type(exc).__name__}"
+        )
+
+
+def _message_within(
+    thread: UUID | None,
+    /,
+    *,
+    input: Multimodal,  # noqa: A002
+    meta: Meta | MetaValues | None,
+) -> AgentMessage:
+    # a message for the given or the current thread, or a new one without any
+    current: AgentThread | None = (
+        ctx.state(AgentThread) if ctx.contains_state(AgentThread) else None
+    )
+    if thread is None:
+        thread = current.identifier if current is not None else uuid4()
+
+    return AgentMessage(
+        thread=thread,
+        content=MultimodalContent.of(input),
+        meta=current.meta.merged_with(meta) if current is not None else Meta.of(meta),
+    )
 
 
 async def _message_input(
@@ -1082,14 +1213,15 @@ async def _visible_output(
 
 async def _executed_within[Result](
     execution: UUID,
+    outer: Context,
     operation: Awaitable[Result],
     /,
 ) -> Result:
-    enclosing: Sequence[UUID] = _enclosing_executions.get()
-    _enclosing_executions.set((*enclosing, execution))
+    running: _Running = _running.get()
+    _running.set(_Running((*running.enclosing, execution), outer, running.chain))
     try:
         return await operation
 
     finally:
         # not by a token - a dropped stream can be closed within another context
-        _enclosing_executions.set(enclosing)
+        _running.set(running)

@@ -49,7 +49,7 @@ async def test_agent_noop_emits_no_chunks() -> None:
     assert chunks == []
 
 
-@pytest.mark.parametrize("handling, suffix", [("response", "request"), ("output", "handover")])
+@pytest.mark.parametrize("handling, suffix", [("response", "send"), ("output", "handover")])
 def test_agent_tool_normalizes_generated_name(handling: ModelToolHandling, suffix: str) -> None:
     first = Agent.noop("friendly helper/with a very long name " * 3).as_tool(
         handling=handling,
@@ -63,7 +63,7 @@ def test_agent_tool_normalizes_generated_name(handling: ModelToolHandling, suffi
 
 
 def test_agent_tool_preserves_valid_generated_name() -> None:
-    assert Agent.noop("friendly-helper_2").as_tool().name == "agent_friendly-helper_2_request"
+    assert Agent.noop("friendly-helper_2").as_tool().name == "agent_friendly-helper_2_send"
 
 
 @pytest.mark.asyncio
@@ -255,8 +255,8 @@ async def test_agents_group_request_tool_returns_response_tool_output() -> None:
                 (
                     ModelToolRequest.of(
                         "r1",
-                        tool="agent_request",
-                        arguments={"agent": agent.identity.name, "task": "perform task"},
+                        tool="agent_send",
+                        arguments={"agent": agent.identity.name, "message": "perform task"},
                     ),
                 )
             )
@@ -288,7 +288,7 @@ async def test_agents_group_handover_tool_streams_direct_output() -> None:
                     ModelToolRequest.of(
                         "r1",
                         tool="agent_handover",
-                        arguments={"agent": agent.identity.name, "task": "perform task"},
+                        arguments={"agent": agent.identity.name, "message": "perform task"},
                     ),
                 )
             )
@@ -309,7 +309,7 @@ async def test_agents_group_tools_raise_for_missing_agent() -> None:
 
     async with ctx.scope("test.agent.group.missing"):
         with pytest.raises(AgentUnavailable, match="Agent `missing` is not defined"):
-            _ = [chunk async for chunk in tool.call(agent="missing", task="hello")]
+            _ = [chunk async for chunk in tool.call(agent="missing", message="hello")]
 
 
 def test_agents_group_rejects_duplicate_agent_names() -> None:
@@ -567,7 +567,7 @@ async def test_agents_group_bind_replaces_existing_agent(reference: str) -> None
 
     async with ctx.scope("test.agent.group.rebind"):
         chunks = [chunk async for chunk in group.call(reference, input="hello")]
-        tool_chunks = [chunk async for chunk in tool.call(agent="worker", task="hello")]
+        tool_chunks = [chunk async for chunk in tool.call(agent="worker", message="hello")]
 
     assert _multimodal_text_of(*chunks) == "second"
     assert tool_chunks == [TextContent.of("second")]

@@ -13,7 +13,6 @@ from draive.agents import (
     AgentMemory,
     AgentMessage,
     AgentMessageHandled,
-    AgentsGroup,
     AgentThread,
     AgentUnsupported,
 )
@@ -121,12 +120,11 @@ def _steps_agent() -> Agent:
         lambda: claude_code_agent("claude"),
         lambda: codex_agent("codex"),
         lambda: Agent.noop("noop"),
-        lambda: AgentsGroup.of(IDENTITY)._agents[IDENTITY.uri],
         _steps_agent,
         lambda: agent_with(AgentMemory.disabled),
         lambda: agent_with(AgentMemory(recalling=_recalling, remembering=_remembering)),
     ],
-    ids=["claude", "codex", "noop", "placeholder", "steps", "disabled", "custom"],
+    ids=["claude", "codex", "noop", "steps", "disabled", "custom"],
 )
 @pytest.mark.asyncio
 async def test_operations_are_unsupported(create: Callable[[], Agent]) -> None:

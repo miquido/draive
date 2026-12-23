@@ -55,24 +55,46 @@ from tests.test_agent_interruptions import (
     test_queued_messages_stay_queued,
     test_random_turns_lose_and_repeat_nothing,
 )
+from tests.test_agent_sending_tool import (
+    test_agents_sending_to_each_other_in_parallel_end,
+    test_busy_receiver_answers_in_its_running_turn,
+    test_cancelled_outer_scope_ends_the_receiver,
+    test_chain_of_started_turns_is_limited,
+    test_failure_of_the_receiver_is_logged_only,
+    test_idle_receiver_works_after_the_sender_has_ended,
+    test_interrupted_call_is_reported_and_delivered_once,
+    test_message_sent_while_the_receiver_ends,
+    test_nested_sender_does_not_hold_its_caller,
+    test_started_receiver_can_ask_the_sender,
+)
 
 # these run here with the memories defined below
 __all__ = (
     "no_corrections",
+    "test_agents_sending_to_each_other_in_parallel_end",
     "test_another_message_closes_unfinished_work",
+    "test_busy_receiver_answers_in_its_running_turn",
+    "test_cancelled_outer_scope_ends_the_receiver",
+    "test_chain_of_started_turns_is_limited",
     "test_closed_after_the_last_response",
     "test_closed_while_a_tool_streams",
     "test_closing_work_on_sent_messages_only",
+    "test_failure_of_the_receiver_is_logged_only",
+    "test_idle_receiver_works_after_the_sender_has_ended",
     "test_interrupted_before_finish",
     "test_interrupted_before_the_direct_output",
     "test_interrupted_before_the_tools_start",
     "test_interrupted_between_rounds",
+    "test_interrupted_call_is_reported_and_delivered_once",
     "test_interrupted_while_a_response_is_recorded",
     "test_interrupted_while_the_model_streams",
     "test_interrupted_while_tools_run",
     "test_interrupted_while_waiting_for_the_turn",
+    "test_message_sent_while_the_receiver_ends",
+    "test_nested_sender_does_not_hold_its_caller",
     "test_queued_messages_stay_queued",
     "test_random_turns_lose_and_repeat_nothing",
+    "test_started_receiver_can_ask_the_sender",
 )
 
 pytestmark = [
