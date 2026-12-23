@@ -162,9 +162,10 @@ def _assert_failure(
 
     else:
         assert isinstance(raised, GuardrailsFailure)
-        assert str(raised) == f"{label} guardrails failed: {error}"
+        assert str(raised) == f"{label} guardrails failed: {type(error).__name__}"
         assert raised.cause is error
-        assert raised.__cause__ is error
+        assert raised.__cause__ is None  # loggers print chained errors
+        assert raised.__suppress_context__
         assert raised.meta["error_type"] == type(error).__name__
 
 

@@ -1,3 +1,5 @@
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Any
 
 from haiway import Missing
@@ -8,11 +10,41 @@ from draive.guardrails.types import (
     GuardrailsScore,
     GuardrailsViolation,
 )
+from draive.models import ModelOutputFailed
+from draive.models.metrics import provider_rate_limit
 
 __all__ = (
+    "moderation_failure",
     "reported_finding",
     "verified_near_miss_floor",
 )
+
+
+@contextmanager
+def moderation_failure(
+    *,
+    provider: str,
+    model: str,
+) -> Generator[None]:
+    # the text of provider errors can quote the moderated content - it is neither logged nor
+    # repeated, code can reach the original through the suppressed `__context__`
+    try:
+        yield
+
+    except Exception as exc:
+        reason: str = f"moderation request failed - {type(exc).__name__}"
+        # the status is what tells apart errors of an sdk with a single error type
+        if isinstance(status := getattr(exc, "status_code", None), int):
+            reason = f"{reason} (HTTP {status})"
+
+        raise (
+            provider_rate_limit(provider=provider, model=model, error=exc)
+            or ModelOutputFailed(
+                provider=provider,
+                model=model,
+                reason=reason,
+            )
+        ) from None
 
 
 def verified_near_miss_floor(

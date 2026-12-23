@@ -200,7 +200,7 @@ async def test_moderation_turns_backend_errors_into_failures(
         with pytest.raises(GuardrailsFailure) as raised:
             await getattr(moderation, method)("text")
 
-    assert str(raised.value) == f"{label} guardrails failed: {error}"
+    assert str(raised.value) == f"{label} guardrails failed: {type(error).__name__}"
     assert raised.value.cause is error
     assert raised.value.meta["error_type"] == type(error).__name__
 

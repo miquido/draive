@@ -36,6 +36,22 @@ class GuardrailsException(Exception):
 
 
 class GuardrailsFailure(GuardrailsException):
+    """Raised when a guardrails backend fails, leaving the content unchecked.
+
+    When a backend raises any other exception the message names only its type, as the text
+    of the error can quote the checked content. The error is not chained either, which
+    keeps it out of logged tracebacks.
+
+    Parameters
+    ----------
+    *args : object
+        Exception message parts, which can be logged and must not quote the content.
+    cause : Exception
+        The original error. Its text can quote the content, do not log it.
+    meta : Meta | MetaValues | None
+        Additional metadata, ``error_type`` names the type of an error a backend raised.
+    """
+
     __slots__ = ("cause",)
 
     def __init__(

@@ -14,7 +14,6 @@ from draive.guardrails._findings import merged_finding
 from draive.guardrails.quality.types import GuardrailsQualityException, GuardrailsQualityVerifying
 from draive.guardrails.types import (
     GuardrailsAssessment,
-    GuardrailsFailure,
     GuardrailsFinding,
     GuardrailsMode,
     GuardrailsScore,
@@ -75,11 +74,7 @@ class GuardrailsQualityVerification(State):
             # an evaluation that errored is an infrastructure failure, not a quality verdict
             for evaluated in results:
                 if (error := evaluated.meta.error) is not None:
-                    raise GuardrailsFailure(
-                        f"Quality guardrails failed: {error}",
-                        cause=error,
-                        meta={"error_type": error.__class__.__name__},
-                    ) from error
+                    raise error  # becomes a GuardrailsFailure when enforced
 
             if result.passed:
                 return GuardrailsAssessment(findings={})

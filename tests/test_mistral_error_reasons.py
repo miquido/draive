@@ -10,10 +10,8 @@ from mistralai.client.errors import SDKError
 from draive.mistral.completions import MistralCompletions
 from draive.mistral.config import MistralChatConfig, MistralEmbeddingConfig
 from draive.mistral.embedding import MistralEmbedding
-from draive.mistral.moderation import MistralContentModeration
 from draive.mistral.utils import mistral_error_reason
 from draive.models import ModelOutputFailed, ModelRateLimit, ModelTools
-from draive.multimodal import TextContent
 
 MARKER = "SECRET-MARKER-4f1c"
 
@@ -55,16 +53,6 @@ def _assert_safe(exc: ModelOutputFailed, error: SDKError, *, runner: Any) -> Non
         assert exc.__cause__ is error
 
 
-async def _moderation_failure(error: SDKError) -> None:
-    async def moderate_async(**_: Any) -> Any:
-        raise error
-
-    model: Any = object.__new__(MistralContentModeration)
-    model._client = SimpleNamespace(classifiers=SimpleNamespace(moderate_async=moderate_async))
-    async with ctx.scope("test"):
-        await model.content_verification(TextContent.of("test"))
-
-
 async def _embedding_failure(error: SDKError) -> None:
     async def create_async(**_: Any) -> Any:
         raise error
@@ -95,8 +83,9 @@ def _completion_runner() -> Any:
     return run
 
 
-_RUNNERS: list[Any] = [_completion_runner(), _moderation_failure, _embedding_failure]
-_IDS = ["completion", "moderation", "embedding"]
+# moderation leaves out the message as well, its errors can quote the moderated content
+_RUNNERS: list[Any] = [_completion_runner(), _embedding_failure]
+_IDS = ["completion", "embedding"]
 
 
 @pytest.mark.asyncio

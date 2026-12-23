@@ -5,7 +5,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 import pytest
-from haiway import State, ctx
+from haiway import LoggerObservability, State, ctx
 
 from draive.agents import (
     Agent,
@@ -773,16 +773,16 @@ async def test_blocked_content_is_not_logged(
     assert not records_holding(SECRET, caplog)
 
 
-# The failure goes to the caller as it is, with the backend error in its message and cause, so
-# scopes report it when it leaves them. The agent itself must not add anything to that.
+# The text of a backend error can quote the content, only the caller gets it, in the cause.
 @pytest.mark.parametrize("operation", ["message", "sent", "answer"])
 @pytest.mark.asyncio
-async def test_backend_error_is_logged_by_scopes_only(
+async def test_backend_error_text_is_not_logged(
     operation: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    guardrails = (failing(ValueError(SECRET)).safety("recording"),)
+    error = ValueError(SECRET)
+    guardrails = (failing(error).safety("recording"),)
     agent = guarded(
         AgentMemory.volatile(),
         AgentGuardrails(input=guardrails)
@@ -790,15 +790,21 @@ async def test_backend_error_is_logged_by_scopes_only(
         else AgentGuardrails(output=guardrails),
     )
     model = ScriptedModel((text("answer"),))
-    async with ctx.scope("test", model.state):
-        with pytest.raises(GuardrailsFailure):
+    with pytest.raises(GuardrailsFailure) as raised:
+        async with ctx.scope(
+            "test",
+            model.state,
+            observability=LoggerObservability(debug_context=True),
+        ):
             if operation == "sent":
                 await agent.send(message("start", uuid4()))
             else:
                 await collected(agent.respond(message("start", uuid4())))
 
-    reported = records_holding(SECRET, caplog)
-    assert [record for record in reported if "Scope error: Safety guardrails" not in record] == []
+    assert raised.value.cause is error
+    assert records_holding("Scope error: Safety guardrails failed: ValueError", caplog)
+    assert records_holding("Observability summary", caplog)
+    assert not records_holding(SECRET, caplog)
 
 
 @pytest.mark.asyncio

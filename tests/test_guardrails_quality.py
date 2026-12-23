@@ -137,9 +137,10 @@ async def test_evaluator_error_is_a_failure(
 ) -> None:
     verification = GuardrailsQualityVerification.of(prepared, mode=mode)
     async with ctx.scope("test"):
-        with pytest.raises(GuardrailsFailure, match="judge unavailable") as failure:
+        with pytest.raises(GuardrailsFailure) as failure:
             await verification.verify("text")
 
+    assert str(failure.value) == "Quality guardrails failed: Exception"
     assert str(failure.value.cause) == "judge unavailable"
 
 

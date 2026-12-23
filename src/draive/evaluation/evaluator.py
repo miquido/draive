@@ -17,6 +17,7 @@ from haiway import (
 )
 from haiway.types import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 
+from draive.evaluation._errors import log_evaluation_error
 from draive.evaluation.reference import EvaluationReference, reference_conformance
 from draive.evaluation.score import EvaluationScore
 from draive.evaluation.value import (
@@ -854,10 +855,7 @@ class Evaluator[Value, **Args]:
             )
 
         except Exception as exc:
-            ctx.log_error(
-                f"Evaluator `{self.name}` failed due to an error",
-                exception=exc,
-            )
+            log_evaluation_error(f"Evaluator `{self.name}`", exception=exc)
             return EvaluatorResult.of(
                 self.name,
                 score=EvaluationScore.of(

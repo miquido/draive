@@ -6,9 +6,9 @@ from openai.types import ModerationCreateResponse, ModerationMultiModalInputPara
 
 from draive.guardrails import GuardrailsFailure
 from draive.guardrails._findings import merged_finding
-from draive.guardrails.moderation._providers import reported_finding
+from draive.guardrails.moderation._providers import moderation_failure, reported_finding
 from draive.guardrails.types import GuardrailsAssessment, GuardrailsFinding
-from draive.models import provider_failure, record_guardrails_invocation
+from draive.models import record_guardrails_invocation
 from draive.multimodal import ArtifactContent, Multimodal, MultimodalContent, TextContent
 from draive.openai.api import OpenAIAPI
 from draive.openai.config import OpenAIModerationConfig
@@ -51,7 +51,7 @@ class OpenAIContentModeration(OpenAIAPI):
         ModelRateLimit
             When the provider answers with a rate limiting status.
         ModelOutputFailed
-            When the provider call fails otherwise.
+            When the provider call fails otherwise, naming only the type and status of the error.
         """
         moderation_config: OpenAIModerationConfig = config or ctx.state(OpenAIModerationConfig)
         async with ctx.scope("guardrails.invocation"):
@@ -67,10 +67,9 @@ class OpenAIContentModeration(OpenAIAPI):
                 return GuardrailsAssessment(findings={})
 
             response: ModerationCreateResponse
-            with provider_failure(
+            with moderation_failure(
                 provider="openai",
                 model=moderation_config.model,
-                operation="moderation",
             ):
                 response = await self._client.moderations.create(
                     model=moderation_config.model,
