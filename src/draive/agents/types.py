@@ -81,14 +81,21 @@ class AgentGuardrails(State):
         When they raise, the model gets an error in place of the result and the turn goes on.
         Moderation uses its input direction.
     output : Sequence[AgentGuardrail], default=()
-        Guardrails of final answers, run after an answer was streamed and before it is stored.
+        Guardrails of final answers, run before an answer is passed to the caller and stored.
         When they raise, so does ``respond`` or ``resume`` and the answer is not stored. They
         also run on results of tools handled as output, which are treated as tool results.
+    output_streaming : bool, default=False
+        Whether content is streamed while it is produced and checked only at its end. By default
+        each completion is held until it ends when there are ``output`` guardrails, and output of
+        tools until its check when there are ``output`` or ``tools`` ones, so the caller receives
+        only what passed. When streaming, it can receive what is then blocked or redacted. Events
+        are never held.
     """
 
     input: Sequence[AgentGuardrail] = ()
     tools: Sequence[AgentGuardrail] = ()
     output: Sequence[AgentGuardrail] = ()
+    output_streaming: bool = False
 
 
 class AgentException(Exception):

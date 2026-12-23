@@ -193,7 +193,8 @@
     interrupted before its response was recorded.
 - `Agent.generative` and `Agent.from_skill` accept `guardrails=`, an `AgentGuardrails` listing
     the guardrails which check messages, tool results and final answers. Without it nothing is
-    checked. See [Agents](docs/guides/Agents.md#4-check-content-with-guardrails).
+    checked. With `output` guardrails answers are held until they were checked, unless
+    `output_streaming=True`. See [Agents](docs/guides/Agents.md#4-check-content-with-guardrails).
 - `ModelToolRequest.decoded` decodes the tool arguments received from a provider into a request.
 - `ClaudeCodeWorkspace.home_of` returns the private home of the process within the root of a run.
 - `draive` re-exports haiway's `ConstantDefault`, `ComputedDefault`, `RequirementCondition` and its

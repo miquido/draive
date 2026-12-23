@@ -127,15 +127,18 @@ output=(...))`, ordered guardrails States (see Guardrails below), each getting w
 returned - put redaction before moderation. Not for `Agent.steps`, Claude Code or Codex. Without it
 nothing is checked; States bound in the scope are not picked up.
 
-- `input` (`respond`/`send`, before storing) and `output` (final answer, after streaming, before
+- `input` (`respond`/`send`, before storing) and `output` (final answer, before emitting and
   storing): a block raises the kind exception, a broken backend `GuardrailsFailure` in any mode.
   A blocked answer stays unfinished work: retry it or go on with another message.
 - `tools` (each result): a block or failed check gives the model a fixed error, the turn goes on.
   `handling="output"` results run `tools` then `output` and are handled the same way.
-- The caller may already have received blocked or redacted text. Instructions, metadata, events,
+- With `output` guardrails completions are held until they end and answers until checked;
+  `output_streaming=True` streams live, so the caller may receive blocked or unredacted text.
+  Direct tool output is held with `tools` ones too. Events are never held. Instructions, metadata, events,
   reasoning, tool requests, text beside them and stored content are not checked.
 - Regex PII placeholders (`[EMAIL_1]`) are numbered per content and never restored by the agent.
-- An agent used as a tool hands the parent its streamed text unredacted: set the parent's `tools`.
+- An agent used as a tool hands the parent what it emitted, text beside tool requests unchecked:
+  set the parent's `tools`.
 
 ### Turns, send, resume, discard
 

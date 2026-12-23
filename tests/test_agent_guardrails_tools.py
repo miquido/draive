@@ -27,6 +27,7 @@ from draive.models import (
 from draive.models._context import interruption_response
 from draive.multimodal import MultimodalContent, TextContent
 from draive.tools import Toolbox, ToolError, tool
+from draive.utils import ProcessingEvent
 from tests._agent_guardrails import (
     BLOCKED_RESULT,
     REDACTED,
@@ -388,19 +389,25 @@ async def test_result_is_withheld_when_its_check_breaks(caplog: pytest.LogCaptur
 # --- direct output ---
 
 
+@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.asyncio
-async def test_direct_output_is_checked_as_a_result_and_an_answer() -> None:
+async def test_direct_output_is_checked_as_a_result_and_an_answer(streaming: bool) -> None:
     results, answers, memory, thread = Checks(), Checks(), AgentMemory.volatile(), uuid4()
     start = message("start", thread)
     model = ScriptedModel((OUTPUT_A, REQUEST_B))
     agent = guarded(
         memory,
-        AgentGuardrails(tools=(results.privacy(),), output=(moderation(Checks(), answers),)),
+        AgentGuardrails(
+            tools=(results.privacy(),),
+            output=(moderation(Checks(), answers),),
+            output_streaming=streaming,
+        ),
         lookup,
         handover,
     )
     async with ctx.scope("test", model.state):
-        assert await collected(agent.respond(start)) == f"output of {SECRET}"
+        result = f"output of {SECRET if streaming else REDACTED}"
+        assert await collected(agent.respond(start)) == result
         assert await history(memory, thread) == (
             element(start),
             ModelOutput.of(OUTPUT_A, REQUEST_B),
@@ -417,15 +424,19 @@ async def test_direct_output_is_checked_as_a_result_and_an_answer() -> None:
 
 
 @pytest.mark.parametrize("point", ["tools", "output"])
+@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.asyncio
-async def test_blocked_direct_output_is_answered_by_the_model(point: str) -> None:
+async def test_blocked_direct_output_is_answered_by_the_model(point: str, streaming: bool) -> None:
     memory, thread = AgentMemory.volatile(), uuid4()
     start = message("start", thread)
     model = ScriptedModel((OUTPUT_A,), (text(", answer"),))
-    guardrails = AgentGuardrails.from_mapping({point: (Checks().safety(),)})
+    guardrails = AgentGuardrails.from_mapping(
+        {point: (Checks().safety(),), "output_streaming": streaming}
+    )
     async with ctx.scope("test", model.state):
         agent = guarded(memory, guardrails, handover)
-        assert await collected(agent.respond(start)) == f"output of {SECRET}, answer"
+        blocked = f"output of {SECRET}" if streaming else ""
+        assert await collected(agent.respond(start)) == f"{blocked}, answer"
         assert await history(memory, thread) == (
             element(start),
             ModelOutput.of(OUTPUT_A),
@@ -434,25 +445,28 @@ async def test_blocked_direct_output_is_answered_by_the_model(point: str) -> Non
         )
 
 
+@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.asyncio
-async def test_one_of_two_direct_outputs_blocked() -> None:
+async def test_one_of_two_direct_outputs_blocked(streaming: bool) -> None:
     memory, thread = AgentMemory.volatile(), uuid4()
     model = ScriptedModel((OUTPUT_A, OUTPUT_B))
     async with ctx.scope("test", model.state):
-        agent = guarded(memory, AgentGuardrails(output=(Checks().safety(),)), handover)
+        guardrails = AgentGuardrails(output=(Checks().safety(),), output_streaming=streaming)
+        agent = guarded(memory, guardrails, handover)
         streamed = await collected(agent.respond(message("start", thread)))
         assert (await history(memory, thread))[2:] == (
             ModelInput.of(withheld(OUTPUT_A, BLOCKED_RESULT), response(OUTPUT_B, "output of b")),
             direct_output(OUTPUT_B, "output of b"),
         )
 
-    assert f"output of {SECRET}" in streamed
+    assert (f"output of {SECRET}" in streamed) is streaming
     assert "output of b" in streamed
     assert len(model.contexts) == 1
 
 
+@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.asyncio
-async def test_output_of_a_failed_tool_is_left_to_the_model() -> None:
+async def test_output_of_a_failed_tool_is_left_to_the_model(streaming: bool) -> None:
     @tool(name="handover", handling="output")
     async def emitting(key: str) -> Any:
         yield TextContent.of("partial")
@@ -461,8 +475,10 @@ async def test_output_of_a_failed_tool_is_left_to_the_model() -> None:
     memory, thread = AgentMemory.volatile(), uuid4()
     model = ScriptedModel((OUTPUT_B,), (text(", answer"),))
     async with ctx.scope("test", model.state):
-        agent = guarded(memory, AgentGuardrails(output=(Checks().safety(),)), emitting)
-        assert await collected(agent.respond(message("start", thread))) == "partial, answer"
+        guardrails = AgentGuardrails(output=(Checks().safety(),), output_streaming=streaming)
+        agent = guarded(memory, guardrails, emitting)
+        emitted = "partial" if streaming else ""
+        assert await collected(agent.respond(message("start", thread))) == f"{emitted}, answer"
 
     responses = model.contexts[-1][-1]
     assert isinstance(responses, ModelInput)
@@ -470,24 +486,50 @@ async def test_output_of_a_failed_tool_is_left_to_the_model() -> None:
     assert responses.tool_responses[0].content.to_str().startswith("partial")
 
 
+# held output is passed on before it is stored as an answer, so a cut between them repeats it
+@pytest.mark.parametrize("continued_by", ["resume", "respond"])
+@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.asyncio
-async def test_recorded_direct_output_is_not_checked_again() -> None:
+async def test_recorded_direct_output_is_not_checked_again(
+    streaming: bool,
+    continued_by: str,
+) -> None:
     memory, thread = AgentMemory.volatile(), uuid4()
     start = message("start", thread)
     model = ScriptedModel((OUTPUT_A,))
     async with ctx.scope("test", model.state):
         interrupted = guarded(
             hooked(memory, recording=raising_on(is_final)),
-            AgentGuardrails(tools=(Checks().privacy(),)),
+            AgentGuardrails(tools=(Checks().privacy(),), output_streaming=streaming),
             handover,
         )
+        streamed: MutableSequence[Any] = []
         with pytest.raises(Interruption):
-            await collected(interrupted.respond(start))
+            async for chunk in interrupted.respond(start):
+                streamed.append(chunk.to_str())
 
+        assert "".join(streamed) == f"output of {SECRET if streaming else REDACTED}"
         checks = failing(Interruption())
-        guardrails = AgentGuardrails(tools=(checks.safety(),), output=(checks.safety(),))
-        resumed = guarded(memory, guardrails, handover)
-        assert await collected(resumed.resume(thread=thread)) == ""
+        guardrails = AgentGuardrails(
+            tools=(checks.safety(),),
+            output=(checks.safety(),),
+            output_streaming=streaming,
+        )
+        agent = guarded(memory, guardrails, handover)
+        resuming = continued_by == "resume"
+        repeating = agent.resume(thread=thread) if resuming else agent.respond(start)
+        if not streaming:
+            assert await collected(repeating) == f"output of {REDACTED}"
+
+        elif resuming:
+            assert await collected(repeating) == ""
+
+        else:
+            with pytest.raises(AgentMessageHandled):
+                await collected(repeating)
+
+            await collected(agent.resume(thread=thread))
+
         assert await history(memory, thread) == (
             element(start),
             ModelOutput.of(OUTPUT_A),
@@ -497,6 +539,34 @@ async def test_recorded_direct_output_is_not_checked_again() -> None:
 
     assert checks.calls == []
     assert len(model.contexts) == 1
+
+
+# with guardrails of results only as well, the answer of the model is not checked then
+@pytest.mark.asyncio
+async def test_direct_output_is_held_while_events_and_completions_are_not() -> None:
+    emitted: MutableSequence[str] = []
+
+    @tool(name="handover", handling="output")
+    async def progressing(key: str) -> Any:
+        assert emitted == ["about it"]
+        yield TextContent.of(key)
+        yield ProcessingEvent.of("progress")
+        await sleep(0)
+        assert emitted == ["about it", "progress"]
+        yield TextContent.of("!")
+
+    async def streamed() -> None:
+        assert emitted == ["about it"]
+
+    model = ScriptedModel((text("about it"), streamed, OUTPUT_A))
+    agent = guarded(
+        AgentMemory.volatile(), AgentGuardrails(tools=(Checks().privacy(),)), progressing
+    )
+    async with ctx.scope("test", model.state):
+        async for chunk in agent.respond(message("start", uuid4())):
+            emitted.append(chunk.event if isinstance(chunk, ProcessingEvent) else chunk.to_str())
+
+    assert emitted == ["about it", "progress", f"{REDACTED}!"]
 
 
 @pytest.mark.asyncio
@@ -516,7 +586,7 @@ async def test_direct_output_run_again_is_checked() -> None:
             await collected(interrupted.respond(message("start", thread)))
 
         resumed = await collected(guarded(memory, guardrails, repeatable).resume(thread=thread))
-        assert SECRET in resumed
+        assert resumed == f"output of {REDACTED}output of b"
         assert (await history(memory, thread))[-1] == ModelOutput.of(
             MultimodalContent.of(
                 *direct_output(OUTPUT_A, f"output of {REDACTED}").content.parts,
@@ -552,7 +622,8 @@ async def test_direct_output_run_again_follows_the_recorded_one(guard: bool) -> 
         begun = await _interrupted(memory, start)
         # the message is answered by this very call, so repeating it is not refused
         agent = guarded(memory, guardrails, repeatable_handover)
-        assert await collected(agent.respond(start)) == f"output of {SECRET}"
+        streamed = f"output of boutput of {REDACTED}" if guard else f"output of {SECRET}"
+        assert await collected(agent.respond(start)) == streamed
         assert await history(memory, start.thread) == (
             *begun,
             ModelInput.of(response(OUTPUT_A, result), response(OUTPUT_B, "output of b")),
@@ -565,15 +636,21 @@ async def test_direct_output_run_again_follows_the_recorded_one(guard: bool) -> 
         )
 
 
-# what was streamed is not a part of the answer, all of which was given before
+# what was streamed is not a part of the answer, all of which was given before unless it was held
+@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.asyncio
-async def test_repeated_message_is_refused_when_the_output_run_again_is_withheld() -> None:
+async def test_repeated_message_when_the_output_run_again_is_withheld(streaming: bool) -> None:
     memory, start, model = AgentMemory.volatile(), message("start", uuid4()), ScriptedModel()
     async with ctx.scope("test", model.state):
         begun = await _interrupted(memory, start)
-        guardrails = AgentGuardrails(tools=(Checks().safety(),))
-        with pytest.raises(AgentMessageHandled):
-            await collected(guarded(memory, guardrails, repeatable_handover).respond(start))
+        guardrails = AgentGuardrails(tools=(Checks().safety(),), output_streaming=streaming)
+        repeating = guarded(memory, guardrails, repeatable_handover).respond(start)
+        if streaming:
+            with pytest.raises(AgentMessageHandled):
+                await collected(repeating)
+
+        else:
+            assert await collected(repeating) == "output of b"
 
         assert await stored(memory, start.thread) == (
             *begun,
@@ -596,15 +673,16 @@ async def test_repeated_message_is_refused_when_the_output_run_again_is_empty() 
             await collected(guarded(memory, None, empty_handover).respond(start))
 
 
+@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.asyncio
-async def test_agent_used_as_a_tool_hands_over_what_it_streamed() -> None:
+async def test_agent_used_as_a_tool_hands_over_what_it_streamed(streaming: bool) -> None:
     model = ScriptedModel(
         (request("i", "agent_inner_request", task="go"),), (text(SECRET),), (text("done"),)
     )
     inner = Agent.generative(
         AgentIdentity.of(name="inner"),
         instructions="",
-        guardrails=AgentGuardrails(output=(Checks().safety(),)),
+        guardrails=AgentGuardrails(output=(Checks().safety(),), output_streaming=streaming),
     )
     outer = guarded(
         AgentMemory.volatile(), AgentGuardrails(tools=(Checks().privacy(),)), inner.as_tool()
@@ -616,4 +694,4 @@ async def test_agent_used_as_a_tool_hands_over_what_it_streamed() -> None:
     assert isinstance(responses, ModelInput)
     (failed,) = responses.tool_responses
     assert failed.status == "error"
-    assert failed.content.to_str().startswith(REDACTED)
+    assert failed.content.to_str().startswith(REDACTED if streaming else "<error>")

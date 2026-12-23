@@ -659,9 +659,8 @@ class Agent:
         as a stopped request, and only the message and those queued by ``send`` are answered.
 
         Guardrails of the agent check the message before anything is stored or waited for,
-        and each answer after it was streamed. The caller can already have received text
-        that is then blocked or redacted. A blocked answer is not stored and its messages
-        stay unfinished work.
+        and each answer before it is passed on, unless ``AgentGuardrails.output_streaming``
+        is set. A blocked answer is not stored and its messages stay unfinished work.
 
         Parameters
         ----------
@@ -753,7 +752,6 @@ class Agent:
         stream is empty when there is nothing left to do.
 
         Guardrails of the agent check what is produced here, not what was stored before.
-        The caller can already have received text that is then blocked or redacted.
 
         Parameters
         ----------

@@ -589,7 +589,7 @@ runs [guardrails](./Basics.md#guardrails) at three points, with and without memo
 
 - `input` - each message of `respond` and `send`, before it is stored or waits for a turn,
 - `tools` - each tool result, error results included, before it is stored or passed to the model,
-- `output` - each final answer, after it was streamed and before it is stored.
+- `output` - each final answer, before the caller receives it and before it is stored.
 
 Only the guardrails given here run. Without the argument nothing is checked, and guardrails bound in
 the scope are not picked up. `Agent.steps(...)`, Claude Code and Codex agents do not take it.
@@ -647,11 +647,11 @@ async with ctx.scope(
 
 ### What Happens At Each Point
 
-| Point    | Pass                                    | Block                                                                                                   | Failed check                                              |
-| -------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| `input`  | The returned content is stored.         | `respond` or `send` raises the exception of the guardrail; nothing is stored, no model is called.       | The same with `GuardrailsFailure`.                        |
-| `tools`  | The returned content reaches the model. | The model gets a fixed error in place of the result; the turn goes on.                                  | The same, the error says the result could not be checked. |
-| `output` | The returned content is stored.         | `respond` or `resume` raises the exception of the guardrail after the stream; the answer is not stored. | The same with `GuardrailsFailure`.                        |
+| Point    | Pass                                    | Block                                                                                                  | Failed check                                              |
+| -------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
+| `input`  | The returned content is stored.         | `respond` or `send` raises the exception of the guardrail; nothing is stored, no model is called.      | The same with `GuardrailsFailure`.                        |
+| `tools`  | The returned content reaches the model. | The model gets a fixed error in place of the result; the turn goes on.                                 | The same, the error says the result could not be checked. |
+| `output` | The returned content is the answer.     | `respond` or `resume` raises the exception of the guardrail; the answer is neither emitted nor stored. | The same with `GuardrailsFailure`.                        |
 
 `recording` mode lets the content through, so it counts as a pass. A failed check, for example when
 a backend is down, is not a finding: it stops a message or an answer in `recording` mode too. The
@@ -670,43 +670,42 @@ results as input and answers as output.
 A tool with `handling="output"` produces a tool result which is also an answer. It is checked as a
 tool result, by the `tools` and then the `output` guardrails. When the check does not pass, it is
 not the answer: the model gets the error and can answer another way, unless another tool of the same
-round produced the output. The caller has already seen the streamed text.
+round produced the output.
 
 Not checked: instructions, metadata, processing events, reasoning, tool requests with their
 arguments, text the model writes beside tool requests, and content stored earlier.
 
-### Blocked And Redacted Answers
+### Held And Streamed Answers
 
-The answer is streamed while it is generated and checked at its end, so the caller can already have
-received text which is then blocked or redacted. To show nothing of a blocked answer, collect the
-stream and show it only after it ended without an error.
+With `output` guardrails an answer is not streamed while the model writes it. It is held until it
+was checked, then the caller receives the checked version. This changes the latency of the agent:
+
+- The text of each completion is held until the completion ends, as only then it is known whether it
+    is an answer. Text beside tool requests is passed on then, unchecked.
+- The output of `handling="output"` tools is held until all tools of the round have ended, with
+    `tools` guardrails as well.
+- Processing events are never held.
+
+Set `output_streaming=True` to stream everything while it is produced. The caller can then receive
+text which is blocked or redacted afterwards: a blocked answer raises after its text was streamed, a
+redacted one differs from the stored one without a signal, and a blocked result of a
+`handling="output"` tool stays in the stream.
 
 ```python
-from draive import Agent, AgentMessage, ProcessingEvent
-from draive.multimodal import MultimodalContent
+from draive import AgentGuardrails
 
-
-async def checked_reply(
-    agent: Agent,
-    message: AgentMessage,
-) -> MultimodalContent:
-    # a blocked answer raises here, before anything is shown
-    return MultimodalContent.of(
-        *[
-            chunk
-            async for chunk in agent.respond(message)
-            if not isinstance(chunk, ProcessingEvent)
-        ]
-    )
+live: AgentGuardrails = AgentGuardrails(
+    output=(moderation,),  # `moderation` as above
+    output_streaming=True,
+)
 ```
 
-This does not cover everything. A redacted answer differs from the streamed one without a signal:
-the stream holds the original, the history holds the redacted text without the reasoning. A blocked
-result of a `handling="output"` tool raises nothing, and its text stays in the stream.
+A redacted answer is stored without the reasoning of the model, which can repeat the original text.
 
 With memory turns, a blocked answer leaves its messages as
 [unfinished work](#continue-unfinished-work). A retry asks the model again and can pass, and another
-message closes that work.
+message closes that work. When a turn is interrupted after the caller received an answer and before
+it was stored, continuing it gives an answer again.
 
 ### Numbered Placeholders
 
@@ -722,9 +721,10 @@ The agent never restores them.
 
 ### Agents Used As Tools
 
-An [agent used as a tool](#6-expose-agents-as-tools) hands its parent agent the text it streamed,
-blocked and unredacted text included, whatever its own guardrails decided afterwards. The `tools`
-guardrails of the parent check this text, so give the parent the ones it needs.
+An [agent used as a tool](#6-expose-agents-as-tools) hands its parent agent what it emitted. Its own
+`output` guardrails have checked the answer, but not text beside tool requests, and with
+`output_streaming=True` the parent gets blocked and unredacted text as well. The `tools` guardrails
+of the parent check all of it, so give the parent the ones it needs.
 
 ```python
 from draive import Agent, AgentGuardrails, AgentsGroup
@@ -748,8 +748,8 @@ coordinator: Agent = Agent.generative(
 ### Latency And Logs
 
 A point adds the sum of the durations of its guardrails: once per message, once per tool result
-(parallel tools are checked concurrently) and once per answer, before its stream ends. Give backends
-a timeout, because a check of a tool result or an answer holds the turn.
+(parallel tools are checked concurrently) and once per answer, before it is emitted. Give backends a
+timeout, because a check of a tool result or an answer holds the turn.
 
 The agent loop does not log checked content. The exceptions for a message or an answer can carry it
 as an attribute (`content` of safety, moderation and quality exceptions). A `GuardrailsFailure` made

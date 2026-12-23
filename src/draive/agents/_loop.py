@@ -40,6 +40,7 @@ from draive.tools._round import (
     resumed_round,
 )
 from draive.tools.toolbox import request_handling, reruns_interrupted
+from draive.utils import ProcessingEvent
 from draive.utils._tasks import cancellation_requested
 
 __all__ = ("generative_turn",)
@@ -93,15 +94,32 @@ class _Turn:
 
             self.context = context_merged(self.context, (item,))
 
-    async def record_output(
+    def holds(
+        self,
+        *,
+        completing: bool,  # otherwise it is about direct output of tools
+    ) -> bool:
+        if self._guardrails.output_streaming:
+            return False
+
+        return bool(self._guardrails.output) or (not completing and bool(self._guardrails.tools))
+
+    async def checked_output(
         self,
         output: ModelOutput,
         /,
-    ) -> None:
-        if not output.tool_requests:  # only a final output is an answer
-            output = await checked_output(self._guardrails, output)
+        *,
+        held: Sequence[StepOutputChunk],
+    ) -> tuple[ModelOutput, Sequence[StepOutputChunk]]:
+        """The output to record and what is left to emit of it."""
+        if output.tool_requests:  # only a final output is an answer
+            return (output, held)
 
-        await self.record(output)
+        checked: ModelOutput = await checked_output(self._guardrails, output)
+        if checked is output or not held:
+            return (checked, held)
+
+        return (checked, checked.content.parts)
 
     async def record_response(
         self,
@@ -121,25 +139,29 @@ class _Turn:
         await self.record(response)
         return response
 
-    async def record_direct_output(
+    def checked_direct_output(
         self,
-        streamed: ModelOutput,
+        produced: ModelOutput,
         /,
         *,
         recorded: Sequence[MultimodalContentPart],
-    ) -> None:
+    ) -> tuple[ModelOutput | None, Sequence[StepOutputChunk]]:
+        """The output to record, if any, and what is left to emit of it."""
         if not self._guardrails.tools and not self._guardrails.output:
-            return await self.record(streamed)
+            return (produced, ())
 
-        # what was streamed is not checked, the responses recorded before are
+        # what was produced is not checked, the responses recorded before are
         added: MutableSequence[MultimodalContentPart] = [
             *recorded_direct_output(self._toolbox, self.context)
         ]
         for part in recorded:  # it goes first, whatever the order of requests is
             added.remove(part)
 
-        if recorded or added:  # otherwise the responses are left to the model
-            await self.record(ModelOutput.of(MultimodalContent.of(*recorded, *added)))
+        if not recorded and not added:
+            return (None, ())  # the responses are left to the model
+
+        output: ModelOutput = ModelOutput.of(MultimodalContent.of(*recorded, *added))
+        return (output, output.content.parts if self.holds(completing=False) else ())
 
     async def finish(self) -> bool:
         """Tells if the turn has ended, otherwise there are new messages to answer."""
@@ -214,7 +236,7 @@ async def generative_turn(
                             extra={},
                             recording=turn.record_response,
                         ),
-                        recorded=(),
+                        recorded=None,
                     )
                     try:
                         async for item in round_stream:
@@ -275,9 +297,11 @@ async def _continued_round(
         finally:
             await tools_stream.aclose()
 
-        # not what was streamed, guardrails could have withheld it
-        emitted = _filled_parts(_last_output(turn.context).content) != _filled_parts(
-            MultimodalContent.of(*recorded)
+        # Not what was streamed, guardrails could have withheld it. Held output is emitted whole,
+        # what was recorded before the interruption included.
+        emitted = turn.holds(completing=False) or (
+            _filled_parts(_last_output(turn.context).content)
+            != _filled_parts(MultimodalContent.of(*recorded))
         )
 
     # The memory refuses a message with a stored answer. The answer could also be only due,
@@ -292,22 +316,44 @@ async def _recorded_round(
     round_stream: AsyncGenerator[RoundItem],
     /,
     *,
-    recorded: Sequence[MultimodalContentPart],  # direct output from before the round
+    recorded: Sequence[MultimodalContentPart] | None,  # None ahead of a completion
 ) -> AsyncGenerator[StepOutputChunk]:
     # The round does not advance until the next item is requested. That is what stores the output
     # of the model before any of its tools can start, keep recording it ahead of the next item.
-    responded: bool = False
+    # Content is always passed on before it is stored as an answer, or an interruption between
+    # them would lose it.
+    completing: bool = recorded is None
+    held: MutableSequence[StepOutputChunk] = []
     try:
         async for item in round_stream:
             match item:
-                case ModelOutput() if responded:
-                    await turn.record_direct_output(item, recorded=recorded)
-
                 case ModelOutput():
-                    await turn.record_output(item)
+                    output: ModelOutput | None
+                    remaining: Sequence[StepOutputChunk]
+                    if completing:
+                        output, remaining = await turn.checked_output(item, held=held)
+
+                    else:
+                        output, remaining = turn.checked_direct_output(
+                            item,
+                            recorded=recorded or (),
+                        )
+
+                    completing = False
+                    for chunk in remaining:
+                        yield chunk
+
+                    if output is not None:
+                        await turn.record(output)
 
                 case ModelInput():
-                    responded = True  # each response was recorded when its tool ended
+                    pass  # each response was recorded when its tool ended
+
+                case ProcessingEvent() | ModelToolResponse():
+                    yield item
+
+                case _ if turn.holds(completing=completing):
+                    held.append(item)  # direct output is emitted from the responses instead
 
                 case _:
                     yield item

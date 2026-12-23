@@ -498,8 +498,9 @@ async def test_cancelled_check_of_a_message_is_a_cancellation() -> None:
 # --- answers ---
 
 
+@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.asyncio
-async def test_answer_is_checked_after_it_was_streamed() -> None:
+async def test_answer_is_checked_after_it_was_streamed(streaming: bool) -> None:
     checking, unblocked = Event(), Event()
 
     async def hold(content: str) -> None:
@@ -514,13 +515,17 @@ async def test_answer_is_checked_after_it_was_streamed() -> None:
         recorded.append(item)
 
     checks = Checks(hold)
-    agent = guarded(hooked(memory, recording=record), AgentGuardrails(output=(checks.safety(),)))
+    agent = guarded(
+        hooked(memory, recording=record),
+        AgentGuardrails(output=(checks.safety(),), output_streaming=streaming),
+    )
     model = ScriptedModel((text("first "), text("second")))
     async with ctx.scope("test", model.state), timeout(5):
         streamed: MutableSequence[str] = []
 
         async def consume() -> None:
             async for chunk in agent.respond(start):
+                assert recorded == []  # an interruption must not lose what was stored
                 streamed.append(chunk.to_str())
 
         task = create_task(consume())
@@ -528,11 +533,12 @@ async def test_answer_is_checked_after_it_was_streamed() -> None:
         for _ in range(10):
             await sleep(0)
 
-        assert streamed == ["first ", "second"]
+        assert streamed == (["first ", "second"] if streaming else [])
         assert not task.done()
         assert recorded == []
         unblocked.set()
         await task
+        assert streamed == ["first ", "second"]
         assert recorded == [answer("first second")]
 
     assert checks.calls == ["first second"]
@@ -557,8 +563,9 @@ async def test_each_answer_of_a_turn_is_checked() -> None:
     assert checks.calls == ["first ", SECRET]
 
 
+@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.asyncio
-async def test_redacted_answer_is_stored_without_reasoning() -> None:
+async def test_redacted_answer_is_stored_without_reasoning(streaming: bool) -> None:
     memory, thread = AgentMemory.volatile(), uuid4()
     start = message("start", thread)
     recorded: MutableSequence[Any] = []
@@ -566,12 +573,16 @@ async def test_redacted_answer_is_stored_without_reasoning() -> None:
     async def record(item: Any) -> None:
         recorded.append(item)
 
-    agent = guarded(hooked(memory, recording=record), AgentGuardrails(output=(Checks().privacy(),)))
+    agent = guarded(
+        hooked(memory, recording=record),
+        AgentGuardrails(output=(Checks().privacy(),), output_streaming=streaming),
+    )
     model = ScriptedModel(
         (ModelReasoningChunk.of(text(f"about {SECRET}")), text(f"it is {SECRET}")),
     )
     async with ctx.scope("test", model.state):
-        assert await collected(agent.respond(start)) == f"it is {SECRET}"
+        emitted = f"it is {SECRET if streaming else REDACTED}"
+        assert await collected(agent.respond(start)) == emitted
         assert await history(memory, thread) == (element(start), answer(f"it is {REDACTED}"))
 
     assert recorded == [answer(f"it is {REDACTED}")]
@@ -598,6 +609,29 @@ async def test_unchanged_answer_is_stored_as_it_came(mode: Any) -> None:
 
     assert histories[0][1:] == histories[1][1:]
     assert "thought" in dumped(histories[1:])
+
+
+# known only when the completion ends, text beside tool requests is not an answer
+@pytest.mark.asyncio
+async def test_text_beside_tool_requests_is_held_and_emitted_unchecked() -> None:
+    checks, emitted = Checks(), []
+
+    @tool(name="lookup")
+    async def looking(key: str) -> str:
+        assert emitted == [f"about {SECRET}"]  # its output was stored after it was passed on
+        return "result"
+
+    async def nothing_emitted() -> None:
+        assert emitted == []
+
+    model = ScriptedModel((text(f"about {SECRET}"), nothing_emitted, REQUEST), (text("done"),))
+    agent = guarded(AgentMemory.volatile(), AgentGuardrails(output=(checks.privacy(),)), looking)
+    async with ctx.scope("test", model.state):
+        async for chunk in agent.respond(message("start", uuid4())):
+            emitted.append(chunk.to_str())
+
+    assert emitted == [f"about {SECRET}", "done"]
+    assert checks.calls == ["done"]
 
 
 @pytest.mark.asyncio
@@ -739,8 +773,8 @@ async def test_memory_without_turns(custom: bool) -> None:
             lookup,
             handover,
         )
-        assert await collected(agent.respond(message(SECRET, uuid4()))) == f"{SECRET} answer"
-        assert await collected(agent.respond(message(SECRET, uuid4()))) == f"{SECRET} output of o"
+        assert await collected(agent.respond(message(SECRET, uuid4()))) == f"{REDACTED} answer"
+        assert await collected(agent.respond(message(SECRET, uuid4()))) == f"{REDACTED} output of o"
         assert len(model.contexts) == 3
         assert len(remembered) == (2 if custom else 0)
         if custom:
@@ -749,7 +783,8 @@ async def test_memory_without_turns(custom: bool) -> None:
 
         blocking = guarded(memory, AgentGuardrails(output=(Checks().safety(),)))
         with pytest.raises(GuardrailsSafetyException):
-            await collected(blocking.respond(message("start", uuid4())))
+            async for chunk in blocking.respond(message("start", uuid4())):
+                pytest.fail(f"emitted {chunk}")
 
     assert len(remembered) == (2 if custom else 0)
     assert SECRET not in dumped((*model.contexts, *remembered))
