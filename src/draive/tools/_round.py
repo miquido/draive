@@ -24,11 +24,7 @@ from draive.models import (
     model_output_blocks,
 )
 from draive.models._context import (
-    ContextAwaitingModel,
-    ContextAwaitingTools,
-    ContextComplete,
     ContextPairing,
-    context_continuation,
     context_paired,
     context_pairing,
 )
@@ -165,25 +161,18 @@ def tools_round(
 
 def resumed_round(
     toolbox: Toolbox,
-    context: ModelContext,
+    requests: Collection[ModelToolRequest],
     /,
     *,
+    recorded: Sequence[MultimodalContentPart],
     recording: ToolResponseRecording,
 ) -> AsyncGenerator[ToolsRoundItem]:
-    # Completes the last round of the context as tools_round does. Only the requests without
-    # a response are resumed, the output of the others is not streamed again, but it is a part
-    # of the direct output.
-    unanswered: Sequence[ModelToolRequest] = ()
-    match context_continuation(context):
-        case ContextAwaitingTools() as awaiting:
-            unanswered = awaiting.requests
-
-        case ContextAwaitingModel() | ContextComplete():
-            pass  # nothing to resume, but the direct output can be missing
-
+    # Completes an interrupted round as tools_round does. The requests are the ones without
+    # a response, the output of the others is recorded - it is not streamed again, but it is
+    # a part of the direct output.
     return _tools_round(
-        resumed_requests(toolbox, unanswered, recording=recording),
-        recorded_parts=recorded_direct_output(toolbox, context),
+        resumed_requests(toolbox, requests, recording=recording),
+        recorded_parts=recorded,
     )
 
 

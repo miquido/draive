@@ -247,10 +247,26 @@ async def _continued_round(
     emitted: bool = False
     if _last_output(turn.context).tool_requests:
         recorded: Sequence[MultimodalContentPart] = recorded_direct_output(toolbox, turn.context)
-        _log_interrupted_calls(turn.context, thread=thread, toolbox=toolbox)
+        continuation: ContextContinuation = context_continuation(turn.context)
+        # none when all of them have ended, then only what follows them is missing
+        interrupted: Sequence[ModelToolRequest] = (
+            continuation.requests if isinstance(continuation, ContextAwaitingTools) else ()
+        )
+        if interrupted:
+            rerun: int = sum(reruns_interrupted(toolbox, request) for request in interrupted)
+            ctx.log_info(
+                f"Interrupted tool calls of agent {thread.agent_uri} thread {thread.identifier}"
+                f" - reported: {len(interrupted) - rerun}, rerun: {rerun}"
+            )
+
         tools_stream: AsyncGenerator[StepOutputChunk] = _recorded_round(
             turn,
-            resumed_round(toolbox, turn.context, recording=turn.record_response),
+            resumed_round(
+                toolbox,
+                interrupted,
+                recorded=recorded,
+                recording=turn.record_response,
+            ),
             recorded=recorded,
         )
         try:
@@ -314,24 +330,3 @@ def _last_output(context: ModelContext, /) -> ModelOutput:
 
 def _filled_parts(content: MultimodalContent, /) -> Sequence[MultimodalContentPart]:
     return tuple(part for part in content.parts if not isinstance(part, TextContent) or part.text)
-
-
-def _log_interrupted_calls(
-    context: ModelContext,
-    /,
-    *,
-    thread: AgentThread,
-    toolbox: Toolbox,
-) -> None:
-    continuation: ContextContinuation = context_continuation(context)
-    interrupted: Sequence[ModelToolRequest] = (
-        continuation.requests if isinstance(continuation, ContextAwaitingTools) else ()
-    )
-    if not interrupted:
-        return  # all of them have ended, only what follows is missing
-
-    rerun: int = sum(reruns_interrupted(toolbox, request) for request in interrupted)
-    ctx.log_info(
-        f"Interrupted tool calls of agent {thread.agent_uri} thread {thread.identifier}"
-        f" - reported: {len(interrupted) - rerun}, rerun: {rerun}"
-    )
