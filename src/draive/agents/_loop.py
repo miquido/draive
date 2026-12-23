@@ -379,7 +379,11 @@ async def _recorded_round(
 
                     if output is not None:
                         await turn.record(output)
-                        turn.answered = turn.emitted and not output.tool_requests
+                        # an answer completed here counts even when empty, one only stored now
+                        # was passed on by the interrupted turn
+                        turn.answered = not output.tool_requests and (
+                            recorded is None or turn.emitted
+                        )
 
                 case ModelInput():
                     pass  # each response was recorded when its tool ended

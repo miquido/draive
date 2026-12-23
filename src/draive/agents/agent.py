@@ -1019,7 +1019,7 @@ def agent_sending_tool(
         agent: str | None = None,
     ) -> AsyncGenerator[ToolOutputChunk]:
         selected: Agent = resolve(agent)
-        if not answer:
+        if not answer and "answer" in properties:  # models can pass what they were not offered
             yield TextContent.of(await _sent_message(selected, message))
             return
 

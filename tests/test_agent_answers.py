@@ -90,13 +90,14 @@ async def test_event_precedes_each_further_answer(held: bool) -> None:
     assert received == ["about it", "first", (c,), "second", "output of o", (b, a), "third"]
 
 
+@pytest.mark.parametrize("ahead", [(), ("checking",)])
 @pytest.mark.asyncio
-async def test_empty_answers_keep_the_boundaries() -> None:
+async def test_empty_answers_keep_the_boundaries(ahead: Sequence[str]) -> None:
     memory, thread = AgentMemory.volatile(), uuid4()
     start, second, third = (message(name, thread) for name in ("start", "second", "third"))
     agent = agent_with(memory, lookup)
     model = ScriptedModel(
-        (text("checking"), LOOKUP),
+        *(((*map(text, ahead), LOOKUP),) if ahead else ()),
         (lambda: agent.send(second),),
         (lambda: agent.send(third),),
         (text("done"),),
@@ -104,7 +105,7 @@ async def test_empty_answers_keep_the_boundaries() -> None:
     async with ctx.scope("test", model.state):
         received = await _received(agent.respond(start))
 
-    assert received == ["checking", (str(second.identifier),), (str(third.identifier),), "done"]
+    assert received == [*ahead, (str(second.identifier),), (str(third.identifier),), "done"]
 
 
 @pytest.mark.asyncio

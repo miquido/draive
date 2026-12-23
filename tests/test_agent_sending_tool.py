@@ -40,6 +40,7 @@ from tests._agent_turns import (
     Interruption,
     MemoryFactory,
     Script,
+    ScriptedModel,
     collected,
     history,
     hooked,
@@ -500,6 +501,22 @@ def test_answer_is_an_argument_only_when_it_can_be_chosen() -> None:
 
     handover = AgentsGroup.of(receiving).as_tool(handling="output")
     assert _properties(handover) == ("agent", "message")
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.asyncio
+async def test_handover_waits_whatever_the_model_adds(grouped: bool) -> None:
+    receiving = Agent.generative("receiving", instructions="", memory=AgentMemory.volatile())
+    handover: Tool = (
+        AgentsGroup.of(receiving).as_tool(handling="output")
+        if grouped
+        else receiving.as_tool(handling="output")
+    )
+    selection: Mapping[str, Any] = {"agent": "receiving"} if grouped else {}
+    async with ctx.scope("test", ScriptedModel((text("answered"),)).state):
+        parts = [part async for part in handover.call(message="m", answer=False, **selection)]
+
+    assert [part.to_str() for part in parts] == ["answered"]
 
 
 @pytest.mark.asyncio
