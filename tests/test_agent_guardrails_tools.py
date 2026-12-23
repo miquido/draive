@@ -26,7 +26,6 @@ from draive.models import (
 )
 from draive.models._context import interruption_response
 from draive.multimodal import MultimodalContent, TextContent
-from draive.steps import StepState
 from draive.tools import Toolbox, ToolError, tool
 from tests._agent_guardrails import (
     BLOCKED_RESULT,
@@ -119,18 +118,24 @@ async def test_turn_stream_holds_checked_responses_only(
     requested: ModelToolRequest,
     blocking: bool,
 ) -> None:
-    # everything the loop yields, tool responses and state updates included
+    # everything the loop yields and stores, tool responses included
     checks = Checks()
     model, start = ScriptedModel((requested,), (text("done"),)), message("start", uuid4())
     responses: MutableSequence[ModelToolResponse] = []
-    contexts: MutableSequence[ModelContext] = []
-    async with ctx.scope("test", model.state):
+    recorded: MutableSequence[Any] = []
+
+    async def instructions() -> str:
+        return ""
+
+    async def record(item: Any) -> None:
+        recorded.append(item)
+
+    async with ctx.scope("test", model.state, probe(start.thread)):
         async for item in generative_turn(
-            StepState.of((element(start),)),
+            element(start),
             identity=IDENTITY,
-            thread=probe(start.thread),
-            memory=AgentMemory.volatile(),
-            instructions="",
+            memory=hooked(AgentMemory.volatile(), recording=record),
+            instructions=instructions,
             toolbox=Toolbox.of(lookup, handover),
             output="auto",
             max_iterations=None,
@@ -141,14 +146,11 @@ async def test_turn_stream_holds_checked_responses_only(
             if isinstance(item, ModelToolResponse):
                 responses.append(item)
 
-            elif isinstance(item, StepState):
-                contexts.append(item.context)
-
     (delivered,) = responses
     kind = "result" if requested is REQUEST_A else "output"
     assert delivered.content.to_str() == (BLOCKED_RESULT if blocking else f"{kind} of {REDACTED}")
     # the arguments of the request hold it and are not checked
-    held = [item for context in contexts for item in context if not is_requesting(item)]
+    held = [item for item in recorded if not is_requesting(item)]
     assert held
     assert SECRET not in dumped((held,))
 

@@ -28,7 +28,6 @@ from draive.agents.types import (
     AgentUnsupported,
 )
 from draive.models import (
-    ModelContext,
     ModelInstructions,
     ModelOutputSelection,
     ModelReasoningChunk,
@@ -44,7 +43,7 @@ from draive.multimodal import (
     TemplatesRepository,
 )
 from draive.skills import Skill
-from draive.steps import Step, StepOutputChunk, StepState, StepStream
+from draive.steps import Step, StepOutputChunk
 from draive.tools import Tool, Toolbox, tool
 from draive.tools.types import ToolOutputChunk
 from draive.utils import ProcessingEvent
@@ -401,8 +400,10 @@ class Agent:
         guardrails: AgentGuardrails | None,
     ) -> Self:
         used_guardrails: AgentGuardrails = guardrails or AgentGuardrails()
-        pipeline: Step = Step.sequence(
-            _generative_step(
+
+        def turn(message: ModelInput | None, /) -> AsyncGenerator[StepOutputChunk]:
+            return generative_turn(
+                message,
                 identity=identity,
                 instructions=instructions,
                 toolbox=toolbox,
@@ -411,21 +412,20 @@ class Agent:
                 max_iterations=max_iterations,
                 guardrails=used_guardrails,
             )
-        )
 
         async def send(message: AgentMessage) -> None:
             element: ModelInput = await _message_input(message, used_guardrails.input)
             await memory.enqueue(current_thread(), element)
 
         def resume() -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
-            return _visible_output(pipeline, ())  # there is no message to answer
+            return _visible_output(turn(None))
 
         async def discard() -> None:
             await memory.discard(current_thread())
 
         return cls(
             identity=identity,
-            executing=_message_executing(pipeline, used_guardrails.input),
+            executing=_message_executing(turn, used_guardrails.input),
             sending=send if memory.supports_turns else None,
             resuming=resume if memory.supports_turns else None,
             discarding=discard if memory.supports_turns else None,
@@ -511,9 +511,11 @@ class Agent:
         else:
             identity = agent
 
+        pipeline: Step = Step.sequence(step, *steps)
+
         return cls(
             identity=identity,
-            executing=_message_executing(Step.sequence(step, *steps), ()),
+            executing=_message_executing(lambda message: pipeline.stream((message,)), ()),
         )
 
     __slots__ = (
@@ -990,56 +992,6 @@ def _agent_tool_name(
             return f"agent_{sub(r'[^A-Za-z0-9_-]+', '_', agent_name).strip('_-')}_handover"
 
 
-def _generative_step(
-    *,
-    identity: AgentIdentity,
-    instructions: Callable[[], Awaitable[ModelInstructions]],
-    toolbox: Toolbox,
-    memory: AgentMemory,
-    output: ModelOutputSelection,
-    max_iterations: int | None,
-    guardrails: AgentGuardrails,
-) -> Step:
-    async def step(
-        state: StepState,
-    ) -> StepStream:
-        async with ctx.scope("agent.generative"):
-            resolved_instructions: ModelInstructions = await instructions()
-
-            thread: AgentThread = current_thread()
-
-            memory_tools: Sequence[Tool] | None = await memory.prepare(
-                thread=thread,
-                instructions=resolved_instructions,
-            )
-            agent_tools: Toolbox
-            if memory_tools:  # skip empty to avoid pointless toolbox copy
-                agent_tools = toolbox.with_tools(*memory_tools)
-
-            else:
-                agent_tools = toolbox
-
-            turn_stream: StepStream = generative_turn(
-                state,
-                identity=identity,
-                thread=thread,
-                memory=memory,
-                instructions=resolved_instructions,
-                toolbox=agent_tools,
-                output=output,
-                max_iterations=max_iterations,
-                guardrails=guardrails,
-            )
-            try:
-                async for chunk in turn_stream:
-                    yield chunk
-
-            finally:
-                await turn_stream.aclose()
-
-    return Step(step)
-
-
 async def _message_input(
     message: AgentMessage,
     guardrails: Sequence[AgentGuardrail],
@@ -1053,7 +1005,7 @@ async def _message_input(
 
 
 def _message_executing(
-    pipeline: Step,
+    streaming: Callable[[ModelInput], AsyncGenerator[StepOutputChunk]],
     guardrails: Sequence[AgentGuardrail],
     /,
 ) -> AgentExecuting:
@@ -1061,8 +1013,7 @@ def _message_executing(
         message: AgentMessage,
     ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
         output_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = _visible_output(
-            pipeline,
-            (await _message_input(message, guardrails),),
+            streaming(await _message_input(message, guardrails)),
         )
         try:
             async for chunk in output_stream:
@@ -1075,30 +1026,18 @@ def _message_executing(
 
 
 async def _visible_output(
-    step: Step,
-    context: ModelContext,
+    output_stream: AsyncGenerator[StepOutputChunk],
     /,
 ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
-    steps_stream: AsyncGenerator[StepOutputChunk] = step.stream(context)
     try:
-        async for chunk in steps_stream:
-            if isinstance(chunk, ModelReasoningChunk):
-                continue  # skip reasoning
+        async for chunk in output_stream:
+            if isinstance(chunk, ModelReasoningChunk | ModelToolRequest | ModelToolResponse):
+                continue  # only content and events are visible
 
-            elif isinstance(chunk, ProcessingEvent):
-                yield chunk  # pass events
-
-            elif isinstance(chunk, ModelToolRequest):
-                continue  # skip tools within output
-
-            elif isinstance(chunk, ModelToolResponse):
-                continue  # skip tools within output
-
-            else:
-                yield chunk  # pass content
+            yield chunk
 
     finally:
-        await steps_stream.aclose()
+        await output_stream.aclose()
 
 
 async def _executed_within[Result](

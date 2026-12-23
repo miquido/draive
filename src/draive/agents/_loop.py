@@ -1,12 +1,12 @@
 from asyncio import CancelledError, Lock
-from collections.abc import AsyncGenerator, MutableSequence, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, MutableSequence, Sequence
 from typing import final
 
 from haiway import ctx
 
 from draive.agents._guardrails import checked_output, checked_response
 from draive.agents._turns import is_answered, message_handled, message_identifier
-from draive.agents.state import AgentMemory
+from draive.agents.state import AgentMemory, current_thread
 from draive.agents.types import (
     AgentException,
     AgentGuardrails,
@@ -32,8 +32,8 @@ from draive.models.types import (
     ModelToolResponse,
 )
 from draive.multimodal import MultimodalContent, MultimodalContentPart, TextContent
-from draive.steps import StepState, StepStream
-from draive.tools import Toolbox
+from draive.steps import StepOutputChunk
+from draive.tools import Tool, Toolbox
 from draive.tools._round import (
     ToolsRoundItem,
     model_round,
@@ -42,12 +42,9 @@ from draive.tools._round import (
     tools_round,
 )
 from draive.tools.toolbox import request_handling, reruns_interrupted
-from draive.utils import ProcessingEvent
 from draive.utils._tasks import cancellation_requested
 
 __all__ = ("generative_turn",)
-
-type _OutputItem = ModelOutputChunk | ModelToolResponse | ProcessingEvent
 
 
 @final
@@ -159,79 +156,79 @@ class _Turn:
 
 
 async def generative_turn(
-    state: StepState,
+    message: ModelInput | None,  # None when only continuing the stored work
     /,
     *,
     identity: AgentIdentity,
-    thread: AgentThread,
-    memory: AgentMemory,
-    instructions: ModelInstructions,
+    instructions: Callable[[], Awaitable[ModelInstructions]],
     toolbox: Toolbox,
+    memory: AgentMemory,
     output: ModelOutputSelection,
     max_iterations: int | None,
     guardrails: AgentGuardrails,
-) -> StepStream:
-    # the state holds the message to answer, nothing when only continuing the stored work
-    message: ModelInput | None = next(
-        (element for element in state.context if isinstance(element, ModelInput)),
-        None,
-    )
-    context: ModelContext = await memory.begin(thread, message)
-    try:  # the turn is owned from now on, whatever happens it has to be released
-        turn: _Turn = _Turn(
-            memory,
-            thread,
-            context,
-            toolbox=toolbox,
-            guardrails=guardrails,
+) -> AsyncGenerator[StepOutputChunk]:
+    async with ctx.scope("agent.generative"):
+        resolved_instructions: ModelInstructions = await instructions()
+        thread: AgentThread = current_thread()
+        memory_tools: Sequence[Tool] | None = await memory.prepare(
+            thread=thread,
+            instructions=resolved_instructions,
         )
-        round_stream: AsyncGenerator[_OutputItem]
-        # without turns there is no interrupted work, a completion always follows the message
-        unfinished: bool = True
-        if memory.supports_turns:
-            round_stream = _continued_round(turn, message, thread=thread, toolbox=toolbox)
-            try:
-                async for item in round_stream:
-                    yield item
+        if memory_tools:  # skip empty to avoid pointless toolbox copy
+            toolbox = toolbox.with_tools(*memory_tools)
 
-            finally:
-                await round_stream.aclose()
-
-            if turn.context is not context:  # replaced only when the round stored something
-                yield state.replacing_context(turn.context)
-
-            unfinished = _is_unfinished(turn.context)
-
-        iteration: int = 0
-        while unfinished or not await turn.finish():
-            if max_iterations is not None and iteration >= max_iterations:
-                raise AgentException(
-                    f"Agent `{identity.name}` exceeded the limit of "
-                    f"{max_iterations} completion iterations"
-                )
-
-            async with ctx.scope(f"agent.generative.turn_{iteration}"):
-                await turn.receive()
-                completion_stream: StepStream = _completion_round(
-                    state,
-                    turn,
-                    instructions=instructions,
-                    toolbox=toolbox,
-                    output=output,
-                    iteration=iteration,
-                )
+        context: ModelContext = await memory.begin(thread, message)
+        try:  # the turn is owned from now on, whatever happens it has to be released
+            turn: _Turn = _Turn(
+                memory,
+                thread,
+                context,
+                toolbox=toolbox,
+                guardrails=guardrails,
+            )
+            round_stream: AsyncGenerator[StepOutputChunk]
+            # without turns there is no interrupted work, a completion always follows the message
+            unfinished: bool = True
+            if memory.supports_turns:
+                round_stream = _continued_round(turn, message, thread=thread, toolbox=toolbox)
                 try:
-                    async for item in completion_stream:
+                    async for item in round_stream:
                         yield item
 
                 finally:
-                    await completion_stream.aclose()
+                    await round_stream.aclose()
 
-            unfinished = _is_unfinished(turn.context)
-            iteration += 1
+                unfinished = _is_unfinished(turn.context)
 
-    finally:
-        memory.release(thread)
+            iteration: int = 0
+            while unfinished or not await turn.finish():
+                if max_iterations is not None and iteration >= max_iterations:
+                    raise AgentException(
+                        f"Agent `{identity.name}` exceeded the limit of "
+                        f"{max_iterations} completion iterations"
+                    )
+
+                async with ctx.scope(f"agent.generative.turn_{iteration}"):
+                    await turn.receive()
+                    round_stream = _completion_round(
+                        turn,
+                        instructions=resolved_instructions,
+                        toolbox=toolbox,
+                        output=output,
+                        iteration=iteration,
+                    )
+                    try:
+                        async for item in round_stream:
+                            yield item
+
+                    finally:
+                        await round_stream.aclose()
+
+                unfinished = _is_unfinished(turn.context)
+                iteration += 1
+
+        finally:
+            memory.release(thread)
 
 
 async def _continued_round(
@@ -241,13 +238,13 @@ async def _continued_round(
     *,
     thread: AgentThread,
     toolbox: Toolbox,
-) -> AsyncGenerator[_OutputItem]:
+) -> AsyncGenerator[StepOutputChunk]:
     # Completes the round the previous turn was interrupted in, if any.
     emitted: bool = False
     if _last_output(turn.context).tool_requests:
         recorded: Sequence[MultimodalContentPart] = recorded_direct_output(toolbox, turn.context)
         _log_interrupted_calls(turn.context, thread=thread, toolbox=toolbox)
-        tools_stream: AsyncGenerator[_OutputItem] = _recorded_round(
+        tools_stream: AsyncGenerator[StepOutputChunk] = _recorded_round(
             turn,
             resumed_round(toolbox, turn.context, recording=turn.record_response),
             recorded=recorded,
@@ -272,7 +269,6 @@ async def _continued_round(
 
 
 async def _completion_round(
-    state: StepState,
     turn: _Turn,
     /,
     *,
@@ -280,7 +276,7 @@ async def _completion_round(
     toolbox: Toolbox,
     output: ModelOutputSelection,
     iteration: int,
-) -> StepStream:
+) -> AsyncGenerator[StepOutputChunk]:
     ctx.log_debug("Generating completion...")
     requests: Sequence[ModelToolRequest] = ()
     model_stream: AsyncGenerator[ModelOutputChunk | ModelOutput] = model_round(
@@ -297,7 +293,6 @@ async def _completion_round(
                 # turn - it is stored before any of its tools can start
                 await turn.record_output(item)
                 requests = item.tool_requests
-                yield state.replacing_context(turn.context)
 
             else:
                 yield item
@@ -309,7 +304,7 @@ async def _completion_round(
         return  # final output
 
     ctx.log_debug("...handling tool requests...")
-    tools_stream: AsyncGenerator[_OutputItem] = _recorded_round(
+    tools_stream: AsyncGenerator[StepOutputChunk] = _recorded_round(
         turn,
         tools_round(toolbox, requests, recording=turn.record_response),
         recorded=(),
@@ -321,8 +316,6 @@ async def _completion_round(
     finally:
         await tools_stream.aclose()
 
-    yield state.replacing_context(turn.context)
-
 
 async def _recorded_round(
     turn: _Turn,
@@ -330,7 +323,7 @@ async def _recorded_round(
     /,
     *,
     recorded: Sequence[MultimodalContentPart],  # direct output from before the round
-) -> AsyncGenerator[_OutputItem]:
+) -> AsyncGenerator[StepOutputChunk]:
     try:
         async for item in tools_stream:
             match item:

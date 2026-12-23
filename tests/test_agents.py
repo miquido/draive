@@ -629,13 +629,14 @@ def test_generative_agent_accepts_unlimited_iterations() -> None:
 
 
 @pytest.mark.asyncio
-async def test_generative_step_requires_agent_thread() -> None:
-    from draive.agents.agent import _generative_step  # pyright: ignore[reportPrivateUsage]
+async def test_generative_turn_requires_agent_thread() -> None:
+    from draive.agents._loop import generative_turn
 
     async def instructions() -> str:
         return "Use tools"
 
-    step = _generative_step(
+    stream = generative_turn(
+        None,
         identity=AgentIdentity.of(name="helper"),
         instructions=instructions,
         toolbox=Toolbox.empty,
@@ -646,6 +647,6 @@ async def test_generative_step_requires_agent_thread() -> None:
     )
     async with ctx.scope("test"):  # no AgentThread bound
         with pytest.raises(AgentException, match="agent steps and memory operations") as raised:
-            _ = [chunk async for chunk in step.stream()]
+            _ = [chunk async for chunk in stream]
 
     assert isinstance(raised.value.__cause__, ContextStateMissing)
