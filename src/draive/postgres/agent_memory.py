@@ -282,14 +282,12 @@ class _PostgresThreads:
     async def acquire(
         self,
         thread: AgentThread,
-        **extra: Any,
     ) -> None:
         await self._gate.acquire(thread)
 
     def release(
         self,
         thread: AgentThread,
-        **extra: Any,
     ) -> None:
         self._gate.release(thread)
 
@@ -297,7 +295,6 @@ class _PostgresThreads:
         self,
         thread: AgentThread,
         message: ModelInput | None,
-        **extra: Any,
     ) -> ModelContext:
         self._gate.ensure_owned(thread)
         async with _locked_transaction(thread) as connection:
@@ -330,7 +327,6 @@ class _PostgresThreads:
     async def receive(
         self,
         thread: AgentThread,
-        **extra: Any,
     ) -> Sequence[ModelInput]:
         self._gate.ensure_owned(thread)
         async with _locked_transaction(thread) as connection:
@@ -340,7 +336,6 @@ class _PostgresThreads:
         self,
         thread: AgentThread,
         *items: ModelOutput | ModelToolResponse,
-        **extra: Any,
     ) -> None:
         self._gate.ensure_owned(thread)
         async with _locked_transaction(thread) as connection:
@@ -351,7 +346,6 @@ class _PostgresThreads:
         self,
         thread: AgentThread,
         context: ModelContext,
-        **extra: Any,
     ) -> Sequence[ModelInput]:
         self._gate.ensure_owned(thread)
         async with _locked_transaction(thread) as connection:
@@ -389,7 +383,6 @@ class _PostgresThreads:
         self,
         thread: AgentThread,
         message: ModelInput,
-        **extra: Any,
     ) -> None:
         identifier: str | None = message_identifier(message)
         async with _locked_transaction(thread) as connection:
@@ -468,7 +461,6 @@ class _PostgresThreads:
     async def discard(
         self,
         thread: AgentThread,
-        **extra: Any,
     ) -> None:
         self._gate.ensure_owned(thread)
         async with _locked_transaction(thread) as connection:

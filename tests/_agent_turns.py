@@ -182,10 +182,10 @@ def hooked(
 ) -> AgentMemory:
     """The memory calling back before and after records, before finish and after receive."""
 
-    async def acquiring(thread: AgentThread, **extra: Any) -> None:
+    async def acquiring(thread: AgentThread) -> None:
         pass  # part of begin and discard
 
-    async def record(thread: AgentThread, *items: Recorded, **extra: Any) -> None:
+    async def record(thread: AgentThread, *items: Recorded) -> None:
         for item in items:
             await recording(item)
 
@@ -193,13 +193,11 @@ def hooked(
         for item in items:
             await recorded(item)
 
-    async def finish(
-        thread: AgentThread, context: ModelContext, **extra: Any
-    ) -> Sequence[ModelInput]:
+    async def finish(thread: AgentThread, context: ModelContext) -> Sequence[ModelInput]:
         await finishing(context)
         return await memory.finish(thread, context)
 
-    async def receive(thread: AgentThread, **extra: Any) -> Sequence[ModelInput]:
+    async def receive(thread: AgentThread) -> Sequence[ModelInput]:
         messages: Sequence[ModelInput] = await memory.receive(thread)
         await receiving(messages)
         return messages

@@ -104,14 +104,12 @@ class VolatileThreads:
     async def acquire(
         self,
         thread: AgentThread,
-        **extra: Any,
     ) -> None:
         await self._gate.acquire(thread)
 
     def release(
         self,
         thread: AgentThread,
-        **extra: Any,
     ) -> None:
         if self._gate.release(thread):
             self._evict((thread.agent_uri, thread.identifier))
@@ -120,7 +118,6 @@ class VolatileThreads:
         self,
         thread: AgentThread,
         message: ModelInput | None,
-        **extra: Any,
     ) -> ModelContext:
         self._gate.ensure_owned(thread)
         key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
@@ -139,7 +136,6 @@ class VolatileThreads:
     async def receive(
         self,
         thread: AgentThread,
-        **extra: Any,
     ) -> Sequence[ModelInput]:
         self._gate.ensure_owned(thread)
         key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
@@ -151,7 +147,6 @@ class VolatileThreads:
         self,
         thread: AgentThread,
         *items: ModelOutput | ModelToolResponse,
-        **extra: Any,
     ) -> None:
         self._gate.ensure_owned(thread)
         key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
@@ -162,7 +157,6 @@ class VolatileThreads:
         self,
         thread: AgentThread,
         context: ModelContext,
-        **extra: Any,
     ) -> Sequence[ModelInput]:
         self._gate.ensure_owned(thread)
         key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
@@ -179,7 +173,6 @@ class VolatileThreads:
         self,
         thread: AgentThread,
         message: ModelInput,
-        **extra: Any,
     ) -> None:
         key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
         stored: _VolatileThread = self._threads.get(key, self._initial)
@@ -197,7 +190,6 @@ class VolatileThreads:
     async def discard(
         self,
         thread: AgentThread,
-        **extra: Any,
     ) -> None:
         self._gate.ensure_owned(thread)
         key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)

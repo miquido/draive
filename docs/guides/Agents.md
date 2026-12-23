@@ -282,8 +282,7 @@ Three behavioral notes:
 #### Provide Turns From A Custom Memory
 
 Pass `turns=AgentMemoryTurns(...)` to `AgentMemory` with all eight callables. Each takes the
-executing `AgentThread` first and `**extra` last; `thread.execution` identifies the call owning the
-turn.
+executing `AgentThread` first; `thread.execution` identifies the call owning the turn.
 
 | Callable     | Arguments after `thread` | What it does                                                                                                                                              |
 | ------------ | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -49,16 +49,13 @@ class _Turns:
         self.entered: Event = Event()
         self.unblocked: Event = Event()
         self.calls: MutableSequence[str] = []
-        self.extras: MutableSequence[object] = []
         self.states: MutableSequence[tuple[str | None, str | None]] = []
 
     def _called(
         self,
         name: str,
-        extra: dict[str, Any],
     ) -> None:
         self.calls.append(name)
-        self.extras.append(extra.get("extra"))
         self.states.append(
             (
                 ctx.state(_Marker, default=_Marker(label="")).label or None,
@@ -69,9 +66,8 @@ class _Turns:
     async def _call(
         self,
         name: str,
-        extra: dict[str, Any],
     ) -> None:
-        self._called(name, extra)
+        self._called(name)
         if name == self.blocking:
             self.entered.set()
             await self.unblocked.wait()
@@ -80,38 +76,32 @@ class _Turns:
             raise RuntimeError(name)
 
     def memory(self) -> AgentMemory:
-        async def acquiring(thread: AgentThread, **extra: Any) -> None:
-            await self._call("acquiring", extra)
+        async def acquiring(thread: AgentThread) -> None:
+            await self._call("acquiring")
 
-        def releasing(thread: AgentThread, **extra: Any) -> None:
-            self._called("releasing", extra)
+        def releasing(thread: AgentThread) -> None:
+            self._called("releasing")
 
-        async def beginning(
-            thread: AgentThread, message: ModelInput | None, **extra: Any
-        ) -> ModelContext:
-            await self._call("beginning", extra)
+        async def beginning(thread: AgentThread, message: ModelInput | None) -> ModelContext:
+            await self._call("beginning")
             return () if message is None else (message,)
 
-        async def receiving(thread: AgentThread, **extra: Any) -> Sequence[ModelInput]:
-            await self._call("receiving", extra)
+        async def receiving(thread: AgentThread) -> Sequence[ModelInput]:
+            await self._call("receiving")
             return (_input("received"),)
 
-        async def recording(
-            thread: AgentThread, *items: ModelOutput | ModelToolResponse, **extra: Any
-        ) -> None:
-            await self._call(f"recording:{len(items)}", extra)
+        async def recording(thread: AgentThread, *items: ModelOutput | ModelToolResponse) -> None:
+            await self._call(f"recording:{len(items)}")
 
-        async def finishing(
-            thread: AgentThread, context: ModelContext, **extra: Any
-        ) -> Sequence[ModelInput]:
-            await self._call("finishing", extra)
+        async def finishing(thread: AgentThread, context: ModelContext) -> Sequence[ModelInput]:
+            await self._call("finishing")
             return (_input("handed over"),)
 
-        async def enqueuing(thread: AgentThread, message: ModelInput, **extra: Any) -> None:
-            await self._call("enqueuing", extra)
+        async def enqueuing(thread: AgentThread, message: ModelInput) -> None:
+            await self._call("enqueuing")
 
-        async def discarding(thread: AgentThread, **extra: Any) -> None:
-            await self._call("discarding", extra)
+        async def discarding(thread: AgentThread) -> None:
+            await self._call("discarding")
 
         return AgentMemory(
             recalling=_unexpected,
@@ -225,48 +215,47 @@ async def test_operations_use_turns() -> None:
     thread = _thread()
     message = _input("message")
 
-    assert await memory.begin(thread, message, extra=1) == (message,)
-    assert await memory.begin(thread, None, extra=2) == ()
-    assert await memory.receive(thread, extra=3) == (_input("received"),)
+    assert await memory.begin(thread, message) == (message,)
+    assert await memory.begin(thread, None) == ()
+    assert await memory.receive(thread) == (_input("received"),)
     await memory.record(
         thread,
         ModelOutput.of(MultimodalContent.of("a")),
         ModelOutput.of(MultimodalContent.of("b")),
-        extra=4,
     )
-    assert await memory.finish(thread, (message,), extra=5) == (_input("handed over"),)
-    await memory.enqueue(thread, message, extra=6)
-    memory.release(thread, extra=7)
-    await memory.discard(thread, extra=8)
+    assert await memory.finish(thread, (message,)) == (_input("handed over"),)
+    await memory.enqueue(thread, message)
+    memory.release(thread)
+    await memory.discard(thread)
 
-    assert list(zip(turns.calls, turns.extras, strict=True)) == [
-        ("acquiring", 1),
-        ("beginning", 1),
-        ("acquiring", 2),
-        ("beginning", 2),
-        ("receiving", 3),
-        ("recording:2", 4),
-        ("finishing", 5),
-        ("enqueuing", 6),
-        ("releasing", 7),
-        ("acquiring", 8),
-        ("discarding", 8),
-        ("releasing", 8),
+    assert turns.calls == [
+        "acquiring",
+        "beginning",
+        "acquiring",
+        "beginning",
+        "receiving",
+        "recording:2",
+        "finishing",
+        "enqueuing",
+        "releasing",
+        "acquiring",
+        "discarding",
+        "releasing",
     ]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_ctx", [False, True])
 async def test_memory_without_turns_uses_recall_and_remember(with_ctx: bool) -> None:
-    calls: MutableSequence[tuple[str, ModelContext, object]] = []
+    calls: MutableSequence[tuple[str, ModelContext]] = []
     stored = _input("stored")
 
     async def recalling(thread: AgentThread, context: ModelContext, **extra: Any) -> ModelContext:
-        calls.append(("recall", context, extra.get("extra")))
+        calls.append(("recall", context))
         return (stored, *context)
 
     async def remembering(thread: AgentThread, context: ModelContext, **extra: Any) -> None:
-        calls.append(("remember", context, extra.get("extra")))
+        calls.append(("remember", context))
 
     memory = AgentMemory(recalling=recalling, remembering=remembering)
     if with_ctx:
@@ -276,16 +265,16 @@ async def test_memory_without_turns_uses_recall_and_remember(with_ctx: bool) -> 
     thread = _thread()
     message = _input("message")
     # turns are not exclusive - a second one begins while the first is not finished
-    assert await memory.begin(thread, message, extra=1) == (stored, message)
-    assert await memory.begin(_thread(), message, extra=2) == (stored, message)
+    assert await memory.begin(thread, message) == (stored, message)
+    assert await memory.begin(_thread(), message) == (stored, message)
     assert await memory.receive(thread) == ()
     await memory.record(thread, ModelOutput.of(MultimodalContent.of("output")))
-    assert await memory.finish(thread, (stored, message), extra=3) == ()
+    assert await memory.finish(thread, (stored, message)) == ()
     memory.release(thread)
     assert calls == [
-        ("recall", (message,), 1),
-        ("recall", (message,), 2),
-        ("remember", (stored, message), 3),
+        ("recall", (message,)),
+        ("recall", (message,)),
+        ("remember", (stored, message)),
     ]
 
     with pytest.raises(AgentUnsupported):
@@ -314,13 +303,19 @@ async def test_disabled_memory_has_no_turns() -> None:
 
 
 @pytest.mark.asyncio
+async def test_misspelled_argument_is_refused() -> None:
+    memory: Any = _Turns().memory()
+    with pytest.raises(TypeError, match="contxt"):
+        await memory.finish(_thread(), (), contxt=())
+
+
+@pytest.mark.asyncio
 async def test_begin_releases_when_beginning_fails() -> None:
     turns = _Turns(failing="beginning")
     with pytest.raises(RuntimeError, match="beginning"):
-        await turns.memory().begin(_thread(), None, extra=1)
+        await turns.memory().begin(_thread(), None)
 
     assert turns.calls == ["acquiring", "beginning", "releasing"]
-    assert turns.extras == [1, 1, 1]
 
 
 # a refused call does not own the turn, so it must not release it

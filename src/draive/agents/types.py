@@ -596,7 +596,6 @@ class AgentMemoryAcquiring(Protocol):
     async def __call__(
         self,
         thread: AgentThread,
-        **extra: Any,
     ) -> None:
         """Wait for the turn of the thread and take it.
 
@@ -604,8 +603,6 @@ class AgentMemoryAcquiring(Protocol):
         ----------
         thread : AgentThread
             Executing agent thread scope to take the turn of, for its ``execution``.
-        **extra : Any
-            Additional implementation-specific arguments.
 
         Returns
         -------
@@ -634,7 +631,6 @@ class AgentMemoryReleasing(Protocol):
     def __call__(
         self,
         thread: AgentThread,
-        **extra: Any,
     ) -> None:
         """End the turn when the calling execution owns it.
 
@@ -642,8 +638,6 @@ class AgentMemoryReleasing(Protocol):
         ----------
         thread : AgentThread
             Executing agent thread scope to end the turn of.
-        **extra : Any
-            Additional implementation-specific arguments.
 
         Returns
         -------
@@ -693,7 +687,6 @@ class AgentMemoryBeginning(Protocol):
         self,
         thread: AgentThread,
         message: ModelInput | None,
-        **extra: Any,
     ) -> ModelContext:
         """Store the message and resolve the context to continue from.
 
@@ -703,8 +696,6 @@ class AgentMemoryBeginning(Protocol):
             Executing agent thread scope owning the turn.
         message : ModelInput | None
             Message to answer, ``None`` when only continuing the stored work.
-        **extra : Any
-            Additional implementation-specific arguments.
 
         Returns
         -------
@@ -731,7 +722,6 @@ class AgentMemoryReceiving(Protocol):
     async def __call__(
         self,
         thread: AgentThread,
-        **extra: Any,
     ) -> Sequence[ModelInput]:
         """Take all of the queued messages into the turn.
 
@@ -739,8 +729,6 @@ class AgentMemoryReceiving(Protocol):
         ----------
         thread : AgentThread
             Executing agent thread scope owning the turn.
-        **extra : Any
-            Additional implementation-specific arguments.
 
         Returns
         -------
@@ -767,7 +755,6 @@ class AgentMemoryRecording(Protocol):
         self,
         thread: AgentThread,
         *items: ModelOutput | ModelToolResponse,
-        **extra: Any,
     ) -> None:
         """Add items produced by the turn to its stored work.
 
@@ -777,8 +764,6 @@ class AgentMemoryRecording(Protocol):
             Executing agent thread scope owning the turn.
         *items : ModelOutput | ModelToolResponse
             Items to store in the order they were produced.
-        **extra : Any
-            Additional implementation-specific arguments.
 
         Returns
         -------
@@ -805,7 +790,6 @@ class AgentMemoryFinishing(Protocol):
         self,
         thread: AgentThread,
         context: ModelContext,
-        **extra: Any,
     ) -> Sequence[ModelInput]:
         """Replace the stored context and work of the turn, ending it if possible.
 
@@ -815,8 +799,6 @@ class AgentMemoryFinishing(Protocol):
             Executing agent thread scope owning the turn.
         context : ModelContext
             Full context of the finished turn.
-        **extra : Any
-            Additional implementation-specific arguments.
 
         Returns
         -------
@@ -843,7 +825,6 @@ class AgentMemoryEnqueuing(Protocol):
         self,
         thread: AgentThread,
         message: ModelInput,
-        **extra: Any,
     ) -> None:
         """Queue the message for the current or a later turn.
 
@@ -853,8 +834,6 @@ class AgentMemoryEnqueuing(Protocol):
             Executing agent thread scope to queue the message for.
         message : ModelInput
             Message to be taken by a turn of the thread.
-        **extra : Any
-            Additional implementation-specific arguments.
 
         Returns
         -------
@@ -880,7 +859,6 @@ class AgentMemoryDiscarding(Protocol):
     async def __call__(
         self,
         thread: AgentThread,
-        **extra: Any,
     ) -> None:
         """Drop the stored work which was not answered.
 
@@ -888,8 +866,6 @@ class AgentMemoryDiscarding(Protocol):
         ----------
         thread : AgentThread
             Executing agent thread scope owning the turn.
-        **extra : Any
-            Additional implementation-specific arguments.
 
         Returns
         -------

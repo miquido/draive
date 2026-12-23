@@ -656,10 +656,9 @@ async def test_failing_or_cancelled_begin_releases_the_turn(
     async def beginning(
         thread: AgentThread,
         message: ModelInput | None,
-        **extra: Any,
     ) -> ModelContext:
         if message is None:
-            return await turns.beginning(thread, message, **extra)
+            return await turns.beginning(thread, message)
 
         started.set()
         await proceed.wait()

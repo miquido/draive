@@ -232,17 +232,15 @@ class AgentMemory(State):
             # waiting for a turn must not hold any resource, ending it must not need one
             async def acquire_with_ctx(
                 thread: AgentThread,
-                **extra: Any,
             ) -> None:
                 with ctx.updating(*ctx_state):
-                    await turns.acquiring(thread, **extra)
+                    await turns.acquiring(thread)
 
             def release_with_ctx(
                 thread: AgentThread,
-                **extra: Any,
             ) -> None:
                 with ctx.updating(*ctx_state):
-                    turns.releasing(thread, **extra)
+                    turns.releasing(thread)
 
             return AgentMemoryTurns(
                 acquiring=acquire_with_ctx,
@@ -463,7 +461,6 @@ class AgentMemory(State):
         self,
         thread: AgentThread,
         message: ModelInput | None,
-        **extra: Any,
     ) -> ModelContext:
         """Take the turn of the thread and resolve the context to work on.
 
@@ -478,9 +475,6 @@ class AgentMemory(State):
             Executing agent thread scope to take the turn of.
         message : ModelInput | None
             Message to answer, ``None`` to only continue the stored work.
-        **extra : Any
-            Additional implementation-specific arguments forwarded to the
-            underlying callables.
 
         Returns
         -------
@@ -507,25 +501,22 @@ class AgentMemory(State):
             return await self._recalling(
                 thread,
                 (message,),
-                **extra,
             )
 
-        await self._turns.acquiring(thread, **extra)
+        await self._turns.acquiring(thread)
         try:
             return await self._turns.beginning(
                 thread,
                 message,
-                **extra,
             )
 
         except BaseException:
-            self._turns.releasing(thread, **extra)
+            self._turns.releasing(thread)
             raise
 
     async def receive(
         self,
         thread: AgentThread,
-        **extra: Any,
     ) -> Sequence[ModelInput]:
         """Take all of the queued messages into the turn.
 
@@ -537,9 +528,6 @@ class AgentMemory(State):
         ----------
         thread : AgentThread
             Executing agent thread scope owning the turn.
-        **extra : Any
-            Additional implementation-specific arguments forwarded to the
-            underlying receive callable.
 
         Returns
         -------
@@ -554,13 +542,12 @@ class AgentMemory(State):
         if self._turns is None:
             return ()
 
-        return await self._turns.receiving(thread, **extra)
+        return await self._turns.receiving(thread)
 
     async def record(
         self,
         thread: AgentThread,
         *items: ModelOutput | ModelToolResponse,
-        **extra: Any,
     ) -> None:
         """Store items produced by the turn.
 
@@ -573,9 +560,6 @@ class AgentMemory(State):
             Executing agent thread scope owning the turn.
         *items : ModelOutput | ModelToolResponse
             Items to store in the order they were produced.
-        **extra : Any
-            Additional implementation-specific arguments forwarded to the
-            underlying record callable.
 
         Returns
         -------
@@ -593,14 +577,12 @@ class AgentMemory(State):
         await self._turns.recording(
             thread,
             *items,
-            **extra,
         )
 
     async def finish(
         self,
         thread: AgentThread,
         context: ModelContext,
-        **extra: Any,
     ) -> Sequence[ModelInput]:
         """Store the context of the turn and end it unless there are queued messages.
 
@@ -613,9 +595,6 @@ class AgentMemory(State):
             Executing agent thread scope owning the turn.
         context : ModelContext
             Full context accumulated for the turn.
-        **extra : Any
-            Additional implementation-specific arguments forwarded to the
-            underlying finish or remember callable.
 
         Returns
         -------
@@ -631,20 +610,17 @@ class AgentMemory(State):
             await self._remembering(
                 thread,
                 context,
-                **extra,
             )
             return ()
 
         return await self._turns.finishing(
             thread,
             context,
-            **extra,
         )
 
     def release(
         self,
         thread: AgentThread,
-        **extra: Any,
     ) -> None:
         """End the turn leaving its unfinished work stored.
 
@@ -655,9 +631,6 @@ class AgentMemory(State):
         ----------
         thread : AgentThread
             Executing agent thread scope to end the turn of.
-        **extra : Any
-            Additional implementation-specific arguments forwarded to the
-            underlying release callable.
 
         Returns
         -------
@@ -665,13 +638,12 @@ class AgentMemory(State):
             Completes once the turn has ended.
         """
         if self._turns is not None:
-            self._turns.releasing(thread, **extra)
+            self._turns.releasing(thread)
 
     async def enqueue(
         self,
         thread: AgentThread,
         message: ModelInput,
-        **extra: Any,
     ) -> None:
         """Queue a message for the current or a later turn of the thread.
 
@@ -684,9 +656,6 @@ class AgentMemory(State):
             Executing agent thread scope to queue the message for.
         message : ModelInput
             Message to queue.
-        **extra : Any
-            Additional implementation-specific arguments forwarded to the
-            underlying enqueue callable.
 
         Returns
         -------
@@ -706,13 +675,11 @@ class AgentMemory(State):
         await self._turns.enqueuing(
             thread,
             message,
-            **extra,
         )
 
     async def discard(
         self,
         thread: AgentThread,
-        **extra: Any,
     ) -> None:
         """Drop the unfinished work of the thread.
 
@@ -723,9 +690,6 @@ class AgentMemory(State):
         ----------
         thread : AgentThread
             Executing agent thread scope to drop the unfinished work of.
-        **extra : Any
-            Additional implementation-specific arguments forwarded to the
-            underlying callables.
 
         Returns
         -------
@@ -746,12 +710,12 @@ class AgentMemory(State):
         if self._turns is None:
             raise AgentUnsupported("Discarding unfinished work requires an agent memory with turns")
 
-        await self._turns.acquiring(thread, **extra)
+        await self._turns.acquiring(thread)
         try:
-            await self._turns.discarding(thread, **extra)
+            await self._turns.discarding(thread)
 
         finally:
-            self._turns.releasing(thread, **extra)
+            self._turns.releasing(thread)
 
 
 def current_thread() -> AgentThread:
