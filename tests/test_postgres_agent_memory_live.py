@@ -258,6 +258,7 @@ async def test_migration_of_an_empty_database(
         ("identifier", "uuid", "NO"),
         ("position", "bigint", "NO"),
         ("execution", "uuid", "YES"),
+        ("sent", "boolean", "NO"),
         ("kind", "text", "NO"),
         ("item", "jsonb", "NO"),
         ("created", "timestamp with time zone", "NO"),
@@ -270,7 +271,8 @@ async def test_migration_of_an_empty_database(
         "PRIMARY KEY (agent_uri, thread_id, identifier)",
         'UNIQUE (agent_uri, thread_id, "position")',
         "CHECK ((kind = ANY (ARRAY['input'::text, 'output'::text, 'response'::text])))",
-        "CHECK (((execution IS NOT NULL) OR (kind = 'input'::text)))",
+        "CHECK (((execution IS NOT NULL) OR sent))",
+        "CHECK (((NOT sent) OR (kind = 'input'::text)))",
     }
 
 
@@ -513,7 +515,8 @@ async def test_finish_keeps_items_of_another_instance(
         thread = thread_of()
         m, n = message("m"), message("n")
         await first.begin(thread, m)
-        assert await second.begin(thread_of(thread), n) == (m, n)
+        await second.enqueue(thread, n)
+        assert await second.begin(thread_of(thread), None) == (m, n)
         await first.record(thread, output("answer"))
         assert await first.finish(thread, (m, output("answer"))) == ()
         assert await _stored(connection, thread) == ((m, output("answer")), (m, n), ())
@@ -1009,6 +1012,35 @@ async def test_process_killed_while_a_tool_runs(
             assert await memory.finish(thread, context) == ()
 
 
+# the killed process has taken a sent message, another request leaves that one to be answered
+async def test_work_of_a_killed_process_is_closed(
+    database: Database,
+    connection: asyncpg.Connection,
+) -> None:
+    thread, sent, following = thread_of(), message("sent"), message("following")
+    async with database_scope(database):
+        await PostgresAgentMemory.instance().enqueue(thread, sent)
+        async with worker(database, thread, "tool", "m") as process:
+            assert process.stdout is not None
+            assert await process.stdout.readline() == b"stopped\n"
+            process.kill()
+            assert await process.wait() == -9
+
+        memory = PostgresAgentMemory.instance()
+        ((), (_, m, _), ()) = await _stored(connection, thread)
+        async with timeout(10):
+            context = await memory.begin(thread, following)
+
+        assert await _stored(connection, thread) == (context[:-2], (sent, following), ())
+
+    closed, *calls, note, _, _ = context
+    assert closed.meta == {"closed_identifier": m.meta["identifier"]}
+    assert calls[0] == requesting("a")
+    assert [response.status for response in calls[1].tool_responses] == ["error"]
+    assert note.meta == {"closed": True}
+    assert context[-2:] == (sent, following)
+
+
 # right after it got the lock, before and after the commit
 @pytest.mark.parametrize("step", ["locked", "commit", "committed"])
 async def test_process_killed_inside_finish(
@@ -1176,7 +1208,7 @@ class _Comparison:
         assert await _stored(self._connection, self._thread) == tuple(
             threads._threads.get(
                 (self._thread.agent_uri, self._thread.identifier), threads._initial
-            )
+            )[:3]
         ), self._history
         return results[0]
 

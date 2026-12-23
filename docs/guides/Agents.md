@@ -307,6 +307,10 @@ on the thread.
     output, a `ModelOutput` without tool requests, follows it in the merged context described below.
 - `beginning` and `discarding` first move work which already has a final answer into the stored
     context. Messages which follow that answer stay unfinished work.
+- `beginning` continues the unfinished work for no message or for one which is part of it. Any other
+    message closes the work first, as described in
+    [Continue Unfinished Work](#continue-unfinished-work). Store which messages came from the queue,
+    they return to its front.
 - `beginning` then adds the queued messages to the unfinished work, and the given message after them
     unless it is stored already. When the message is already part of the unfinished work, the queue
     is left alone.
@@ -455,14 +459,22 @@ async with ctx.scope(
 
 A turn which fails (a model error, a cancellation, the iteration limit) or is abandoned keeps what
 it has finished: its messages, complete model outputs and tool responses. Partly streamed output is
-not kept. The next `respond` on the thread continues that work together with its new message, and
-`resume(thread=...)` continues it without one. `resume` also answers queued messages. It emits
-nothing which was stored before, and its stream is empty when there is nothing left to do.
+not kept. What happens to that work depends on the next call:
 
-`Agent.call(...)` creates a new message every time, so calling it again after a failure adds a
-second message. To retry, use `respond` with the same `AgentMessage`: it continues the stored work,
-and adds the message when the failure came before it was stored. `resume` would have nothing to do
-then. Use `resume` to finish stored work without the message, and `discard` to drop it.
+- `respond` with the same `AgentMessage` continues it. This is the way to retry: it also adds the
+    message when the failure came before it was stored, where `resume` would have nothing to do.
+- `resume(thread=...)` continues it without a message and answers queued messages. It emits nothing
+    which was stored before, and its stream is empty when there is nothing left to do.
+- `respond` with another message closes it and answers only the new message.
+
+`Agent.call(...)` creates a new message every time, so calling it again after a failure closes the
+earlier attempt and starts anew.
+
+Closed work stays in the history: its message, the finished model outputs and tool results, an
+interruption error for each call without a result, and the fixed text
+`[Stopped before this request was answered]`. The model can use those results, but does not go on
+with the request. Messages which came from `send` do not get closed, they are queued again and
+answered together with the new message.
 
 ```python
 from uuid import UUID
@@ -471,7 +483,7 @@ from draive import AgentMessage, ctx
 
 
 async def check_status(thread: UUID) -> None:
-    # one message for both attempts, so the retry does not add a second one
+    # one message for both attempts, so the retry continues the first one
     message: AgentMessage = AgentMessage.of("Check the system status", thread=thread)
     try:
         async for chunk in assistant.respond(message):
@@ -493,8 +505,8 @@ again repeats it instead of adding another one:
     not emitted again,
 - `send` of a message which is already stored returns without storing it.
 
-A `respond` which waited for its turn can also answer the earlier message of another caller whose
-turn failed, in its own stream. That caller gets `AgentMessageHandled` when it retries.
+A message whose work was closed was not answered: `respond` or `send` with it asks it again as a new
+one. In the history its `identifier` is replaced with `closed_identifier`.
 
 The check looks for the message in the stored history. Compacting or summarizing the history so that
 the message is gone ends the protection for it. The identifier is stored in the metadata of the
@@ -525,65 +537,35 @@ async def order_status(order: str) -> str:
     return f"Order {order} is on its way"
 ```
 
-### Discard Work Which Keeps Failing
+### Discard Unfinished Work
 
-`discard(thread=...)` waits for a running turn and drops the unfinished work of the whole thread,
-along with the messages that work had taken, those of other callers included. Answered history and
-still queued messages are kept.
+`discard(thread=...)` waits for a running turn and drops the unfinished work of the thread, along
+with the messages that work had taken, those queued by `send` included. Answered history and still
+queued messages are kept.
 
-Call it only when the stored work itself makes the turn fail, for example when it holds an input the
-provider always rejects. Every `respond` then fails again and adds its message to that work, without
-a limit. Draive does not count failures or close such a turn, so your application has to.
-
-Most failures do not show that. A call can fail before its message is stored, when an `input`
-guardrail blocks it, or while instructions are resolved or `preparing=` runs, and the unfinished
-work then belongs to other calls. The example discards only on `ModelInputInvalid`, raised when a
-provider rejects the request of a completion as invalid. A completion runs only after the message
-was stored. The request also holds the history, instructions and tools, and discarding does not help
-when one of those is at fault. A `preparing=` which calls a model must not let this error out, as it
-runs before anything is stored.
+It is not needed to go on with something else, as another message closes the work. Closed work stays
+in the history though, and is sent to the model with it. Use `discard` when it should not, above all
+when a provider rejects the message itself, such as an unsupported file: once closed, it would make
+every later request of the thread fail. `ModelInputInvalid` tells that a request was rejected. It
+can also be caused by the history, instructions or tools, where discarding does not help.
 
 ```python
-from draive import (
-    Agent,
-    AgentMessage,
-    ModelInputInvalid,
-    ProcessingEvent,
-    ctx,
-)
-from draive.multimodal import MultimodalContent
+from draive import AgentMessage, ModelInputInvalid
 
 
-async def reply(
-    agent: Agent,
-    message: AgentMessage,
-    *,
-    attempts: int = 3,
-) -> MultimodalContent:
-    failures: int = 0
-    while True:
-        try:
-            return MultimodalContent.of(
-                *[
-                    chunk
-                    async for chunk in agent.respond(message)
-                    if not isinstance(chunk, ProcessingEvent)
-                ]
-            )
+async def reply(message: AgentMessage) -> None:
+    try:
+        async for chunk in assistant.respond(message):
+            print(chunk)
 
-        except ModelInputInvalid as exc:
-            failures += 1
-            ctx.log_warning(f"Agent turn failed, attempt {failures}", exception=exc)
-            if failures >= attempts:
-                # drops the unfinished work of the whole thread, the next message starts without it
-                await agent.discard(thread=message.thread)
-                raise
+    except ModelInputInvalid:
+        # before another message puts the rejected one in the history
+        await assistant.discard(thread=message.thread)
+        raise
 ```
 
-Other errors leave the work stored, for a later `respond` or `resume` to continue. Some can last as
-well, such as an answer the `output` guardrails always block. Discard on those only when you know
-that the stored work causes them. Unfinished work of a thread nobody returns to stays stored until a
-turn takes it or `discard` drops it.
+Unfinished work of a thread nobody returns to stays stored until a turn continues or closes it or
+`discard` drops it.
 
 ### Errors
 
@@ -677,8 +659,8 @@ fixed errors say that the tool finished and that the call should not be repeated
 the rule nor the content.
 
 A repeated message is checked again. When that check stops a message which an earlier attempt
-stored, the stored copy stays in the unfinished work: the next turn answers it, unless you `discard`
-the work.
+stored, the stored copy stays in the unfinished work: `resume` answers it, unless you `discard` the
+work.
 
 The guardrails of a point run one after another in the given order, each on what the previous one
 returned. The order therefore decides what a provider sees: list redaction before moderation, and
@@ -723,9 +705,8 @@ the stream holds the original, the history holds the redacted text without the r
 result of a `handling="output"` tool raises nothing, and its text stays in the stream.
 
 With memory turns, a blocked answer leaves its messages as
-[unfinished work](#continue-unfinished-work). A retry asks the model again and can pass. Input which
-always leads to a blocked answer fails every later turn of the thread until you
-[discard](#discard-work-which-keeps-failing) that work.
+[unfinished work](#continue-unfinished-work). A retry asks the model again and can pass, and another
+message closes that work.
 
 ### Numbered Placeholders
 

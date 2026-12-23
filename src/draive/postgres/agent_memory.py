@@ -22,7 +22,7 @@ from draive.agents._turns import (
     TurnRefused,
     answered_split,
     is_stored,
-    log_continued,
+    log_begun,
     log_discarded,
     message_handled,
     message_identifier,
@@ -151,7 +151,8 @@ class PostgresAgentMemory:
             );
             """
         )
-        # rows without an execution are the queue, the others belong to the turn of theirs
+        # Rows without an execution are the queue, the others belong to the turn of theirs.
+        # Sent ones came from the queue, they return to it when the work of the turn is closed.
         await PostgresConnection.execute(
             """
             CREATE TABLE IF NOT EXISTS agent_memory_pending (
@@ -160,12 +161,14 @@ class PostgresAgentMemory:
                 identifier UUID NOT NULL,
                 position BIGINT NOT NULL,
                 execution UUID NULL,
+                sent BOOLEAN NOT NULL,
                 kind TEXT NOT NULL CHECK (kind IN ('input', 'output', 'response')),
                 item JSONB NOT NULL,
                 created TIMESTAMPTZ NOT NULL,
                 PRIMARY KEY (agent_uri, thread_id, identifier),
                 UNIQUE (agent_uri, thread_id, position),
-                CHECK (execution IS NOT NULL OR kind = 'input')
+                CHECK (execution IS NOT NULL OR sent),
+                CHECK (NOT sent OR kind = 'input')
             );
             """
         )
@@ -262,6 +265,7 @@ class PostgresAgentMemory:
 class _JournalRow(NamedTuple):
     identifier: UUID
     item: ContextItem
+    sent: bool
 
 
 @final
@@ -306,8 +310,22 @@ class _PostgresThreads:
                 tuple(row.item for row in journal),
                 _messages(row for row in pending if row.get_bool("queued", required=True)),
                 message,
+                own=next(
+                    (
+                        row.item
+                        for row in journal
+                        if isinstance(row.item, ModelInput) and not row.sent
+                    ),
+                    None,
+                ),
             )
-            await _move_answered(connection, thread, journal, beginning.snapshot, beginning.journal)
+            await _move_settled(
+                connection,
+                thread,
+                journal,
+                beginning.snapshot,
+                beginning.work if isinstance(beginning, TurnBegun) else beginning.journal,
+            )
             if isinstance(beginning, TurnBegun):
                 await _claim_journal(connection, thread)
                 if beginning.taken:
@@ -321,7 +339,7 @@ class _PostgresThreads:
                 raise message_handled(thread, beginning.identifier)
 
             case TurnBegun():
-                log_continued(thread, beginning)
+                log_begun(thread, beginning)
                 return context_merged(beginning.snapshot, beginning.work)
 
     async def receive(
@@ -467,7 +485,7 @@ class _PostgresThreads:
             stored: ModelContext = await _latest_snapshot(connection, thread)
             journal: Sequence[_JournalRow] = _journal(await _pending(connection, thread))
             snapshot, dropped = answered_split(stored, tuple(row.item for row in journal))
-            await _move_answered(connection, thread, journal, snapshot, dropped)
+            await _move_settled(connection, thread, journal, snapshot, dropped)
             await connection.execute(
                 """
                 DELETE FROM
@@ -512,7 +530,7 @@ def _lock_key(
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
-async def _move_answered(
+async def _move_settled(
     connection: PostgresConnection,
     thread: AgentThread,
     journal: Sequence[_JournalRow],
@@ -520,8 +538,8 @@ async def _move_answered(
     unfinished: Sequence[ContextItem],
     /,
 ) -> None:
-    """Store the result of the split of the journal, unless it has moved nothing."""
-    # the split keeps the very same objects, equal items are told apart by their identity
+    """Store the snapshot which took over answered or closed work, unless there is none."""
+    # what is unfinished stays the very same objects, equal items are told apart by their identity
     kept: Set[int] = {id(item) for item in unfinished}
     moved: Sequence[UUID] = tuple(row.identifier for row in journal if id(row.item) not in kept)
     if moved:
@@ -555,6 +573,7 @@ async def _pending(
             identifier,
             kind,
             item::TEXT,
+            sent,
             execution IS NULL AS queued
 
         FROM
@@ -604,7 +623,13 @@ def _journal(
             case other:
                 raise ValueError(f"Unsupported agent memory pending item: {other}")
 
-        rows.append(_JournalRow(row.get_uuid("identifier", required=True), item))
+        rows.append(
+            _JournalRow(
+                row.get_uuid("identifier", required=True),
+                item,
+                sent=row.get_bool("sent", required=True),
+            )
+        )
 
     return rows
 
@@ -743,6 +768,7 @@ async def _append(
                 identifier,
                 position,
                 execution,
+                sent,
                 kind,
                 item,
                 created
@@ -754,6 +780,7 @@ async def _append(
             $3::UUID,
             COALESCE(MAX(position), 0) + 1,
             $4::UUID,
+            $4::UUID IS NULL,
             $5::TEXT,
             $6::JSONB,
             clock_timestamp()

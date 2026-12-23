@@ -129,7 +129,7 @@ nothing is checked; States bound in the scope are not picked up.
 
 - `input` (`respond`/`send`, before storing) and `output` (final answer, after streaming, before
   storing): a block raises the kind exception, a broken backend `GuardrailsFailure` in any mode.
-  A blocked answer stays unfinished work: retry, or `discard` if it always fails.
+  A blocked answer stays unfinished work: retry it or go on with another message.
 - `tools` (each result): a block or failed check gives the model a fixed error, the turn goes on.
   `handling="output"` results run `tools` then `output` and are handled the same way.
 - The caller may already have received blocked or redacted text. Instructions, metadata, events,
@@ -149,9 +149,11 @@ For `generative`/`from_skill` agents with a memory providing turns (`volatile`, 
   `AgentMailboxFull`); the running turn takes it before its next completion or at its end, else
   the next `respond`/`resume`. No background task.
 - Failed, cancelled and abandoned turns keep finished messages, outputs and tool responses.
-  `agent.resume(thread=t)` continues them (emits nothing stored before; empty when done), `respond`
-  continues them with the new message, `await agent.discard(thread=t)` drops them (queued messages
-  and answered history stay). Work that keeps failing stays until the application discards it.
+  `agent.resume(thread=t)` continues them (emits nothing stored before; empty when done), and so
+  does `respond` with the same `AgentMessage`. Another message closes them: they stay in the history
+  as a stopped request and only the new message is answered (with `send` ones the work had taken).
+  `await agent.discard(thread=t)` drops them (queued messages and answered history stay) - use it
+  before the next message when the provider rejects the content of the stored one.
 - `call` makes a new message each time. Retry with `respond` and the same `AgentMessage`; `resume`
   does nothing when the failure came before the message was stored.
   Same `identifier` again: not added twice; once answered -> `AgentMessageHandled` (protection ends

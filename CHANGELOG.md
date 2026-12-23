@@ -143,10 +143,9 @@
     stream open, or calling the same agent and thread inside the loop consuming its stream, now waits
     and then raises `AgentThreadBusy`: close the stream, and use `send` within the loop. Use separate
     threads for concurrent work.
-- Such agents keep the work of a failed or abandoned turn, and the next turn of the thread
-    continues it. To retry, call `respond` with the same `AgentMessage`; `Agent.call` creates a new
-    message each time. Work which keeps failing stays until `discard` drops it, for all callers of
-    the thread.
+- Such agents keep the work of a failed or abandoned turn. `resume`, or `respond` with the same
+    `AgentMessage`, continues it. Another message, which every `Agent.call` creates, closes it: what
+    was finished stays in the history as a request which was not answered. `discard` drops it.
 - `respond` of such an agent with an `AgentMessage` which was already answered on the thread
     raises `AgentMessageHandled`. Create a new message for a new question.
 - Such an agent which reaches its own thread from within its turn raises `AgentReentrant`, and so

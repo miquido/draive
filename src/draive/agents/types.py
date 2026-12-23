@@ -679,9 +679,15 @@ class AgentMemoryBeginning(Protocol):
        the message is then rejected. Messages of that work which stay behind the output
        are not answered by it, they remain unfinished work.
     2. A message which is already answered is rejected with ``AgentMessageHandled``.
-    3. Queued messages move to the end of the unfinished work. The queue is left alone
+    3. A message which is not a part of the unfinished work closes that work. Its queued
+       messages return to the front of the queue in their order. The rest joins the stored
+       context with an interruption error for each call without a response, followed by
+       a fixed output which tells that the request was stopped. The closed message has its
+       ``identifier`` moved to ``closed_identifier`` in its metadata, so it is not an answered
+       one and can be given again. The fixed output has ``closed`` in its metadata.
+    4. Queued messages move to the end of the unfinished work. The queue is left alone
        when the given message is already a part of the unfinished work.
-    4. The message is added to the end of the unfinished work, unless it is already stored.
+    5. The message is added to the end of the unfinished work, unless it is already stored.
 
     Messages are the same when the ``identifier`` in their metadata is the same UUID,
     a message without one is always new.

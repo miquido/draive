@@ -5,8 +5,10 @@ The tests take the memory from the ``memories`` fixture and observe threads only
 ``no_corrections`` fixture, and defines its own ``memories``.
 """
 
-from asyncio import CancelledError, Event, Task, create_task, sleep
+from asyncio import CancelledError, Event, Task, create_task, sleep, timeout
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, MutableSequence, Sequence
+from random import Random
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -16,6 +18,7 @@ from haiway import ctx
 from draive.agents import (
     AgentException,
     AgentMemory,
+    AgentMessage,
     AgentMessageHandled,
     AgentThreadBusy,
 )
@@ -29,6 +32,7 @@ from tests._agent_turns import (
     ScriptedModel,
     agent_with,
     answer,
+    closed,
     collected,
     direct_output,
     element,
@@ -267,9 +271,11 @@ async def test_interrupted_while_tools_run(memories: MemoryFactory) -> None:
 
     assert sorted(calls) == ["a", "b"]
     assert model.contexts[-1] == (
-        element(question),
-        requesting,
-        ModelInput.of(interruption_response(REQUEST_A), response(REQUEST_B, "result of b")),
+        *closed(
+            question,
+            requesting,
+            ModelInput.of(interruption_response(REQUEST_A), response(REQUEST_B, "result of b")),
+        ),
         element(following),
     )
 
@@ -358,9 +364,10 @@ async def test_interrupted_before_the_direct_output(
         else:
             model.extend((text("answer"),))
             assert await collected(agent.respond(following)) == "answer"
-            assert model.contexts[2:] == [(*completed, element(following))]
+            before = closed(question, *completed[1:-1])
+            assert model.contexts[2:] == [(*before, element(following))]
             assert await history(memories(), thread) == (
-                *completed,
+                *before,
                 element(following),
                 answer("answer"),
             )
@@ -574,3 +581,194 @@ async def test_queued_messages_stay_queued(memories: MemoryFactory, point: str) 
         assert await collected(agent.resume(thread=thread)) == "to sent"
 
     assert model.contexts[-1] == (*answered, element(sent))
+
+
+def _question(of: ModelInput) -> str:
+    return of.content.to_str()
+
+
+def _answered(context: ModelContext) -> Counter[str]:
+    """How many times each message was answered, closed ones are not."""
+    counts: Counter[str] = Counter()
+    waiting: MutableSequence[str] = []
+    for item in context:
+        if isinstance(item, ModelInput):
+            if item.content.parts and "closed" not in item.meta:
+                waiting.append(_question(item))
+
+        elif not item.tool_requests:
+            if "closed" not in item.meta:
+                counts.update(waiting)
+
+            waiting = []
+
+    return counts
+
+
+@pytest.mark.asyncio
+async def test_another_message_closes_unfinished_work(memories: MemoryFactory) -> None:
+    calls: MutableSequence[str] = []
+    thread = uuid4()
+    early, first, late, second, third = (
+        message(name, thread) for name in ("early", "first", "late", "second", "third")
+    )
+    model = ScriptedModel((REQUEST_A,), (Interruption(),))
+    async with ctx.scope("test", model.state):
+        await agent_with(memories()).send(early)
+
+        async def send_late(item: Any) -> None:
+            if is_requesting(item):
+                await agent_with(memories()).send(late)
+
+        failing = agent_with(hooked(memories(), recorded=send_late), *_tools(calls))
+        with pytest.raises(Interruption):
+            await collected(failing.respond(first))
+
+        # what was sent is answered with the new message, the first request is not
+        model.extend((Interruption(),))
+        with pytest.raises(Interruption):
+            await collected(agent_with(memories(), *_tools(calls)).respond(second))
+
+        before = closed(
+            first,
+            ModelOutput.of(REQUEST_A),
+            ModelInput.of(response(REQUEST_A, "result of a")),
+        )
+        assert model.contexts[-1] == (*before, element(early), element(late), element(second))
+
+        # closed once more, a closed message is not an answered one
+        model.extend((text("again"),), (text("nothing"),))
+        assert await collected(agent_with(memories()).respond(first)) == "again"
+        expected = (
+            *before,
+            *closed(second),
+            element(early),
+            element(late),
+            element(first),
+            answer("again"),
+        )
+        assert await history(memories(), thread) == expected
+        for answered in (first, early, late):
+            with pytest.raises(AgentMessageHandled):
+                await collected(agent_with(memories()).respond(answered))
+
+        # so it can be sent as well
+        await agent_with(memories()).send(second)
+        await collected(agent_with(memories()).respond(third))
+        assert model.contexts[-1] == (*expected, element(second), element(third))
+
+    assert calls == ["a"]
+
+
+# no message of the closed work is left then, only what was done for them
+@pytest.mark.asyncio
+async def test_closing_work_on_sent_messages_only(memories: MemoryFactory) -> None:
+    thread = uuid4()
+    sent, following = message("sent", thread), message("following", thread)
+    model = ScriptedModel((REQUEST_A,), (Interruption(),), (text("both"),))
+    async with ctx.scope("test", model.state):
+        agent = agent_with(memories(), *_tools([]))
+        await agent.send(sent)
+        with pytest.raises(Interruption):
+            await collected(agent.resume(thread=thread))
+
+        assert await collected(agent.respond(following)) == "both"
+
+    repeated, *done, stopped, again, last = model.contexts[-1]
+    assert repeated.meta == stopped.meta == {"closed": True}
+    assert isinstance(repeated, ModelInput)
+    assert done == [
+        ModelOutput.of(REQUEST_A),
+        ModelInput.of(response(REQUEST_A, "result of a")),
+    ]
+    assert (again, last) == (element(sent), element(following))
+
+
+class _RandomTurns:
+    """Asks, repeats, sends and resumes at random over failures at any point."""
+
+    def __init__(self, memories: MemoryFactory, seed: int) -> None:
+        self.model = ScriptedModel()
+        self.thread = uuid4()
+        self.reported: Counter[str] = Counter()
+        self.to_answer: MutableSequence[str] = []  # sent, or asked with an answer received
+        self._memories = memories
+        self._random = Random(seed)
+        self._failed: MutableSequence[AgentMessage] = []
+
+        @tool
+        async def report(key: str) -> str:
+            self.reported[key] += 1
+            return key
+
+        self._tool: Tool = report
+
+    async def _failing(self, *_: Any) -> None:
+        if self._random.random() < 0.15:
+            raise Interruption
+
+    async def _sending(self) -> None:
+        if self._random.random() < 0.3:
+            sent = message(f"sent {len(self.to_answer)}", self.thread)
+            await agent_with(self._memories()).send(sent)
+            self.to_answer.append(sent.content.to_str())
+
+    async def step(self, index: int) -> None:
+        completion = (self._failing, self._sending)
+        self.model.replace(
+            (*completion, *(request(f"{index}.{i}", "report", key=f"{index}.{i}") for i in "ab")),
+            (*completion, request(f"{index}.c", "report", key=f"{index}.c")),
+            *((*completion, text(f"answer {index}")),) * 9,
+        )
+        asked: AgentMessage | None = self._random.choice(
+            (
+                *(message(f"asked {index}", self.thread),) * 2,
+                self._random.choice(self._failed) if self._failed else None,
+                None,
+            )
+        )
+        agent = agent_with(
+            hooked(self._memories(), recording=self._failing, recorded=self._failing),
+            self._tool,
+        )
+        try:
+            async with timeout(10):
+                await collected(agent.respond(asked) if asked else agent.resume(thread=self.thread))
+
+        except Interruption:
+            self._failed.extend((asked,) if asked else ())
+            return
+
+        except AgentMessageHandled:
+            pass  # only its call has failed, the answer is stored
+
+        self.to_answer.extend((asked.content.to_str(),) if asked else ())
+
+    async def end(self) -> ModelContext:
+        self.model.replace(*((text("last"),),) * 9)
+        await collected(agent_with(self._memories(), self._tool).resume(thread=self.thread))
+        return await history(self._memories(), self.thread)
+
+
+@pytest.mark.parametrize("seed", range(12))
+@pytest.mark.asyncio
+async def test_random_turns_lose_and_repeat_nothing(memories: MemoryFactory, seed: int) -> None:
+    turns = _RandomTurns(memories, seed)
+    async with ctx.scope("test", turns.model.state):
+        for index in range(40):
+            await turns.step(index)
+
+        result = await turns.end()
+
+    counts = _answered(result)
+    assert set(counts.values()) == {1}
+    assert counts.keys() >= set(turns.to_answer)
+    assert any("closed" in item.meta for item in result)
+    assert set(turns.reported.values()) == {1}
+    # what was done is known also after its work was closed
+    assert turns.reported.keys() <= {
+        called.identifier
+        for item in result
+        if isinstance(item, ModelOutput)
+        for called in item.tool_requests
+    }

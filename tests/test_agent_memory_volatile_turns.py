@@ -870,6 +870,21 @@ async def test_queued_messages_precede_the_new_one() -> None:
     assert _stored(memory, thread) == ((), (*messages, new), ())
 
 
+# those of the closed work are the older ones
+@pytest.mark.asyncio
+async def test_messages_of_closed_work_return_ahead_of_the_queue() -> None:
+    memory = AgentMemory.volatile(queue_limit=1)
+    thread = _thread()
+    taken, queued, new = _message("taken"), _message("queued"), _message("new")
+    await memory.enqueue(thread, taken)
+    await memory.begin(thread, _message("a"))
+    memory.release(thread)
+    await memory.enqueue(thread, queued)
+    context = await memory.begin(thread, new)
+    assert context[-3:] == (taken, queued, new)
+    assert _stored(memory, thread) == (context[:-3], (taken, queued, new), ())
+
+
 @pytest.mark.asyncio
 async def test_repeated_pending_message_is_stored_once() -> None:
     memory = AgentMemory.volatile()
@@ -1029,7 +1044,7 @@ async def test_released_turn_keeps_its_work() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("discarded", [True, False])
-async def test_failing_turns_accumulate_until_discarded(discarded: bool) -> None:
+async def test_failing_turns_are_closed(discarded: bool) -> None:
     memory = AgentMemory.volatile()
     thread = _thread()
     stored = (_message("before"), _output("before"))
@@ -1040,14 +1055,20 @@ async def test_failing_turns_accumulate_until_discarded(discarded: bool) -> None
         await memory.begin(thread, message)
         memory.release(thread)
 
-    assert _stored(memory, thread) == (stored, tuple(messages), ())
+    # each of them closed the one before
+    snapshot, journal, _ = _stored(memory, thread)
+    texts = [element.content.to_str() for element in snapshot[2:]]
+    note = "[Stopped before this request was answered]"
+    assert snapshot[:2] == stored
+    assert texts == [text for index in range(10) for text in (str(index), note)]
+    assert journal == (messages[-1],)
     if discarded:
         await memory.discard(thread)
         new = _message("new")
-        assert await memory.begin(thread, new) == (*stored, new)
+        assert await memory.begin(thread, new) == (*snapshot, new)
 
     else:
-        assert await memory.begin(thread, None) == (*stored, *messages)
+        assert await memory.begin(thread, None) == (*snapshot, messages[-1])
 
 
 @pytest.mark.asyncio
@@ -1283,13 +1304,13 @@ async def test_message_answered_by_another_turn_is_refused() -> None:
     memory = AgentMemory.volatile()
     first = _thread()
     second = _thread(first)
-    a, b = _message("a"), _message("b")
+    a = _message("a")
     await memory.begin(first, a)
-    waiting = await _waiting(memory.begin(second, b))
+    waiting = await _waiting(memory.begin(second, None))
     memory.release(first)
     context = await waiting
-    assert context == (a, b)
-    history = (*context, _output("both"))
+    assert context == (a,)
+    history = (*context, _output("answer"))
     await memory.finish(second, history)
 
     with pytest.raises(AgentMessageHandled):
@@ -1596,7 +1617,11 @@ async def test_message_without_uuid_is_always_stored(meta: dict[str, Any]) -> No
     await memory.enqueue(thread, message)
     assert await memory.begin(thread, message) == (message, message, message)
     memory.release(thread)
-    assert await memory.begin(thread, message) == (message,) * 4
+    closed, note, *waiting = await memory.begin(thread, message)
+    assert isinstance(closed, ModelInput)
+    assert "identifier" not in closed.meta  # it is new, also when it is the same object
+    assert note.meta == {"closed": True}
+    assert waiting == [message] * 3
 
 
 # only messages match

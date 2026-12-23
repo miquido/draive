@@ -11,7 +11,7 @@ from draive.agents._turns import (
     TurnRefused,
     answered_split,
     is_stored,
-    log_continued,
+    log_begun,
     log_discarded,
     message_handled,
     message_identifier,
@@ -35,6 +35,7 @@ class _VolatileThread(NamedTuple):
     snapshot: ModelContext
     journal: Sequence[ContextItem] = ()  # belongs to the current turn once it began
     queue: Sequence[ModelInput] = ()
+    message: ModelInput | None = None  # the one of the journal which was never queued
 
 
 @final
@@ -122,15 +123,25 @@ class VolatileThreads:
         self._gate.ensure_owned(thread)
         key: tuple[str, UUID] = (thread.agent_uri, thread.identifier)
         stored: _VolatileThread = self._threads.get(key, self._initial)
-        match turn_beginning(stored.snapshot, stored.journal, stored.queue, message):
+        match turn_beginning(
+            stored.snapshot,
+            stored.journal,
+            stored.queue,
+            message,
+            own=stored.message,
+        ):
             case TurnRefused() as refused:
-                self._store(key, _VolatileThread(refused.snapshot, refused.journal, stored.queue))
+                self._store(
+                    key,
+                    stored._replace(snapshot=refused.snapshot, journal=refused.journal),
+                )
                 raise message_handled(thread, refused.identifier)
 
             case TurnBegun() as begun:
                 queue: Sequence[ModelInput] = () if begun.taken else stored.queue
-                self._store(key, _VolatileThread(begun.snapshot, begun.work, queue))
-                log_continued(thread, begun)
+                own: ModelInput | None = stored.message if begun.message is None else begun.message
+                self._store(key, _VolatileThread(begun.snapshot, begun.work, queue, own))
+                log_begun(thread, begun)
                 return context_merged(begun.snapshot, begun.work)
 
     async def receive(
@@ -182,7 +193,9 @@ class VolatileThreads:
             chain(stored.snapshot, stored.journal, stored.queue),
         ):
             self._queue_limit.ensure_free(thread, queued=len(stored.queue))
-            self._store(key, stored._replace(queue=(*stored.queue, message)))
+            # an object of its own, the same message can also be given to a turn
+            queued: ModelInput = ModelInput.of(*message.input, meta=message.meta)
+            self._store(key, stored._replace(queue=(*stored.queue, queued)))
 
         self._refresh(key)
         self._evict(key)

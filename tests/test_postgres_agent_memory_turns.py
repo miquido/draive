@@ -45,6 +45,7 @@ class _Server:
         snapshot: ModelContext = (),
         journal: Sequence[ModelInput | ModelOutput | ModelToolResponse] = (),
         queue: Sequence[ModelInput] = (),
+        sent: Sequence[ModelInput] = (),
         finished: int = 0,
         stored: bool = False,
         queued: int = 0,
@@ -56,6 +57,7 @@ class _Server:
         self.sent: MutableSequence[tuple[str, tuple[PostgresValue, ...]]] = []
         self.isolations: MutableSequence[PostgresTransactionIsolation | None] = []
         self._journal = [(uuid4(), item) for item in journal]
+        self._sent = sent
         self._snapshot = snapshot
         self._queue = queue
         self._finished = finished
@@ -123,6 +125,7 @@ class _Server:
                     "identifier": identifier,
                     "kind": kinds[type(item)],
                     "item": item.to_json(),
+                    "sent": queued or item in self._sent,
                     "queued": queued,
                 }
                 for items, queued in (
@@ -473,7 +476,7 @@ async def test_answered_message_is_refused_after_the_commit() -> None:
 async def test_begin_takes_the_queue_and_the_message() -> None:
     snapshot = (ModelInput.of(MultimodalContent.of("old")), _output("old"))
     journal, queued, new = _message("journal"), _message("queued"), _message("new")
-    server = _Server(snapshot=snapshot, journal=(journal,), queue=(queued,))
+    server = _Server(snapshot=snapshot, journal=(journal,), sent=(journal,), queue=(queued,))
     async with ctx.scope("test", server.connection):
         thread = _thread()
         context = await PostgresAgentMemory.instance().begin(thread, new)
@@ -493,12 +496,14 @@ async def test_begin_takes_the_queue_and_the_message() -> None:
 @pytest.mark.parametrize("continued", [True, False])
 async def test_continuing_is_logged(continued: bool, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.INFO)
-    server = _Server(journal=(_message("j"),) if continued else (), queue=(_message("q"),))
+    server = _Server(journal=(_message("j"),), queue=(_message("q"),))
     async with ctx.scope("test", server.connection):
-        await PostgresAgentMemory.instance().begin(_thread(), _message("new"))
+        await PostgresAgentMemory.instance().begin(
+            _thread(), None if continued else _message("new")
+        )
 
-    records = [r for r in caplog.records if "Continuing 1 items of unfinished" in r.getMessage()]
-    assert len(records) == (1 if continued else 0)
+    (record,) = [r for r in caplog.records if "1 items of unfinished" in r.getMessage()]
+    assert ("Continuing 1" if continued else "Closed 1") in record.getMessage()
 
 
 # a repeated message is not stored, one in the journal leaves the queue alone
@@ -677,12 +682,14 @@ async def test_migration_creates_the_pending_table() -> None:
         " identifier UUID NOT NULL,"
         " position BIGINT NOT NULL,"
         " execution UUID NULL,"
+        " sent BOOLEAN NOT NULL,"
         " kind TEXT NOT NULL CHECK (kind IN ('input', 'output', 'response')),"
         " item JSONB NOT NULL,"
         " created TIMESTAMPTZ NOT NULL,"
         " PRIMARY KEY (agent_uri, thread_id, identifier),"
         " UNIQUE (agent_uri, thread_id, position),"
-        " CHECK (execution IS NOT NULL OR kind = 'input') );"
+        " CHECK (execution IS NOT NULL OR sent),"
+        " CHECK (NOT sent OR kind = 'input') );"
     )
 
 

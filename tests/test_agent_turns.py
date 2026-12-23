@@ -32,6 +32,7 @@ from tests._agent_turns import (
     ScriptedModel,
     agent_with,
     answer,
+    closed,
     collected,
     direct_output,
     element,
@@ -585,7 +586,7 @@ async def test_working_context_equals_what_is_stored() -> None:
         await collected(agent.respond(message("start", thread)))
 
     assert model.contexts[1:] == merged
-    assert [len(context) for context in merged] == [7, 11, 15]
+    assert [len(context) for context in merged] == [8, 12, 16]
 
 
 # neither the consumer nor another tool delays it
@@ -800,7 +801,7 @@ async def test_failed_turn_keeps_its_finished_rounds() -> None:
 
 @pytest.mark.parametrize("discarded", [False, True])
 @pytest.mark.asyncio
-async def test_failing_work_is_kept_until_discarded(discarded: bool) -> None:
+async def test_failing_work_is_closed_or_discarded(discarded: bool) -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
     agent = agent_with(memory)
     messages = [message(str(index), thread) for index in range(11)]
@@ -815,11 +816,13 @@ async def test_failing_work_is_kept_until_discarded(discarded: bool) -> None:
             await agent.discard(thread=thread)
             new = message("new", thread)
             assert await collected(agent.respond(new)) == "done"
-            assert model.contexts[-1] == (element(new),)
 
         else:
             assert await collected(agent.resume(thread=thread)) == "done"
-            assert model.contexts[-1] == tuple(element(item) for item in messages)
+
+        *before, last = messages
+        history = tuple(item for each in before for item in closed(each))
+        assert model.contexts[-1] == (*history, element(new if discarded else last))
 
 
 @pytest.mark.asyncio
@@ -842,7 +845,7 @@ async def test_interrupted_calls_are_reported_or_rerun(
         request("m", "removed"),
         request("i", "agent_inner_request", task="go"),
     )
-    start, following = message("secret-message", thread), message("following", thread)
+    start = message("secret-message", thread)
     model.extend(requests)
     async with ctx.scope("test", model.state):
         with pytest.raises(Interruption):
@@ -852,7 +855,7 @@ async def test_interrupted_calls_are_reported_or_rerun(
 
         model.extend((text("done"),))
         agent = agent_with(memory, lookup, repeatable, inner.as_tool())
-        assert await collected(agent.respond(following)) == "done"
+        assert await collected(agent.resume(thread=thread)) == "done"
 
     assert arguments == ["secret-argument"]
     assert model.contexts[-1] == (
@@ -864,7 +867,6 @@ async def test_interrupted_calls_are_reported_or_rerun(
             interruption_response(requests[2]),
             interruption_response(requests[3]),
         ),
-        element(following),
     )
     (record,) = [item for item in caplog.records if "Interrupted" in item.getMessage()]
     assert record.levelno == logging.INFO
@@ -1153,7 +1155,7 @@ async def test_answered_message_after_a_failed_hand_over() -> None:
 
 
 @pytest.mark.asyncio
-async def test_message_answered_by_a_waiting_turn() -> None:
+async def test_failed_message_is_closed_by_a_waiting_turn() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
     agent = agent_with(memory)
     first, second = message("first", thread), message("second", thread)
@@ -1162,7 +1164,7 @@ async def test_message_answered_by_a_waiting_turn() -> None:
     async def start() -> None:
         started.set()
 
-    model.extend((start, unblocked, Interruption()), (text("both"),))
+    model.extend((start, unblocked, Interruption()), (text("second"),), (text("first"),))
     async with ctx.scope("test", model.state):
         failing = create_task(collected(agent.respond(first)))
         await started.wait()
@@ -1171,11 +1173,15 @@ async def test_message_answered_by_a_waiting_turn() -> None:
         with pytest.raises(Interruption):
             await failing
 
-        assert await waiter == "both"
-        with pytest.raises(AgentMessageHandled):
-            await collected(agent.respond(first))
-
-        assert await history(memory, thread) == (element(first), element(second), answer("both"))
+        assert await waiter == "second"
+        assert await collected(agent.respond(first)) == "first"
+        assert await history(memory, thread) == (
+            *closed(first),
+            element(second),
+            answer("second"),
+            element(first),
+            answer("first"),
+        )
 
 
 # messages behind the due output stay for the next run

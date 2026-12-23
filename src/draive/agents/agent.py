@@ -215,10 +215,11 @@ class Agent:
             Defaults to a no-op memory scoped to a single turn. With a memory
             providing turns, as the built-in ones do, turns of a thread run one
             at a time and each step is stored when it happens. A turn failing
-            with an error or abandoned mid-stream keeps its finished steps, the
-            next ``respond`` or ``resume`` continues them and ``discard`` drops
-            them. With any other memory context is remembered only when the turn
-            completes and its output stream is fully consumed. Tools returned by
+            with an error or abandoned mid-stream keeps its finished steps.
+            ``resume`` or ``respond`` with the same message continues them,
+            another message closes them and ``discard`` drops them. With any other
+            memory context is remembered only when the turn completes and its
+            output stream is fully consumed. Tools returned by
             ``memory.prepare`` extend ``tools`` for the duration of the turn,
             replacing provided tools using the same names.
         output : ModelOutputSelection, default="auto"
@@ -335,10 +336,11 @@ class Agent:
             Defaults to a no-op memory scoped to a single turn. With a memory
             providing turns, as the built-in ones do, turns of a thread run one
             at a time and each step is stored when it happens. A turn failing
-            with an error or abandoned mid-stream keeps its finished steps, the
-            next ``respond`` or ``resume`` continues them and ``discard`` drops
-            them. With any other memory context is remembered only when the turn
-            completes and its output stream is fully consumed. Tools returned by
+            with an error or abandoned mid-stream keeps its finished steps.
+            ``resume`` or ``respond`` with the same message continues them,
+            another message closes them and ``discard`` drops them. With any other
+            memory context is remembered only when the turn completes and its
+            output stream is fully consumed. Tools returned by
             ``memory.prepare`` extend ``tools`` for the duration of the turn,
             replacing provided tools using the same names.
         output : ModelOutputSelection, default="auto"
@@ -603,7 +605,7 @@ class Agent:
 
         Each call creates a new message. To repeat one after a failure use ``respond``
         with the same ``AgentMessage`` or ``resume`` the thread, calling again with the
-        same input adds another message to the unfinished work.
+        same input closes the unfinished work and starts it anew.
 
         Parameters
         ----------
@@ -652,8 +654,9 @@ class Agent:
         """Execute the agent for an already prepared message.
 
         When the agent uses a memory with turns it waits for the running turn of the
-        thread, then continues unfinished work of the thread, if any, together with the
-        message. Repeating a message which was not answered yet does not add it again.
+        thread. Repeating a message which was not answered yet continues its unfinished
+        work. Any other message closes that work: what was finished stays in the history
+        as a stopped request, and only the message and those queued by ``send`` are answered.
 
         Guardrails of the agent check the message before anything is stored or waited for,
         and each answer after it was streamed. The caller can already have received text
@@ -796,7 +799,8 @@ class Agent:
 
         It waits for a running turn. Messages the unfinished work had taken are dropped
         with it, while the ones still queued and everything already answered are kept.
-        Use it when the stored work itself makes every next turn fail.
+        Use it when the stored work should not stay in the history, for example when
+        a provider rejects its content.
 
         Parameters
         ----------

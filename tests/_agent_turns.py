@@ -64,6 +64,9 @@ class ScriptedModel:
     def extend(self, *scripts: Script) -> None:
         self._scripts.extend(scripts)
 
+    def replace(self, *scripts: Script) -> None:
+        self._scripts = list(scripts)
+
     async def _generating(
         self,
         *,
@@ -116,6 +119,18 @@ def message(text: str, thread: UUID) -> AgentMessage:
 def element(of: AgentMessage) -> ModelInput:
     """What the message is stored as."""
     return ModelInput.of(of.content, meta=of.meta.with_identifier(of.identifier))
+
+
+CLOSED_OUTPUT: ModelOutput = ModelOutput.of(
+    MultimodalContent.of("[Stopped before this request was answered]"),
+    meta={"closed": True},
+)
+
+
+def closed(of: AgentMessage, *items: ModelInput | ModelOutput) -> ModelContext:
+    """What the unfinished work on the message leaves when another one closes it."""
+    request = ModelInput.of(of.content, meta={**of.meta, "closed_identifier": str(of.identifier)})
+    return (request, *items, CLOSED_OUTPUT)
 
 
 def text(value: str) -> TextContent:

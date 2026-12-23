@@ -87,7 +87,7 @@ class AgentMemory(State):
 
         The memory provides turns: one execution at a time owns an agent-thread
         entry, others wait in order. Unfinished work and queued messages are kept
-        until a later turn takes them or ``discard`` drops the unfinished work.
+        until a later turn continues or closes them or ``discard`` drops the work.
         Use an instance within a single event loop.
 
         Parameters
@@ -465,9 +465,10 @@ class AgentMemory(State):
         """Take the turn of the thread and resolve the context to work on.
 
         Waits for the turn, then stores the message and returns the stored context
-        with all of the unfinished work. The turn has to be ended by ``finish`` or
-        ``release`` afterwards, it is already released when this method raises.
-        Without turns it recalls the context for the message.
+        with all of the unfinished work. Work on another message is closed first, it
+        stays in the context as a request which was not answered. The turn has to be
+        ended by ``finish`` or ``release`` afterwards, it is already released when this
+        method raises. Without turns it recalls the context for the message.
 
         Parameters
         ----------

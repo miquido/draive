@@ -40,8 +40,10 @@ from tests._postgres_live import (
 )
 from tests.test_agent_interruptions import (
     no_corrections,
+    test_another_message_closes_unfinished_work,
     test_closed_after_the_last_response,
     test_closed_while_a_tool_streams,
+    test_closing_work_on_sent_messages_only,
     test_interrupted_before_finish,
     test_interrupted_before_the_direct_output,
     test_interrupted_before_the_tools_start,
@@ -51,13 +53,16 @@ from tests.test_agent_interruptions import (
     test_interrupted_while_tools_run,
     test_interrupted_while_waiting_for_the_turn,
     test_queued_messages_stay_queued,
+    test_random_turns_lose_and_repeat_nothing,
 )
 
 # these run here with the memories defined below
 __all__ = (
     "no_corrections",
+    "test_another_message_closes_unfinished_work",
     "test_closed_after_the_last_response",
     "test_closed_while_a_tool_streams",
+    "test_closing_work_on_sent_messages_only",
     "test_interrupted_before_finish",
     "test_interrupted_before_the_direct_output",
     "test_interrupted_before_the_tools_start",
@@ -67,6 +72,7 @@ __all__ = (
     "test_interrupted_while_tools_run",
     "test_interrupted_while_waiting_for_the_turn",
     "test_queued_messages_stay_queued",
+    "test_random_turns_lose_and_repeat_nothing",
 )
 
 pytestmark = [

@@ -16,8 +16,16 @@ from draive.agents.types import (
     AgentThreadBusy,
     AgentTurnLost,
 )
-from draive.models._context import ContextItem, context_merged
-from draive.models.types import ModelContext, ModelInput, ModelOutput
+from draive.models._context import (
+    ContextAwaitingTools,
+    ContextContinuation,
+    ContextItem,
+    context_continuation,
+    context_merged,
+    interruption_response,
+)
+from draive.models.types import ModelContext, ModelContextElement, ModelInput, ModelOutput
+from draive.multimodal import MultimodalContent
 
 __all__ = (
     "DEFAULT_QUEUE_LIMIT",
@@ -29,7 +37,7 @@ __all__ = (
     "answered_split",
     "is_answered",
     "is_stored",
-    "log_continued",
+    "log_begun",
     "log_discarded",
     "message_handled",
     "message_identifier",
@@ -38,6 +46,17 @@ __all__ = (
 
 DEFAULT_QUEUE_LIMIT: Final[int] = 128
 DEFAULT_TURN_TIMEOUT: Final[float] = 600.0
+
+# Texts are only for the model, closed work is recognized by the metadata. The output keeps
+# the roles alternating and leaves nothing to answer.
+_CLOSED_REQUEST: Final[ModelInput] = ModelInput.of(
+    MultimodalContent.of("[Messages which are repeated below]"),
+    meta={"closed": True},
+)
+_CLOSED_OUTPUT: Final[ModelOutput] = ModelOutput.of(
+    MultimodalContent.of("[Stopped before this request was answered]"),
+    meta={"closed": True},
+)
 
 
 @final
@@ -263,7 +282,7 @@ def message_handled(
     )
 
 
-def log_continued(
+def log_begun(
     thread: AgentThread,
     begun: TurnBegun,
     /,
@@ -271,6 +290,12 @@ def log_continued(
     if begun.journal:
         ctx.log_info(
             f"Continuing {len(begun.journal)} items of unfinished work"
+            f" of agent {thread.agent_uri} thread {thread.identifier}"
+        )
+
+    if begun.closed:
+        ctx.log_info(
+            f"Closed {begun.closed} items of unfinished work"
             f" of agent {thread.agent_uri} thread {thread.identifier}"
         )
 
@@ -336,9 +361,10 @@ class TurnRefused(NamedTuple):
 
 class TurnBegun(NamedTuple):
     snapshot: ModelContext
-    journal: Sequence[ContextItem]  # work left by previous turns
-    taken: Sequence[ModelInput]  # the whole queue or nothing, follows the journal
+    journal: Sequence[ContextItem]  # work left by previous turns, empty when it was closed
+    taken: Sequence[ModelInput]  # the whole queue or nothing, after those of the closed work
     message: ModelInput | None  # only when it is not stored yet, follows the taken queue
+    closed: int = 0  # items of the closed work, now in the snapshot
 
     @property
     def work(self) -> Sequence[ContextItem]:
@@ -353,24 +379,82 @@ def turn_beginning(
     queue: Sequence[ModelInput],
     message: ModelInput | None,
     /,
+    *,
+    own: ModelInput | None,  # the one of the journal which did not come from the queue
 ) -> TurnBegun | TurnRefused:
-    """Decide what beginning a turn changes, memories only store it."""
+    """Decide what beginning a turn changes, memories only store it.
+
+    Items of the resulting work are the very same objects as given.
+    """
     snapshot, journal = answered_split(snapshot, journal)
-    identifier: str | None = message_identifier(message) if message is not None else None
-    if identifier is None:
-        return TurnBegun(snapshot, journal, queue, message)
-
-    if is_answered(identifier, snapshot):
-        return TurnRefused(snapshot, journal, identifier)
-
-    if is_stored(identifier, journal):
-        # a turn repeating its message can end without a completion working on the queue
-        return TurnBegun(snapshot, journal, (), None)
-
-    if is_stored(identifier, chain(snapshot, queue)):
+    if message is None:
         return TurnBegun(snapshot, journal, queue, None)
 
-    return TurnBegun(snapshot, journal, queue, message)
+    identifier: str | None = message_identifier(message)
+    if identifier is not None:
+        if is_answered(identifier, snapshot):
+            return TurnRefused(snapshot, journal, identifier)
+
+        if is_stored(identifier, journal):
+            # a turn repeating its message can end without a completion working on the queue
+            return TurnBegun(snapshot, journal, (), None)
+
+    # another message does not continue the work, messages which were only sent wait again
+    sent: Sequence[ModelInput] = tuple(
+        item for item in journal if isinstance(item, ModelInput) and item is not own
+    )
+    closed: Sequence[ContextItem] = tuple(
+        item for item in journal if not isinstance(item, ModelInput) or item is own
+    )
+    snapshot = _closed(snapshot, closed)
+    taken: Sequence[ModelInput] = (*sent, *queue)
+    if identifier is not None and is_stored(identifier, chain(snapshot, taken)):
+        message = None
+
+    return TurnBegun(snapshot, (), taken, message, closed=len(closed))
+
+
+def _closed(
+    snapshot: ModelContext,
+    work: Sequence[ContextItem],
+    /,
+) -> ModelContext:
+    # Work which nobody continues becomes a round of the history which ends with a fixed output.
+    if not work:
+        return snapshot
+
+    if not isinstance(work[0], ModelInput):  # all of its messages are queued again
+        work = (_CLOSED_REQUEST, *work)
+
+    context: ModelContext = context_merged(snapshot, work)
+    continuation: ContextContinuation = context_continuation(context)
+    if isinstance(continuation, ContextAwaitingTools):
+        context = context_merged(context, map(interruption_response, continuation.requests))
+
+    answered: int = len(context)
+    while answered > 0 and not _is_final_output(context[answered - 1]):
+        answered -= 1
+
+    return (
+        *context[:answered],
+        *(_without_identifier(element) for element in context[answered:]),
+        _CLOSED_OUTPUT,
+    )
+
+
+def _without_identifier(
+    element: ModelContextElement,
+    /,
+) -> ModelContextElement:
+    # a message is recognized by its identifier, a closed one can be asked again
+    if not isinstance(element, ModelInput) or "identifier" not in element.meta:
+        return element
+
+    return element.updating(
+        meta=element.meta.excluding("identifier").updating(
+            closed_identifier=element.meta["identifier"]
+        )
+    )
 
 
 def answered_split(
