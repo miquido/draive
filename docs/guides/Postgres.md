@@ -307,12 +307,11 @@ async with ctx.scope(
 Then create a memory instance and pass it to an agent:
 
 ```python
-from draive import Agent, AgentIdentity
+from draive import Agent
 from draive.postgres import PostgresAgentMemory
 
 assistant = Agent.generative(
-    # a stable URI, stored threads are found by it after a restart
-    AgentIdentity.of("agent://support", name="support"),
+    "support",  # stored threads are found by the name after a restart
     instructions="You are a concise support assistant.",
     memory=PostgresAgentMemory.instance(),
 )

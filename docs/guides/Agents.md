@@ -245,9 +245,10 @@ built-in ones do). Context is stored as the latest snapshot per agent and thread
 remembered after a turn becomes the next recalled context, exactly as provided, which allows steps
 to compact, summarize, or replace the context freely.
 
-The agent part of that key is its URI. An agent created with a name only gets a new random
-`agent://<uuid>` URI, so to continue stored threads after a restart give it a stable one with
-`AgentIdentity.of("agent://support", name="support")`.
+The agent part of that key is its URI. An agent created with a name only gets the URI
+`agent://<percent-encoded name>`, so it continues its stored threads after a restart. Agents with
+the same name which share a memory share their threads as well. To keep them apart, or to rename an
+agent without losing its threads, set the URI with `AgentIdentity.of("agent://support", name=...)`.
 
 - `AgentMemory.volatile(...)` keeps threads in-process, optionally seeded with an `initial` context
     for new agent-thread entries, and with optional LRU-like eviction via `threads_limit`. An
@@ -377,12 +378,12 @@ applies to them. `AgentMemory.disabled` has no turns, so `send`, `resume` and `d
 `AgentUnsupported` there.
 
 ```python
-from draive import Agent, AgentIdentity, AgentMemory
+from draive import Agent, AgentMemory
 
 memory: AgentMemory = AgentMemory.volatile()  # create once and reuse it
 
 assistant: Agent = Agent.generative(
-    agent=AgentIdentity.of("agent://support", name="support"),
+    "support",
     instructions="You are a concise support assistant.",
     memory=memory,
 )
@@ -865,7 +866,7 @@ match another agent's URI. `AgentsGroup.of(...)` raises `ValueError` for these c
 Pass an `AgentIdentity` to reserve an entry with a placeholder. Calling it raises `AgentUnavailable`
 until `group.bind(agent)` supplies an implementation with the same URI. Binding also replaces an
 existing concrete agent, including for tools already created from the group. An unknown URI raises
-`AgentException`; matching only a name is insufficient.
+`AgentException`, also when the name matches.
 
 ```python
 from draive import Agent, AgentIdentity, AgentsGroup, ctx

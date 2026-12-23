@@ -1,6 +1,7 @@
 from collections.abc import AsyncGenerator, Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol, Self, final, runtime_checkable
+from urllib.parse import quote
 from uuid import UUID, uuid4
 
 from haiway import Default, Meta, MetaValues, State
@@ -185,7 +186,7 @@ class AgentIdentity(State, serializable=True):
     Parameters
     ----------
     uri : str
-        Stable URI identifying the agent instance.
+        Stable URI identifying the agent, memories store its threads under it.
     name : str
         Human-readable agent name.
     description : str
@@ -208,7 +209,8 @@ class AgentIdentity(State, serializable=True):
         Parameters
         ----------
         uri : str | None, default=None
-            Explicit agent URI. When omitted, a unique ``agent://`` URI is generated.
+            Explicit agent URI. When omitted, it is ``agent://`` followed by the
+            percent-encoded name, so agents created with the same name share it.
         name : str
             Human-readable agent name.
         description : str, default=""
@@ -222,7 +224,7 @@ class AgentIdentity(State, serializable=True):
             New immutable identity instance.
         """
         return cls(
-            uri=uri if uri else f"agent://{uuid4()}",
+            uri=uri if uri else f"agent://{quote(name, safe='')}",
             name=name,
             description=description,
             meta=Meta.of(meta),

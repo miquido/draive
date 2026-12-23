@@ -142,6 +142,19 @@ async def test_operations_are_unsupported(create: Callable[[], Agent]) -> None:
             await agent.discard(thread=thread)
 
 
+# as after a restart, the stored work is found by the name of the agent
+@pytest.mark.asyncio
+async def test_agent_created_again_continues_its_threads() -> None:
+    memory, thread = AgentMemory.volatile(), uuid4()
+    model = ScriptedModel((text("answered"),))
+    async with ctx.scope("test", model.state):
+        await Agent.generative("support", instructions="", memory=memory).send(
+            message("question", thread)
+        )
+        again = Agent.generative("support", instructions="", memory=memory)
+        assert await collected(again.resume(thread=thread)) == "answered"
+
+
 # the identifier of the message replaces one in its metadata, for pipelines as well
 @pytest.mark.parametrize("operation", ["respond", "send", "steps"])
 @pytest.mark.asyncio

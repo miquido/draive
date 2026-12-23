@@ -151,6 +151,9 @@
     raises `AgentMessageHandled`. Create a new message for a new question.
 - Such an agent which reaches its own thread from within its turn raises `AgentReentrant`. Pass
     another `thread` to the inner call.
+- The default URI of an agent is `agent://<percent-encoded name>` instead of a random one, so its
+    stored threads are found after a restart. Agents with the same name which share a memory now
+    share their threads; give them different names or an explicit `AgentIdentity.of(uri, name=...)`.
 - The `Tool` protocol gains `interruption`. A custom `Tool` class without it is no longer an
     instance of `Tool`, which `Toolbox.of` relies on; add a property returning `"report"`. Tools
     made with `@tool` need nothing.

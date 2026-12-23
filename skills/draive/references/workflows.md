@@ -186,9 +186,9 @@ AgentMemory(recalling=..., remembering=..., preparing=None, turns=None)   # cust
 memory.with_ctx(SomeState(), disposables=(client(),))   # disposables are entered concurrently
 AgentMemory.disabled                                          # default: context lives for one turn
 ```
-Persistent memory is keyed by `agent_uri`: a string `agent="name"` gets a random
-`agent://<uuid>` per process, so pass a stable `AgentIdentity.of(uri="agent://support", name=...)`
-or history is not found after a restart.
+Memory is keyed by `agent_uri`, by default `agent://<percent-encoded name>`: history is found after
+a restart, and same-named agents sharing a memory share threads. Renaming an agent loses them unless
+its URI is kept with `AgentIdentity.of(uri="agent://support", name=...)`.
 Protocols `AgentMemoryPreparing/Recalling/Remembering` and the turn ones (`AgentMemoryAcquiring`,
 `...Releasing/Beginning/Receiving/Recording/Finishing/Enqueuing/Discarding`) import from
 `draive.agents`; `AgentMemoryTurns` (all eight) also from `draive`. Postgres:

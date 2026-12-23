@@ -322,7 +322,7 @@ def test_agents_group_rejects_duplicate_agent_names() -> None:
         agent="worker",
     )
 
-    with pytest.raises(ValueError, match="unique names"):
+    with pytest.raises(ValueError, match="Agent `agent://worker` is already defined"):
         _ = AgentsGroup.of(agent_a, agent_b)
 
 
@@ -483,6 +483,30 @@ async def test_agents_group_bind_replaces_placeholder_agent_with_same_identity(
     assert _multimodal_text_of(*chunks) == "bound"
 
 
+@pytest.mark.parametrize(
+    ("name", "uri"),
+    [
+        ("support", "agent://support"),
+        ("Support team/EU #1", "agent://Support%20team%2FEU%20%231"),
+        ("wsparcie ż", "agent://wsparcie%20%C5%BC"),
+    ],
+)
+def test_default_address_comes_from_the_name(name: str, uri: str) -> None:
+    assert AgentIdentity.of(name=name).uri == uri
+    assert Agent.noop(name).identity.uri == uri
+    assert AgentIdentity.of("agent://other", name=name).uri == "agent://other"
+
+
+@pytest.mark.asyncio
+async def test_agents_group_binds_an_agent_by_its_name_only() -> None:
+    group = AgentsGroup.of(AgentIdentity.of(name="worker"))
+    group.bind(Agent.steps(Step.emitting(TextContent.of("bound")), agent="worker"))
+    async with ctx.scope("test"):
+        assert [chunk async for chunk in group.call("worker", input="go")] == [
+            TextContent.of("bound")
+        ]
+
+
 def test_agents_group_bind_rejects_binding_different_identity_with_same_name() -> None:
     group = AgentsGroup.of(
         AgentIdentity.of(
@@ -495,8 +519,7 @@ def test_agents_group_bind_rejects_binding_different_identity_with_same_name() -
         group.bind(
             Agent.steps(
                 Step.emitting(TextContent.of("bound")),
-                agent="worker",
-                description="Deferred worker",
+                agent=AgentIdentity.of("agent://another", name="worker"),
             )
         )
 
