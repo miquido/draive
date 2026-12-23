@@ -280,6 +280,43 @@ Three behavioral notes:
     instance first.
 - `preparing=` may return tools (`Sequence[Tool] | None`); see below.
 
+#### Add Turns To A Custom Memory
+
+`with_turns()` gives a memory of your own recall and remember the
+[turns](#3-turns-queued-messages-and-unfinished-work) the built-in memories have: one turn at a
+time, `send`, `resume` and `discard`.
+
+```python
+from typing import Any
+
+from draive import AgentMemory, AgentThread, ModelContext
+
+
+async def recall(thread: AgentThread, context: ModelContext, **extra: Any) -> ModelContext:
+    # what your store has for `thread`, in any form, followed by the given context
+    return (*await my_store.load(thread), *context)
+
+
+async def remember(thread: AgentThread, context: ModelContext, **extra: Any) -> None:
+    await my_store.save(thread, context)
+
+
+memory: AgentMemory = AgentMemory(recalling=recall, remembering=remember).with_turns()
+```
+
+The history stays in your store, while the queue and unfinished work are kept in the returned
+instance, within the process. They are lost when it exits, so create the instance once and reuse it.
+Implement `AgentMemoryTurns` as described below when they have to survive.
+
+- `recall` runs when a turn begins. Its `context` holds the messages to answer and, when unfinished
+    work is continued, its model outputs and tool results. Return them unchanged at the end, after a
+    history in any form: whole, shortened or summarized.
+- `remember` gets the whole context of a turn, once, when the turn ends. Messages sent while it runs
+    wait for the next turn. When it fails, or another message closes unfinished work, the next turn
+    first recalls and remembers that work, then begins.
+- An answered message is refused only while the recalled history holds it with its `identifier`.
+    Otherwise repeating it asks it again. `send` checks only what is queued or unfinished.
+
 #### Provide Turns From A Custom Memory
 
 Pass `turns=AgentMemoryTurns(...)` to `AgentMemory` with all eight callables. Each takes the

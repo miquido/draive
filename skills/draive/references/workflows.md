@@ -189,6 +189,8 @@ Contract (all receive the `AgentThread`, plus `**extra`):
 AgentMemory.volatile(initial=(), threads_limit=None, queue_limit=128, turn_timeout=600.0)
 # in-process; LRU keeps entries with pending work or a running turn, even beyond threads_limit
 AgentMemory(recalling=..., remembering=..., preparing=None, turns=None)   # custom backend
+memory.with_turns(queue_limit=128, turn_timeout=600.0)   # adds in-process turns to a custom one:
+# recall must end with the given context unchanged, remember gets each turn once
 memory.with_ctx(SomeState(), disposables=(client(),))   # disposables are entered concurrently
 AgentMemory.disabled                                          # default: context lives for one turn
 ```

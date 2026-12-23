@@ -183,7 +183,7 @@ async def stored(memory: AgentMemory, thread: UUID, *, uri: str = IDENTITY.uri) 
         context: ModelContext = tuple(await memory.begin(execution, None))
 
     memory.release(execution)
-    return context
+    return context or await history(memory, thread, uri=uri)  # recalled only when there is work
 
 
 async def _nothing(item: Any) -> None:

@@ -189,7 +189,8 @@
 - `AgentMemory` gains `turns=` (`AgentMemoryTurns` and its protocols) with `begin`, `receive`,
     `record`, `finish`, `release`, `enqueue` and `discard`. `AgentMemory.volatile` and
     `PostgresAgentMemory.instance` provide turns and accept `queue_limit` (128) and `turn_timeout`;
-    `AgentMemory.supports_turns` tells if a memory does.
+    `AgentMemory.supports_turns` tells if a memory does. `AgentMemory.with_turns` adds them, kept
+    in the process, to a memory of your own recall and remember.
 - `AgentThreadBusy`, `AgentReentrant`, `AgentMessageHandled`, `AgentMailboxFull`,
     `AgentUnsupported` and `AgentTurnLost`, all subclasses of `AgentException`.
 - `@tool(interruption="report" | "rerun")` and `Toolbox.resume` decide what happens to a tool call

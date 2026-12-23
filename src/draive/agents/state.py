@@ -6,7 +6,7 @@ from haiway import ContextMissing, ContextStateMissing, Disposable, Meta, MetaVa
 
 from draive._constant import class_constant
 from draive.agents._turns import DEFAULT_QUEUE_LIMIT, DEFAULT_TURN_TIMEOUT
-from draive.agents._volatile import VolatileThreads
+from draive.agents._volatile import RecalledThreads, VolatileThreads
 from draive.agents.types import (
     AgentException,
     AgentMemoryPreparing,
@@ -137,16 +137,7 @@ class AgentMemory(State):
             recalling=threads.recall,
             remembering=threads.remember,
             meta=Meta.of(meta),
-            turns=AgentMemoryTurns(
-                acquiring=threads.acquire,
-                releasing=threads.release,
-                beginning=threads.begin,
-                receiving=threads.receive,
-                recording=threads.record,
-                finishing=threads.finish,
-                enqueuing=threads.enqueue,
-                discarding=threads.discard,
-            ),
+            turns=threads.turns,
         )
 
     _preparing: AgentMemoryPreparing
@@ -170,6 +161,59 @@ class AgentMemory(State):
             _remembering=remembering,
             _turns=turns,
             meta=meta,
+        )
+
+    def with_turns(
+        self,
+        *,
+        queue_limit: int | None = DEFAULT_QUEUE_LIMIT,
+        turn_timeout: float | None = DEFAULT_TURN_TIMEOUT,
+    ) -> Self:
+        """Add in-process turns to a memory which only recalls and remembers.
+
+        The history stays in this memory. Unfinished work and queued messages are kept
+        by the returned instance, within the process: they are lost when it exits, so
+        create the instance once and reuse it within a single event loop.
+
+        ``recall`` gets the messages, model outputs and tool responses the turn starts
+        with, those of unfinished work it continues included. The context it returns has
+        to end with them unchanged, whatever it makes of the history before. An answered
+        message is refused only as long as that history holds it with its ``identifier``.
+
+        ``remember`` gets the whole context of a turn once, when the turn ends. When the
+        next turn begins it is also called for work closed by another message, or
+        answered but not remembered, with a context recalled for that work.
+
+        Parameters
+        ----------
+        queue_limit : int | None, default=128
+            Maximum number of messages queued in a single thread. ``None``
+            disables the limit.
+        turn_timeout : float | None, default=600.0
+            Maximum time in seconds to wait for a turn. ``None`` disables the
+            limit.
+
+        Returns
+        -------
+        Self
+            A memory with the same callables, its turns replace any it had.
+
+        Raises
+        ------
+        ValueError
+            Raised when any of the limits is not a positive finite number.
+        """
+        return self.__class__(
+            preparing=self._preparing,
+            recalling=self._recalling,
+            remembering=self._remembering,
+            meta=self.meta,
+            turns=RecalledThreads(
+                recalling=self._recalling,
+                remembering=self._remembering,
+                queue_limit=queue_limit,
+                turn_timeout=turn_timeout,
+            ).turns,
         )
 
     def with_ctx(
