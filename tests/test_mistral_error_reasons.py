@@ -11,7 +11,7 @@ from draive.mistral.completions import MistralCompletions
 from draive.mistral.config import MistralChatConfig, MistralEmbeddingConfig
 from draive.mistral.embedding import MistralEmbedding
 from draive.mistral.utils import mistral_error_reason
-from draive.models import ModelOutputFailed, ModelRateLimit, ModelTools
+from draive.models import ModelInputInvalid, ModelOutputFailed, ModelRateLimit, ModelTools
 
 MARKER = "SECRET-MARKER-4f1c"
 
@@ -44,7 +44,13 @@ def _error(
     )
 
 
-def _assert_safe(exc: ModelOutputFailed, error: SDKError, *, runner: Any) -> None:
+def _assert_safe(
+    exc: ModelInputInvalid | ModelOutputFailed,
+    error: SDKError,
+    *,
+    runner: Any,
+) -> None:
+    assert exc.reason is not None
     assert MARKER not in exc.reason
     assert "Body" not in exc.reason
     assert MARKER not in str(exc)
@@ -88,14 +94,20 @@ _RUNNERS: list[Any] = [_completion_runner(), _embedding_failure]
 _IDS = ["completion", "embedding"]
 
 
+def _refusal(runner: Any) -> type[ModelInputInvalid | ModelOutputFailed]:
+    # only a completion reports a refused request as an invalid input
+    return ModelOutputFailed if runner is _embedding_failure else ModelInputInvalid
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runner", _RUNNERS, ids=_IDS)
 @pytest.mark.parametrize("status", [400, 422, 500])
 async def test_reason_has_status_and_message_but_not_body(runner: Any, status: int) -> None:
     error = _error(status)
-    with pytest.raises(ModelOutputFailed) as caught:
+    with pytest.raises(ModelOutputFailed if status == 500 else _refusal(runner)) as caught:
         await runner(error)
 
+    assert caught.value.reason is not None
     assert f"HTTP {status}" in caught.value.reason
     assert "Invalid model" in caught.value.reason
     _assert_safe(caught.value, error, runner=runner)
@@ -117,9 +129,10 @@ async def test_non_json_body_gives_only_status(runner: Any, body: str) -> None:
 @pytest.mark.parametrize("runner", _RUNNERS, ids=_IDS)
 async def test_long_message_is_truncated(runner: Any) -> None:
     error = _error(400, message="x" * 1000)
-    with pytest.raises(ModelOutputFailed) as caught:
+    with pytest.raises(_refusal(runner)) as caught:
         await runner(error)
 
+    assert caught.value.reason is not None
     assert "x" * 300 not in caught.value.reason.replace("x" * 299 + "…", "")
     assert len(caught.value.reason) < 320
     _assert_safe(caught.value, error, runner=runner)

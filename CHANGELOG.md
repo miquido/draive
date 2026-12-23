@@ -22,6 +22,9 @@
 - An output selection a provider does not support raises `NotImplementedError` from Anthropic,
     Ollama and Bedrock, as the other adapters do (it was `ModelOutputFailed` or
     `ModelInputInvalid`).
+- OpenAI, Anthropic, Gemini, Mistral, Ollama and vLLM completions raise `ModelInputInvalid` instead
+    of `ModelOutputFailed` when the service refuses the content of a request, prompts blocked by
+    Gemini included. Code catching `ModelOutputFailed` for this has to catch `ModelInputInvalid`.
 - `ModelToolFunctionSpecification.parameters` is always present and defaults to the empty object
     schema, `None` is no longer accepted. Every adapter sends it as is; Gemini live and OpenAI
     realtime now send the explicit empty schema for a tool without arguments.

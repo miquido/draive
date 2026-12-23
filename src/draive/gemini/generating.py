@@ -3,10 +3,12 @@ from collections.abc import (
     Collection,
     Generator,
 )
+from http import HTTPStatus
 from typing import Any, Final, cast
 
 from google.genai.errors import APIError
 from google.genai.types import (
+    BlockedReason,
     Candidate,
     FinishReason,
     FunctionCallingConfigMode,
@@ -20,7 +22,7 @@ from google.genai.types import (
     MediaResolution,
     Modality,
 )
-from haiway import Missing, as_list, ctx
+from haiway import BasicValue, Missing, as_list, ctx
 
 from draive.gemini.api import GeminiAPI
 from draive.gemini.config import (
@@ -37,6 +39,7 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
+    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -48,6 +51,7 @@ from draive.models import (
     record_usage_metrics,
     request_building,
 )
+from draive.models.metrics import INPUT_REFUSED_STATUSES
 
 __all__ = ("GeminiGenerating",)
 
@@ -198,10 +202,18 @@ class GeminiGenerating(GeminiAPI):
                         )
 
             except APIError as exc:
-                raise api_failure(
+                failure: ModelException = api_failure(
                     exc,
                     model=config.model,
-                ) from exc
+                )
+                if isinstance(failure, ModelOutputFailed) and _input_refused(exc):
+                    raise ModelInputInvalid(
+                        provider="gemini",
+                        model=config.model,
+                        reason=failure.reason,
+                    ) from exc
+
+                raise failure from exc
 
             except ModelException as exc:
                 raise exc
@@ -243,7 +255,7 @@ def _prompt_blocked_failure(
     /,
     *,
     model: str,
-) -> ModelOutputFailed:
+) -> ModelInputInvalid | ModelOutputFailed:
     if prompt_feedback.safety_ratings is not None:
         ctx.record_info(
             event="model.safety.results",
@@ -258,15 +270,51 @@ def _prompt_blocked_failure(
             },
         )
 
-    return ModelOutputFailed(
-        provider="gemini",
-        model=model,
-        reason=(
-            "Prompt blocked"
-            f" ({prompt_feedback.block_reason.value if prompt_feedback.block_reason else 'OTHER'}):"
-            f" {prompt_feedback.block_reason_message or ''}"
-        ),
+    reason: str = (
+        "Prompt blocked"
+        f" ({prompt_feedback.block_reason.value if prompt_feedback.block_reason else 'OTHER'}):"
+        f" {prompt_feedback.block_reason_message or ''}"
     )
+    if prompt_feedback.block_reason in (None, BlockedReason.BLOCKED_REASON_UNSPECIFIED):
+        # nothing states that the content of the prompt was the cause
+        return ModelOutputFailed(provider="gemini", model=model, reason=reason)
+
+    return ModelInputInvalid(provider="gemini", model=model, reason=reason)
+
+
+def _input_refused(
+    error: APIError,
+    /,
+) -> bool:
+    if error.code not in INPUT_REFUSED_STATUSES:
+        return False
+
+    if error.code != HTTPStatus.BAD_REQUEST:
+        return True
+
+    if error.status != "INVALID_ARGUMENT":
+        return False  # i.e. FAILED_PRECONDITION of a missing billing or an unsupported location
+
+    # the SDK exposes decoded JSON as Any
+    payload: BasicValue = cast(Any, error).details
+    match payload:
+        case {"error": {"details": list() as entries}} | {"details": list() as entries}:
+            pass
+
+        case _:
+            return True
+
+    for entry in entries:
+        match entry:
+            # the domain is shared by failures of the access to google apis, an invalid
+            # api key is reported as an invalid argument
+            case {"reason": "API_KEY_INVALID"} | {"reason": str(), "domain": "googleapis.com"}:
+                return False
+
+            case _:
+                continue
+
+    return True
 
 
 def _output_config(

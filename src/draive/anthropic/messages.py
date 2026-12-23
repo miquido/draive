@@ -4,8 +4,10 @@ from collections.abc import (
     MutableSequence,
     Sequence,
 )
+from http import HTTPStatus
 from typing import Any, Final, Literal, TypedDict, cast
 
+from anthropic import APIStatusError as AnthropicAPIStatusError
 from anthropic import Omit, omit
 from anthropic import OverloadedError as AnthropicOverloadedError
 from anthropic import RateLimitError as AnthropicRateLimitError
@@ -45,6 +47,7 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
+    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -63,11 +66,30 @@ from draive.models import (
     record_usage_metrics,
     request_building,
 )
-from draive.models.metrics import zero_quota
+from draive.models.metrics import INPUT_REFUSED_STATUSES, zero_quota
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.resources import ResourceContent, ResourceReference
 
 __all__ = ("AnthropicMessages",)
+
+# codes naming the content of a request as the cause of its failure
+_INPUT_ERROR_CODES: Final[frozenset[str]] = frozenset(
+    (
+        "document_text_limit_exceeded",
+        "image_dimensions_too_large",
+        "media_download_failed",
+        "media_processing_failed",
+        "request_body_too_large_after_decoding",
+        "request_json_values_limit_exceeded",
+    )
+)
+# exhausted credits and spend limits are reported as an invalid request without any code,
+# the beginning of the message is all that tells them apart
+_BILLING_ERROR_MESSAGES: Final[tuple[str, ...]] = (
+    "Your credit balance is too low",
+    "You have reached your specified API usage limits",
+    "You have reached your specified workspace API usage limits",
+)
 
 
 class AnthropicMessages(AnthropicAPI):
@@ -349,11 +371,52 @@ class AnthropicMessages(AnthropicAPI):
                 raise exc
 
             except Exception as exc:
+                if isinstance(exc, AnthropicAPIStatusError) and _input_refused(exc):
+                    raise ModelInputInvalid(
+                        provider=self._provider,
+                        model=config.model,
+                        reason=str(exc),
+                    ) from exc
+
                 raise ModelOutputFailed(
                     provider=self._provider,
                     model=config.model,
                     reason=str(exc),
                 ) from exc
+
+
+def _input_refused(
+    error: AnthropicAPIStatusError,
+    /,
+) -> bool:
+    if error.status_code not in INPUT_REFUSED_STATUSES and not error.response.is_success:
+        return False
+
+    # errors of a started stream carry the status of its successful response
+    match cast(str | None, error.type):
+        case "request_too_large":
+            return True
+
+        case "invalid_request_error":
+            # an unknown code can report a matter of the account
+            return (
+                error.error_code in _INPUT_ERROR_CODES
+                if error.error_code is not None
+                else not (error.api_message or "").startswith(_BILLING_ERROR_MESSAGES)
+            )
+
+        case None:
+            if error.status_code != HTTPStatus.BAD_REQUEST:
+                return not error.response.is_success
+
+            # bedrock names its errors within a header, 400 is also an exceeded quota
+            return (
+                error.response.headers.get("x-amzn-errortype", "").partition(":")[0]
+                == "ValidationException"
+            )
+
+        case _:
+            return False
 
 
 class _ToolAccumulator(TypedDict):

@@ -1,9 +1,12 @@
 import json
 from collections.abc import Generator, Mapping, Sequence
+from http import HTTPStatus
 from typing import Any, Final, Literal, cast
 from uuid import uuid4
 
 from haiway import Meta, Missing, as_dict, ctx
+from openai import APIError as OpenAIAPIError
+from openai import APIStatusError as OpenAIAPIStatusError
 from openai import Omit, omit
 from openai import RateLimitError as OpenAIRateLimitError
 from openai.types import ReasoningEffort
@@ -53,6 +56,7 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
+    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -70,7 +74,7 @@ from draive.models import (
     record_usage_metrics,
     request_building,
 )
-from draive.models.metrics import zero_quota
+from draive.models.metrics import INPUT_REFUSED_STATUSES, zero_quota
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.openai.api import OpenAIAPI
 from draive.openai.config import OpenAIResponsesConfig
@@ -78,6 +82,29 @@ from draive.openai.schema import strict_schema
 from draive.resources import ResourceContent, ResourceReference
 
 __all__ = ("OpenAIResponses",)
+
+# codes naming the content of a request as the cause of its failure
+_INPUT_ERROR_CODES: Final[frozenset[str]] = frozenset(
+    (
+        "content_filter",  # azure, reported only for a filtered prompt
+        "context_length_exceeded",
+        "empty_image_file",
+        "failed_to_download_image",
+        "image_content_policy_violation",
+        "image_file_not_found",
+        "image_file_too_large",
+        "image_parse_error",
+        "image_too_large",
+        "image_too_small",
+        "invalid_base64_image",
+        "invalid_image",
+        "invalid_image_format",
+        "invalid_image_mode",
+        "invalid_image_url",
+        "invalid_prompt",
+        "unsupported_image_media_type",
+    )
+)
 
 
 class OpenAIResponses(OpenAIAPI):
@@ -269,6 +296,13 @@ class OpenAIResponses(OpenAIAPI):
                                         error_code=event.code,
                                     )
 
+                                if event.code in _INPUT_ERROR_CODES:
+                                    raise ModelInputInvalid(
+                                        provider="openai",
+                                        model=config.model,
+                                        reason=f"{event.code}: {event.message}",
+                                    )
+
                                 raise ModelOutputFailed(
                                     provider="openai",
                                     model=config.model,
@@ -298,6 +332,13 @@ class OpenAIResponses(OpenAIAPI):
                                             model=config.model,
                                             retry_after=None,
                                             error_code=error.code,
+                                        )
+
+                                    if error.code in _INPUT_ERROR_CODES:
+                                        raise ModelInputInvalid(
+                                            provider="openai",
+                                            model=config.model,
+                                            reason=f"{error.code}: {error.message}",
                                         )
 
                                     raise ModelOutputFailed(
@@ -361,11 +402,41 @@ class OpenAIResponses(OpenAIAPI):
                 raise exc
 
             except Exception as exc:
+                if isinstance(exc, OpenAIAPIError) and _input_refused(exc):
+                    raise ModelInputInvalid(
+                        provider="openai",
+                        model=config.model,
+                        reason=str(exc),
+                    ) from exc
+
                 raise ModelOutputFailed(
                     provider="openai",
                     model=config.model,
                     reason=str(exc),
                 ) from exc
+
+
+def _input_refused(
+    error: OpenAIAPIError,
+    /,
+) -> bool:
+    if not isinstance(error, OpenAIAPIStatusError):
+        # delivered within a started stream, only the code tells the cause
+        return error.code in _INPUT_ERROR_CODES
+
+    if error.status_code not in INPUT_REFUSED_STATUSES:
+        return False
+
+    if error.status_code == HTTPStatus.CONTENT_TOO_LARGE or error.code in _INPUT_ERROR_CODES:
+        return True
+
+    if error.param is not None:
+        # anything else is a parameter of the request, i.e. its model or tools
+        return error.param.startswith("input")
+
+    # an unknown code can report billing or access, some compatible servers
+    # repeat the status there
+    return error.code in (None, str(error.status_code))
 
 
 def _text_output(
