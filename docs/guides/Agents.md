@@ -766,7 +766,8 @@ The agent loop does not log checked content. The exceptions for a message or an 
 as an attribute (`content` of safety, moderation and quality exceptions). A `GuardrailsFailure` made
 from an error of a backend names only the type of that error, as its text can quote the content. The
 error is in the `cause` attribute: scopes do not log its text, but code which logs `cause` does.
-Scopes opened inside a backend of your own still log their errors.
+Scopes opened inside a backend still log their errors with the text. That covers backends of your
+own and evaluators which call a model: a failure of that call is logged by the scope of the call.
 
 ## 5. Preserve Thread And Metadata
 
