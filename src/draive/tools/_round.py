@@ -25,7 +25,7 @@ from draive.models import (
 )
 from draive.models._context import (
     ContextPairing,
-    context_paired,
+    answered_requests,
     context_pairing,
 )
 from draive.models.types import ModelOutputStream
@@ -182,21 +182,9 @@ def recorded_direct_output(
     /,
 ) -> Sequence[MultimodalContentPart]:
     # Parts of the direct output of the last round, rebuilt from its recorded responses.
-    requests: Sequence[ModelToolRequest] = ()
-    responses: Sequence[ModelToolResponse] = ()
-    # paired - each request has its response, the ones not finished that of an interrupted call
-    for element in context_paired(context):
-        match element:
-            case ModelOutput():
-                requests = element.tool_requests
-                responses = ()
-
-            case ModelInput():
-                responses = (*responses, *element.tool_responses)
-
     return tuple(
         part
-        for request, response in zip(requests, responses, strict=True)
+        for request, response in answered_requests(context)
         for part in recorded_output(toolbox, request, response)
     )
 

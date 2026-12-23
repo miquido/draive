@@ -20,9 +20,9 @@ from draive.models._context import (
     ContextComplete,
     ContextContinuation,
     ContextItem,
+    answered_requests,
     context_continuation,
     context_merged,
-    context_paired,
     context_pairing,
     interruption_response,
 )
@@ -278,11 +278,11 @@ _PAIRED: dict[str, ModelContext] = {
 
 
 @pytest.mark.parametrize("name", _PAIRED)
-def test_context_paired_leaves_paired_rounds(name: str) -> None:
+def test_context_pairing_leaves_paired_rounds(name: str) -> None:
     context = _PAIRED[name]
     pairing = context_pairing(context)
 
-    assert context_paired(context) is context
+    assert pairing.context is context
     assert (pairing.added, pairing.dropped, pairing.moved) == (0, 0, 0)
 
 
@@ -385,19 +385,19 @@ _UNPAIRED: dict[str, tuple[ModelContext, ModelContext, tuple[int, int, int]]] = 
 
 
 @pytest.mark.parametrize("name", _UNPAIRED)
-def test_context_paired_rebuilds_unpaired_rounds(name: str) -> None:
+def test_context_pairing_rebuilds_unpaired_rounds(name: str) -> None:
     context, expected, counts = _UNPAIRED[name]
     pairing = context_pairing(context)
 
-    assert context_paired(context) == expected
+    assert pairing.context == expected
     assert (pairing.added, pairing.dropped, pairing.moved) == counts
 
 
 @pytest.mark.parametrize("name", _UNPAIRED)
-def test_context_paired_is_idempotent(name: str) -> None:
-    paired = context_paired(_UNPAIRED[name][0])
+def test_context_pairing_is_idempotent(name: str) -> None:
+    paired = context_pairing(_UNPAIRED[name][0]).context
 
-    assert context_paired(paired) is paired
+    assert context_pairing(paired).context is paired
 
 
 def _random_item(random: Random) -> ContextItem:
@@ -445,12 +445,29 @@ def test_context_functions_hold_for_generated_items(seed: int) -> None:
     assert one_by_one == merged
     assert context_merged(context_merged(context, items[:split]), items[split:]) == merged
 
-    paired = context_paired(merged)
-    assert context_paired(paired) is paired
+    paired = context_pairing(merged).context
+    assert context_pairing(paired).context is paired
     # everything but responses stays, in its order
     assert _without_responses(paired) == _without_responses(merged)
     # a paired context has no request left without a response
     assert not isinstance(context_continuation(paired), ContextAwaitingTools)
+    assert answered_requests(merged) == _answered(paired)
+
+
+def _answered(paired: ModelContext) -> Sequence[tuple[ModelToolRequest, ModelToolResponse]]:
+    # requests of the last output and responses directly after it, except for the added ones
+    last = max(
+        (index for index, element in enumerate(paired) if isinstance(element, ModelOutput)),
+        default=None,
+    )
+    if last is None or not (requests := paired[last].tool_requests):
+        return ()
+
+    return tuple(
+        (request, response)
+        for request, response in zip(requests, paired[last + 1].tool_responses, strict=True)
+        if response != interruption_response(request)
+    )
 
 
 def _without_responses(context: ModelContext) -> Sequence[object]:
@@ -469,7 +486,7 @@ def test_merged_rounds_are_paired() -> None:
         (_requesting("a", "b"), _N, _B, _A, _requesting("a"), _M, _A, _direct("a"), _FINAL),
     )
 
-    assert context_paired(merged) is merged
+    assert context_pairing(merged).context is merged
 
 
 def test_interruption_response_depends_on_the_request_only() -> None:
@@ -486,15 +503,15 @@ def test_interruption_response_depends_on_the_request_only() -> None:
         ),
     )
     assert not response.meta
-    assert context_paired((ModelOutput.of(request),))[1] == ModelInput.of(response)
+    assert context_pairing((ModelOutput.of(request),)).context[1] == ModelInput.of(response)
 
 
 _SERIALIZING = """
 from draive.models import ModelOutput, ModelToolRequest
-from draive.models._context import context_paired
+from draive.models._context import context_pairing
 
 request = ModelToolRequest.of("call-1", tool="write", arguments={"path": "x"})
-print(context_paired((ModelOutput.of(request),))[1].to_json(), end="")
+print(context_pairing((ModelOutput.of(request),)).context[1].to_json(), end="")
 """
 
 

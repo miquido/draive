@@ -21,9 +21,9 @@ __all__ = (
     "ContextContinuation",
     "ContextItem",
     "ContextPairing",
+    "answered_requests",
     "context_continuation",
     "context_merged",
-    "context_paired",
     "context_pairing",
     "interruption_response",
 )
@@ -131,11 +131,17 @@ def context_continuation(
     return ContextComplete()
 
 
-def context_paired(
+def answered_requests(
     context: ModelContext,
     /,
-) -> ModelContext:
-    return context_pairing(context).context
+) -> Sequence[tuple[ModelToolRequest, ModelToolResponse]]:
+    # requests of the last output which have a response, in request order
+    requests, inputs = _open_round(context)
+    return tuple(
+        (request, response)
+        for request, response in zip(requests, _matched(requests, _responses(inputs)), strict=True)
+        if response is not None
+    )
 
 
 def context_pairing(
