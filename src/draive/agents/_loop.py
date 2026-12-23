@@ -26,7 +26,6 @@ from draive.models.types import (
     ModelInput,
     ModelInstructions,
     ModelOutput,
-    ModelOutputChunk,
     ModelOutputSelection,
     ModelToolRequest,
     ModelToolResponse,
@@ -35,11 +34,10 @@ from draive.multimodal import MultimodalContent, MultimodalContentPart, TextCont
 from draive.steps import StepOutputChunk
 from draive.tools import Tool, Toolbox
 from draive.tools._round import (
-    ToolsRoundItem,
-    model_round,
+    RoundItem,
+    completion_round,
     recorded_direct_output,
     resumed_round,
-    tools_round,
 )
 from draive.tools.toolbox import request_handling, reruns_interrupted
 from draive.utils._tasks import cancellation_requested
@@ -210,12 +208,18 @@ async def generative_turn(
 
                 async with ctx.scope(f"agent.generative.turn_{iteration}"):
                     await turn.receive()
-                    round_stream = _completion_round(
+                    round_stream = _recorded_round(
                         turn,
-                        instructions=resolved_instructions,
-                        toolbox=toolbox,
-                        output=output,
-                        iteration=iteration,
+                        completion_round(
+                            instructions=resolved_instructions,
+                            toolbox=toolbox,
+                            context=turn.context,
+                            output=output,
+                            iteration=iteration,
+                            extra={},
+                            recording=turn.record_response,
+                        ),
+                        recorded=(),
                     )
                     try:
                         async for item in round_stream:
@@ -268,76 +272,33 @@ async def _continued_round(
         raise message_handled(thread, identifier)
 
 
-async def _completion_round(
-    turn: _Turn,
-    /,
-    *,
-    instructions: ModelInstructions,
-    toolbox: Toolbox,
-    output: ModelOutputSelection,
-    iteration: int,
-) -> AsyncGenerator[StepOutputChunk]:
-    ctx.log_debug("Generating completion...")
-    requests: Sequence[ModelToolRequest] = ()
-    model_stream: AsyncGenerator[ModelOutputChunk | ModelOutput] = model_round(
-        instructions=instructions,
-        tools=toolbox.model_tools(iteration=iteration),
-        context=turn.context,
-        output=output,
-        extra={},
-    )
-    try:
-        async for item in model_stream:
-            if isinstance(item, ModelOutput):
-                # the only place where an output of the model, a final one included, joins the
-                # turn - it is stored before any of its tools can start
-                await turn.record_output(item)
-                requests = item.tool_requests
-
-            else:
-                yield item
-
-    finally:
-        await model_stream.aclose()
-
-    if not requests:
-        return  # final output
-
-    ctx.log_debug("...handling tool requests...")
-    tools_stream: AsyncGenerator[StepOutputChunk] = _recorded_round(
-        turn,
-        tools_round(toolbox, requests, recording=turn.record_response),
-        recorded=(),
-    )
-    try:
-        async for item in tools_stream:
-            yield item
-
-    finally:
-        await tools_stream.aclose()
-
-
 async def _recorded_round(
     turn: _Turn,
-    tools_stream: AsyncGenerator[ToolsRoundItem],
+    round_stream: AsyncGenerator[RoundItem],
     /,
     *,
     recorded: Sequence[MultimodalContentPart],  # direct output from before the round
 ) -> AsyncGenerator[StepOutputChunk]:
+    # The round does not advance until the next item is requested. That is what stores the output
+    # of the model before any of its tools can start, keep recording it ahead of the next item.
+    responded: bool = False
     try:
-        async for item in tools_stream:
+        async for item in round_stream:
             match item:
-                case ModelOutput():
+                case ModelOutput() if responded:
                     await turn.record_direct_output(item, recorded=recorded)
 
+                case ModelOutput():
+                    await turn.record_output(item)
+
                 case ModelInput():
-                    pass  # each of its responses was recorded when its tool ended
+                    responded = True  # each response was recorded when its tool ended
 
                 case _:
                     yield item
 
     finally:
-        await tools_stream.aclose()
+        await round_stream.aclose()
 
 
 def _is_unfinished(context: ModelContext, /) -> bool:

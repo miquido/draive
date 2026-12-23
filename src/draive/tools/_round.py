@@ -67,6 +67,7 @@ async def completion_round(
     output: ModelOutputSelection,
     iteration: int,
     extra: Mapping[str, Any],
+    recording: ToolResponseRecording | None = None,
 ) -> AsyncGenerator[RoundItem]:
     # Streams the model chunks and yields the assembled ModelOutput, then the items
     # of tools_round when the output requests tools. The round ends with a ModelOutput
@@ -97,6 +98,7 @@ async def completion_round(
     tools_stream: AsyncGenerator[ToolsRoundItem] = tools_round(
         toolbox,
         model_output.tool_requests,
+        recording=recording,
     )
     try:
         async for item in tools_stream:
