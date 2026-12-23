@@ -7,7 +7,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from haiway import Meta, ctx
+from haiway import ctx
 from haiway.postgres import (
     Postgres,
     PostgresConnection,
@@ -31,6 +31,8 @@ from draive.models import ModelContext, ModelInput, ModelOutput, ModelToolRespon
 from draive.multimodal import MultimodalContent
 from draive.postgres import PostgresAgentMemory
 from draive.postgres._transaction import postgres_transaction
+from tests._agent_memory import message as _message
+from tests._agent_memory import output as _output
 
 # What only a server can prove is in tests/test_postgres_agent_memory_live.py
 
@@ -179,17 +181,6 @@ class _Transaction:
 
 def _thread() -> AgentThread:
     return AgentThread.of(uuid4(), agent_uri="agent://assistant")
-
-
-def _message(text: str) -> ModelInput:
-    return ModelInput.of(
-        MultimodalContent.of(text),
-        meta=Meta.empty.with_identifier(uuid4()),
-    )
-
-
-def _output(text: str) -> ModelOutput:
-    return ModelOutput.of(MultimodalContent.of(text))
 
 
 async def _owned(

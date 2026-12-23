@@ -1,11 +1,12 @@
 """Turns interrupted at each point and continued, one test per point.
 
 The tests take the memory from the ``memories`` fixture and observe threads only through the
-``AgentMemory`` methods. A module testing another memory imports them, together with the
+``AgentMemory`` methods. They run on the volatile memory and on turns added to one which only
+recalls and remembers. A module testing another memory imports them, together with the
 ``no_corrections`` fixture, and defines its own ``memories``.
 """
 
-from asyncio import CancelledError, Event, Task, create_task, sleep, timeout
+from asyncio import Event, Task, create_task, sleep, timeout
 from collections import Counter
 from collections.abc import (
     AsyncGenerator,
@@ -37,11 +38,13 @@ from draive.multimodal import TextContent
 from draive.tools import Tool, tool
 from tests._agent_guardrails import Checks, guarded
 from tests._agent_turns import (
+    Appending,
     Interruption,
     MemoryFactory,
     ScriptedModel,
     agent_with,
     answer,
+    cancel_and_wait,
     closed,
     collected,
     direct_output,
@@ -61,9 +64,20 @@ from tests._agent_turns import (
 )
 
 
-@pytest.fixture
-def memories() -> MemoryFactory:
-    memory: AgentMemory = AgentMemory.volatile(turn_timeout=60)
+@pytest.fixture(params=["volatile", "with_turns"])
+def memories(request: pytest.FixtureRequest) -> MemoryFactory:
+    if (
+        request.param == "with_turns"
+        and request.function is test_queued_messages_stay_queued
+        and request.getfixturevalue("point") == "finishing"
+    ):
+        pytest.skip("answered work is remembered only when the next turn begins")
+
+    memory: AgentMemory = (
+        AgentMemory.volatile(turn_timeout=60)
+        if request.param == "volatile"
+        else Appending().memory()
+    )
     return lambda: memory
 
 
@@ -110,12 +124,6 @@ def _tools(calls: MutableSequence[str], *, blocked: str | None = None) -> Sequen
     return (lookup, repeatable, handover)
 
 
-async def _cancelled(task: Task[Any]) -> None:
-    task.cancel()
-    with pytest.raises(CancelledError):
-        await task
-
-
 @pytest.mark.asyncio
 async def test_interrupted_while_waiting_for_the_turn(memories: MemoryFactory) -> None:
     started, unblocked, thread = Event(), Event(), uuid4()
@@ -130,7 +138,7 @@ async def test_interrupted_while_waiting_for_the_turn(memories: MemoryFactory) -
         await started.wait()
         waiter = create_task(collected(agent_with(memories()).respond(late)))
         await _waits_for(waiter)
-        await _cancelled(waiter)
+        await cancel_and_wait(waiter)
         unblocked.set()
 
         assert await owner == "answer"
@@ -199,7 +207,7 @@ async def test_interrupted_while_the_model_streams(
             case "cancelled":
                 task = create_task(collected(stream))
                 await streaming.wait()
-                await _cancelled(task)
+                await cancel_and_wait(task)
 
             case _:
                 assert await anext(stream) == text("part")
@@ -266,7 +274,7 @@ async def test_interrupted_while_tools_run(memories: MemoryFactory) -> None:
             collected(agent_with(observed, *_tools(calls, blocked="a")).respond(question))
         )
         await recorded.wait()
-        await _cancelled(task)
+        await cancel_and_wait(task)
 
         assert sorted(calls) == ["a", "b"]
         assert await history(memories(), thread) == ()
@@ -315,7 +323,7 @@ async def test_interrupted_while_a_response_is_recorded(
         task = create_task(collected(agent_with(interrupted, *_tools(calls)).respond(question)))
         await recording.wait()
         if cancelled:
-            await _cancelled(task)
+            await cancel_and_wait(task)
 
         else:
             with pytest.raises(Interruption):

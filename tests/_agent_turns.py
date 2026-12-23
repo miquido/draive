@@ -4,17 +4,19 @@ Everything here uses a memory only through the ``AgentMemory`` methods, so the t
 run against any memory providing turns.
 """
 
-from asyncio import Barrier, Event, timeout
+from asyncio import Barrier, CancelledError, Event, Task, timeout
 from collections.abc import (
     AsyncGenerator,
     Awaitable,
     Callable,
+    MutableMapping,
     MutableSequence,
     Sequence,
 )
 from typing import Any
 from uuid import UUID
 
+import pytest
 from haiway import ctx
 
 from draive.agents import (
@@ -38,7 +40,7 @@ from draive.models import (
     ModelTools,
 )
 from draive.multimodal import MultimodalContent, MultimodalContentPart, TextContent
-from draive.tools import Tool, Toolbox
+from draive.tools import Tool, Toolbox, tool
 
 # Gives the memory of one storage. Called again after an interruption, it can give another
 # instance using the same storage, as a restarted process would.
@@ -266,6 +268,66 @@ def is_response_of(identifier: str) -> Callable[[Any], bool]:
         return isinstance(item, ModelToolResponse) and item.identifier == identifier
 
     return matching
+
+
+BLOCK = ModelInput.of(MultimodalContent.of("what is known"), meta={"composed": True})
+
+
+class Appending:
+    """Adds what each context has after the recalled elements, so nothing can be given twice.
+
+    With a limit it recalls only that many of the latest elements, after a block of its own.
+    """
+
+    def __init__(self, recalled: int | None = None) -> None:
+        self.elements: MutableMapping[UUID, MutableSequence[Any]] = {}
+        self.recalls: MutableSequence[ModelContext] = []
+        self.failing: bool = False
+        self.unavailable: bool = False
+        self._limit: int | None = recalled
+        self._known: MutableMapping[tuple[str, UUID], int] = {}
+
+    async def recalling(
+        self, thread: AgentThread, context: ModelContext, **extra: Any
+    ) -> ModelContext:
+        self.recalls.append(context)
+        if self.unavailable:
+            raise Interruption
+
+        elements = self.elements.get(thread.identifier, [])
+        if self._limit is not None:
+            elements = [BLOCK, *elements[max(0, len(elements) - self._limit) :]]
+
+        self._known[(thread.agent_uri, thread.identifier)] = len(elements)
+        return (*elements, *context)
+
+    async def remembering(self, thread: AgentThread, context: ModelContext, **extra: Any) -> None:
+        if self.failing:
+            raise Interruption
+
+        elements = self.elements.setdefault(thread.identifier, [])
+        elements.extend(context[self._known.pop((thread.agent_uri, thread.identifier)) :])
+
+    def memory(self) -> AgentMemory:
+        return AgentMemory(recalling=self.recalling, remembering=self.remembering).with_turns(
+            turn_timeout=60
+        )
+
+
+async def cancel_and_wait(task: Task[Any]) -> None:
+    task.cancel()
+    with pytest.raises(CancelledError):
+        await task
+
+
+@tool
+async def lookup(key: str) -> str:
+    return f"result of {key}"
+
+
+@tool(handling="output")
+async def handover(key: str) -> str:
+    return f"output of {key}"
 
 
 async def assert_mutual_delegation_ends(memory: AgentMemory) -> None:

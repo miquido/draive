@@ -42,11 +42,13 @@ from tests._agent_turns import (
     collected,
     direct_output,
     element,
+    handover,
     history,
     hooked,
     is_final,
     is_requesting,
     is_response_of,
+    lookup,
     message,
     probe,
     raising_on,
@@ -79,16 +81,6 @@ async def _gated(*, of: ScriptedModel, answering: str) -> tuple[Event, Event]:
 
     of.extend((start, unblocked, text(answering)))
     return started, unblocked
-
-
-@tool
-async def lookup(key: str) -> str:
-    return f"result of {key}"
-
-
-@tool(handling="output")
-async def handover(key: str) -> str:
-    return f"output of {key}"
 
 
 REQUEST_A = request("a", "lookup", key="a")

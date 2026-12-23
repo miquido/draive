@@ -9,7 +9,8 @@ from haiway.postgres import Postgres, PostgresConnectionPool
 
 from draive.agents import AgentThread
 from draive.postgres import PostgresAgentMemory
-from tests._postgres_live import message, observed, output, requesting
+from tests._agent_memory import message, output, requesting
+from tests._postgres_live import observed
 
 # A separate process working on a thread, run as a module by the live tests:
 #   send <text>      queues a message

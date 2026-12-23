@@ -33,58 +33,15 @@ from draive.models import (
     ModelContext,
     ModelInput,
     ModelOutput,
-    ModelToolRequest,
-    ModelToolResponse,
 )
 from draive.models._context import ContextItem, context_merged
-from draive.multimodal import MultimodalContent, TextContent
-
-
-def _thread(
-    of: AgentThread | None = None,
-    /,
-    *,
-    enclosing: Sequence[UUID] = (),
-) -> AgentThread:
-    """A new execution on the given thread or on a new one."""
-    return AgentThread(
-        identifier=of.identifier if of is not None else uuid4(),
-        agent_uri=of.agent_uri if of is not None else "agent://agent",
-        enclosing=enclosing,
-    )
-
-
-def _message(text: str) -> ModelInput:
-    return ModelInput.of(
-        MultimodalContent.of(text),
-        meta=Meta.empty.with_identifier(uuid4()),
-    )
-
-
-def _output(text: str) -> ModelOutput:
-    return ModelOutput.of(MultimodalContent.of(text))
-
-
-def _requesting(*identifiers: str) -> ModelOutput:
-    return ModelOutput.of(
-        *(ModelToolRequest.of(identifier, tool="tool") for identifier in identifiers)
-    )
-
-
-def _response(identifier: str) -> ModelToolResponse:
-    return ModelToolResponse(
-        identifier=identifier,
-        tool="tool",
-        content=MultimodalContent.of(f"result of {identifier}"),
-    )
-
-
-def _direct_output(identifier: str) -> ModelOutput:
-    return ModelOutput.of(
-        MultimodalContent.of(
-            TextContent.of(f"output of {identifier}", meta={"request": identifier}),
-        )
-    )
+from draive.multimodal import MultimodalContent
+from tests._agent_memory import direct_output as _direct_output
+from tests._agent_memory import message as _message
+from tests._agent_memory import output as _output
+from tests._agent_memory import requesting as _requesting
+from tests._agent_memory import response as _response
+from tests._agent_memory import thread_of as _thread
 
 
 def _threads(memory: AgentMemory) -> VolatileThreads:

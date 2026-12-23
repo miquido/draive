@@ -48,10 +48,12 @@ from tests._agent_turns import (
     collected,
     direct_output,
     element,
+    handover,
     history,
     hooked,
     is_final,
     is_requesting,
+    lookup,
     message,
     probe,
     raising_on,
@@ -60,17 +62,6 @@ from tests._agent_turns import (
     stored,
     text,
 )
-
-
-@tool
-async def lookup(key: str) -> str:
-    return f"result of {key}"
-
-
-@tool(handling="output")
-async def handover(key: str) -> str:
-    return f"output of {key}"
-
 
 REQUEST_A = request("a", "lookup", key=SECRET)
 REQUEST_B = request("b", "lookup", key="b")

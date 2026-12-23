@@ -1,5 +1,5 @@
 import logging
-from asyncio import CancelledError, Event, Task, create_task, gather, sleep, timeout
+from asyncio import CancelledError, Event, create_task, gather, sleep, timeout
 from collections.abc import MutableSequence, Sequence
 from typing import Any, Literal
 from uuid import uuid4
@@ -43,6 +43,7 @@ from tests._agent_turns import (
     ScriptedModel,
     agent_with,
     answer,
+    cancel_and_wait,
     collected,
     direct_output,
     element,
@@ -73,12 +74,6 @@ async def handover(key: str) -> str:
 async def failing_handover(key: str) -> Any:
     yield TextContent.of("partial")
     raise Interruption
-
-
-async def _cancelled(task: Task[Any]) -> None:
-    task.cancel()
-    with pytest.raises(CancelledError):
-        await task
 
 
 def _bound(checks: Checks) -> Sequence[State]:
@@ -490,7 +485,7 @@ async def test_cancelled_check_of_a_message_is_a_cancellation() -> None:
             checking.clear()
             task = create_task(operation)
             await checking.wait()
-            await _cancelled(task)
+            await cancel_and_wait(task)
 
         assert await stored(memory, thread) == ()
 
@@ -739,7 +734,7 @@ async def test_cancelled_check_of_an_answer_is_a_cancellation() -> None:
         agent = guarded(memory, AgentGuardrails(output=(Checks(hold).safety(),)))
         task = create_task(collected(agent.respond(start)))
         await checking.wait()
-        await _cancelled(task)
+        await cancel_and_wait(task)
         assert await stored(memory, thread) == (element(start),)
 
 

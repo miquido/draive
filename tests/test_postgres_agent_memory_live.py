@@ -46,18 +46,20 @@ from draive.models import ModelContext, ModelInput, ModelOutput, ModelToolRespon
 from draive.models._context import ContextItem, context_merged
 from draive.multimodal import MultimodalContent
 from draive.postgres import PostgresAgentMemory
-from tests._postgres_live import (
-    Database,
-    database_scope,
+from tests._agent_memory import (
     direct_output,
     message,
-    migrate,
-    observed,
     output,
     requesting,
     response,
-    temporary_database,
     thread_of,
+)
+from tests._postgres_live import (
+    Database,
+    database_scope,
+    migrate,
+    observed,
+    temporary_database,
     until_blocked,
     worker,
 )

@@ -8,10 +8,10 @@ from os import environ
 from types import TracebackType
 from typing import final
 from urllib.parse import urlsplit
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import asyncpg
-from haiway import Meta, ctx
+from haiway import ctx
 from haiway.postgres import (
     Postgres,
     PostgresConnection,
@@ -23,27 +23,14 @@ from haiway.postgres import (
 from haiway.postgres.types import PostgresConnectionContext, PostgresTransactionContext
 
 from draive.agents import AgentThread
-from draive.models import (
-    ModelInput,
-    ModelOutput,
-    ModelToolRequest,
-    ModelToolResponse,
-)
-from draive.multimodal import MultimodalContent, TextContent
 from draive.postgres import PostgresAgentMemory
 
 __all__ = (
     "Database",
     "database_scope",
-    "direct_output",
-    "message",
     "migrate",
     "observed",
-    "output",
-    "requesting",
-    "response",
     "temporary_database",
-    "thread_of",
     "until_blocked",
     "worker",
 )
@@ -247,52 +234,3 @@ class _ObservedTransaction:
 
         await self._context.__aexit__(None, None, None)
         await self._observing("committed")
-
-
-def thread_of(
-    of: AgentThread | None = None,
-    /,
-    *,
-    agent_uri: str = "agent://agent",
-) -> AgentThread:
-    """A new execution on the given thread or on a new one."""
-    return AgentThread(
-        identifier=of.identifier if of is not None else uuid4(),
-        agent_uri=of.agent_uri if of is not None else agent_uri,
-    )
-
-
-def message(
-    text: str,
-    identifier: UUID | None = None,
-) -> ModelInput:
-    return ModelInput.of(
-        MultimodalContent.of(text),
-        meta=Meta.empty.with_identifier(identifier if identifier is not None else uuid4()),
-    )
-
-
-def output(text: str) -> ModelOutput:
-    return ModelOutput.of(MultimodalContent.of(text))
-
-
-def requesting(*identifiers: str) -> ModelOutput:
-    return ModelOutput.of(
-        *(ModelToolRequest.of(identifier, tool="tool") for identifier in identifiers)
-    )
-
-
-def response(identifier: str) -> ModelToolResponse:
-    return ModelToolResponse.of(
-        identifier,
-        tool="tool",
-        content=f"result of {identifier}",
-    )
-
-
-def direct_output(identifier: str) -> ModelOutput:
-    return ModelOutput.of(
-        MultimodalContent.of(
-            TextContent.of(f"output of {identifier}", meta={"request": identifier}),
-        )
-    )

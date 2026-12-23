@@ -16,6 +16,7 @@ from draive.models import ModelContext, ModelInput, ModelToolResponse
 from draive.models._context import interruption_response
 from draive.postgres import PostgresAgentMemory
 from draive.tools import tool
+from tests._agent_memory import requesting, thread_of
 from tests._agent_turns import (
     MemoryFactory,
     ScriptedModel,
@@ -33,9 +34,7 @@ from tests._postgres_live import (
     Database,
     database_scope,
     migrate,
-    requesting,
     temporary_database,
-    thread_of,
     worker,
 )
 from tests.test_agent_interruptions import (

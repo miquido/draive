@@ -298,16 +298,6 @@ async def test_sent_message_is_stored_once() -> None:
     assert model.contexts == [(element(m), element(n))]
 
 
-@pytest.mark.asyncio
-async def test_resume_answers_queued_messages() -> None:
-    memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel((text("done"),))
-    agent, sent = agent_with(memory), message("sent", thread)
-    async with ctx.scope("test", model.state):
-        await agent.send(sent)
-        assert await collected(agent.resume(thread=thread)) == "done"
-        assert await history(memory, thread) == (element(sent), answer("done"))
-
-
 @pytest.mark.parametrize("known", [False, True])
 @pytest.mark.asyncio
 async def test_nothing_to_resume_or_discard(known: bool) -> None:

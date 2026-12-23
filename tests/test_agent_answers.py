@@ -11,7 +11,7 @@ from draive.agents import Agent, AgentGuardrails, AgentIdentity, AgentMemory, Ag
 from draive.guardrails import GuardrailsPrivacy, guardrails_regex_pii_detector
 from draive.models import ModelInput
 from draive.multimodal import MultimodalContent
-from draive.tools import Tool, Toolbox, tool
+from draive.tools import Tool, Toolbox
 from draive.utils import ProcessingEvent
 from tests._agent_turns import (
     IDENTITY,
@@ -19,24 +19,15 @@ from tests._agent_turns import (
     ScriptedModel,
     agent_with,
     collected,
+    handover,
     hooked,
     is_final,
+    lookup,
     message,
     raising_on,
     request,
     text,
 )
-
-
-@tool(handling="output")
-async def handover(key: str) -> str:
-    return f"output of {key}"
-
-
-@tool
-async def lookup(key: str) -> str:
-    return f"result of {key}"
-
 
 OUTPUT = request("o", "handover", key="o")
 LOOKUP = request("a", "lookup", key="a")

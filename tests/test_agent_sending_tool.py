@@ -9,7 +9,6 @@ from collections.abc import (
     Awaitable,
     Callable,
     Mapping,
-    MutableMapping,
     MutableSequence,
     Sequence,
 )
@@ -69,11 +68,11 @@ class _Team:
     """Agents by name with scripts of their own, each can send to all of them."""
 
     def __init__(self, memory: AgentMemory, **scripts: Sequence[Script]) -> None:
-        self._scripts: Mapping[str, MutableSequence[Script]] = {
-            name: list(script) for name, script in scripts.items()
+        self._models: Mapping[str, ScriptedModel] = {
+            name: ScriptedModel(*script) for name, script in scripts.items()
         }
-        self.contexts: MutableMapping[str, MutableSequence[ModelContext]] = {
-            name: [] for name in scripts
+        self.contexts: Mapping[str, Sequence[ModelContext]] = {
+            name: model.contexts for name, model in self._models.items()
         }
         self.state: GenerativeModel = GenerativeModel(generating=self._generating)
         self.group: AgentsGroup = AgentsGroup.of(*(AgentIdentity.of(name=name) for name in scripts))
@@ -87,28 +86,16 @@ class _Team:
         return agent
 
     def extend(self, name: str, *scripts: Script) -> None:
-        self._scripts[name].extend(scripts)
+        self._models[name].extend(*scripts)
 
-    async def _generating(
+    def _generating(
         self,
         *,
         instructions: str,
-        context: ModelContext,
         **extra: Any,
     ) -> AsyncGenerator[ModelOutputChunk]:
-        self.contexts[instructions].append(tuple(context))
-        for item in self._scripts[instructions].pop(0):
-            if isinstance(item, Exception):
-                raise item
-
-            elif isinstance(item, Event):
-                await item.wait()
-
-            elif callable(item):
-                await item()
-
-            else:
-                yield item
+        model: ScriptedModel = self._models[instructions]
+        return model.state.completion(instructions=instructions, **extra)
 
     def responses(self, name: str) -> Sequence[ModelToolResponse]:
         """Tool responses given to the last completion of the agent."""
