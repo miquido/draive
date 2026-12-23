@@ -17,6 +17,7 @@ from draive.agents import (
     AgentMemory,
     AgentMessage,
     AgentMessageHandled,
+    AgentsGroup,
     AgentThread,
     AgentThreadBusy,
 )
@@ -253,7 +254,10 @@ async def test_parallel_call_waiting_too_long_gets_an_error() -> None:
     first, second = responses.tool_responses
     assert (first.status, first.content.to_str()) == ("success", "slow")
     assert second.status == "error"
-    assert "AgentThreadBusy" in second.content.to_str()
+    assert second.content.to_str() == (
+        "<error>The agent is busy with other work of this conversation and did not take the task"
+        " in time. Try again later or go on without it.</error>"
+    )
 
 
 @pytest.mark.asyncio
@@ -320,6 +324,32 @@ async def test_agent_reaching_itself_through_another(another_thread: bool) -> No
     else:
         assert inner.status == "error"
         assert "AgentReentrant" in inner.content.to_str()
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_reaching_its_caller_tells_the_model() -> None:
+    memory, model = AgentMemory.volatile(), ScriptedModel()
+    group = AgentsGroup.of(IDENTITY)
+    middle = agent_with(memory, group.as_tool(), identity=AgentIdentity.of(name="middle"))
+    outer = agent_with(memory, middle.as_tool())
+    group.bind(outer)
+    model.extend(
+        (request("1", "agent_middle_request", task="go"),),
+        (request("2", "agent_request", agent=IDENTITY.name, task="again"),),
+        (text("middle"),),
+        (text("outer"),),
+    )
+    async with ctx.scope("test", model.state):
+        assert await collected(outer.respond(message("start", uuid4()))) == "outer"
+
+    returned = model.contexts[-2][-1]
+    assert isinstance(returned, ModelInput)
+    (refused,) = returned.tool_responses
+    assert (refused.status, refused.content.to_str()) == (
+        "error",
+        "<error>The agent can't take the task, its current work waits for you to finish."
+        " Do not repeat the call, go on without it.</error>",
+    )
 
 
 @pytest.mark.parametrize("ending", ["failed", "cancelled", "closed", "begin", "leaving"])

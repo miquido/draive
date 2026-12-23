@@ -22,9 +22,11 @@ from draive.agents.types import (
     AgentGuardrails,
     AgentIdentity,
     AgentMessage,
+    AgentReentrant,
     AgentResuming,
     AgentSending,
     AgentThread,
+    AgentThreadBusy,
     AgentUnsupported,
 )
 from draive.models import (
@@ -44,12 +46,15 @@ from draive.multimodal import (
 )
 from draive.skills import Skill
 from draive.steps import Step, StepOutputChunk
-from draive.tools import Tool, Toolbox, tool
+from draive.tools import Tool, Toolbox, ToolError, tool
 from draive.tools.types import ToolOutputChunk
 from draive.utils import ProcessingEvent
 from draive.utils.limits import DEFAULT_MAX_ITERATIONS, verify_max_iterations
 
-__all__ = ("Agent",)
+__all__ = (
+    "Agent",
+    "delegated_task",
+)
 
 # Executions of respond and resume whose code is running, outermost first. AgentThread can't tell
 # that: a scope entered by a generator stays visible to its consumer between the chunks, so a
@@ -949,13 +954,13 @@ class Agent:
         async def agent_request(
             task: str,
         ) -> AsyncGenerator[ToolOutputChunk]:
-            agent_stream = self.call(input=task)
+            task_stream: AsyncGenerator[ToolOutputChunk] = delegated_task(self, task)
             try:
-                async for chunk in agent_stream:
+                async for chunk in task_stream:
                     yield chunk
 
             finally:
-                await agent_stream.aclose()
+                await task_stream.aclose()
 
         return agent_request
 
@@ -977,6 +982,33 @@ class Agent:
             f"Can't modify immutable {self.__class__.__qualname__},"
             f" attribute - '{name}' cannot be deleted"
         )
+
+
+async def delegated_task(
+    agent: Agent,
+    task: str,
+    /,
+) -> AsyncGenerator[ToolOutputChunk]:
+    # the output of a tool delegating to the agent
+    agent_stream: AsyncGenerator[ToolOutputChunk] = agent.call(input=task)
+    try:
+        async for chunk in agent_stream:
+            yield chunk
+
+    except AgentThreadBusy as exc:
+        raise ToolError(
+            "The agent is busy with other work of this conversation and did not take the task"
+            " in time. Try again later or go on without it."
+        ) from exc
+
+    except AgentReentrant as exc:
+        raise ToolError(
+            "The agent can't take the task, its current work waits for you to finish."
+            " Do not repeat the call, go on without it."
+        ) from exc
+
+    finally:
+        await agent_stream.aclose()
 
 
 def _agent_tool_name(

@@ -854,7 +854,8 @@ The generated tool takes:
 A delegated call uses the thread of the caller. With a memory with turns, parallel tool calls to one
 agent wait for each other, and one which waits longer than `turn_timeout` returns an error to the
 model. An agent which reaches itself, directly or through other agents, on the same thread raises
-`AgentReentrant`; inside a tool call the model receives it as a tool error.
+`AgentReentrant`. Tools made with `as_tool()` tell the model in both cases, as a tool error, what
+happened and what it can do instead.
 
 `AgentsGroup` has no `send`, `resume` or `discard`; call those on the agent itself.
 

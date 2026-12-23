@@ -8,7 +8,7 @@ from uuid import UUID
 
 from haiway import Map, Meta, MetaValues
 
-from draive.agents.agent import Agent
+from draive.agents.agent import Agent, delegated_task
 from draive.agents.types import AgentException, AgentIdentity, AgentMessage, AgentUnavailable
 from draive.models.types import ModelToolHandling
 from draive.multimodal import Multimodal, MultimodalContentPart
@@ -330,15 +330,13 @@ class AgentsGroup:
             task: str,
         ) -> AsyncGenerator[ToolOutputChunk]:
             if selected := self._resolve(agent):
-                agent_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = (
-                    selected.call(input=task)
-                )
+                task_stream: AsyncGenerator[ToolOutputChunk] = delegated_task(selected, task)
                 try:
-                    async for chunk in agent_stream:
+                    async for chunk in task_stream:
                         yield chunk
 
                 finally:
-                    await agent_stream.aclose()
+                    await task_stream.aclose()
 
             else:
                 raise AgentUnavailable(f"Agent `{agent}` is not defined")
