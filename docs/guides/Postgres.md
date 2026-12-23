@@ -307,11 +307,12 @@ async with ctx.scope(
 Then create a memory instance and pass it to an agent:
 
 ```python
-from draive import Agent
+from draive import Agent, AgentIdentity
 from draive.postgres import PostgresAgentMemory
 
 assistant = Agent.generative(
-    "assistant",
+    # a stable URI, stored threads are found by it after a restart
+    AgentIdentity.of("agent://support", name="support"),
     instructions="You are a concise support assistant.",
     memory=PostgresAgentMemory.instance(),
 )
@@ -341,8 +342,16 @@ can queue and how long a call waits for a turn in seconds; `None` removes either
 create the instance once and route a thread to one process at a time. When two of them run turns of
 one thread, the snapshot stored last replaces the other one.
 
-Each turn operation runs in one `read_committed` transaction holding an advisory lock of the thread.
-It uses the `PostgresConnection` bound in the context when there is one, which is not supported:
+Each turn operation which uses the database, all but waiting for a turn and releasing it, runs in
+one `read_committed` transaction holding an advisory lock of the thread. Waiting for that lock is
+not bounded by `turn_timeout`, so give the pool a command timeout, which limits each of its
+statements: `PostgresConnectionPool.of(dsn=..., command_timeout=60)` or `POSTGRES_COMMAND_TIMEOUT`,
+in seconds. It is disabled by default. The memory also needs a pool connection besides those the
+tools running in parallel hold, otherwise recording a result waits for them and fails after
+`acquire_timeout`. The default `connection_limit` is 1.
+
+A turn operation uses the `PostgresConnection` bound in the context when there is one. Such a
+connection is not supported:
 
 - when the connection is in an open transaction - nothing is durable and the lock stays held until
     that transaction ends, and another isolation level is rejected,

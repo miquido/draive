@@ -128,8 +128,8 @@ Every State requires a mode, and moderation takes one per direction (`input_mode
 - `redacting` (safety and privacy) hands onward the content with every violation redacted, and
     raises when a violation can't be redacted.
 
-A State has to be bound in the current scope. A check called on the class without one raises
-`ContextStateMissing`.
+A check called on the class uses the State bound in the current scope and raises
+`ContextStateMissing` without one. The guardrails given to an agent need no State bound.
 
 ### Assessment
 

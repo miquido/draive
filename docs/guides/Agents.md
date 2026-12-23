@@ -260,13 +260,14 @@ The agent part of that key is its URI. An agent created with a name only gets a 
     `PostgresAgentMemory.migrate()` to create its schema, see [Postgres](./Postgres.md).
 - `AgentMemory(recalling=..., remembering=...)` wraps custom async callables for any other backend;
     each receives the executing `AgentThread`, an optional `preparing=` callable runs before each
-    turn to set up state based on the agent's instructions (it must be idempotent per agent and
-    thread), and an optional `turns=` provides turns.
+    turn, before it is granted, to set up state based on the agent's instructions (it must be
+    idempotent per agent and thread), and an optional `turns=` provides turns.
 
 `memory.with_ctx(*state, disposables=...)` binds state and resources to the memory operations. The
 disposables are entered for each operation, except waiting for a turn and releasing it, and can be
-entered concurrently: by turns of different threads, by a `send` during a turn, and by the end of
-one turn and the start of the next. They have to support repeated and overlapping use.
+entered concurrently: by turns of different threads, by a `send` during a turn, by the preparation
+of a call waiting for its turn, and by the end of one turn and the start of the next. They have to
+support repeated and overlapping use.
 
 Three behavioral notes:
 
@@ -295,10 +296,34 @@ turn.
 | `enqueuing`  | `message`                | Queues a message without waiting for the turn, skipping one already stored. Raises `AgentMailboxFull` at the limit.                                       |
 | `discarding` | none                     | Drops the unfinished work, keeping answered work and queued messages.                                                                                     |
 
-`receiving`, `recording` and `finishing` raise `AgentTurnLost` when the call does not own the turn.
-Every callable except `acquiring` has to take effect as one atomic step on the thread. `beginning`
-and `discarding` first move work which already has a final answer into the stored context.
-`ModelInput.meta["identifier"]` identifies a repeated message.
+`beginning`, `receiving`, `recording`, `finishing` and `discarding` raise `AgentTurnLost` when the
+call does not own the turn. Every callable except `acquiring` has to take effect as one atomic step
+on the thread.
+
+- `thread.enclosing` holds the `execution` identifiers of the calls this one runs within.
+    `acquiring` raises `AgentReentrant` when one of them owns the turn, as waiting for it could not
+    end.
+- `ModelInput.meta["identifier"]` identifies a repeated message. A message is answered when a final
+    output, a `ModelOutput` without tool requests, follows it in the merged context described below.
+- `beginning` and `discarding` first move work which already has a final answer into the stored
+    context. Messages which follow that answer stay unfinished work.
+- `beginning` then adds the queued messages to the unfinished work, and the given message after them
+    unless it is stored already. When the message is already part of the unfinished work, the queue
+    is left alone.
+
+The context `beginning` returns is the stored one with the items of the unfinished work merged into
+it, one by one in the order they were stored. The agent merges what it records and receives the same
+way:
+
+- A `ModelInput`, a message, goes to the end.
+- A `ModelToolResponse` joins the responses to the last output. They form one `ModelInput` directly
+    after that output, ahead of any messages which followed it, in the order of the requests and not
+    of recording. A response which matches no request still without one is dropped. Requests sharing
+    an identifier take one response each.
+- A `ModelOutput` goes to the end. The exception is the output of `handling="output"` tools: the
+    last output requested tools, and the new one holds only content, with at least one part, and
+    every part has the identifier of one of those requests under `"request"` in its `meta`. It goes
+    directly after the responses, ahead of the messages, which stay after it unanswered.
 
 #### Let Memory Contribute Tools
 
@@ -369,15 +394,20 @@ assistant: Agent = Agent.generative(
 Only one turn runs for an agent and thread at a time. Other calls wait for it in order, while other
 threads and agents are not affected. A call waits up to `turn_timeout` seconds, 600 by default
 (`None` removes the limit), then raises `AgentThreadBusy`; nothing of that call is stored.
+Instructions are resolved and `preparing=` runs before the turn is granted, so a call which waited
+can work with older ones.
 
 A turn lasts until its stream ends or is closed, so consume it fully or close it, for example with
-`contextlib.aclosing`. Do not call `respond` for the same thread from inside the loop consuming one:
-it waits for the turn the loop holds. Use `send` there.
+`contextlib.aclosing`. Do not call `respond` or `call` for the same thread from inside the loop
+consuming one: it waits for the turn the loop holds. `call` without `thread=` meets that thread too.
+It takes the thread of the current `AgentThread`, which inside the loop is the one of the consumed
+stream, and creates a new one only when there is none. Use `send` there.
 
-Turns are exclusive within one memory instance only. Use one instance, in one process, for a thread.
-When two overlap, for example when a new process starts before the old one has ended, the snapshot
-stored last replaces the other: the other turn's answers, and the messages it had taken, are missing
-from the history, or work both had merged appears twice.
+Turns are exclusive within one memory instance only, and a built-in memory instance belongs to one
+event loop. Use one instance, in one process, for a thread. When two overlap, for example when a new
+process starts before the old one has ended, the snapshot stored last replaces the other: the other
+turn's answers, and the messages it had taken, are missing from the history, or work both had merged
+appears twice.
 
 ### Send Messages To A Thread
 
@@ -388,6 +418,9 @@ Nothing is started in the background.
 
 All waiting messages reach the model together. The queue holds up to `queue_limit` messages per
 thread, 128 by default (`None` removes the limit); past it `send` raises `AgentMailboxFull`.
+
+A queued message is answered under the thread of the call which takes it: `AgentThread.meta` is that
+of this call, not of the sender. Mind it when tools authorize from that metadata.
 
 ```python
 from uuid import uuid4
@@ -419,24 +452,26 @@ not kept. The next `respond` on the thread continues that work together with its
 nothing which was stored before, and its stream is empty when there is nothing left to do.
 
 `Agent.call(...)` creates a new message every time, so calling it again after a failure adds a
-second message. Use `resume`, `respond` with the same `AgentMessage`, or `discard` first. A call
-which failed before its message was stored leaves `resume` nothing to do, while `respond` with the
-same message covers both cases.
+second message. To retry, use `respond` with the same `AgentMessage`: it continues the stored work,
+and adds the message when the failure came before it was stored. `resume` would have nothing to do
+then. Use `resume` to finish stored work without the message, and `discard` to drop it.
 
 ```python
 from uuid import UUID
 
-from draive import ctx
+from draive import AgentMessage, ctx
 
 
 async def check_status(thread: UUID) -> None:
+    # one message for both attempts, so the retry does not add a second one
+    message: AgentMessage = AgentMessage.of("Check the system status", thread=thread)
     try:
-        async for chunk in assistant.call(thread=thread, input="Check the system status"):
+        async for chunk in assistant.respond(message):
             print(chunk)
 
     except Exception as exc:
-        ctx.log_warning("Turn failed, continuing it", exception=exc)
-        async for chunk in assistant.resume(thread=thread):
+        ctx.log_warning("Turn failed, retrying it", exception=exc)
+        async for chunk in assistant.respond(message):
             print(chunk)
 ```
 
@@ -484,20 +519,27 @@ async def order_status(order: str) -> str:
 
 ### Discard Work Which Keeps Failing
 
-`discard(thread=...)` waits for a running turn and drops the unfinished work of the thread, along
-with the messages that work had taken. Answered history and still queued messages are kept.
+`discard(thread=...)` waits for a running turn and drops the unfinished work of the whole thread,
+along with the messages that work had taken, those of other callers included. Answered history and
+still queued messages are kept.
 
-Call it when the stored work itself makes the turn fail, for example when it holds an input the
+Call it only when the stored work itself makes the turn fail, for example when it holds an input the
 provider always rejects. Every `respond` then fails again and adds its message to that work, without
 a limit. Draive does not count failures or close such a turn, so your application has to.
+
+Most failures do not show that. A call can fail before its message is stored, when an `input`
+guardrail blocks it, or while instructions are resolved or `preparing=` runs, and the unfinished
+work then belongs to other calls. The example discards only on `ModelInputInvalid`, raised when a
+provider rejects the request of a completion as invalid. A completion runs only after the message
+was stored. The request also holds the history, instructions and tools, and discarding does not help
+when one of those is at fault. A `preparing=` which calls a model must not let this error out, as it
+runs before anything is stored.
 
 ```python
 from draive import (
     Agent,
     AgentMessage,
-    AgentMessageHandled,
-    AgentReentrant,
-    AgentThreadBusy,
+    ModelInputInvalid,
     ProcessingEvent,
     ctx,
 )
@@ -521,25 +563,25 @@ async def reply(
                 ]
             )
 
-        except (AgentThreadBusy, AgentReentrant, AgentMessageHandled):
-            raise  # not a failure of the stored work
-
-        except Exception as exc:
+        except ModelInputInvalid as exc:
             failures += 1
             ctx.log_warning(f"Agent turn failed, attempt {failures}", exception=exc)
             if failures >= attempts:
-                # the thread is usable again, the next message starts without the failed work
+                # drops the unfinished work of the whole thread, the next message starts without it
                 await agent.discard(thread=message.thread)
                 raise
 ```
 
-A provider outage also counts as a failure here, so choose `attempts` and the errors you discard on
-to suit your application. Unfinished work of a thread nobody returns to stays stored until a turn
-takes it or `discard` drops it.
+Other errors leave the work stored, for a later `respond` or `resume` to continue. Some can last as
+well, such as an answer the `output` guardrails always block. Discard on those only when you know
+that the stored work causes them. Unfinished work of a thread nobody returns to stays stored until a
+turn takes it or `discard` drops it.
 
 ### Errors
 
-All of them subclass `AgentException`.
+All of them subclass `AgentException`. An agent without `resume` raises when it is called, one whose
+memory has no turns when its stream is consumed. `AgentMemory.supports_turns` tells if a memory
+provides them.
 
 | Error                 | Raised by                      | Meaning                                                             |
 | --------------------- | ------------------------------ | ------------------------------------------------------------------- |
@@ -625,6 +667,10 @@ async with ctx.scope(
 a backend is down, is not a finding: it stops a message or an answer in `recording` mode too. The
 fixed errors say that the tool finished and that the call should not be repeated. They name neither
 the rule nor the content.
+
+A repeated message is checked again. When that check stops a message which an earlier attempt
+stored, the stored copy stays in the unfinished work: the next turn answers it, unless you `discard`
+the work.
 
 The guardrails of a point run one after another in the given order, each on what the previous one
 returned. The order therefore decides what a provider sees: list redaction before moderation, and
@@ -717,9 +763,10 @@ A point adds the sum of the durations of its guardrails: once per message, once 
 a timeout, because a check of a tool result or an answer holds the turn.
 
 The agent loop does not log checked content. The exceptions for a message or an answer can carry it
-as an attribute (`content` of safety, moderation and quality exceptions), and the message of a
-`GuardrailsFailure` contains the error text of the backend, which scopes log when the exception
-leaves them.
+as an attribute (`content` of safety, moderation and quality exceptions). A `GuardrailsFailure` made
+from an error of a backend names only the type of that error, as its text can quote the content. The
+error is in the `cause` attribute: scopes do not log its text, but code which logs `cause` does.
+Scopes opened inside a backend of your own still log their errors.
 
 ## 5. Preserve Thread And Metadata
 
@@ -939,9 +986,8 @@ clear role and the coordinator can select among them by name from the generated 
 - Delegate using `AgentsGroup.as_tool(handling="output")` when the delegated agent should take over
     visible output.
 
-Avoid using `Agent.generative(...)` as a substitute for persistent chat history. By design it loops
-only within one request while tools are being resolved; use `memory=` when prior turns should be
-recalled across requests.
+By default `Agent.generative(...)` keeps no history between requests; pass `memory=` when prior
+turns should be recalled.
 
 ## 10. Public Types
 

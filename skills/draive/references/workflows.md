@@ -143,7 +143,8 @@ For `generative`/`from_skill` agents with a memory providing turns (`volatile`, 
 
 - One turn per agent and thread; other `respond`/`resume`/`discard` wait in order, up to
   `turn_timeout` (600 s) -> `AgentThreadBusy`. The turn is held until the stream ends or is closed;
-  never await `respond` on the same thread inside its own consuming loop, use `send`.
+  never run `respond` or `call` (which without `thread=` takes the current thread) on the same
+  thread inside its own consuming loop, use `send`.
 - `await agent.send(AgentMessage.of(..., thread=t))` queues (`queue_limit` 128 ->
   `AgentMailboxFull`); the running turn takes it before its next completion or at its end, else
   the next `respond`/`resume`. No background task.
@@ -151,7 +152,8 @@ For `generative`/`from_skill` agents with a memory providing turns (`volatile`, 
   `agent.resume(thread=t)` continues them (emits nothing stored before; empty when done), `respond`
   continues them with the new message, `await agent.discard(thread=t)` drops them (queued messages
   and answered history stay). Work that keeps failing stays until the application discards it.
-- `call` makes a new message each time. Retry with the same `AgentMessage`, `resume`, or `discard`.
+- `call` makes a new message each time. Retry with `respond` and the same `AgentMessage`; `resume`
+  does nothing when the failure came before the message was stored.
   Same `identifier` again: not added twice; once answered -> `AgentMessageHandled` (protection ends
   if compaction removes the message).
 - Interrupted tool calls are reported to the model; `@tool(interruption="rerun")` runs them again -

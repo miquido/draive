@@ -58,6 +58,12 @@
 - The message of those exceptions is `<Kind> guardrails triggered: <rules>`, where the kind
     is `Input moderation`, `Output moderation`, `Safety`, `Privacy` or `Quality`; the Bedrock
     output message no longer quotes AWS's `actionReason`.
+- A `GuardrailsFailure` made from a backend error names only the type of failure in its message,
+    not the error text, and is raised without the chained original, which stays in `cause`. Code
+    logging `cause` logs that text.
+- For the same reason a failed request of the OpenAI and Mistral moderation methods raises
+    `ModelOutputFailed` naming only the type and status of the error, and one of the Bedrock
+    guardrails raises `GuardrailsFailure` instead of the error of the AWS client.
 - `GuardrailsPrivacy` and `protect` replace `GuardrailsAnonymization` and `anonymize`, and the
     backend parameter `anonymizing` is now `detecting`. `GuardrailsRedacting` replaces
     `GuardrailsSafetySanitization` and `GuardrailsContentAnonymizing`, `GuardrailsProtectedContent`
@@ -132,11 +138,14 @@
     private directory check no longer refuses a path which differs from it in case only.
 - Default agents with a memory providing turns, the built-in ones included, run one turn of an
     agent and thread at a time. Other calls wait in order, up to `turn_timeout` (600 seconds), then
-    raise `AgentThreadBusy`. Use separate threads for concurrent work.
+    raise `AgentThreadBusy`. A turn lasts until its stream ends or is closed, so keeping an abandoned
+    stream open, or calling the same agent and thread inside the loop consuming its stream, now waits
+    and then raises `AgentThreadBusy`: close the stream, and use `send` within the loop. Use separate
+    threads for concurrent work.
 - Such agents keep the work of a failed or abandoned turn, and the next turn of the thread
-    continues it. To retry, call `resume` or `respond` with the same `AgentMessage`; `Agent.call`
-    creates a new message each time, so call `discard` first when retrying with it. Work which
-    keeps failing stays until `discard` drops it.
+    continues it. To retry, call `respond` with the same `AgentMessage`; `Agent.call` creates a new
+    message each time. Work which keeps failing stays until `discard` drops it, for all callers of
+    the thread.
 - `respond` of such an agent with an `AgentMessage` which was already answered on the thread
     raises `AgentMessageHandled`. Create a new message for a new question.
 - Such an agent which reaches its own thread from within its turn raises `AgentReentrant`. Pass
@@ -170,7 +179,8 @@
     `AgentMessage` gains `identifier` and `AgentThread` gains `execution` and `enclosing`.
 - `AgentMemory` gains `turns=` (`AgentMemoryTurns` and its protocols) with `begin`, `receive`,
     `record`, `finish`, `release`, `enqueue` and `discard`. `AgentMemory.volatile` and
-    `PostgresAgentMemory.instance` provide turns and accept `queue_limit` (128) and `turn_timeout`.
+    `PostgresAgentMemory.instance` provide turns and accept `queue_limit` (128) and `turn_timeout`;
+    `AgentMemory.supports_turns` tells if a memory does.
 - `AgentThreadBusy`, `AgentReentrant`, `AgentMessageHandled`, `AgentMailboxFull`,
     `AgentUnsupported` and `AgentTurnLost`, all subclasses of `AgentException`.
 - `@tool(interruption="report" | "rerun")` and `Toolbox.resume` decide what happens to a tool call
