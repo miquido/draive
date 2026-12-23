@@ -14,7 +14,7 @@ from haiway import (
 )
 from haiway.types import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 
-from draive.evaluation._errors import log_evaluation_error
+from draive.evaluation._errors import error_meta, log_evaluation_error
 from draive.evaluation.evaluator import EvaluatorResult
 
 __all__ = (
@@ -459,7 +459,7 @@ class EvaluatorScenario[Value, **Args]:
                     self.name,
                     score=0.0,
                     threshold=1.0,
-                    meta=Meta.empty.with_error(exc),
+                    meta=error_meta(exc),
                 ),
             )
 

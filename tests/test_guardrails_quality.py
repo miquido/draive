@@ -140,7 +140,7 @@ async def test_evaluator_error_is_a_failure(
         with pytest.raises(GuardrailsFailure) as failure:
             await verification.verify("text")
 
-    assert str(failure.value) == "Quality guardrails failed: Exception"
+    assert str(failure.value) == "Quality guardrails failed: RuntimeError"
     assert str(failure.value.cause) == "judge unavailable"
 
 

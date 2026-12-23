@@ -15,6 +15,7 @@ from mistralai.client.errors import SDKError
 from draive.bedrock.config import BedrockInputGuardrailsConfig, BedrockOutputGuardrailsConfig
 from draive.bedrock.guardrails import BedrockGuardrails
 from draive.evaluation import (
+    Evaluator,
     EvaluatorResult,
     PreparedEvaluator,
     PreparedEvaluatorScenario,
@@ -157,6 +158,10 @@ _EVALUATIONS = (
     (_broken_evaluator.prepared(), "Evaluator `broken`"),
     (_broken_scenario.prepared(), "Evaluator scenario `broken_scenario`"),
     (_scenario_of_broken_evaluator.prepared(), "Evaluator `broken`"),
+    (
+        Evaluator.average(_broken_evaluator.prepared(), threshold=1.0),
+        "Evaluator `broken`",
+    ),
 )
 
 
@@ -171,7 +176,8 @@ async def test_evaluator_error_text_is_not_logged_by_guardrails(
     raised = await _raised_through_scopes(lambda: verification.verify("x"), caplog)
 
     assert isinstance(raised, GuardrailsFailure)
-    assert str(raised) == "Quality guardrails failed: Exception"
+    assert str(raised) == "Quality guardrails failed: ValueError"
+    assert raised.meta["error_type"] == "ValueError"
     assert str(raised.cause) == SECRET
     assert records_holding(f"{subject} failed due to ValueError", caplog)
     assert not records_holding(SECRET, caplog)
@@ -379,7 +385,7 @@ async def test_backend_error_text_is_not_exported() -> None:
     assert process.returncode == 0, stderr.decode()
 
     assert "Safety guardrails failed: ValueError" in exported
-    assert "Quality guardrails failed: Exception" in exported
+    assert "Quality guardrails failed: ValueError" in exported
     assert "Evaluator `broken` failed due to ValueError" in exported
     assert SECRET not in exported
     assert SECRET not in stderr.decode()

@@ -216,7 +216,8 @@ provider call. OpenAI reports every category its API returns; a category without
 
 `GuardrailsQualityVerification.of(...)` takes a prepared evaluator or evaluator scenario. Each
 result which has not passed is a violation named after its evaluator. An evaluator error is a
-`GuardrailsFailure`.
+`GuardrailsFailure` naming the type of the error. Evaluation results keep only the text of an error,
+so `cause` is then a plain `Exception` with that text, not the original.
 
 ```python
 from draive import GuardrailsQualityVerification, MultimodalContent, ctx

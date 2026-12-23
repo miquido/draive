@@ -17,7 +17,7 @@ from haiway import (
 )
 from haiway.types import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 
-from draive.evaluation._errors import log_evaluation_error
+from draive.evaluation._errors import error_meta, error_type, log_evaluation_error
 from draive.evaluation.reference import EvaluationReference, reference_conformance
 from draive.evaluation.score import EvaluationScore
 from draive.evaluation.value import (
@@ -435,8 +435,8 @@ class Evaluator[Value, **Args]:
             scores: Sequence[float] = [result.score for result in results]
             # an errored evaluation scores zero, keep the cause visible in the average
             # custom evaluators may store anything within meta, only text is kept
-            errors: Sequence[str] = [
-                error
+            errors: Sequence[tuple[str, str]] = [
+                (error, error_type(result.meta))
                 for result in results
                 if isinstance(error := result.meta.get("error"), str) and error
             ]
@@ -447,7 +447,14 @@ class Evaluator[Value, **Args]:
                 evaluator="average",
                 score=max(min(scores), min(max(scores), fsum(scores) / len(scores))),
                 threshold=evaluation_score_value(threshold),
-                meta=Meta.empty.with_error("; ".join(errors)) if errors else Meta.empty,
+                meta=Meta.of(
+                    {
+                        "error": "; ".join(error for error, _ in errors),
+                        "error_type": ", ".join(dict.fromkeys(name for _, name in errors)),
+                    }
+                )
+                if errors
+                else Meta.empty,
             )
 
         return evaluate
@@ -860,7 +867,7 @@ class Evaluator[Value, **Args]:
                 self.name,
                 score=EvaluationScore.of(
                     0.0,
-                    meta=Meta.empty.with_error(exc),
+                    meta=error_meta(exc),
                 ),
                 threshold=self.threshold,
                 meta=self.meta,

@@ -60,7 +60,8 @@
     output message no longer quotes AWS's `actionReason`.
 - A `GuardrailsFailure` made from a backend error names only the type of failure in its message,
     not the error text, and is raised without the chained original, which stays in `cause`. Code
-    logging `cause` logs that text.
+    logging `cause` logs that text. Results of failed evaluations name the type as `error_type` in
+    their metadata, next to the text in `error`; for them `cause` is a plain `Exception` with it.
 - For the same reason a failed request of the OpenAI and Mistral moderation methods raises
     `ModelOutputFailed` naming only the type and status of the error, and one of the Bedrock
     guardrails raises `GuardrailsFailure` instead of the error of the AWS client.

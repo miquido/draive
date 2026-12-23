@@ -47,7 +47,8 @@ class GuardrailsFailure(GuardrailsException):
     *args : object
         Exception message parts, which can be logged and must not quote the content.
     cause : Exception
-        The original error. Its text can quote the content, do not log it.
+        The original error, for a failed evaluation of ``GuardrailsQualityVerification.of``
+        a plain ``Exception`` with its text. It can quote the content, do not log it.
     meta : Meta | MetaValues | None
         Additional metadata, ``error_type`` names the type of an error a backend raised.
     """
