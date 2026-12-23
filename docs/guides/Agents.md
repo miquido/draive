@@ -645,8 +645,8 @@ async def order_status(order: str) -> str:
 with the messages that work had taken, those queued by `send` included. Answered history and still
 queued messages are kept.
 
-It is not needed to go on with something else, as another message closes the work or drops a
-rejected messages. Use `discard` in these cases:
+It is not needed to go on with something else, as another message closes the work or drops rejected
+messages. Use `discard` in these cases:
 
 - The work should not stay in the history as a stopped request. Call it before another message
     closes the work, closed work is a part of the history and is not dropped. This matters most for

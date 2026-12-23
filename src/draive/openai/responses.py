@@ -4,7 +4,7 @@ from http import HTTPStatus
 from typing import Any, Final, Literal, cast
 from uuid import uuid4
 
-from haiway import Meta, Missing, as_dict, ctx
+from haiway import BasicValue, Meta, Missing, as_dict, ctx
 from openai import APIError as OpenAIAPIError
 from openai import APIStatusError as OpenAIAPIStatusError
 from openai import Omit, omit
@@ -86,8 +86,10 @@ __all__ = ("OpenAIResponses",)
 # codes naming the content of a request as the cause of its failure
 _INPUT_ERROR_CODES: Final[frozenset[str]] = frozenset(
     (
+        "bio_policy",
         "content_filter",  # azure, reported only for a filtered prompt
         "context_length_exceeded",
+        "cyber_policy",
         "empty_image_file",
         "failed_to_download_image",
         "image_content_policy_violation",
@@ -430,9 +432,10 @@ def _input_refused(
     if error.status_code == HTTPStatus.CONTENT_TOO_LARGE or error.code in _INPUT_ERROR_CODES:
         return True
 
-    if error.param is not None:
+    param: BasicValue = cast(Any, error).param  # not verified by the sdk
+    if param is not None:
         # anything else is a parameter of the request, i.e. its model or tools
-        return error.param.startswith("input")
+        return isinstance(param, str) and param.startswith("input")
 
     # an unknown code can report billing or access, some compatible servers
     # repeat the status there

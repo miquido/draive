@@ -375,6 +375,9 @@ class RecalledThreads:
         if isinstance(beginning, TurnRefused):
             raise message_handled(thread, beginning.identifier)
 
+        if beginning.snapshot:  # closing and dropping is already stored, whatever happens below
+            log_begun(thread, beginning)
+
         if not beginning.work:
             return ()  # nothing to do, while a recalled context could look unfinished
 
@@ -393,7 +396,9 @@ class RecalledThreads:
                 message=stored.message if added is None else added,
             ),
         )
-        log_begun(thread, beginning)
+        if not beginning.snapshot:
+            log_begun(thread, beginning)
+
         return context
 
     async def finish(

@@ -2,7 +2,7 @@ import json
 from collections.abc import Iterable, MutableMapping, MutableSequence, Sequence
 from typing import Any, Literal, cast, overload
 
-from haiway import Missing, as_list, ctx
+from haiway import BasicValue, Missing, as_list, ctx
 from openai import APIStatusError as OpenAIAPIStatusError
 from openai import AsyncStream, Omit, omit
 from openai import RateLimitError as OpenAIRateLimitError
@@ -281,8 +281,7 @@ def _request_failure(
     if (
         isinstance(exception, OpenAIAPIStatusError)
         and exception.status_code in INPUT_REFUSED_STATUSES
-        # any other named parameter is a matter of configuration
-        and (exception.param is None or exception.param.startswith(("messages", "input")))
+        and _is_content(cast(Any, exception).param)  # not verified by the sdk
     ):
         return ModelInputInvalid(
             provider=provider,
@@ -294,6 +293,19 @@ def _request_failure(
         provider=provider,
         model=model,
         reason=reason,
+    )
+
+
+def _is_content(
+    param: BasicValue,
+    /,
+) -> bool:
+    if param is None:
+        return True
+
+    # media are named by their fields, any other parameter is a matter of configuration
+    return isinstance(param, str) and param.startswith(
+        ("messages", "input", "image", "audio", "video")
     )
 
 

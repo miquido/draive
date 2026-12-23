@@ -1,5 +1,6 @@
 """Turns added to a memory which only recalls and remembers, interrupted turns included."""
 
+import logging
 from asyncio import Event, create_task, timeout
 from typing import Any
 from uuid import uuid4
@@ -12,6 +13,7 @@ from draive.agents import (
     AgentMessageHandled,
     AgentThread,
 )
+from draive.agents._turns import REJECTED_REQUEST
 from draive.models import ModelContext, ModelInput, ModelInputInvalid
 from draive.multimodal import MultimodalContent
 from tests._agent_turns import (
@@ -159,6 +161,38 @@ async def test_failed_recall_after_a_rejection_loses_nothing() -> None:
     begun = (element(late), element(new))
     assert storage.recalls == [begun] * 3
     assert storage.elements[thread] == [*begun, answer("done")]
+
+
+# the drop is stored along with remembering the answer before it, the recall behind it can fail
+@pytest.mark.asyncio
+async def test_drop_is_logged_when_the_turn_does_not_begin(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    history, execution = Appending(), probe(uuid4())
+
+    async def remembering(thread: AgentThread, context: ModelContext, **extra: Any) -> None:
+        await history.remembering(thread, context)
+        history.unavailable = True
+
+    memory = AgentMemory(recalling=history.recalling, remembering=remembering).with_turns()
+    first, rejected, new = (
+        element(message(name, execution.identifier)) for name in ("first", "rejected", "new")
+    )
+    async with ctx.scope("test"):
+        await memory.begin(execution, first)
+        await memory.record(execution, answer("done"))
+        await memory.enqueue(execution, rejected)
+        await memory.receive(execution)
+        await memory.record(execution, REJECTED_REQUEST)
+        memory.release(execution)
+        with pytest.raises(Interruption):
+            await memory.begin(execution, new)
+
+        assert len([r for r in caplog.records if "Dropped 1 rejected" in r.getMessage()]) == 1
+        history.unavailable = False
+        assert await memory.begin(execution, new) == (first, answer("done"), new)
+        assert len([r for r in caplog.records if "Dropped" in r.getMessage()]) == 1
 
 
 # messages sent while the memory recalls or remembers at the beginning of a turn stay queued

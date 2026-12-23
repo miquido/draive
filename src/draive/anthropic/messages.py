@@ -394,7 +394,8 @@ def _input_refused(
 
     # errors of a started stream carry the status of its successful response
     match cast(str | None, error.type):
-        case "request_too_large":
+        # the latter is of bedrock, named by the event of a started stream
+        case "request_too_large" | "validationException":
             return True
 
         case "invalid_request_error":
@@ -402,7 +403,7 @@ def _input_refused(
             return (
                 error.error_code in _INPUT_ERROR_CODES
                 if error.error_code is not None
-                else not (error.api_message or "").startswith(_BILLING_ERROR_MESSAGES)
+                else not str(error.api_message).startswith(_BILLING_ERROR_MESSAGES)
             )
 
         case None:

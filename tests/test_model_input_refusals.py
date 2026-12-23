@@ -1,6 +1,7 @@
 import json
 from collections.abc import Callable, Mapping
 from typing import Any
+from zlib import crc32
 
 import httpx
 import httpx2
@@ -39,7 +40,7 @@ from draive.vllm.messages import VLLMMessages
 
 # adapters are used with their actual sdk clients, only the http transport is replaced
 
-type Response = tuple[int, str, Mapping[str, str]]
+type Response = tuple[int, str | bytes, Mapping[str, str]]
 
 
 def _json(status: int, body: Any, **headers: str) -> Response:
@@ -60,11 +61,31 @@ def _events(*events: Any) -> Response:
     )
 
 
+def _bedrock_exception(kind: str) -> Response:
+    # a frame of the aws event stream: lengths, their checksum, headers, body, checksum
+    headers = b"".join(
+        bytes((len(name),)) + name.encode() + b"\x07" + len(value).to_bytes(2) + value.encode()
+        for name, value in (
+            (":message-type", "exception"),
+            (":exception-type", kind),
+            (":content-type", "application/json"),
+        )
+    )
+    body = b'{"message": "refused"}'
+    prelude = (len(headers) + len(body) + 16).to_bytes(4) + len(headers).to_bytes(4)
+    frame = prelude + crc32(prelude).to_bytes(4) + headers + body
+    return (
+        200,
+        frame + crc32(frame).to_bytes(4),
+        {"content-type": "application/vnd.amazon.eventstream"},
+    )
+
+
 def _client(response: Response) -> httpx2.AsyncClient:
     status, content, headers = response
     return httpx2.AsyncClient(
         transport=httpx2.MockTransport(
-            lambda _: httpx2.Response(status, content=content.encode(), headers=headers)
+            lambda _: httpx2.Response(status, content=content, headers=headers)
         )
     )
 
@@ -129,7 +150,7 @@ def _ollama(response: Response) -> tuple[Any, Any]:
     status, content, headers = response
     adapter._client = OllamaClient(
         transport=httpx.MockTransport(
-            lambda _: httpx.Response(status, content=content.encode(), headers=headers)
+            lambda _: httpx.Response(status, content=content, headers=headers)
         )
     )
     return adapter, OllamaChatConfig(model="m")
@@ -158,7 +179,7 @@ def _openai_error(
     status: int,
     *,
     code: str | int | None = None,
-    param: str | None = None,
+    param: Any = None,
 ) -> Response:
     return _json(
         status,
@@ -176,7 +197,7 @@ def _openai_error(
 def _anthropic_body(
     kind: str,
     *,
-    message: str = "refused",
+    message: Any = "refused",
     code: str | None = None,
 ) -> Mapping[str, Any]:
     details: Mapping[str, Any] = {} if code is None else {"details": {"error_code": code}}
@@ -273,18 +294,22 @@ def _openai_failed(code: str) -> Response:
         (_openai, _openai_error(400, code="content_filter", param="prompt")),
         (_openai, _openai_error(400, code="string_above_max_length", param="input[0].content")),
         (_openai, _openai_event("invalid_prompt")),
+        (_openai, _openai_event("cyber_policy")),
+        (_openai, _openai_failed("bio_policy")),
         (_openai, _openai_failed("invalid_base64_image")),
         # the sdk raises on its own for an error nested within an event
         (_openai, _events({"type": "error", "error": {"code": "context_length_exceeded"}})),
         (_vllm, _openai_error(400, code=400)),
         (_vllm, _openai_error(400, code=400, param="input_tokens")),
         (_vllm, _openai_error(413, code=413)),
+        (_vllm, _openai_error(422, code=422, param="image_url")),
         (_vllm, _openai_error(422, code=422)),
         (_anthropic, _anthropic_error(400)),
         (_anthropic, _anthropic_error(400, code="media_processing_failed")),
         (_anthropic, _anthropic_error(413, kind="request_too_large")),
         (_anthropic, _text(413, "<html>")),  # refused ahead of the api
         (_anthropic, _anthropic_error(422)),
+        (_anthropic, _anthropic_error(400, message={"text": "refused"})),
         (_anthropic, _events(_anthropic_body("invalid_request_error"))),
         (_anthropic, _events(_anthropic_body("request_too_large"))),
         (
@@ -295,6 +320,7 @@ def _openai_failed(code: str) -> Response:
                 **{"x-amzn-errortype": "ValidationException:http://internal.amazon.com/coral/"},
             ),
         ),
+        (_anthropic_bedrock, _bedrock_exception("validationException")),
         (_gemini, _gemini_error(400, "INVALID_ARGUMENT")),
         (
             _gemini,
@@ -366,12 +392,14 @@ async def test_unavailable_service_is_not_an_invalid_input(
         (_openai, _openai_error(400, code="billing_hard_limit_reached")),
         (_openai, _openai_error(400, code="model_not_found", param="model")),
         (_openai, _openai_error(400, param="tools[0].parameters")),
+        (_openai, _openai_error(400, param=["tools"])),
         (_openai, _openai_error(403, code="invalid_prompt")),
         (_openai, _openai_event("server_error")),
         (_openai, _openai_event(None)),
         (_openai, _openai_failed("data_residency_mismatch")),
         (_openai, _events({"type": "error", "error": {"code": "server_error"}})),
         (_vllm, _openai_error(400, code=400, param="temperature")),
+        (_vllm, _openai_error(400, code=400, param=["temperature"])),
         # servers can report their own failures this way once the stream has started
         (_vllm, _events({"error": {"type": "BadRequestError", "code": 400}})),
         (_anthropic, _anthropic_error(400, message="Your credit balance is too low to access.")),
@@ -405,6 +433,7 @@ async def test_unavailable_service_is_not_an_invalid_input(
             ),
         ),
         (_anthropic_bedrock, _plain(400)),
+        (_anthropic_bedrock, _bedrock_exception("internalServerException")),
         (_gemini, _gemini_error(400, "INVALID_ARGUMENT", reason="API_KEY_INVALID")),
         (_gemini, _gemini_error(400, "FAILED_PRECONDITION")),
         (_gemini, _events(_gemini_body(500, "INTERNAL"))),
