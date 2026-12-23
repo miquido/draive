@@ -814,6 +814,25 @@ async def test_turn_after_a_failed_completion_logs_the_continuation(
     assert not [item for item in caplog.records if "secret" in item.getMessage()]
 
 
+@pytest.mark.asyncio
+async def test_finished_calls_are_not_logged_as_interrupted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    memory, thread = AgentMemory.volatile(), uuid4()
+    model = ScriptedModel((REQUEST_A,), (Interruption(),), (text("done"),))
+    async with ctx.scope("test", model.state):
+        agent = agent_with(memory, lookup)
+        with pytest.raises(Interruption):
+            await collected(agent.respond(message("start", thread)))
+
+        assert await collected(agent.resume(thread=thread)) == "done"
+
+    messages = [item.getMessage() for item in caplog.records]
+    assert [item for item in messages if "Continuing 3 items of unfinished work" in item]
+    assert not [item for item in messages if "Interrupted" in item]
+
+
 # neither a new message nor queued ones continue anything
 @pytest.mark.asyncio
 async def test_new_turn_logs_no_continuation(caplog: pytest.LogCaptureFixture) -> None:

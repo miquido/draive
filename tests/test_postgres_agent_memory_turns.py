@@ -489,6 +489,18 @@ async def test_begin_takes_the_queue_and_the_message() -> None:
     assert server.named("INSERT INTO agent_memory (") == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continued", [True, False])
+async def test_continuing_is_logged(continued: bool, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
+    server = _Server(journal=(_message("j"),) if continued else (), queue=(_message("q"),))
+    async with ctx.scope("test", server.connection):
+        await PostgresAgentMemory.instance().begin(_thread(), _message("new"))
+
+    records = [r for r in caplog.records if "Continuing 1 items of unfinished" in r.getMessage()]
+    assert len(records) == (1 if continued else 0)
+
+
 # a repeated message is not stored, one in the journal leaves the queue alone
 @pytest.mark.asyncio
 @pytest.mark.parametrize("place", ["snapshot", "journal", "queue"])

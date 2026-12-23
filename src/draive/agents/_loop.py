@@ -31,7 +31,7 @@ from draive.models.types import (
     ModelToolRequest,
     ModelToolResponse,
 )
-from draive.multimodal import MultimodalContent, MultimodalContentPart
+from draive.multimodal import MultimodalContent, MultimodalContentPart, TextContent
 from draive.steps import StepState, StepStream
 from draive.tools import Toolbox
 from draive.tools._round import (
@@ -260,7 +260,9 @@ async def _continued_round(
             await tools_stream.aclose()
 
         # not what was streamed, guardrails could have withheld it
-        emitted = _last_output(turn.context).content != MultimodalContent.of(*recorded)
+        emitted = _filled_parts(_last_output(turn.context).content) != _filled_parts(
+            MultimodalContent.of(*recorded)
+        )
 
     # The memory refuses a message with a stored answer. The answer could also be only due,
     # as the output of a tool recorded before the interruption, which is not emitted again.
@@ -356,6 +358,10 @@ def _last_output(context: ModelContext, /) -> ModelOutput:
     )
 
 
+def _filled_parts(content: MultimodalContent, /) -> Sequence[MultimodalContentPart]:
+    return tuple(part for part in content.parts if not isinstance(part, TextContent) or part.text)
+
+
 def _log_interrupted_calls(
     context: ModelContext,
     /,
@@ -367,6 +373,9 @@ def _log_interrupted_calls(
     interrupted: Sequence[ModelToolRequest] = (
         continuation.requests if isinstance(continuation, ContextAwaitingTools) else ()
     )
+    if not interrupted:
+        return  # all of them have ended, only what follows is missing
+
     rerun: int = sum(reruns_interrupted(toolbox, request) for request in interrupted)
     ctx.log_info(
         f"Interrupted tool calls of agent {thread.agent_uri} thread {thread.identifier}"

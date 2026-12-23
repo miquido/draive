@@ -580,6 +580,20 @@ async def test_repeated_message_is_refused_when_the_output_run_again_is_withheld
         )
 
 
+# an empty part is not an answer for the caller either
+@pytest.mark.asyncio
+async def test_repeated_message_is_refused_when_the_output_run_again_is_empty() -> None:
+    @tool(name="handover", handling="output", interruption="rerun")
+    async def empty_handover(key: str) -> str:
+        return ""
+
+    memory, start, model = AgentMemory.volatile(), message("start", uuid4()), ScriptedModel()
+    async with ctx.scope("test", model.state):
+        await _interrupted(memory, start)
+        with pytest.raises(AgentMessageHandled):
+            await collected(guarded(memory, None, empty_handover).respond(start))
+
+
 @pytest.mark.asyncio
 async def test_agent_used_as_a_tool_hands_over_what_it_streamed() -> None:
     model = ScriptedModel(
