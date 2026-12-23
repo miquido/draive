@@ -131,11 +131,12 @@ def test_agent_generative_signature_is_unchanged() -> None:
         "memory": AgentMemory.disabled,
         "output": "auto",
         "max_iterations": 32,
+        "guardrails": None,
         "meta": None,
     }
     assert [parameter.kind for parameter in parameters.values()] == [
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        *[inspect.Parameter.KEYWORD_ONLY] * 7,
+        *[inspect.Parameter.KEYWORD_ONLY] * 8,
     ]
 
 

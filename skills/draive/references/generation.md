@@ -212,10 +212,12 @@ box = Toolbox.of(current_time, other_tool, suggesting=current_time)   # suggest 
 await TextGeneration.generate(input="Time in Rome?", tools=box)
 ```
 
-- `@tool` options: `name=`, `description=`, `parameters=` (explicit JSON schema), `handling=` and
-  `meta=`. `handling="response"` (default) returns the result to the model only, `"output"` also
-  streams it to the caller's output. `Alias("x")` renames the argument the model sees
-  (the key becomes `x`), `Description` documents it.
+- `@tool` options: `name=`, `description=`, `parameters=` (explicit JSON schema), `handling=`,
+  `interruption=` and `meta=`. `handling="response"` (default) returns the result to the model only,
+  `"output"` also streams it to the caller's output. `interruption="report"` (default) or `"rerun"`
+  decides what an agent does with a call interrupted before its response was stored
+  (`workflows.md`). `Alias("x")` renames the argument the model sees (the key becomes `x`),
+  `Description` documents it.
 - A tool can be awaited directly; in the generation loop it runs in the active scope
   (`ctx.state(...)` works).
 - Async generator tools yield content parts and `ProcessingEvent`s for streaming progress; events

@@ -102,6 +102,10 @@ instructions when the call matters.
     is also streamed to the output as it is produced
 - `execution="inline" | "task"` to mark a tool as a task tool for an MCP server with tasks,
     `Toolbox` runs both kinds the same way; `updating(execution=...)` replaces it
+- `interruption="report" | "rerun"` to decide what `Toolbox.resume(...)` does with a call which was
+    interrupted before its response was recorded: `"report"`, the default, reports it to the model
+    as interrupted without running it, `"rerun"` runs it again, declare it only when repeating the
+    call is safe; `updating(interruption=...)` replaces it
 - `meta=...` to attach metadata to the tool specification
 - `meta={"strict_parameters": True}` to have the provider enforce the argument schema, which makes
     the model always pass every argument rather than relying on its default. A tool taking a mapping

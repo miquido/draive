@@ -285,7 +285,9 @@ URI and the conversation thread identifier - both carried on the `AgentThread` p
 operation. See the [Agents](./Agents.md) guide for how `AgentMemory` participates in agent
 execution.
 
-Run the schema migration once with an acquired connection bound in context:
+Run the schema migration with an acquired connection bound in context. It creates the `agent_memory`
+and `agent_memory_pending` tables when they are missing and keeps existing rows. A deployment made
+with an earlier draive has to run it before the new version starts:
 
 ```python
 from draive import ctx
@@ -309,7 +311,7 @@ from draive import Agent
 from draive.postgres import PostgresAgentMemory
 
 assistant = Agent.generative(
-    "assistant",
+    "support",  # stored threads are found by the name after a restart
     instructions="You are a concise support assistant.",
     memory=PostgresAgentMemory.instance(),
 )
@@ -320,11 +322,53 @@ Storage semantics:
 - Context is stored as immutable snapshots: every remember inserts the full context as a new row and
     recall reads back the latest one whole, so steps may compact, summarize, or replace the context
     freely between turns.
-- Persistence is lock-free and write-only: previous snapshots are never modified or deleted and
-    remain available for tracking and verification. Snapshot history grows without bound over the
-    lifetime of a thread.
-- A single memory instance can serve multiple agents; recalled and remembered context is isolated
-    per agent URI and thread, both taken from the executing `AgentThread` at call time.
+- Previous snapshots are never modified or deleted and remain available for tracking and
+    verification. Snapshot history grows without bound over the lifetime of a thread.
+- A single memory instance can serve multiple agents; context is isolated per agent URI and thread,
+    both taken from the executing `AgentThread` at call time.
+- Plain `recall` and `remember` take no lock: `remember` only inserts a snapshot.
+- JSONB rejects NUL characters, so storing content which holds one fails.
+
+### Turns
+
+Default agents use the memory in [turns](./Agents.md#3-turns-queued-messages-and-unfinished-work).
+Messages queued by `send` and the work of an unfinished turn are kept in `agent_memory_pending`,
+including those of abandoned threads.
+`PostgresAgentMemory.instance(queue_limit=128, turn_timeout=600.0)` sets how many messages a thread
+can queue and how long a call waits for a turn in seconds; `None` removes either limit.
+
+`send` works from any process. The turn itself is exclusive within one memory instance only, so
+create the instance once and route a thread to one process at a time. When two of them run turns of
+one thread, the snapshot stored last replaces the other one.
+
+Each turn operation which uses the database, all but waiting for a turn and releasing it, runs in
+one `read_committed` transaction holding an advisory lock of the thread. Waiting for that lock is
+not bounded by `turn_timeout`, so give the pool a command timeout, which limits each of its
+statements: `PostgresConnectionPool.of(dsn=..., command_timeout=60)` or `POSTGRES_COMMAND_TIMEOUT`,
+in seconds. It is disabled by default. The memory also needs a pool connection besides those the
+tools running in parallel hold, otherwise recording a result waits for them and fails after
+`acquire_timeout`. The default `connection_limit` is 1.
+
+A turn operation uses the `PostgresConnection` bound in the context when there is one. Such a
+connection is not supported:
+
+- when the connection is in an open transaction - nothing is durable and the lock stays held until
+    that transaction ends, and another isolation level is rejected,
+- when a tool, a nested agent or a `send` uses it while another tool of the same turn runs, as one
+    connection can't run overlapping statements.
+
+Run the agent outside of such a transaction and bind only the pool when its tools use the database.
+Likewise, do not give `memory.with_ctx(disposables=...)` a disposable which opens a transaction:
+`AgentMessageHandled` passes through it as an error although its answered work was stored, so the
+transaction would roll that work back.
+
+After a rollback to an older draive version, which ignores `agent_memory_pending`, clear the
+unfinished turns before running the new version again, otherwise they are merged after the newer
+history:
+
+```sql
+DELETE FROM agent_memory_pending WHERE execution IS NOT NULL;
+```
 
 ## Job store
 

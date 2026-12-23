@@ -9,12 +9,12 @@ from draive.evaluation import (
     PreparedEvaluator,
     PreparedEvaluatorScenario,
 )
-from draive.guardrails._enforcement import enforced_assessment
+from draive.evaluation._errors import error_type
+from draive.guardrails._enforcement import enforced_assessment, guardrails_failure
 from draive.guardrails._findings import merged_finding
 from draive.guardrails.quality.types import GuardrailsQualityException, GuardrailsQualityVerifying
 from draive.guardrails.types import (
     GuardrailsAssessment,
-    GuardrailsFailure,
     GuardrailsFinding,
     GuardrailsMode,
     GuardrailsScore,
@@ -52,7 +52,9 @@ class GuardrailsQualityVerification(State):
         evaluator : PreparedEvaluatorScenario | PreparedEvaluator
             Evaluation of the content. Each result which has not passed is a violation keyed
             by the evaluator name; a scenario without results is a violation keyed by the
-            scenario name. No near misses are reported.
+            scenario name. No near misses are reported. An error of the evaluation is
+            raised as ``GuardrailsFailure`` naming its type. Results keep only the text
+            of an error, so its ``cause`` is a plain ``Exception`` holding that text.
         mode : GuardrailsMode
             Whether violations raise or are only recorded.
 
@@ -75,11 +77,11 @@ class GuardrailsQualityVerification(State):
             # an evaluation that errored is an infrastructure failure, not a quality verdict
             for evaluated in results:
                 if (error := evaluated.meta.error) is not None:
-                    raise GuardrailsFailure(
-                        f"Quality guardrails failed: {error}",
-                        cause=error,
-                        meta={"error_type": error.__class__.__name__},
-                    ) from error
+                    raise guardrails_failure(
+                        "quality",
+                        error,  # rebuilt by the result, which keeps no original
+                        error_type=error_type(evaluated.meta),
+                    )
 
             if result.passed:
                 return GuardrailsAssessment(findings={})

@@ -3,25 +3,37 @@ from collections.abc import (
     Awaitable,
     Callable,
     Iterable,
+    Mapping,
     Sequence,
 )
+from contextvars import Context, ContextVar, copy_context
 from re import sub
-from typing import Any, NoReturn, Self, final, overload
+from typing import Any, Final, NamedTuple, NoReturn, Self, final, overload
 from uuid import UUID, uuid4
 
-from haiway import Meta, MetaValues, ctx
+from haiway import ContextMissing, Meta, MetaValues, State, TypeSpecification, ctx
 
+from draive.agents._guardrails import checked_content
+from draive.agents._loop import ANSWER_EVENT, generative_turn
+from draive.agents._turns import BackgroundStart
 from draive.agents.state import AgentMemory, current_thread
 from draive.agents.types import (
-    AgentException,
+    AgentDiscarding,
     AgentExecuting,
+    AgentGuardrail,
+    AgentGuardrails,
     AgentIdentity,
+    AgentMailboxFull,
     AgentMessage,
+    AgentReentrant,
+    AgentResuming,
+    AgentSending,
     AgentThread,
+    AgentThreadBusy,
+    AgentUnsupported,
 )
 from draive.models import (
     ModelInstructions,
-    ModelOutput,
     ModelOutputSelection,
     ModelReasoningChunk,
     ModelToolRequest,
@@ -34,16 +46,49 @@ from draive.multimodal import (
     MultimodalContentPart,
     Template,
     TemplatesRepository,
+    TextContent,
 )
 from draive.skills import Skill
-from draive.steps import Step, StepState, StepStream
-from draive.tools import Tool, Toolbox, tool
-from draive.tools._round import RoundItem, completion_round
+from draive.steps import Step, StepOutputChunk
+from draive.tools import Tool, Toolbox, ToolError, tool
 from draive.tools.types import ToolOutputChunk
 from draive.utils import ProcessingEvent
 from draive.utils.limits import DEFAULT_MAX_ITERATIONS, verify_max_iterations
 
-__all__ = ("Agent",)
+__all__ = (
+    "Agent",
+    "agent_sending_tool",
+)
+
+# How many turns can follow each other when each is started in the background by a message sent
+# from the previous one. Agents answering each other that way would never end otherwise.
+_MAX_BACKGROUND_CHAIN: Final[int] = 8
+
+
+class _Running(NamedTuple):
+    # executions of respond and resume whose code is running, outermost first
+    enclosing: Sequence[UUID] = ()
+    # turns started in the background one by another up to here
+    chain: int = 0
+
+
+# AgentThread can't tell what is running: a scope entered by a generator stays visible to its
+# consumer between the chunks, so a consumer starting another call there would look like the agent
+# reaching itself. This variable is set only while a single step of the driven stream runs and never
+# while its consumer does, tasks started by the step inherit it with their context.
+_running: ContextVar[_Running] = ContextVar("AgentRunning", default=_Running())  # noqa: B039
+
+
+@final
+class _OuterScope(State):
+    # Context the outermost of the open streams was started in, tasks spawned there outlive all of
+    # them. Consumers of a stream see its scope between the chunks, so it is bound along with that
+    # scope: a task spawned there by a consumer would hold the stream, which can hold the task.
+    context: Context
+
+    @classmethod
+    def current(cls) -> Self:
+        return ctx.state(cls) if ctx.contains_state(cls) else cls(context=copy_context())
 
 
 @final
@@ -56,6 +101,12 @@ class Agent:
         Immutable metadata identifying the agent.
     executing : AgentExecuting
         Async executor handling incoming messages.
+    sending : AgentSending | None, default=None
+        Async callable queuing a message, ``None`` when not supported.
+    resuming : AgentResuming | None, default=None
+        Async generator continuing a thread, ``None`` when not supported.
+    discarding : AgentDiscarding | None, default=None
+        Async callable dropping unfinished work, ``None`` when not supported.
 
     Attributes
     ----------
@@ -111,16 +162,7 @@ class Agent:
             return  # do not emit anything
             yield  # converts to AsyncGenerator
 
-        identity: AgentIdentity
-        if isinstance(agent, str):
-            identity = AgentIdentity.of(
-                name=agent,
-                description=description,
-                meta=meta,
-            )
-
-        else:
-            identity = agent
+        identity: AgentIdentity = _identity(agent, description=description, meta=meta)
 
         return cls(
             identity=identity,
@@ -138,6 +180,7 @@ class Agent:
         memory: AgentMemory = AgentMemory.disabled,
         output: ModelOutputSelection = "auto",
         max_iterations: int | None = DEFAULT_MAX_ITERATIONS,
+        guardrails: AgentGuardrails | None = None,
     ) -> Self: ...
 
     @overload
@@ -152,6 +195,7 @@ class Agent:
         memory: AgentMemory = AgentMemory.disabled,
         output: ModelOutputSelection = "auto",
         max_iterations: int | None = DEFAULT_MAX_ITERATIONS,
+        guardrails: AgentGuardrails | None = None,
         meta: Meta | MetaValues | None = None,
     ) -> Self: ...
 
@@ -166,6 +210,7 @@ class Agent:
         memory: AgentMemory = AgentMemory.disabled,
         output: ModelOutputSelection = "auto",
         max_iterations: int | None = DEFAULT_MAX_ITERATIONS,
+        guardrails: AgentGuardrails | None = None,
         meta: Meta | MetaValues | None = None,
     ) -> Self:
         """Create a model-backed agent using the completion-and-tools loop.
@@ -181,26 +226,37 @@ class Agent:
         tools : Toolbox | Iterable[Tool], default=Toolbox.empty
             Tools available to the model while handling requests.
         memory : AgentMemory, default=AgentMemory.disabled
-            Memory used to prepare and recall context before each turn and
-            persist it afterwards. Defaults to a no-op memory scoped to a
-            single turn. Context is remembered only when the turn completes
-            and its output stream is fully consumed - turns abandoned
-            mid-stream or failing with an error are not persisted. Tools
-            returned by ``memory.prepare`` extend ``tools`` for the duration
-            of the turn, replacing provided tools using the same names.
+            Memory providing the context of each turn and storing its work.
+            Defaults to a no-op memory scoped to a single turn. With a memory
+            providing turns, as the built-in ones do, turns of a thread run one
+            at a time and each step is stored when it happens. A turn failing
+            with an error or abandoned mid-stream keeps its finished steps.
+            ``resume`` or ``respond`` with the same message continues them,
+            another message closes them and ``discard`` drops them. Messages
+            rejected by the provider before any output are dropped by another
+            message. With any other memory context is remembered only when the
+            turn completes and its output stream is fully consumed. Tools returned by
+            ``memory.prepare`` extend ``tools`` for the duration of the turn,
+            replacing provided tools using the same names.
         output : ModelOutputSelection, default="auto"
             Output selection mode forwarded to model completion.
         max_iterations : int | None, default=32
-            Maximum number of completion iterations within a single turn.
+            Maximum number of completion iterations within a single turn,
+            including those answering messages sent while it was running.
             ``None`` removes the limit.
+        guardrails : AgentGuardrails | None, default=None
+            Guardrails run on messages, tool results and final answers. Without
+            them nothing is checked, those bound in the scope are not used. An
+            answer is held until it was checked, unless ``output_streaming`` is
+            set.
         meta : Meta | MetaValues | None, default=None
             Additional metadata attached to the agent identity.
 
         Returns
         -------
         Self
-            Agent instance running a completion-and-tools loop step, with
-            memory applied around it.
+            Agent instance running a completion-and-tools loop, supporting
+            ``send``, ``resume`` and ``discard`` when its memory provides turns.
 
         Raises
         ------
@@ -210,16 +266,7 @@ class Agent:
             When running the agent exceeds ``max_iterations`` completion iterations.
         """
         verify_max_iterations(max_iterations)
-        identity: AgentIdentity
-        if isinstance(agent, str):
-            identity = AgentIdentity.of(
-                name=agent,
-                description=description,
-                meta=meta,
-            )
-
-        else:
-            identity = agent
+        identity: AgentIdentity = _identity(agent, description=description, meta=meta)
 
         async def resolve_instructions() -> ModelInstructions:
             return await TemplatesRepository.resolved_str(
@@ -227,16 +274,14 @@ class Agent:
                 attribute="instructions.template",
             )
 
-        return cls.steps(
-            _generative_step(
-                identity=identity,
-                instructions=resolve_instructions,
-                toolbox=Toolbox.of(tools),
-                memory=memory,
-                output=output,
-                max_iterations=max_iterations,
-            ),
-            agent=identity,
+        return cls._generative(
+            identity,
+            instructions=resolve_instructions,
+            toolbox=Toolbox.of(tools),
+            memory=memory,
+            output=output,
+            max_iterations=max_iterations,
+            guardrails=guardrails,
         )
 
     @overload
@@ -249,6 +294,7 @@ class Agent:
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
         memory: AgentMemory = AgentMemory.disabled,
         output: ModelOutputSelection = "auto",
+        guardrails: AgentGuardrails | None = None,
     ) -> Self: ...
 
     @overload
@@ -260,6 +306,7 @@ class Agent:
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
         memory: AgentMemory = AgentMemory.disabled,
         output: ModelOutputSelection = "auto",
+        guardrails: AgentGuardrails | None = None,
         meta: Meta | MetaValues | None = None,
     ) -> Self: ...
 
@@ -272,6 +319,7 @@ class Agent:
         tools: Toolbox | Iterable[Tool] = Toolbox.empty,
         memory: AgentMemory = AgentMemory.disabled,
         output: ModelOutputSelection = "auto",
+        guardrails: AgentGuardrails | None = None,
         meta: Meta | MetaValues | None = None,
     ) -> Self:
         """Create a model-backed agent from an Agent Skill.
@@ -284,26 +332,41 @@ class Agent:
         ----------
         skill : Skill
             Skill providing discovery metadata, instructions, and resources.
+        identity : AgentIdentity | None, default=None
+            Identity of the agent. When omitted, it is created from the name,
+            description and metadata of the skill.
         tools : Toolbox | Iterable[Tool], default=Toolbox.empty
             Additional tools available while handling requests.
         memory : AgentMemory, default=AgentMemory.disabled
-            Memory used to prepare and recall context before each turn and
-            persist it afterwards. Defaults to a no-op memory scoped to a
-            single turn. Context is remembered only when the turn completes
-            and its output stream is fully consumed - turns abandoned
-            mid-stream or failing with an error are not persisted. Tools
-            returned by ``memory.prepare`` extend ``tools`` for the duration
-            of the turn, replacing provided tools using the same names.
+            Memory providing the context of each turn and storing its work.
+            Defaults to a no-op memory scoped to a single turn. With a memory
+            providing turns, as the built-in ones do, turns of a thread run one
+            at a time and each step is stored when it happens. A turn failing
+            with an error or abandoned mid-stream keeps its finished steps.
+            ``resume`` or ``respond`` with the same message continues them,
+            another message closes them and ``discard`` drops them. Messages
+            rejected by the provider before any output are dropped by another
+            message. With any other memory context is remembered only when the
+            turn completes and its output stream is fully consumed. Tools returned by
+            ``memory.prepare`` extend ``tools`` for the duration of the turn,
+            replacing provided tools using the same names.
         output : ModelOutputSelection, default="auto"
             Output selection mode forwarded to model completion.
+        guardrails : AgentGuardrails | None, default=None
+            Guardrails run on messages, tool results and final answers. Without
+            them nothing is checked, those bound in the scope are not used. An
+            answer is held until it was checked, unless ``output_streaming`` is
+            set.
         meta : Meta | MetaValues | None, default=None
             Additional metadata merged with the skill metadata and attached to
-            the agent identity.
+            the created identity, not used with an explicit ``identity``.
 
         Returns
         -------
         Self
-            Agent instance configured from skill metadata and instructions.
+            Agent instance configured from skill metadata and instructions,
+            supporting ``send``, ``resume`` and ``discard`` when its memory
+            provides turns.
 
         Raises
         ------
@@ -325,17 +388,60 @@ class Agent:
         else:
             resolved_toolbox = Toolbox.of(*tools, skill.resources_tool())
 
-        return cls.steps(
-            _generative_step(
+        return cls._generative(
+            identity,
+            # loaded at the start of every turn, the skill reads nothing until then
+            instructions=skill.instructions,
+            toolbox=resolved_toolbox,
+            memory=memory,
+            output=output,
+            max_iterations=DEFAULT_MAX_ITERATIONS,
+            guardrails=guardrails,
+        )
+
+    @classmethod
+    def _generative(
+        cls,
+        identity: AgentIdentity,
+        /,
+        *,
+        instructions: Callable[[], Awaitable[ModelInstructions]],
+        toolbox: Toolbox,
+        memory: AgentMemory,
+        output: ModelOutputSelection,
+        max_iterations: int | None,
+        guardrails: AgentGuardrails | None,
+    ) -> Self:
+        used_guardrails: AgentGuardrails = guardrails or AgentGuardrails()
+
+        def turn(message: ModelInput | None, /) -> AsyncGenerator[StepOutputChunk]:
+            return generative_turn(
+                message,
                 identity=identity,
-                # loaded at the start of every turn, the skill reads nothing until then
-                instructions=skill.instructions,
-                toolbox=resolved_toolbox,
+                instructions=instructions,
+                toolbox=toolbox,
                 memory=memory,
                 output=output,
-                max_iterations=DEFAULT_MAX_ITERATIONS,
-            ),
-            agent=identity,
+                max_iterations=max_iterations,
+                guardrails=used_guardrails,
+            )
+
+        async def send(message: AgentMessage) -> None:
+            element: ModelInput = await _message_input(message, used_guardrails.input)
+            await memory.enqueue(current_thread(), element)
+
+        def resume() -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
+            return _visible_output(turn(None))
+
+        async def discard() -> None:
+            await memory.discard(current_thread())
+
+        return cls(
+            identity=identity,
+            executing=_message_executing(turn, used_guardrails.input),
+            sending=send if memory.supports_turns else None,
+            resuming=resume if memory.supports_turns else None,
+            discarding=discard if memory.supports_turns else None,
         )
 
     @overload
@@ -401,73 +507,43 @@ class Agent:
         There is no step equivalent of ``memory.prepare`` - a step cannot
         contribute the tools it produces to the toolbox of a subsequent
         completion step - so preparation and memory tools are available only
-        in ``generative`` and ``from_skill``, which invoke ``memory.prepare``,
-        ``memory.recall``, and ``memory.remember`` directly within their step
-        bodies.
+        in ``generative`` and ``from_skill``. Those also use turns of the
+        memory, while memory steps neither wait for a turn nor store unfinished
+        work. The agent does not know what its steps use, so ``send``, ``resume``
+        and ``discard`` raise ``AgentUnsupported``.
         """
 
-        async def execute(
-            message: AgentMessage,
-        ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
-            steps_stream = Step.sequence(
-                step,
-                *steps,
-            ).stream(
-                (
-                    ModelInput.of(
-                        message.content,
-                        meta=message.meta,
-                    ),
-                )
-            )
-            try:
-                async for chunk in steps_stream:
-                    if isinstance(chunk, ModelReasoningChunk):
-                        continue  # skip reasoning
+        identity: AgentIdentity = _identity(agent, description=description, meta=meta)
 
-                    elif isinstance(chunk, ProcessingEvent):
-                        yield chunk  # pass events
-
-                    elif isinstance(chunk, ModelToolRequest):
-                        continue  # skip tools within output
-
-                    elif isinstance(chunk, ModelToolResponse):
-                        continue  # skip tools within output
-
-                    else:
-                        yield chunk  # pass content
-
-            finally:
-                await steps_stream.aclose()
-
-        identity: AgentIdentity
-        if isinstance(agent, str):
-            identity = AgentIdentity.of(
-                name=agent,
-                description=description,
-                meta=meta,
-            )
-
-        else:
-            identity = agent
+        pipeline: Step = Step.sequence(step, *steps)
 
         return cls(
             identity=identity,
-            executing=execute,
+            executing=_message_executing(lambda message: pipeline.stream((message,)), ()),
         )
 
     __slots__ = (
+        "_discarding",
         "_executing",
+        "_resuming",
+        "_sending",
         "identity",
     )
 
     identity: AgentIdentity
     _executing: AgentExecuting
+    _sending: AgentSending | None
+    _resuming: AgentResuming | None
+    _discarding: AgentDiscarding | None
 
     def __init__(
         self,
         identity: AgentIdentity,
         executing: AgentExecuting,
+        *,
+        sending: AgentSending | None = None,
+        resuming: AgentResuming | None = None,
+        discarding: AgentDiscarding | None = None,
     ) -> None:
         """Initialize an agent from explicit identity and executor.
 
@@ -477,6 +553,12 @@ class Agent:
             Immutable metadata identifying the agent.
         executing : AgentExecuting
             Async executor handling incoming messages.
+        sending : AgentSending | None, default=None
+            Async callable queuing a message, ``None`` when not supported.
+        resuming : AgentResuming | None, default=None
+            Async generator continuing a thread, ``None`` when not supported.
+        discarding : AgentDiscarding | None, default=None
+            Async callable dropping unfinished work, ``None`` when not supported.
         """
         self.identity: AgentIdentity
         object.__setattr__(
@@ -490,6 +572,24 @@ class Agent:
             "_executing",
             executing,
         )
+        self._sending: AgentSending | None
+        object.__setattr__(
+            self,
+            "_sending",
+            sending,
+        )
+        self._resuming: AgentResuming | None
+        object.__setattr__(
+            self,
+            "_resuming",
+            resuming,
+        )
+        self._discarding: AgentDiscarding | None
+        object.__setattr__(
+            self,
+            "_discarding",
+            discarding,
+        )
 
     def call(
         self,
@@ -499,6 +599,10 @@ class Agent:
         meta: Meta | MetaValues | None = None,
     ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
         """Call the agent with raw multimodal input.
+
+        Each call creates a new message. To repeat one after a failure use ``respond``
+        with the same ``AgentMessage`` or ``resume`` the thread, calling again with the
+        same input closes or drops the unfinished work and starts it anew.
 
         Parameters
         ----------
@@ -515,36 +619,26 @@ class Agent:
         AsyncGenerator[MultimodalContentPart | ProcessingEvent]
             Stream of output chunks emitted by the agent.
         """
-        current: AgentThread | None
-        if ctx.contains_state(AgentThread):
-            current = ctx.state(AgentThread)
+        return self.respond(_message_within(thread, input=input, meta=meta))
 
-        else:
-            current = None
-
-        identifier: UUID
-        if thread is not None:
-            identifier = thread
-
-        elif current is not None:
-            identifier = current.identifier
-
-        else:
-            identifier = uuid4()
-
-        return self.respond(
-            AgentMessage(
-                thread=identifier,
-                content=MultimodalContent.of(input),
-                meta=current.meta.merged_with(meta) if current is not None else Meta.of(meta),
-            ),
-        )
-
-    async def respond(
+    def respond(
         self,
         message: AgentMessage,
     ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
         """Execute the agent for an already prepared message.
+
+        When the agent uses a memory with turns it waits for the running turn of the
+        thread. Repeating a message which was not answered yet continues its unfinished
+        work. Any other message closes that work: what was finished stays in the history
+        as a stopped request, and only the message and those queued by ``send`` are answered.
+        When the last attempt at that work failed with ``ModelInputInvalid`` and there is no
+        output yet, all messages of the rejected request are dropped, those queued by ``send``
+        included, and do not stay in the history.
+        An ``agent.answer`` event precedes each answer of the stream after the first one.
+
+        Guardrails of the agent check the message before anything is stored or waited for,
+        and each answer before it is passed on, unless ``AgentGuardrails.output_streaming``
+        is set. A blocked answer is not stored and its messages stay unfinished work.
 
         Parameters
         ----------
@@ -555,25 +649,216 @@ class Agent:
         -------
         AsyncGenerator[MultimodalContentPart | ProcessingEvent]
             Stream of output chunks emitted while handling the message.
+
+        Raises
+        ------
+        AgentMessageHandled
+            Raised when the message was answered before, the answer is in the history.
+        AgentThreadBusy
+            Raised when the turn was not granted in time.
+        AgentReentrant
+            Raised when the current turn of the thread waits for the call.
+        GuardrailsException
+            Raised when guardrails block the message or the answer, as
+            ``GuardrailsFailure`` when they fail to check it in any mode.
         """
+        return self._stream(
+            thread=message.thread,
+            meta=message.meta,
+            executing=lambda: self._executing(message),
+            activity="responding to message",
+        )
+
+    async def send(
+        self,
+        message: AgentMessage,
+    ) -> None:
+        """Queue a message for the current or the next turn of its thread.
+
+        It returns once the message is stored, without waiting for an answer. A
+        running turn takes the message before its next completion and answers it in
+        its own output stream. Without a running turn the message waits for the next
+        ``respond`` or ``resume``, nothing is started for it. A message which is already
+        stored in the thread is not stored again. Guardrails of the agent check the message
+        here, before it is stored, and not again in the turn taking it.
+
+        The turn taking the message runs with the ``AgentThread`` of the ``respond`` or
+        ``resume`` call owning it. Metadata of the message is stored with it, but tools
+        called to answer it get ``AgentThread.meta`` of that call, not of the sender. Mind
+        it when tools authorize by that metadata.
+
+        Parameters
+        ----------
+        message : AgentMessage
+            Message to queue.
+
+        Returns
+        -------
+        None
+            Completes once the message has been stored.
+
+        Raises
+        ------
+        AgentMailboxFull
+            Raised when the limit of queued messages is reached.
+        AgentUnsupported
+            Raised when the agent can't queue messages or its memory has no turns.
+        GuardrailsException
+            Raised when guardrails block the message, as ``GuardrailsFailure`` when they
+            fail to check it in any mode. The message is not stored then.
+        """
+        if self._sending is None:
+            raise self._unsupported("send")
+
         async with ctx.scope(
             f"agent.{self.identity.name}",
-            AgentThread.of(
-                message.thread,
-                agent_uri=self.identity.uri,
-                meta=message.meta,
-            ),
+            self._thread(message.thread, meta=message.meta),
         ):
-            ctx.log_info(
-                f"Agent {self.identity.name} responding to message within thread {message.thread}"
-            )
-            execution_stream = self._executing(message)
+            await self._sending(message)
+
+    def resume(
+        self,
+        *,
+        thread: UUID,
+        meta: Meta | MetaValues | None = None,
+    ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
+        """Continue unfinished work and answer queued messages of a thread.
+
+        It takes a turn as ``respond`` does, but without a new message. Interrupted
+        tool calls are reported to the model or executed again, depending on
+        ``interruption`` of each tool. Output stored before is not emitted again, the
+        stream is empty when there is nothing left to do.
+
+        Guardrails of the agent check what is produced here, not what was stored before.
+
+        Parameters
+        ----------
+        thread : UUID
+            Conversation thread identifier.
+        meta : Meta | MetaValues | None, default=None
+            Metadata of the active ``AgentThread``.
+
+        Returns
+        -------
+        AsyncGenerator[MultimodalContentPart | ProcessingEvent]
+            Stream of output chunks emitted while continuing the thread.
+
+        Raises
+        ------
+        AgentUnsupported
+            Raised by the call, not by the stream, when the agent can't continue threads
+            or its memory has no turns.
+        AgentThreadBusy
+            Raised when the turn was not granted in time.
+        AgentReentrant
+            Raised when the current turn of the thread waits for the call.
+        GuardrailsException
+            Raised when guardrails block an answer, as ``GuardrailsFailure`` when they
+            fail to check it in any mode.
+        """
+        if self._resuming is None:
+            raise self._unsupported("resume")
+
+        return self._stream(
+            thread=thread,
+            meta=meta,
+            executing=self._resuming,
+            activity="resuming",
+        )
+
+    async def discard(
+        self,
+        *,
+        thread: UUID,
+    ) -> None:
+        """Drop unfinished work of a thread.
+
+        It waits for a running turn. Messages the unfinished work had taken are dropped
+        with it, while the ones still queued and everything already answered are kept.
+        Use it when the stored work should not stay in the history as a stopped request, for
+        example when it has a tool result the provider rejects. Rejected messages without any
+        output are dropped by the next message on their own.
+
+        Parameters
+        ----------
+        thread : UUID
+            Conversation thread identifier.
+
+        Returns
+        -------
+        None
+            Completes once the work has been dropped.
+
+        Raises
+        ------
+        AgentUnsupported
+            Raised when the agent can't discard work or its memory has no turns.
+        AgentThreadBusy
+            Raised when the turn was not granted in time.
+        AgentReentrant
+            Raised when the current turn of the thread waits for the call.
+        """
+        if self._discarding is None:
+            raise self._unsupported("discard")
+
+        async with ctx.scope(
+            f"agent.{self.identity.name}",
+            self._thread(thread, meta=None),
+        ):
+            await self._discarding()
+
+    def _thread(
+        self,
+        identifier: UUID,
+        /,
+        *,
+        meta: Meta | MetaValues | None,
+    ) -> AgentThread:
+        return AgentThread(
+            identifier=identifier,
+            agent_uri=self.identity.uri,
+            meta=Meta.of(meta),
+            enclosing=_running.get().enclosing,
+        )
+
+    def _unsupported(
+        self,
+        operation: str,
+        /,
+    ) -> AgentUnsupported:
+        return AgentUnsupported(f"Agent `{self.identity.name}` does not support `{operation}`")
+
+    async def _stream(
+        self,
+        *,
+        thread: UUID,
+        meta: Meta | MetaValues | None,
+        executing: AgentResuming,
+        activity: str,
+    ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
+        agent_thread: AgentThread = self._thread(thread, meta=meta)
+        outer: _OuterScope = _OuterScope.current()  # before entering any scope of the agent
+        async with ctx.scope(f"agent.{self.identity.name}", agent_thread, outer):
+            ctx.log_info(f"Agent {self.identity.name} {activity} within thread {thread}")
+            execution_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = executing()
             try:
-                async for chunk in execution_stream:
+                while True:
+                    try:
+                        chunk: MultimodalContentPart | ProcessingEvent = await _executed_within(
+                            agent_thread.execution,
+                            anext(execution_stream),
+                        )
+
+                    except StopAsyncIteration:
+                        break
+
                     yield chunk
 
             finally:
-                await execution_stream.aclose()
+                await _executed_within(
+                    agent_thread.execution,
+                    execution_stream.aclose(),
+                )
 
     def as_tool(
         self,
@@ -583,7 +868,15 @@ class Agent:
         handling: ModelToolHandling = "response",
         meta: Meta | MetaValues | None = None,
     ) -> Tool:
-        """Expose the agent as a callable tool.
+        """Expose the agent as a tool sending messages to it.
+
+        With ``"response"`` handling the model decides by the ``answer`` argument of each
+        call if it waits for the answer. When it does not, the call returns at once and
+        the answer stays in the history of the agent: a running turn of the thread takes
+        the message, otherwise a turn is started in the background. That turn belongs to
+        the scope the outermost agent was called in, which waits for it on exit, and its
+        failure is only logged. Agents without memory turns have no ``answer`` argument,
+        the call always waits. It does so with ``"output"`` handling as well.
 
         Parameters
         ----------
@@ -601,65 +894,37 @@ class Agent:
         Returns
         -------
         Tool
-            Tool forwarding its ``task`` input to the agent.
+            Tool forwarding its ``message`` input to the agent.
         """
-        if name is None:
-            name = _agent_tool_name(
-                self.identity.name,
-                handling=handling,
-            )
-
-        if description is None:
-            match handling:
-                case "response":
-                    description = (
-                        f"Request the {self.identity.name} agent to perform a task for you.\n"
-                        f"\n{self.identity.description}"
-                    )
-
-                case "output":
-                    description = (
-                        f"Hand over your task to the {self.identity.name} agent.\n"
-                        f"\n{self.identity.description}"
-                    )
-
-        task_description: str
+        tool_name: str = sub(r"[^A-Za-z0-9_-]+", "_", self.identity.name).strip("_-")
+        action: str
         match handling:
             case "response":
-                task_description = "Task to be performed by the agent"
+                tool_name = f"agent_{tool_name}_send"
+                action = f"Send a message to the {self.identity.name} agent."
 
             case "output":
-                task_description = "Task to be handed over to the agent"
+                tool_name = f"agent_{tool_name}_handover"
+                action = f"Hand over your task to the {self.identity.name} agent."
 
-        @tool(
-            name=name,
-            description=description,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "task": {
-                        "type": "string",
-                        "description": task_description,
-                    },
-                },
-                "required": ("task",),
-                "additionalProperties": False,
-            },
+        return agent_sending_tool(
+            lambda _: self,
+            name=name if name is not None else tool_name,
+            description=(
+                description
+                if description is not None
+                else f"{action}\n\n{self.identity.description}"
+            ),
+            selection={},
+            answer_optional=self.supports_background,
             handling=handling,
             meta=meta,
         )
-        async def agent_request(
-            task: str,
-        ) -> AsyncGenerator[ToolOutputChunk]:
-            agent_stream = self.call(input=task)
-            try:
-                async for chunk in agent_stream:
-                    yield chunk
 
-            finally:
-                await agent_stream.aclose()
-
-        return agent_request
+    @property
+    def supports_background(self) -> bool:
+        """Tells if the agent can take messages without a caller waiting for the answer."""
+        return self._sending is not None and self._resuming is not None
 
     def __setattr__(
         self,
@@ -681,97 +946,261 @@ class Agent:
         )
 
 
-def _agent_tool_name(
-    agent_name: str,
+def _identity(
+    agent: AgentIdentity | str,
+    /,
     *,
+    description: str,
+    meta: Meta | MetaValues | None,
+) -> AgentIdentity:
+    if isinstance(agent, AgentIdentity):
+        return agent
+
+    return AgentIdentity.of(
+        name=agent,
+        description=description,
+        meta=meta,
+    )
+
+
+def agent_sending_tool(
+    resolve: Callable[[str | None], Agent],
+    /,
+    *,
+    name: str,
+    description: str,
+    selection: Mapping[str, TypeSpecification],  # of the agent, empty for a fixed one
+    answer_optional: bool,
     handling: ModelToolHandling,
-) -> str:
-    match handling:
-        case "response":
-            return f"agent_{sub(r'[^A-Za-z0-9_-]+', '_', agent_name).strip('_-')}_request"
+    meta: Meta | MetaValues | None,
+) -> Tool:
+    properties: dict[str, TypeSpecification] = {
+        **selection,
+        "message": {
+            "type": "string",
+            "description": (
+                "Message to the agent, with everything it has to know"
+                if handling == "response"
+                else "Task to be handed over to the agent"
+            ),
+        },
+    }
+    if answer_optional and handling == "response":
+        properties["answer"] = {
+            "type": "boolean",
+            "description": (
+                "Whether to wait for an answer of the agent."
+                " true - the call lasts until the agent has finished and returns its answer,"
+                " use it when you need the answer to go on."
+                " false - the message is only sent and the call returns at once, the agent works"
+                " on it on its own and its answer never reaches you, use it to inform the agent"
+                " or to have something done without knowing the result."
+            ),
+        }
 
-        case "output":
-            return f"agent_{sub(r'[^A-Za-z0-9_-]+', '_', agent_name).strip('_-')}_handover"
+    @tool(
+        name=name,
+        description=description,
+        parameters={
+            "type": "object",
+            "properties": properties,
+            "required": tuple(properties),
+            "additionalProperties": False,
+        },
+        handling=handling,
+        meta=meta,
+    )
+    async def agent_send(
+        message: str,
+        answer: bool = True,
+        agent: str | None = None,
+    ) -> AsyncGenerator[ToolOutputChunk]:
+        selected: Agent = resolve(agent)
+        if not answer and "answer" in properties:  # models can pass what they were not offered
+            yield TextContent.of(await _sent_message(selected, message))
+            return
 
+        agent_stream: AsyncGenerator[ToolOutputChunk] = selected.call(input=message)
+        try:
+            async for chunk in agent_stream:
+                if isinstance(chunk, ProcessingEvent) and chunk.event == ANSWER_EVENT:
+                    yield TextContent.of("\n\n")  # the answers become a single content
 
-def _generative_step(
-    *,
-    identity: AgentIdentity,
-    instructions: Callable[[], Awaitable[ModelInstructions]],
-    toolbox: Toolbox,
-    memory: AgentMemory,
-    output: ModelOutputSelection,
-    max_iterations: int | None,
-) -> Step:
-    async def step(
-        state: StepState,
-    ) -> StepStream:
-        async with ctx.scope("agent.generative"):
-            resolved_instructions: ModelInstructions = await instructions()
+                else:
+                    yield chunk
 
-            thread: AgentThread = current_thread()
+        except AgentThreadBusy as exc:
+            raise ToolError(
+                "The agent is busy with other work of this conversation and did not take the"
+                " message in time. Try again later or go on without it."
+            ) from exc
 
-            memory_tools: Sequence[Tool] | None = await memory.prepare(
-                thread=thread,
-                instructions=resolved_instructions,
-            )
-            agent_tools: Toolbox
-            if memory_tools:  # skip empty to avoid pointless toolbox copy
-                agent_tools = toolbox.with_tools(*memory_tools)
-
-            else:
-                agent_tools = toolbox
-
-            state = state.replacing_context(
-                await memory.recall(
-                    thread=thread,
-                    context=state.context,
+        except AgentReentrant as exc:
+            raise ToolError(
+                "The agent can't answer, its current work waits for you to finish."
+                + (
+                    " Send the message again with `answer` set to false or go on without it."
+                    if "answer" in properties and selected.supports_background
+                    else " Do not repeat the call, go on without it."
                 )
+            ) from exc
+
+        finally:
+            await agent_stream.aclose()
+
+    return agent_send
+
+
+async def _sent_message(
+    agent: Agent,
+    content: str,
+    /,
+) -> str:
+    if not agent.supports_background:
+        raise ToolError(
+            "The agent can only be called with `answer` set to true, the message was not sent."
+        )
+
+    message: AgentMessage = _message_within(None, input=content, meta=None)
+    try:
+        await agent.send(message)
+
+    except AgentMailboxFull as exc:
+        raise ToolError(
+            "The agent has too many waiting messages, this one was not sent."
+            " Try again later or go on without it."
+        ) from exc
+
+    # Always, a running turn could have ended just before the message was stored. The started one
+    # waits for it and does nothing when no work is left.
+    running: _Running = _running.get()
+    if running.chain < _MAX_BACKGROUND_CHAIN:
+        try:
+            _OuterScope.current().context.run(
+                ctx.spawn,
+                _background_turn,
+                agent,
+                message,
+                _Running(chain=running.chain + 1),
             )
+            return "The message was sent. The agent works on it, its answer will not reach you."
 
-            iteration: int = 0
-            while True:  # loop until the context ends with ModelOutput
-                if max_iterations is not None and iteration >= max_iterations:
-                    raise AgentException(
-                        f"Agent `{identity.name}` exceeded the limit of "
-                        f"{max_iterations} completion iterations"
-                    )
+        except ContextMissing, RuntimeError:
+            pass  # no scope was there or it has already ended, nothing could wait for the turn
 
-                async with ctx.scope(f"agent.generative.turn_{iteration}"):
-                    round_stream: AsyncGenerator[RoundItem] = completion_round(
-                        instructions=resolved_instructions,
-                        toolbox=agent_tools,
-                        context=state.context,
-                        output=output,
-                        iteration=iteration,
-                        extra={},
-                    )
-                    try:
-                        async for item in round_stream:
-                            if isinstance(item, ModelOutput):
-                                state = state.appending_context(item)
-                                yield state
+    return (
+        "The message was stored, but no work was started for it. The agent reads it in its"
+        " current turn or when it is called the next time, its answer will not reach you."
+    )
 
-                            elif isinstance(item, ModelInput):
-                                # tool responses, tools output may follow within the round
-                                state = state.appending_context(item)
 
-                            else:
-                                yield item
-
-                    finally:
-                        await round_stream.aclose()
-
-                    if isinstance(state.context[-1], ModelOutput):
-                        break  # model output without tools or tools output, end of loop
-
-                    yield state  # tool responses, continue next iteration
-
-                iteration += 1
-
-            await memory.remember(
-                thread=thread,
-                context=state.context,
+async def _background_turn(
+    agent: Agent,
+    message: AgentMessage,
+    running: _Running,
+    /,
+) -> None:
+    _running.set(running)  # visible in this task only
+    try:
+        with ctx.updating(BackgroundStart(message=message.identifier)):
+            agent_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = agent.resume(
+                thread=message.thread,
+                meta=message.meta,
             )
+            try:
+                async for _ in agent_stream:
+                    pass  # answers are in the history
 
-    return Step(step)
+            finally:
+                await agent_stream.aclose()
+
+    except Exception as exc:
+        # raised it would fail the outer scope, its text could quote the content
+        ctx.log_error(
+            f"Background turn of agent {agent.identity.uri} thread {message.thread}"
+            f" failed: {type(exc).__name__}"
+        )
+
+
+def _message_within(
+    thread: UUID | None,
+    /,
+    *,
+    input: Multimodal,  # noqa: A002
+    meta: Meta | MetaValues | None,
+) -> AgentMessage:
+    # a message for the given or the current thread, or a new one without any
+    current: AgentThread | None = (
+        ctx.state(AgentThread) if ctx.contains_state(AgentThread) else None
+    )
+    if thread is None:
+        thread = current.identifier if current is not None else uuid4()
+
+    return AgentMessage(
+        thread=thread,
+        content=MultimodalContent.of(input),
+        meta=current.meta.merged_with(meta) if current is not None else Meta.of(meta),
+    )
+
+
+async def _message_input(
+    message: AgentMessage,
+    guardrails: Sequence[AgentGuardrail],
+    /,
+) -> ModelInput:
+    # the only place where a message becomes an input, always before any use of a memory
+    return ModelInput.of(
+        await checked_content(guardrails, message.content, moderation="input"),
+        meta=message.meta.with_identifier(message.identifier),
+    )
+
+
+def _message_executing(
+    streaming: Callable[[ModelInput], AsyncGenerator[StepOutputChunk]],
+    guardrails: Sequence[AgentGuardrail],
+    /,
+) -> AgentExecuting:
+    async def execute(
+        message: AgentMessage,
+    ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
+        output_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = _visible_output(
+            streaming(await _message_input(message, guardrails)),
+        )
+        try:
+            async for chunk in output_stream:
+                yield chunk
+
+        finally:
+            await output_stream.aclose()
+
+    return execute
+
+
+async def _visible_output(
+    output_stream: AsyncGenerator[StepOutputChunk],
+    /,
+) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
+    try:
+        async for chunk in output_stream:
+            if isinstance(chunk, ModelReasoningChunk | ModelToolRequest | ModelToolResponse):
+                continue  # only content and events are visible
+
+            yield chunk
+
+    finally:
+        await output_stream.aclose()
+
+
+async def _executed_within[Result](
+    execution: UUID,
+    operation: Awaitable[Result],
+    /,
+) -> Result:
+    running: _Running = _running.get()
+    _running.set(_Running((*running.enclosing, execution), running.chain))
+    try:
+        return await operation
+
+    finally:
+        # not by a token - a dropped stream can be closed within another context
+        _running.set(running)

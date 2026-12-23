@@ -22,6 +22,9 @@
 - An output selection a provider does not support raises `NotImplementedError` from Anthropic,
     Ollama and Bedrock, as the other adapters do (it was `ModelOutputFailed` or
     `ModelInputInvalid`).
+- OpenAI, Anthropic, Gemini, Mistral, Ollama and vLLM completions raise `ModelInputInvalid` instead
+    of `ModelOutputFailed` when the service refuses the content of a request, prompts blocked by
+    Gemini included. Code catching `ModelOutputFailed` for this has to catch `ModelInputInvalid`.
 - `ModelToolFunctionSpecification.parameters` is always present and defaults to the empty object
     schema, `None` is no longer accepted. Every adapter sends it as is; Gemini live and OpenAI
     realtime now send the explicit empty schema for a tool without arguments.
@@ -58,6 +61,13 @@
 - The message of those exceptions is `<Kind> guardrails triggered: <rules>`, where the kind
     is `Input moderation`, `Output moderation`, `Safety`, `Privacy` or `Quality`; the Bedrock
     output message no longer quotes AWS's `actionReason`.
+- A `GuardrailsFailure` made from a backend error names only the type of failure in its message,
+    not the error text, and is raised without the chained original, which stays in `cause`. Code
+    logging `cause` logs that text. Results of failed evaluations name the type as `error_type` in
+    their metadata, next to the text in `error`; for them `cause` is a plain `Exception` with it.
+- For the same reason a failed request of the OpenAI and Mistral moderation methods raises
+    `ModelOutputFailed` naming only the type and status of the error, and one of the Bedrock
+    guardrails raises `GuardrailsFailure` instead of the error of the AWS client.
 - `GuardrailsPrivacy` and `protect` replace `GuardrailsAnonymization` and `anonymize`, and the
     backend parameter `anonymizing` is now `detecting`. `GuardrailsRedacting` replaces
     `GuardrailsSafetySanitization` and `GuardrailsContentAnonymizing`, `GuardrailsProtectedContent`
@@ -130,6 +140,45 @@
     compared ignoring case and unicode form and through the `/System/Volumes/Data` firmlink, and the
     store is denied in that canonical spelling as well; on Linux they are compared exactly, so the
     private directory check no longer refuses a path which differs from it in case only.
+- Default agents with a memory providing turns, the built-in ones included, run one turn of an
+    agent and thread at a time. Other calls wait in order, up to `turn_timeout` (600 seconds), then
+    raise `AgentThreadBusy`. A turn lasts until its stream ends or is closed, so keeping an abandoned
+    stream open, or calling the same agent and thread inside the loop consuming its stream, now waits
+    and then raises `AgentThreadBusy`: close the stream, and use `send` within the loop. Use separate
+    threads for concurrent work.
+- Such agents keep the work of a failed or abandoned turn. `resume`, or `respond` with the same
+    `AgentMessage`, continues it. Another message, which every `Agent.call` creates, closes it: what
+    was finished stays in the history as a request which was not answered. `discard` drops it.
+- Messages for which such an agent failed with `ModelInputInvalid` before any output are dropped by
+    the next other message instead of staying in the history, where they would make every later
+    request fail. All messages of the rejected request are dropped, those queued by `send` included.
+    See [Agents](docs/guides/Agents.md#rejected-messages).
+- `respond` of such an agent with an `AgentMessage` which was already answered on the thread
+    raises `AgentMessageHandled`. Create a new message for a new question.
+- Such an agent which reaches its own thread from within its turn raises `AgentReentrant`, and so
+    does a call closing a circle of agents sharing a memory which wait for each other. Pass another
+    `thread` to the inner call.
+- The tools of `Agent.as_tool` and `AgentsGroup.as_tool` take `message` instead of `task`. With
+    `handling="response"` they are named `agent_<name>_send` and `agent_send` (were
+    `agent_<name>_request` and `agent_request`) and require `answer` when an agent behind them has a
+    memory with turns.
+- The default URI of an agent is `agent://<percent-encoded name>` instead of a random one, so its
+    stored threads are found after a restart. Agents with the same name which share a memory now
+    share their threads; give them different names or an explicit `AgentIdentity.of(uri, name=...)`.
+- Default agents raise `AgentException` when a memory or a model raises `CancelledError` while the
+    call is not cancelled, instead of looking like a cancelled call.
+- The `Tool` protocol gains `interruption`. A custom `Tool` class without it is no longer an
+    instance of `Tool`, which `Toolbox.of` relies on; add a property returning `"report"`. Tools
+    made with `@tool` need nothing.
+- `AgentMemory.volatile` never evicts an entry with unfinished work, queued messages or a running
+    turn, so `threads_limit` can be exceeded.
+- `PostgresAgentMemory` needs the new `agent_memory_pending` table: run `migrate()` before the new
+    version starts. Existing snapshots stay as they are.
+- A default agent with Postgres memory is not supported with a `PostgresConnection` bound in scope
+    which is in an open transaction, or which a tool, a nested agent or a `send` uses while another
+    tool of the turn runs. Run the agent outside of the transaction and bind only the pool.
+- Agents store the message identifier in the metadata of the model input, replacing an
+    `identifier` the caller put there.
 
 ### Added
 
@@ -142,6 +191,29 @@
     events.
 - `OpenAIModerationConfig` and `MistralModerationConfig` have an optional score floor for near
     misses, `near_miss_floor`, unset by default.
+- `Agent.send`, `Agent.resume` and `Agent.discard` queue a message for a thread, continue its
+    unfinished work and drop it. `Agent` accepts `sending=`, `resuming=` and `discarding=`;
+    `AgentMessage` gains `identifier` and `AgentThread` gains `execution` and `enclosing`.
+- A default agent answering several messages in one stream, as `send` can make it do, emits an
+    `agent.answer` event with their identifiers before each answer after the first. An agent used
+    as a tool separates them with an empty line.
+- Tools made from agents let the model choose by `answer` if a call waits for the other agent or only
+    sends the message. An idle receiver starts working in the background then, within the scope the
+    outermost agent was called in. `Agent.supports_background` tells if an agent can receive so. See
+    [Agents](docs/guides/Agents.md#wait-for-the-answer-or-just-send).
+- `AgentMemory` gains `turns=` (`AgentMemoryTurns` and its protocols) with `begin`, `receive`,
+    `record`, `finish`, `release`, `enqueue` and `discard`. `AgentMemory.volatile` and
+    `PostgresAgentMemory.instance` provide turns and accept `queue_limit` (128) and `turn_timeout`;
+    `AgentMemory.supports_turns` tells if a memory does. `AgentMemory.with_turns` adds them, kept
+    in the process, to a memory of your own recall and remember.
+- `AgentThreadBusy`, `AgentReentrant`, `AgentMessageHandled`, `AgentMailboxFull`,
+    `AgentUnsupported` and `AgentTurnLost`, all subclasses of `AgentException`.
+- `@tool(interruption="report" | "rerun")` and `Toolbox.resume` decide what happens to a tool call
+    interrupted before its response was recorded.
+- `Agent.generative` and `Agent.from_skill` accept `guardrails=`, an `AgentGuardrails` listing
+    the guardrails which check messages, tool results and final answers. Without it nothing is
+    checked. With `output` guardrails answers are held until they were checked, unless
+    `output_streaming=True`. See [Agents](docs/guides/Agents.md#4-check-content-with-guardrails).
 - `ModelToolRequest.decoded` decodes the tool arguments received from a provider into a request.
 - `ClaudeCodeWorkspace.home_of` returns the private home of the process within the root of a run.
 - `draive` re-exports haiway's `ConstantDefault`, `ComputedDefault`, `RequirementCondition` and its
@@ -156,6 +228,9 @@
     `condition` instead of `operator`, `lhs` and `rhs`, and `ctx.disposables`, `AttributePath`
     and the jobs value types raise as described in the haiway changelog. The Postgres, Qdrant and
     SurrealDB filters translate the new conditions and build the same queries as before.
+- Every completion, of agents, steps and conversations, first pairs tool requests with their
+    responses in the context sent to the model, logging a warning when it had to correct it. The
+    stored context is not changed.
 - `Surreal.transaction()` hands the failure of its scope exit, such as a task spawned within the
     transaction which fails, to the transaction exit, which rolls back instead of committing; a
     failed commit reaches the session exit instead of a later failure replacing it.
@@ -253,6 +328,8 @@
     parameters, as the safety sanitizer does; any type starting with `text` was inlined before, and
     `Text/Plain` was not. Bedrock guardrails and the Postgres and SurrealDB vector indexes follow
     the same rule.
+- Concurrent turns of one thread of a default agent no longer overwrite each other in a built-in
+    memory instance, and a failed turn no longer loses its finished work.
 - `PostgresConversationMemory` no longer returns a pagination token, and so an empty next page,
     when the last page holds exactly `limit` turns.
 - `PostgresVectorIndex` search forwards its extra arguments to the query embedding, as the other

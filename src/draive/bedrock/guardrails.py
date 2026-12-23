@@ -155,7 +155,8 @@ class BedrockGuardrails(BedrockAPI):
         ------
         GuardrailsFailure
             When the content has a resource reference or media the service does not
-            support, without calling the service.
+            support, without calling the service, or when the service call fails. The
+            message names only the type of the service error, held by ``cause``.
         """
         return await self._content_verification(
             content,
@@ -192,7 +193,8 @@ class BedrockGuardrails(BedrockAPI):
         ------
         GuardrailsFailure
             When the content has a resource reference or media the service does not
-            support, without calling the service.
+            support, without calling the service, or when the service call fails. The
+            message names only the type of the service error, held by ``cause``.
         """
         return await self._content_verification(
             content,
@@ -225,11 +227,22 @@ class BedrockGuardrails(BedrockAPI):
                 # nothing to verify, the service rejects empty content
                 return GuardrailsAssessment(findings={})
 
-            response: Mapping[str, Any] = await self._apply_guardrail(
-                moderated_content,
-                source=source,
-                config=config,
-            )
+            response: Mapping[str, Any]
+            try:
+                response = await self._apply_guardrail(
+                    moderated_content,
+                    source=source,
+                    config=config,
+                )
+
+            except Exception as exc:
+                # the text of the error can quote the content, it must not reach the logs
+                raise GuardrailsFailure(
+                    f"Bedrock guardrails failed: {type(exc).__name__}",
+                    cause=exc,
+                    meta={"error_type": type(exc).__name__},
+                ) from None
+
             return _assessment(
                 response,
                 guardrail=config.guardrail_identifier,

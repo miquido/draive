@@ -6,7 +6,14 @@ import pytest
 from haiway import ContextStateMissing, Meta, ctx
 
 from draive import Agent, AgentIdentity, AgentMessage
-from draive.agents import AgentException, AgentMemory, AgentsGroup, AgentThread, AgentUnavailable
+from draive.agents import (
+    AgentException,
+    AgentGuardrails,
+    AgentMemory,
+    AgentsGroup,
+    AgentThread,
+    AgentUnavailable,
+)
 from draive.models import (
     GenerativeModel,
     ModelContextElement,
@@ -42,7 +49,7 @@ async def test_agent_noop_emits_no_chunks() -> None:
     assert chunks == []
 
 
-@pytest.mark.parametrize("handling, suffix", [("response", "request"), ("output", "handover")])
+@pytest.mark.parametrize("handling, suffix", [("response", "send"), ("output", "handover")])
 def test_agent_tool_normalizes_generated_name(handling: ModelToolHandling, suffix: str) -> None:
     first = Agent.noop("friendly helper/with a very long name " * 3).as_tool(
         handling=handling,
@@ -56,7 +63,7 @@ def test_agent_tool_normalizes_generated_name(handling: ModelToolHandling, suffi
 
 
 def test_agent_tool_preserves_valid_generated_name() -> None:
-    assert Agent.noop("friendly-helper_2").as_tool().name == "agent_friendly-helper_2_request"
+    assert Agent.noop("friendly-helper_2").as_tool().name == "agent_friendly-helper_2_send"
 
 
 @pytest.mark.asyncio
@@ -248,8 +255,8 @@ async def test_agents_group_request_tool_returns_response_tool_output() -> None:
                 (
                     ModelToolRequest.of(
                         "r1",
-                        tool="agent_request",
-                        arguments={"agent": agent.identity.name, "task": "perform task"},
+                        tool="agent_send",
+                        arguments={"agent": agent.identity.name, "message": "perform task"},
                     ),
                 )
             )
@@ -281,7 +288,7 @@ async def test_agents_group_handover_tool_streams_direct_output() -> None:
                     ModelToolRequest.of(
                         "r1",
                         tool="agent_handover",
-                        arguments={"agent": agent.identity.name, "task": "perform task"},
+                        arguments={"agent": agent.identity.name, "message": "perform task"},
                     ),
                 )
             )
@@ -302,7 +309,7 @@ async def test_agents_group_tools_raise_for_missing_agent() -> None:
 
     async with ctx.scope("test.agent.group.missing"):
         with pytest.raises(AgentUnavailable, match="Agent `missing` is not defined"):
-            _ = [chunk async for chunk in tool.call(agent="missing", task="hello")]
+            _ = [chunk async for chunk in tool.call(agent="missing", message="hello")]
 
 
 def test_agents_group_rejects_duplicate_agent_names() -> None:
@@ -315,7 +322,7 @@ def test_agents_group_rejects_duplicate_agent_names() -> None:
         agent="worker",
     )
 
-    with pytest.raises(ValueError, match="unique names"):
+    with pytest.raises(ValueError, match="Agent `agent://worker` is already defined"):
         _ = AgentsGroup.of(agent_a, agent_b)
 
 
@@ -476,6 +483,30 @@ async def test_agents_group_bind_replaces_placeholder_agent_with_same_identity(
     assert _multimodal_text_of(*chunks) == "bound"
 
 
+@pytest.mark.parametrize(
+    ("name", "uri"),
+    [
+        ("support", "agent://support"),
+        ("Support team/EU #1", "agent://Support%20team%2FEU%20%231"),
+        ("wsparcie ż", "agent://wsparcie%20%C5%BC"),
+    ],
+)
+def test_default_address_comes_from_the_name(name: str, uri: str) -> None:
+    assert AgentIdentity.of(name=name).uri == uri
+    assert Agent.noop(name).identity.uri == uri
+    assert AgentIdentity.of("agent://other", name=name).uri == "agent://other"
+
+
+@pytest.mark.asyncio
+async def test_agents_group_binds_an_agent_by_its_name_only() -> None:
+    group = AgentsGroup.of(AgentIdentity.of(name="worker"))
+    group.bind(Agent.steps(Step.emitting(TextContent.of("bound")), agent="worker"))
+    async with ctx.scope("test"):
+        assert [chunk async for chunk in group.call("worker", input="go")] == [
+            TextContent.of("bound")
+        ]
+
+
 def test_agents_group_bind_rejects_binding_different_identity_with_same_name() -> None:
     group = AgentsGroup.of(
         AgentIdentity.of(
@@ -488,8 +519,7 @@ def test_agents_group_bind_rejects_binding_different_identity_with_same_name() -
         group.bind(
             Agent.steps(
                 Step.emitting(TextContent.of("bound")),
-                agent="worker",
-                description="Deferred worker",
+                agent=AgentIdentity.of("agent://another", name="worker"),
             )
         )
 
@@ -537,7 +567,7 @@ async def test_agents_group_bind_replaces_existing_agent(reference: str) -> None
 
     async with ctx.scope("test.agent.group.rebind"):
         chunks = [chunk async for chunk in group.call(reference, input="hello")]
-        tool_chunks = [chunk async for chunk in tool.call(agent="worker", task="hello")]
+        tool_chunks = [chunk async for chunk in tool.call(agent="worker", message="hello")]
 
     assert _multimodal_text_of(*chunks) == "second"
     assert tool_chunks == [TextContent.of("second")]
@@ -622,22 +652,24 @@ def test_generative_agent_accepts_unlimited_iterations() -> None:
 
 
 @pytest.mark.asyncio
-async def test_generative_step_requires_agent_thread() -> None:
-    from draive.agents.agent import _generative_step  # pyright: ignore[reportPrivateUsage]
+async def test_generative_turn_requires_agent_thread() -> None:
+    from draive.agents._loop import generative_turn
 
     async def instructions() -> str:
         return "Use tools"
 
-    step = _generative_step(
+    stream = generative_turn(
+        None,
         identity=AgentIdentity.of(name="helper"),
         instructions=instructions,
         toolbox=Toolbox.empty,
         memory=AgentMemory.disabled,
         output="auto",
         max_iterations=None,
+        guardrails=AgentGuardrails(),
     )
     async with ctx.scope("test"):  # no AgentThread bound
         with pytest.raises(AgentException, match="agent steps and memory operations") as raised:
-            _ = [chunk async for chunk in step.stream()]
+            _ = [chunk async for chunk in stream]
 
     assert isinstance(raised.value.__cause__, ContextStateMissing)

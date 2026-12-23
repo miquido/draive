@@ -22,6 +22,7 @@ __all__ = (
     "ToolError",
     "ToolException",
     "ToolExecution",
+    "ToolInterruption",
     "ToolOutputChunk",
     "ToolsLoading",
     "ToolsSuggesting",
@@ -29,6 +30,7 @@ __all__ = (
 
 
 type ToolExecution = Literal["inline", "task"]
+type ToolInterruption = Literal["report", "rerun"]
 
 
 class ToolException(Exception):
@@ -124,6 +126,15 @@ class Tool(Protocol):
 
         ``"inline"`` runs in the caller's request, ``"task"`` marks a task tool for an
         MCP server with tasks.
+        """
+        ...
+
+    @property
+    def interruption(self) -> ToolInterruption:
+        """Handling of a call which was interrupted before its response was recorded.
+
+        ``"report"`` reports it to the model as interrupted, ``"rerun"`` runs it again,
+        which only the author of the tool can declare safe.
         """
         ...
 

@@ -6,12 +6,11 @@ from mistralai.client.models import ModerationResponse
 
 from draive.guardrails import GuardrailsFailure
 from draive.guardrails._findings import merged_finding
-from draive.guardrails.moderation._providers import reported_finding
+from draive.guardrails.moderation._providers import moderation_failure, reported_finding
 from draive.guardrails.types import GuardrailsAssessment, GuardrailsFinding
 from draive.mistral.api import MistralAPI
 from draive.mistral.config import MistralModerationConfig
-from draive.mistral.utils import mistral_failures
-from draive.models import provider_failure, record_guardrails_invocation
+from draive.models import record_guardrails_invocation
 from draive.multimodal import Multimodal, MultimodalContent
 from draive.multimodal.artifact import ArtifactContent
 from draive.multimodal.text import TextContent
@@ -52,7 +51,7 @@ class MistralContentModeration(MistralAPI):
         ModelRateLimit
             When the provider answers with a rate limiting status.
         ModelOutputFailed
-            When the provider call fails otherwise.
+            When the provider call fails otherwise, naming only the type and status of the error.
         """
         moderation_config: MistralModerationConfig = config or ctx.state(MistralModerationConfig)
         async with ctx.scope("guardrails.invocation"):
@@ -85,16 +84,14 @@ class MistralContentModeration(MistralAPI):
                 return GuardrailsAssessment(findings={})
 
             response: ModerationResponse
-            with provider_failure(
+            with moderation_failure(
                 provider="mistral",
                 model=moderation_config.model,
-                operation="moderation",
             ):
-                with mistral_failures(model=moderation_config.model):
-                    response = await self._client.classifiers.moderate_async(
-                        model=moderation_config.model,
-                        inputs=moderated_content,
-                    )
+                response = await self._client.classifiers.moderate_async(
+                    model=moderation_config.model,
+                    inputs=moderated_content,
+                )
 
             thresholds: Mapping[str, float] = (
                 {}

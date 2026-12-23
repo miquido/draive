@@ -2,6 +2,8 @@ import asyncio
 from collections import deque
 from collections.abc import (
     AsyncGenerator,
+    Awaitable,
+    Callable,
     Collection,
     Iterable,
     Mapping,
@@ -10,7 +12,7 @@ from collections.abc import (
     Sequence,
 )
 from itertools import chain
-from typing import Any, ClassVar, Literal, Self, final, overload
+from typing import ClassVar, Literal, Self, final, overload
 
 from haiway import (
     BasicValue,
@@ -31,6 +33,7 @@ from draive.models import (
     ModelToolSpecification,
     ModelToolsSelection,
 )
+from draive.models._context import interruption_response
 from draive.multimodal import MultimodalContent, MultimodalContentPart
 from draive.tools.types import (
     Tool,
@@ -41,8 +44,22 @@ from draive.tools.types import (
     ToolsSuggesting,
 )
 from draive.utils import ProcessingEvent
+from draive.utils._tasks import cancellation_requested
 
-__all__ = ("Toolbox",)
+__all__ = (
+    "ToolResponseRecording",
+    "Toolbox",
+    "handled_requests",
+    "recorded_output",
+    "request_handling",
+    "reruns_interrupted",
+    "resumed_requests",
+)
+
+# Stores the response of a tool as soon as the tool ended, returns the one to deliver.
+type ToolResponseRecording = Callable[
+    [ModelToolRequest, ModelToolResponse], Awaitable[ModelToolResponse]
+]
 
 
 def _empty_toolbox() -> Toolbox:
@@ -287,15 +304,32 @@ class Toolbox(State):
             Tool events and output chunks emitted during execution, followed by tool
             responses describing final status and aggregated results.
         """
-        return _ordering_responses(
-            _merging_output(
-                stream_concurrently(
-                    *(self.response_stream(request) for request in requests),
-                    exhaustive=True,
-                )
-            ),
-            order=tuple(request.identifier for request in requests),
-        )
+        return handled_requests(self, requests)
+
+    def resume(
+        self,
+        requests: Collection[ModelToolRequest],
+    ) -> AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart]:
+        """Continue interrupted model tool requests and stream responses, events, and output.
+
+        A request of a tool which is in the toolbox and has ``interruption`` ``"rerun"``
+        is executed again, as by ``handle``. Any other request, including one of an unknown
+        tool, is answered with an error response reporting the interruption, without running
+        anything. Concurrency, merging of output and ordering are those of ``handle``.
+
+        Parameters
+        ----------
+        requests : Collection[ModelToolRequest]
+            Tool requests which were interrupted before their responses were recorded.
+
+        Yields
+        ------
+        ModelToolResponse | ProcessingEvent | MultimodalContentPart
+            Tool events and output chunks of the executed requests, and the responses of all
+            requests in their order. Consumers stopping before the stream ends have to close
+            it explicitly, releasing the running tools.
+        """
+        return resumed_requests(self, requests)
 
     async def response_stream(
         self,
@@ -331,34 +365,18 @@ class Toolbox(State):
                 )
                 return  # finished handling
 
-            handling: ModelToolHandling
-            if request.handling is None:
-                handling = tool.handling
-
-            else:
-                handling = request.handling
-
+            handling: ModelToolHandling = request_handling(self, request)
             accumulator: MutableSequence[MultimodalContentPart] = []
             try:
                 async for chunk in tool_stream:
                     if isinstance(chunk, ProcessingEvent):
                         ctx.record_info(event=chunk.event)
-                        yield chunk.updating(
-                            meta=chunk.meta.updating(
-                                tool=request.tool,
-                                request=request.identifier,
-                            )
-                        )
+                        yield _stamped(chunk, request)
 
                     else:
                         accumulator.append(chunk)
                         if handling == "output":
-                            yield chunk.updating(
-                                meta=chunk.meta.updating(
-                                    tool=request.tool,
-                                    request=request.identifier,
-                                )
-                            )
+                            yield _stamped(chunk, request)
 
                 _record_invocation(request.tool, status="success")
                 yield ModelToolResponse(
@@ -369,8 +387,7 @@ class Toolbox(State):
                 )
 
             except asyncio.CancelledError as exc:
-                current_task: asyncio.Task[Any] | None = asyncio.current_task()
-                if current_task is not None and current_task.cancelling() > 0:
+                if cancellation_requested():
                     raise  # actual cancellation of the handling, propagate
 
                 # the tool awaited something cancelled, the handling itself is still active
@@ -594,6 +611,148 @@ def _no_suggestion(
     iteration: int,
 ) -> ModelToolSpecification | bool:
     return False
+
+
+def handled_requests(
+    toolbox: Toolbox,
+    requests: Collection[ModelToolRequest],
+    /,
+    *,
+    recording: ToolResponseRecording | None = None,
+) -> AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart]:
+    # Toolbox.handle with the responses recorded
+    return _delivering(requests, stream=toolbox.response_stream, recording=recording)
+
+
+def resumed_requests(
+    toolbox: Toolbox,
+    requests: Collection[ModelToolRequest],
+    /,
+    *,
+    recording: ToolResponseRecording | None = None,
+) -> AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart]:
+    # Toolbox.resume with the responses recorded
+    def resumed_stream(
+        request: ModelToolRequest,
+        /,
+    ) -> AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart]:
+        if reruns_interrupted(toolbox, request):
+            return toolbox.response_stream(request)
+
+        return _interrupted_stream(request)
+
+    return _delivering(requests, stream=resumed_stream, recording=recording)
+
+
+def reruns_interrupted(
+    toolbox: Toolbox,
+    request: ModelToolRequest,
+    /,
+) -> bool:
+    tool: Tool | None = toolbox.tools.get(request.tool)
+    # the option of a removed tool is unknown, repeating its call is not declared safe
+    match "report" if tool is None else tool.interruption:
+        case "rerun":
+            return True
+
+        case "report":
+            return False
+
+
+def recorded_output(
+    toolbox: Toolbox,
+    request: ModelToolRequest,
+    response: ModelToolResponse,
+    /,
+) -> Sequence[MultimodalContentPart]:
+    # The direct output of a finished call, as it was streamed while the tool was running.
+    # An error response mixes partial output with the error, so it is left to the model.
+    if response.status != "success":
+        return ()
+
+    if request_handling(toolbox, request) != "output":
+        return ()
+
+    return tuple(_stamped(part, request) for part in response.content.parts)
+
+
+def request_handling(
+    toolbox: Toolbox,
+    request: ModelToolRequest,
+    /,
+) -> ModelToolHandling:
+    if request.handling is not None:
+        return request.handling
+
+    tool: Tool | None = toolbox.tools.get(request.tool)
+    return tool.handling if tool is not None else "response"
+
+
+def _stamped[Chunk: ProcessingEvent | MultimodalContentPart](
+    chunk: Chunk,
+    request: ModelToolRequest,
+    /,
+) -> Chunk:
+    return chunk.updating(
+        meta=chunk.meta.updating(
+            tool=request.tool,
+            request=request.identifier,
+        )
+    )
+
+
+def _delivering(
+    requests: Collection[ModelToolRequest],
+    /,
+    *,
+    stream: Callable[
+        [ModelToolRequest],
+        AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart],
+    ],
+    recording: ToolResponseRecording | None,
+) -> AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart]:
+    return _ordering_responses(
+        _merging_output(
+            stream_concurrently(
+                *(
+                    stream(request)
+                    if recording is None
+                    else _recorded_stream(stream(request), request=request, recording=recording)
+                    for request in requests
+                ),
+                exhaustive=True,
+            )
+        ),
+        order=tuple(request.identifier for request in requests),
+    )
+
+
+async def _recorded_stream(
+    stream: AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart],
+    /,
+    *,
+    request: ModelToolRequest,
+    recording: ToolResponseRecording,
+) -> AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart]:
+    # Runs ahead of merging and ordering, so neither a slow consumer nor another tool delays
+    # the recording. It is outside of the tool failure handling, a failure ends the round.
+    try:
+        async for chunk in stream:
+            if isinstance(chunk, ModelToolResponse):
+                yield await recording(request, chunk)
+
+            else:
+                yield chunk
+
+    finally:
+        await stream.aclose()
+
+
+async def _interrupted_stream(
+    request: ModelToolRequest,
+    /,
+) -> AsyncGenerator[ModelToolResponse]:
+    yield interruption_response(request)
 
 
 async def _merging_output(  # noqa: C901, PLR0912

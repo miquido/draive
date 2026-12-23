@@ -7,8 +7,8 @@ from uuid import uuid4
 import pytest
 from haiway import Meta, ctx
 
-from draive.agents import AgentIdentity, AgentMemory, AgentThread
-from draive.agents.agent import _generative_step  # pyright: ignore[reportPrivateUsage]
+from draive.agents import AgentGuardrails, AgentIdentity, AgentMemory, AgentThread
+from draive.agents._loop import generative_turn
 from draive.conversation import Conversation
 from draive.conversation.state import ConversationMemory
 from draive.conversation.types import (
@@ -208,7 +208,7 @@ async def test_looping_completion_stream_order(scenario: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", tuple(_SCENARIOS))
-async def test_generative_agent_step_stream_order(scenario: str) -> None:
+async def test_generative_agent_turn_stream_order(scenario: str) -> None:
     lookup, rounds = _SCENARIOS[scenario]
     model, contexts = _scripted_model(*rounds)
     memory = AgentMemory.volatile()
@@ -218,25 +218,24 @@ async def test_generative_agent_step_stream_order(scenario: str) -> None:
         return "Use tools"
 
     async with ctx.scope("test", model, thread):
-        stream = _generative_step(
+        stream = generative_turn(
+            _INPUT,
             identity=AgentIdentity.of(name="helper"),
             instructions=instructions,
             toolbox=Toolbox.of(lookup),
             memory=memory,
             output="auto",
             max_iterations=None,
-        )._executing(  # pyright: ignore[reportPrivateUsage]
-            state=StepState.of((_INPUT,))
+            guardrails=AgentGuardrails(),
         )
         items = [_normalized(item) async for item in stream]
         remembered = await memory.recall(thread=thread, context=())
 
+    # the same as steps, but its context goes to the memory only
     expected = _expected_step_stream(scenario)
-    assert items == expected
+    assert items == [item for item in expected if not isinstance(item, tuple)]
     assert contexts == _expected_model_contexts(scenario)
-    final_state = expected[-1]
-    assert isinstance(final_state, tuple)
-    assert ("state", tuple(remembered)) == final_state
+    assert ("state", tuple(remembered)) == expected[-1]
 
 
 def _expected_conversation_stream(scenario: str) -> list[object]:

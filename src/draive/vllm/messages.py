@@ -2,7 +2,8 @@ import json
 from collections.abc import Iterable, MutableMapping, MutableSequence, Sequence
 from typing import Any, Literal, cast, overload
 
-from haiway import Missing, as_list, ctx
+from haiway import BasicValue, Missing, as_list, ctx
+from openai import APIStatusError as OpenAIAPIStatusError
 from openai import AsyncStream, Omit, omit
 from openai import RateLimitError as OpenAIRateLimitError
 from openai.types.chat import (
@@ -34,6 +35,7 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
+    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -51,7 +53,7 @@ from draive.models import (
     record_usage_metrics,
     request_building,
 )
-from draive.models.metrics import zero_quota
+from draive.models.metrics import INPUT_REFUSED_STATUSES, zero_quota
 from draive.multimodal import (
     ArtifactContent,
     MultimodalContent,
@@ -135,26 +137,11 @@ class VLLMMessages(VLLMAPI):
                     stream_options={"include_usage": True},
                 )
 
-            except OpenAIRateLimitError as exc:
-                raise model_rate_limit(
-                    provider=self._provider,
-                    model=config.model,
-                    retry_after=exc.response.headers.get("Retry-After"),
-                    quota_limit=zero_quota(
-                        exc.response.headers,
-                        (
-                            "x-ratelimit-limit-requests",
-                            "x-ratelimit-limit-tokens",
-                        ),
-                    ),
-                    error_code=exc.code or exc.type,
-                ) from exc
-
             except Exception as exc:
-                raise ModelOutputFailed(
+                raise _request_failure(
+                    exc,
                     provider=self._provider,
                     model=config.model,
-                    reason=str(exc) or type(exc).__name__,
                 ) from exc
 
             # Accumulate tool call deltas by index and emit complete calls after stream ends.
@@ -242,29 +229,14 @@ class VLLMMessages(VLLMAPI):
                                 reason="Invalid tool request",
                             )
 
-            except OpenAIRateLimitError as exc:
-                raise model_rate_limit(
-                    provider=self._provider,
-                    model=config.model,
-                    retry_after=exc.response.headers.get("Retry-After"),
-                    quota_limit=zero_quota(
-                        exc.response.headers,
-                        (
-                            "x-ratelimit-limit-requests",
-                            "x-ratelimit-limit-tokens",
-                        ),
-                    ),
-                    error_code=exc.code or exc.type,
-                ) from exc
-
             except ModelException as exc:
                 raise exc
 
             except Exception as exc:
-                raise ModelOutputFailed(
+                raise _request_failure(
+                    exc,
                     provider=self._provider,
                     model=config.model,
-                    reason=str(exc) or type(exc).__name__,
                 ) from exc
 
             finally:
@@ -279,6 +251,62 @@ class VLLMMessages(VLLMAPI):
                 # release the http stream, iteration may have ended
                 # before the response was completed
                 await stream.close()
+
+
+def _request_failure(
+    exception: Exception,
+    /,
+    *,
+    provider: str,
+    model: str,
+) -> ModelException:
+    if isinstance(exception, OpenAIRateLimitError):
+        return model_rate_limit(
+            provider=provider,
+            model=model,
+            retry_after=exception.response.headers.get("Retry-After"),
+            quota_limit=zero_quota(
+                exception.response.headers,
+                (
+                    "x-ratelimit-limit-requests",
+                    "x-ratelimit-limit-tokens",
+                ),
+            ),
+            error_code=exception.code or exception.type,
+        )
+
+    reason: str = str(exception) or type(exception).__name__
+    # an error within a started stream has no status, the code it carries there is not
+    # reliable - servers can report their own failures as a bad request
+    if (
+        isinstance(exception, OpenAIAPIStatusError)
+        and exception.status_code in INPUT_REFUSED_STATUSES
+        and _is_content(cast(Any, exception).param)  # not verified by the sdk
+    ):
+        return ModelInputInvalid(
+            provider=provider,
+            model=model,
+            reason=reason,
+        )
+
+    return ModelOutputFailed(
+        provider=provider,
+        model=model,
+        reason=reason,
+    )
+
+
+def _is_content(
+    param: BasicValue,
+    /,
+) -> bool:
+    if param is None:
+        return True
+
+    # media are named by their fields, any other parameter is a matter of configuration
+    return isinstance(param, str) and param.startswith(
+        ("messages", "input", "image", "audio", "video")
+    )
 
 
 def _context_messages(

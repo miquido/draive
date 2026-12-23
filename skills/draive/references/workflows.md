@@ -112,44 +112,107 @@ async with ctx.scope("app", *model_state):
 - `Agent.steps` seeds the context with the message as one `ModelInput`, runs the steps as a
   sequence and drops reasoning and tool request/response chunks - callers only see content and
   `ProcessingEvent`s. It applies **no** memory implicitly.
-- `Agent.generative` / `from_skill` call `memory.prepare`, `recall`, `remember` themselves; a
+- `Agent.generative` / `from_skill` call `memory.prepare` and use memory turns themselves
+  (`recall`/`remember` for a memory without turns); a
   tool-requesting model past `max_iterations` raises `AgentException`. `from_skill` loads the
   skill's instructions at the start of every turn.
 - `call` reuses the active `AgentThread` (nested calls share the thread, `meta` is merged);
   `AgentThread.of(identifier, *, agent_uri=, meta=)` - both identifier and `agent_uri` are
   required. `Agent.noop(identity)` is a placeholder implementation.
 
+### Guardrails of default agents
+
+`Agent.generative` / `from_skill` take `guardrails=AgentGuardrails(input=(...), tools=(...),
+output=(...))`, ordered guardrails States (see Guardrails below), each getting what the previous one
+returned - put redaction before moderation. Not for `Agent.steps`, Claude Code or Codex. Without it
+nothing is checked; States bound in the scope are not picked up.
+
+- `input` (`respond`/`send`, before storing) and `output` (final answer, before emitting and
+  storing): a block raises the kind exception, a broken backend `GuardrailsFailure` in any mode.
+  A blocked answer stays unfinished work: retry it or go on with another message.
+- `tools` (each result): a block or failed check gives the model a fixed error, the turn goes on.
+  `handling="output"` results run `tools` then `output` and are handled the same way.
+- With `output` guardrails completions are held until they end and answers until checked;
+  `output_streaming=True` streams live, so the caller may receive blocked or unredacted text.
+  Direct tool output is held with `tools` ones too. Events are never held. Instructions, metadata, events,
+  reasoning, tool requests, text beside them and stored content are not checked.
+- Regex PII placeholders (`[EMAIL_1]`) are numbered per content and never restored by the agent.
+- An agent used as a tool hands the parent what it emitted, text beside tool requests unchecked:
+  set the parent's `tools`.
+
+### Turns, send, resume, discard
+
+For `generative`/`from_skill` agents with a memory providing turns (`volatile`, Postgres):
+
+- One turn per agent and thread; other `respond`/`resume`/`discard` wait in order, up to
+  `turn_timeout` (600 s) -> `AgentThreadBusy`. The turn is held until the stream ends or is closed;
+  never run `respond` or `call` (which without `thread=` takes the current thread) on the same
+  thread inside its own consuming loop, use `send`.
+- `await agent.send(AgentMessage.of(..., thread=t))` queues (`queue_limit` 128 ->
+  `AgentMailboxFull`); the running turn takes it before its next completion or at its end, else
+  the next `respond`/`resume`. No background task. A stream with several answers has a
+  `ProcessingEvent` `"agent.answer"` (`meta["messages"]`: identifiers) before each after the first.
+- Failed, cancelled and abandoned turns keep finished messages, outputs and tool responses.
+  `agent.resume(thread=t)` continues them (emits nothing stored before; empty when done), and so
+  does `respond` with the same `AgentMessage`. Another message closes them: they stay in the history
+  as a stopped request and only the new message is answered (with `send` ones the work had taken).
+  `await agent.discard(thread=t)` drops them (queued messages and answered history stay).
+- `ModelInputInvalid` before any output of the work: another message, or a background start by one,
+  drops all messages of the rejected request (`send` ones included), they are not in the history;
+  `resume` and the same message retry them. A rejected tool result is closed into the history
+  instead: call `discard` before the next message.
+- `call` makes a new message each time. Retry with `respond` and the same `AgentMessage`; `resume`
+  does nothing when the failure came before the message was stored.
+  Same `identifier` again: not added twice; once answered -> `AgentMessageHandled` (protection ends
+  if compaction removes the message).
+- Interrupted tool calls are reported to the model; `@tool(interruption="rerun")` runs them again -
+  only when repeating a call which may have completed is safe.
+- Agent tools: parallel calls to one agent wait for each other; reaching itself on the thread ->
+  `AgentReentrant`. `send`/`resume`/`discard` raise `AgentUnsupported` for `Agent.steps`, Claude
+  Code, Codex and memories without turns (`disabled`).
+- Exclusive within one memory instance only: one instance and process per thread, otherwise the
+  last stored snapshot replaces the other. Use a thread through turns or plain recall/remember, not
+  both.
+
 ### AgentMemory
 
 Context is stored as an immutable full snapshot per `(agent_uri, thread)`; latest wins, and
 whatever is remembered becomes the next recalled context verbatim, so steps may compact or replace
-context freely. Concurrent remembers on one thread are last-writer-wins.
+context freely. Concurrent plain remembers on one thread are last-writer-wins. Memories with
+turns also store queued messages and unfinished work.
 
 Contract (all receive the `AgentThread`, plus `**extra`):
-- `prepare(thread, instructions) -> Sequence[Tool] | None` - runs before each recall, must be
+- `prepare(thread, instructions) -> Sequence[Tool] | None` - runs before each turn, must be
   idempotent per thread; returned tools live for that turn and replace same-named agent tools.
 - `recall(thread, context) -> ModelContext` - gets the full turn context so far, returns stored
   history + it.
 - `remember(thread, context) -> None` - persists the context produced by the turn.
 
 ```python
-AgentMemory.volatile(initial=(), threads_limit=None)   # in-process; LRU refreshed by prepare/remember, not recall
-AgentMemory(recalling=..., remembering=..., preparing=None)   # custom backend
-memory.with_ctx(SomeState(), disposables=(client(),))         # bind state around memory calls
+AgentMemory.volatile(initial=(), threads_limit=None, queue_limit=128, turn_timeout=600.0)
+# in-process; LRU keeps entries with pending work or a running turn, even beyond threads_limit
+AgentMemory(recalling=..., remembering=..., preparing=None, turns=None)   # custom backend
+memory.with_turns(queue_limit=128, turn_timeout=600.0)   # adds in-process turns to a custom one:
+# recall must end with the given context unchanged, remember gets each turn once
+memory.with_ctx(SomeState(), disposables=(client(),))   # disposables are entered concurrently
 AgentMemory.disabled                                          # default: context lives for one turn
 ```
-Persistent memory is keyed by `agent_uri`: a string `agent="name"` gets a random
-`agent://<uuid>` per process, so pass a stable `AgentIdentity.of(uri="agent://support", name=...)`
-or history is not found after a restart.
-Protocols `AgentMemoryPreparing/Recalling/Remembering` import from `draive.agents`. Postgres:
-`PostgresAgentMemory.instance()` from `draive.postgres`.
+Memory is keyed by `agent_uri`, by default `agent://<percent-encoded name>`: history is found after
+a restart, and same-named agents sharing a memory share threads. Renaming an agent loses them unless
+its URI is kept with `AgentIdentity.of(uri="agent://support", name=...)`.
+Protocols `AgentMemoryPreparing/Recalling/Remembering` and the turn ones (`AgentMemoryAcquiring`,
+`...Releasing/Beginning/Receiving/Recording/Finishing/Enqueuing/Discarding`) import from
+`draive.agents`; `AgentMemoryTurns` (all eight) also from `draive`. Postgres:
+`PostgresAgentMemory.instance(queue_limit=128, turn_timeout=600.0)` from `draive.postgres`; run
+`migrate()` before a new version starts. Do not run agents with a bound `PostgresConnection` in a
+transaction or shared with their tools - bind the pool only.
 
 Memory steps (`recall_step(**extra)`, `remember_step(**extra)`) need an `AgentThread` in scope
 (agents bind one; otherwise `AgentException`). Gotchas:
 - Recalling twice in one pipeline duplicates history. There is no `prepare_step` - preparation (and
   memory-contributed tools) only works in `generative`/`from_skill`.
-- Remember happens only after the output stream is fully consumed; abandoned or failed turns are
-  not persisted.
+- Without turns, remember happens only after the output stream is fully consumed; abandoned or
+  failed turns are not persisted.
 - Requests/responses of memory-provided tools are stored in the context - keep tool names stable.
 
 ### Delegation
@@ -158,14 +221,17 @@ Memory steps (`recall_step(**extra)`, `remember_step(**extra)`) need an `AgentTh
 group = AgentsGroup.of(researcher, reviewer)          # *Agent | AgentIdentity; unique names and URIs (ValueError)
 coordinator = Agent.generative(
     agent="coordinator", instructions="Delegate research, then answer.",
-    tools=[group.as_tool()],                          # tool `agent_request(agent: name, task: str)`
+    tools=[group.as_tool()],                          # tool `agent_send(agent, message, answer: bool)`
 )
 researcher.as_tool(handling="output")                 # single agent as tool; name=/description=/meta=
 async for chunk in group.call("researcher", input="..."): ...   # name or URI
 ```
 
 `handling="response"` (default) feeds the result back to the caller's loop; `"output"` streams the
-delegate's output straight to the user. An `AgentIdentity` in the group is a placeholder: calling it
+delegate's output straight to the user (tool `agent_handover(agent, message)`, always waits). With
+`answer=false` the model only sends: the message joins the receiver's running turn or starts one in
+the background, owned by the scope the outermost agent was called in; the answer stays in the
+receiver's history. The argument exists only when a receiver has a memory with turns. An `AgentIdentity` in the group is a placeholder: calling it
 raises `AgentUnavailable` until `group.bind(agent)` (same URI; unknown URI -> `AgentException`).
 Recreate generated tools after renaming agents.
 
@@ -327,5 +393,6 @@ async with ctx.scope(
   `guardrails.violation`, `guardrails.near_miss` events - rule ids and scores, never content.
 - `GuardrailsQualityVerification.of(...)` takes a prepared evaluator or evaluator scenario
   (`providers-and-data.md`); an errored evaluation is a `GuardrailsFailure`, not a quality verdict.
-- Guardrails are explicit calls - nothing in steps/agents/conversation invokes them. Call
-  `check_input` before and `check_output` after the model.
+- Guardrails are explicit calls - nothing in steps/conversation invokes them, and agents only run
+  those passed as `guardrails=` to `Agent.generative` / `from_skill`. Otherwise call `check_input`
+  before and `check_output` after the model.

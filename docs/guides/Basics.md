@@ -107,8 +107,10 @@ Use `load_env()` during startup when credentials are stored in `.env`.
 
 ## Guardrails
 
-Guardrails are explicit checks of content. Steps, agents and conversations don't run them, call them
-where your application needs them. Each kind is a `State`:
+Guardrails are explicit checks of content. Steps and conversations don't run them, call them where
+your application needs them. The exception is `Agent.generative` and `Agent.from_skill`, which run
+the ones given in their [`guardrails` argument](./Agents.md#4-check-content-with-guardrails). Each
+kind is a `State`:
 
 | State                           | Check                         | Modes                                | Returns                      |
 | ------------------------------- | ----------------------------- | ------------------------------------ | ---------------------------- |
@@ -126,8 +128,8 @@ Every State requires a mode, and moderation takes one per direction (`input_mode
 - `redacting` (safety and privacy) hands onward the content with every violation redacted, and
     raises when a violation can't be redacted.
 
-A State has to be bound in the current scope. A check called on the class without one raises
-`ContextStateMissing`.
+A check called on the class uses the State bound in the current scope and raises
+`ContextStateMissing` without one. The guardrails given to an agent need no State bound.
 
 ### Assessment
 
@@ -214,7 +216,8 @@ provider call. OpenAI reports every category its API returns; a category without
 
 `GuardrailsQualityVerification.of(...)` takes a prepared evaluator or evaluator scenario. Each
 result which has not passed is a violation named after its evaluator. An evaluator error is a
-`GuardrailsFailure`.
+`GuardrailsFailure` naming the type of the error. Evaluation results keep only the text of an error,
+so `cause` is then a plain `Exception` with that text, not the original.
 
 ```python
 from draive import GuardrailsQualityVerification, MultimodalContent, ctx

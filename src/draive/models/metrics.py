@@ -25,6 +25,7 @@ from draive.models.types import (
 )
 
 __all__ = (
+    "INPUT_REFUSED_STATUSES",
     "RATE_LIMIT_STATUS",
     "model_rate_limit",
     "provider_failure",
@@ -651,6 +652,8 @@ def _primary_failure(
 
 
 RATE_LIMIT_STATUS: Final[int] = 429
+# answers to a request refused for what it contains, 400 can have other causes as well
+INPUT_REFUSED_STATUSES: Final[frozenset[int]] = frozenset((400, 413, 422))
 
 
 def zero_quota(

@@ -6,12 +6,13 @@ from typing import Any, Final, Literal, cast
 from uuid import uuid4
 
 from haiway import Meta, State, as_list, ctx
-from ollama import ChatResponse, Image, Message, Options, Tool
+from ollama import ChatResponse, Image, Message, Options, ResponseError, Tool
 
 from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
+    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -26,7 +27,12 @@ from draive.models import (
     ModelToolsSelection,
     request_building,
 )
-from draive.models.metrics import provider_rate_limit, record_model_invocation, record_usage_metrics
+from draive.models.metrics import (
+    INPUT_REFUSED_STATUSES,
+    provider_rate_limit,
+    record_model_invocation,
+    record_usage_metrics,
+)
 from draive.multimodal import MultimodalContent, TextContent
 from draive.ollama.api import OllamaAPI
 from draive.ollama.config import OllamaChatConfig
@@ -153,6 +159,13 @@ class OllamaChat(OllamaAPI):
                     )
                 ) is not None:
                     raise rate_limit from exc
+
+                if isinstance(exc, ResponseError) and exc.status_code in INPUT_REFUSED_STATUSES:
+                    raise ModelInputInvalid(
+                        provider="ollama",
+                        model=config.model,
+                        reason=str(exc),
+                    ) from exc
 
                 raise ModelOutputFailed(
                     provider="ollama",
