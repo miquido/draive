@@ -677,7 +677,7 @@ class Agent:
         AgentThreadBusy
             Raised when the turn was not granted in time.
         AgentReentrant
-            Raised when called from within the current turn of the thread.
+            Raised when the current turn of the thread waits for the call.
         GuardrailsException
             Raised when guardrails block the message or the answer, as
             ``GuardrailsFailure`` when they fail to check it in any mode.
@@ -772,7 +772,7 @@ class Agent:
         AgentThreadBusy
             Raised when the turn was not granted in time.
         AgentReentrant
-            Raised when called from within the current turn of the thread.
+            Raised when the current turn of the thread waits for the call.
         GuardrailsException
             Raised when guardrails block an answer, as ``GuardrailsFailure`` when they
             fail to check it in any mode.
@@ -815,7 +815,7 @@ class Agent:
         AgentThreadBusy
             Raised when the turn was not granted in time.
         AgentReentrant
-            Raised when called from within the current turn of the thread.
+            Raised when the current turn of the thread waits for the call.
         """
         if self._discarding is None:
             raise self._unsupported("discard")

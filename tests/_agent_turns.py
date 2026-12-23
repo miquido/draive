@@ -4,7 +4,7 @@ Everything here uses a memory only through the ``AgentMemory`` methods, so the t
 run against any memory providing turns.
 """
 
-from asyncio import Event, timeout
+from asyncio import Barrier, Event, timeout
 from collections.abc import (
     AsyncGenerator,
     Awaitable,
@@ -15,12 +15,15 @@ from collections.abc import (
 from typing import Any
 from uuid import UUID
 
+from haiway import ctx
+
 from draive.agents import (
     Agent,
     AgentIdentity,
     AgentMemory,
     AgentMemoryTurns,
     AgentMessage,
+    AgentsGroup,
     AgentThread,
 )
 from draive.models import (
@@ -240,3 +243,52 @@ def is_response_of(identifier: str) -> Callable[[Any], bool]:
         return isinstance(item, ModelToolResponse) and item.identifier == identifier
 
     return matching
+
+
+async def assert_mutual_delegation_ends(memory: AgentMemory) -> None:
+    """Two agents called in parallel on one thread each call the other one."""
+    both = Barrier(2)
+    outputs: MutableSequence[ModelToolResponse] = []
+
+    async def generating(
+        *,
+        instructions: str,
+        context: ModelContext,
+        **extra: Any,
+    ) -> AsyncGenerator[ModelOutputChunk]:
+        last = context[-1]
+        assert isinstance(last, ModelInput)
+        if last.tool_responses:
+            if instructions != "lead":
+                outputs.extend(last.tool_responses)
+
+            yield text(f"{instructions} done")
+
+        elif instructions == "lead":
+            yield request("1", "agent_request", agent="first", task="outer")
+            yield request("2", "agent_request", agent="second", task="outer")
+
+        elif last.content.to_str() == "inner":
+            yield text(f"{instructions} helped")
+
+        else:
+            await both.wait()
+            other = {"first": "second", "second": "first"}[instructions]
+            yield request("3", "agent_request", agent=other, task="inner")
+
+    group = AgentsGroup.of(AgentIdentity.of(name="first"), AgentIdentity.of(name="second"))
+    for name in ("first", "second"):
+        group.bind(
+            Agent.generative(name, instructions=name, tools=(group.as_tool(),), memory=memory)
+        )
+
+    lead = Agent.generative("lead", instructions="lead", tools=(group.as_tool(),), memory=memory)
+    async with ctx.scope("delegation", GenerativeModel(generating=generating)):
+        async with timeout(10):
+            assert await collected(lead.call(input="go")) == "lead done"
+
+    refused, helped = sorted(outputs, key=lambda response: response.status)
+    assert refused.status == "error"
+    assert "waits for you" in refused.content.to_str()
+    assert helped.status == "success"
+    assert helped.content.to_str().endswith(" helped")

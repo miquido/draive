@@ -1,6 +1,6 @@
 from asyncio import AbstractEventLoop, Future, TimerHandle, get_running_loop
 from collections import OrderedDict
-from collections.abc import Iterable, MutableMapping, MutableSequence, Sequence
+from collections.abc import Iterable, MutableMapping, MutableSequence, MutableSet, Sequence
 from itertools import chain
 from math import isfinite
 from typing import Final, NamedTuple, final
@@ -49,8 +49,8 @@ class _Turn:
         owner: UUID,
     ) -> None:
         self.owner: UUID = owner
-        # executions waiting for the turn by their grant, in order
-        self.waiters: OrderedDict[Future[None], UUID] = OrderedDict()
+        # calls waiting for the turn by their grant, in order
+        self.waiters: OrderedDict[Future[None], AgentThread] = OrderedDict()
 
 
 @final
@@ -82,16 +82,16 @@ class AgentTurnsGate:
             self._turns[key] = _Turn(thread.execution)
             return
 
-        if turn.owner == thread.execution or turn.owner in thread.enclosing:
+        if self._waits_for(thread, turn):
             raise AgentReentrant(
-                f"Agent {thread.agent_uri} reached its own thread {thread.identifier}"
-                " from within its current turn"
+                f"Current turn of agent {thread.agent_uri} thread {thread.identifier}"
+                " can't end before the call waiting for it"
             )
 
         loop: AbstractEventLoop = get_running_loop()
         # Completed exactly once: by a grant, the timeout or a cancellation.
         waiter: Future[None] = loop.create_future()
-        turn.waiters[waiter] = thread.execution
+        turn.waiters[waiter] = thread
         timer: TimerHandle | None = (
             loop.call_later(self._timeout, _expire, waiter, thread, self._timeout)
             if self._timeout is not None
@@ -129,14 +129,45 @@ class AgentTurnsGate:
 
         # granted right here, a call arriving before the waiter runs has to queue behind it
         while turn.waiters:
-            waiter, execution = turn.waiters.popitem(last=False)
+            waiter, waiting = turn.waiters.popitem(last=False)
             if not waiter.done():  # otherwise it is about to leave
-                turn.owner = execution
+                turn.owner = waiting.execution
                 waiter.set_result(None)
                 return True
 
         del self._turns[key]
         return True
+
+    def _waits_for(
+        self,
+        thread: AgentThread,
+        turn: _Turn,
+        /,
+    ) -> bool:
+        # Tells if the turn can't end before the call does. A turn ends after the calls made
+        # within it, each of those waiting for a turn gets it after its current owner ends.
+        # Only a new wait can close a circle, so it is enough to look before waiting: a call has
+        # nothing within it until it is granted. Waiters ahead wait for the same owner.
+        if not thread.enclosing:
+            return turn.owner == thread.execution  # nothing else waits for the call
+
+        owners: MutableSequence[UUID] = [turn.owner]
+        checked: MutableSet[UUID] = set()
+        while owners:
+            owner: UUID = owners.pop()
+            if owner == thread.execution or owner in thread.enclosing:
+                return True
+
+            if owner not in checked:
+                checked.add(owner)
+                owners.extend(
+                    other.owner
+                    for other in self._turns.values()
+                    for waiter, waiting in other.waiters.items()
+                    if owner in waiting.enclosing and not waiter.done()
+                )
+
+        return False
 
     def ensure_owned(
         self,

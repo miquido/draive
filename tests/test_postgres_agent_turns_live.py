@@ -21,6 +21,7 @@ from tests._agent_turns import (
     ScriptedModel,
     agent_with,
     answer,
+    assert_mutual_delegation_ends,
     collected,
     element,
     history,
@@ -250,3 +251,10 @@ async def test_agent_continues_a_turn_killed_inside_finish(
 
     assert [part.content.to_str() for part in final] == ["m", "answer", "following", "next"]
     assert final[2:] == (element(following), answer("next"))
+
+
+async def test_agents_delegating_to_each_other_end(database: Database) -> None:
+    async with PostgresConnectionPool.of(database.dsn, connection_limit=4) as postgres:
+        memory = PostgresAgentMemory.instance(turn_timeout=None).with_ctx(postgres)
+        async with ctx.scope("test"):
+            await assert_mutual_delegation_ends(memory)

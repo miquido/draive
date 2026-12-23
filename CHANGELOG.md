@@ -149,8 +149,9 @@
     the thread.
 - `respond` of such an agent with an `AgentMessage` which was already answered on the thread
     raises `AgentMessageHandled`. Create a new message for a new question.
-- Such an agent which reaches its own thread from within its turn raises `AgentReentrant`. Pass
-    another `thread` to the inner call.
+- Such an agent which reaches its own thread from within its turn raises `AgentReentrant`, and so
+    does a call closing a circle of agents sharing a memory which wait for each other. Pass another
+    `thread` to the inner call.
 - The default URI of an agent is `agent://<percent-encoded name>` instead of a random one, so its
     stored threads are found after a restart. Agents with the same name which share a memory now
     share their threads; give them different names or an explicit `AgentIdentity.of(uri, name=...)`.

@@ -125,12 +125,13 @@ class AgentThreadBusy(AgentException):
 
 @final
 class AgentReentrant(AgentException):
-    """Raised when an agent reaches its own thread from within its current turn.
+    """Raised when a call would wait for a turn which waits for that call.
 
     Raises
     ------
     AgentReentrant
-        Raised instead of waiting for a turn which can't end before the call does.
+        Raised when an agent reaches its own thread from within its current turn, or when
+        waiting would close a circle of agents sharing a memory and waiting for each other.
     """
 
 
@@ -592,7 +593,8 @@ class AgentMemoryAcquiring(Protocol):
     the turn in the order in which they started waiting. A call running inside of
     the turn would wait for itself: when the owner is the ``execution`` of the thread
     or one of its ``enclosing`` executions, implementations must raise
-    ``AgentReentrant`` instead of waiting.
+    ``AgentReentrant`` instead of waiting. They should do the same for longer circles, when
+    that owner waits for the call through turns of other agents or threads.
     """
 
     async def __call__(

@@ -302,7 +302,7 @@ on the thread.
 
 - `thread.enclosing` holds the `execution` identifiers of the calls this one runs within.
     `acquiring` raises `AgentReentrant` when one of them owns the turn, as waiting for it could not
-    end.
+    end. The built-in memories also follow the waits of other calls and refuse one closing a circle.
 - `ModelInput.meta["identifier"]` identifies a repeated message. A message is answered when a final
     output, a `ModelOutput` without tool requests, follows it in the merged context described below.
 - `beginning` and `discarding` first move work which already has a final answer into the stored
@@ -396,6 +396,12 @@ threads and agents are not affected. A call waits up to `turn_timeout` seconds, 
 (`None` removes the limit), then raises `AgentThreadBusy`; nothing of that call is stored.
 Instructions are resolved and `preparing=` runs before the turn is granted, so a call which waited
 can work with older ones.
+
+Agents calling each other on one thread can end up waiting in a circle: two agents running in
+parallel each call the other one. The call which would close the circle raises `AgentReentrant` at
+once, and the others go on. This works for agents sharing one memory instance. Separate instances do
+not know the waits of each other, there only `turn_timeout` ends the wait. A task started by a tool
+counts as a part of the call it was started in, even when nothing waits for it.
 
 A turn lasts until its stream ends or is closed, so consume it fully or close it, for example with
 `contextlib.aclosing`. Do not call `respond` or `call` for the same thread from inside the loop
@@ -583,14 +589,14 @@ All of them subclass `AgentException`. `resume` raises `AgentUnsupported` when i
 other errors when its stream is consumed. `AgentMemory.supports_turns` tells if a memory provides
 turns.
 
-| Error                 | Raised by                      | Meaning                                                             |
-| --------------------- | ------------------------------ | ------------------------------------------------------------------- |
-| `AgentThreadBusy`     | `respond`, `resume`, `discard` | The turn was not granted in time; nothing of the call was stored.   |
-| `AgentReentrant`      | `respond`, `resume`, `discard` | The call runs inside the current turn of the same agent and thread. |
-| `AgentMessageHandled` | `respond`                      | The message was already answered; do not retry it.                  |
-| `AgentMailboxFull`    | `send`                         | The queue of the thread is full.                                    |
-| `AgentUnsupported`    | `send`, `resume`, `discard`    | The agent lacks the operation or its memory has no turns.           |
-| `AgentTurnLost`       | turn operations of a memory    | The call does not own the turn.                                     |
+| Error                 | Raised by                      | Meaning                                                           |
+| --------------------- | ------------------------------ | ----------------------------------------------------------------- |
+| `AgentThreadBusy`     | `respond`, `resume`, `discard` | The turn was not granted in time; nothing of the call was stored. |
+| `AgentReentrant`      | `respond`, `resume`, `discard` | The current turn waits for the call, directly or through others.  |
+| `AgentMessageHandled` | `respond`                      | The message was already answered; do not retry it.                |
+| `AgentMailboxFull`    | `send`                         | The queue of the thread is full.                                  |
+| `AgentUnsupported`    | `send`, `resume`, `discard`    | The agent lacks the operation or its memory has no turns.         |
+| `AgentTurnLost`       | turn operations of a memory    | The call does not own the turn.                                   |
 
 ## 4. Check Content With Guardrails
 
@@ -854,8 +860,9 @@ The generated tool takes:
 A delegated call uses the thread of the caller. With a memory with turns, parallel tool calls to one
 agent wait for each other, and one which waits longer than `turn_timeout` returns an error to the
 model. An agent which reaches itself, directly or through other agents, on the same thread raises
-`AgentReentrant`. Tools made with `as_tool()` tell the model in both cases, as a tool error, what
-happened and what it can do instead.
+`AgentReentrant`, and so does a call closing a circle of agents waiting for each other. Tools made
+with `as_tool()` tell the model in both cases, as a tool error, what happened and what it can do
+instead.
 
 `AgentsGroup` has no `send`, `resume` or `discard`; call those on the agent itself.
 

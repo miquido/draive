@@ -486,7 +486,7 @@ class AgentMemory(State):
         AgentThreadBusy
             Raised when the turn was not granted in time.
         AgentReentrant
-            Raised when called from within the current turn of the thread.
+            Raised when the current turn of the thread waits for the call.
         AgentMessageHandled
             Raised when the message has already been answered.
         AgentTurnLost
@@ -701,7 +701,7 @@ class AgentMemory(State):
         AgentThreadBusy
             Raised when the turn was not granted in time.
         AgentReentrant
-            Raised when called from within the current turn of the thread.
+            Raised when the current turn of the thread waits for the call.
         AgentTurnLost
             Raised when the turn has ended before the work was dropped.
         AgentUnsupported
