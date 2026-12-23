@@ -455,6 +455,32 @@ async with ctx.scope(
             detail_sent = True
 ```
 
+A stream can therefore hold several answers. Before each one after the first it has a
+`ProcessingEvent` named `agent.answer`, with the identifiers of the messages the next answer is for
+under `messages` in its `meta`:
+
+```python
+from collections.abc import MutableSequence
+
+from draive import AgentMessage, ProcessingEvent
+from draive.multimodal import MultimodalContent, MultimodalContentPart
+
+
+async def answers(message: AgentMessage) -> list[MultimodalContent]:
+    received: list[MutableSequence[MultimodalContentPart]] = [[]]
+    async for chunk in assistant.respond(message):
+        if not isinstance(chunk, ProcessingEvent):
+            received[-1].append(chunk)
+
+        elif chunk.event == "agent.answer":
+            received.append([])
+
+    return [MultimodalContent.of(*parts) for parts in received]
+```
+
+An [agent used as a tool](#6-expose-agents-as-tools) gives a single content, where an empty line
+separates the answers instead of the event.
+
 ### Continue Unfinished Work
 
 A turn which fails (a model error, a cancellation, the iteration limit) or is abandoned keeps what

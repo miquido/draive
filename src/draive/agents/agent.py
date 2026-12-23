@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 from haiway import Meta, MetaValues, ctx
 
 from draive.agents._guardrails import checked_content
-from draive.agents._loop import generative_turn
+from draive.agents._loop import ANSWER_EVENT, generative_turn
 from draive.agents.state import AgentMemory, current_thread
 from draive.agents.types import (
     AgentDiscarding,
@@ -43,6 +43,7 @@ from draive.multimodal import (
     MultimodalContentPart,
     Template,
     TemplatesRepository,
+    TextContent,
 )
 from draive.skills import Skill
 from draive.steps import Step, StepOutputChunk
@@ -657,6 +658,7 @@ class Agent:
         thread. Repeating a message which was not answered yet continues its unfinished
         work. Any other message closes that work: what was finished stays in the history
         as a stopped request, and only the message and those queued by ``send`` are answered.
+        An ``agent.answer`` event precedes each answer of the stream after the first one.
 
         Guardrails of the agent check the message before anything is stored or waited for,
         and each answer before it is passed on, unless ``AgentGuardrails.output_streaming``
@@ -995,7 +997,11 @@ async def delegated_task(
     agent_stream: AsyncGenerator[ToolOutputChunk] = agent.call(input=task)
     try:
         async for chunk in agent_stream:
-            yield chunk
+            if isinstance(chunk, ProcessingEvent) and chunk.event == ANSWER_EVENT:
+                yield TextContent.of("\n\n")  # the answers become a single content
+
+            else:
+                yield chunk
 
     except AgentThreadBusy as exc:
         raise ToolError(

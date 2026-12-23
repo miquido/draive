@@ -1,6 +1,6 @@
 from asyncio import CancelledError, Lock
 from collections.abc import AsyncGenerator, Awaitable, Callable, MutableSequence, Sequence
-from typing import final
+from typing import Final, final
 
 from haiway import ctx
 
@@ -43,7 +43,12 @@ from draive.tools.toolbox import request_handling, reruns_interrupted
 from draive.utils import ProcessingEvent
 from draive.utils._tasks import cancellation_requested
 
-__all__ = ("generative_turn",)
+__all__ = (
+    "ANSWER_EVENT",
+    "generative_turn",
+)
+
+ANSWER_EVENT: Final[str] = "agent.answer"
 
 
 @final
@@ -54,7 +59,15 @@ class _Turn:
     merge of the stored snapshot and journal.
     """
 
-    __slots__ = ("_guardrails", "_memory", "_recording", "_thread", "_toolbox", "context")
+    __slots__ = (
+        "_guardrails",
+        "_memory",
+        "_recording",
+        "_thread",
+        "_toolbox",
+        "answered",
+        "context",
+    )
 
     def __init__(
         self,
@@ -72,6 +85,8 @@ class _Turn:
         # tools of a round end concurrently, while resources of a memory can be exclusive
         self._recording: Lock = Lock()
         self.context: ModelContext = context
+        # whether the caller already received an answer of this turn, the next one is another
+        self.answered: bool = False
 
     async def receive(self) -> None:
         messages: Sequence[ModelInput] = await self._memory.receive(self._thread)
@@ -163,6 +178,18 @@ class _Turn:
         output: ModelOutput = ModelOutput.of(MultimodalContent.of(*recorded, *added))
         return (output, output.content.parts if self.holds(completing=False) else ())
 
+    def next_answer(self) -> ProcessingEvent:
+        self.answered = False
+        waiting: MutableSequence[str] = []
+        for element in reversed(self.context):
+            if isinstance(element, ModelOutput):
+                break
+
+            if (identifier := message_identifier(element)) is not None:
+                waiting.append(identifier)
+
+        return ProcessingEvent.of(ANSWER_EVENT, meta={"messages": (*reversed(waiting),)})
+
     async def finish(self) -> bool:
         """Tells if the turn has ended, otherwise there are new messages to answer."""
         messages: Sequence[ModelInput] = await self._memory.finish(self._thread, self.context)
@@ -225,6 +252,9 @@ async def generative_turn(
 
                 async with ctx.scope(f"agent.generative.turn_{iteration}"):
                     await turn.receive()
+                    if turn.answered:
+                        yield turn.next_answer()
+
                     round_stream = _recorded_round(
                         turn,
                         completion_round(
@@ -324,6 +354,7 @@ async def _recorded_round(
     # them would lose it.
     completing: bool = recorded is None
     held: MutableSequence[StepOutputChunk] = []
+    emitted: bool = False
     try:
         async for item in round_stream:
             match item:
@@ -341,10 +372,12 @@ async def _recorded_round(
 
                     completing = False
                     for chunk in remaining:
+                        emitted = True
                         yield chunk
 
                     if output is not None:
                         await turn.record(output)
+                        turn.answered = emitted and not output.tool_requests
 
                 case ModelInput():
                     pass  # each response was recorded when its tool ended
@@ -356,6 +389,7 @@ async def _recorded_round(
                     held.append(item)  # direct output is emitted from the responses instead
 
                 case _:
+                    emitted = True
                     yield item
 
     finally:

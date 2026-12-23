@@ -183,6 +183,9 @@
 - `Agent.send`, `Agent.resume` and `Agent.discard` queue a message for a thread, continue its
     unfinished work and drop it. `Agent` accepts `sending=`, `resuming=` and `discarding=`;
     `AgentMessage` gains `identifier` and `AgentThread` gains `execution` and `enclosing`.
+- A default agent answering several messages in one stream, as `send` can make it do, emits an
+    `agent.answer` event with their identifiers before each answer after the first. An agent used
+    as a tool separates them with an empty line.
 - `AgentMemory` gains `turns=` (`AgentMemoryTurns` and its protocols) with `begin`, `receive`,
     `record`, `finish`, `release`, `enqueue` and `discard`. `AgentMemory.volatile` and
     `PostgresAgentMemory.instance` provide turns and accept `queue_limit` (128) and `turn_timeout`;

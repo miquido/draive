@@ -150,7 +150,8 @@ For `generative`/`from_skill` agents with a memory providing turns (`volatile`, 
   thread inside its own consuming loop, use `send`.
 - `await agent.send(AgentMessage.of(..., thread=t))` queues (`queue_limit` 128 ->
   `AgentMailboxFull`); the running turn takes it before its next completion or at its end, else
-  the next `respond`/`resume`. No background task.
+  the next `respond`/`resume`. No background task. A stream with several answers has a
+  `ProcessingEvent` `"agent.answer"` (`meta["messages"]`: identifiers) before each after the first.
 - Failed, cancelled and abandoned turns keep finished messages, outputs and tool responses.
   `agent.resume(thread=t)` continues them (emits nothing stored before; empty when done), and so
   does `respond` with the same `AgentMessage`. Another message closes them: they stay in the history
