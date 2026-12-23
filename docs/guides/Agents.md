@@ -579,9 +579,9 @@ turn takes it or `discard` drops it.
 
 ### Errors
 
-All of them subclass `AgentException`. An agent without `resume` raises when it is called, one whose
-memory has no turns when its stream is consumed. `AgentMemory.supports_turns` tells if a memory
-provides them.
+All of them subclass `AgentException`. `resume` raises `AgentUnsupported` when it is called, the
+other errors when its stream is consumed. `AgentMemory.supports_turns` tells if a memory provides
+turns.
 
 | Error                 | Raised by                      | Meaning                                                             |
 | --------------------- | ------------------------------ | ------------------------------------------------------------------- |

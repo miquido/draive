@@ -426,9 +426,9 @@ class Agent:
         return cls(
             identity=identity,
             executing=_message_executing(pipeline, used_guardrails.input),
-            sending=send,
-            resuming=resume,
-            discarding=discard,
+            sending=send if memory.supports_turns else None,
+            resuming=resume if memory.supports_turns else None,
+            discarding=discard if memory.supports_turns else None,
         )
 
     @overload
@@ -760,8 +760,8 @@ class Agent:
         Raises
         ------
         AgentUnsupported
-            Raised by the call when the agent can't continue threads, by the stream
-            when its memory has no turns.
+            Raised by the call, not by the stream, when the agent can't continue threads
+            or its memory has no turns.
         AgentThreadBusy
             Raised when the turn was not granted in time.
         AgentReentrant

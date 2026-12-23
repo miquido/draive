@@ -115,35 +115,28 @@ def _steps_agent() -> Agent:
     )
 
 
-# an agent without the operation refuses the call itself, one with it depends on its memory
 @pytest.mark.parametrize(
-    ("create", "resuming"),
+    "create",
     [
-        (lambda: claude_code_agent("claude"), False),
-        (lambda: codex_agent("codex"), False),
-        (lambda: Agent.noop("noop"), False),
-        (lambda: AgentsGroup.of(IDENTITY)._agents[IDENTITY.uri], False),
-        (_steps_agent, False),
-        (lambda: agent_with(AgentMemory.disabled), True),
-        (lambda: agent_with(AgentMemory(recalling=_recalling, remembering=_remembering)), True),
+        lambda: claude_code_agent("claude"),
+        lambda: codex_agent("codex"),
+        lambda: Agent.noop("noop"),
+        lambda: AgentsGroup.of(IDENTITY)._agents[IDENTITY.uri],
+        _steps_agent,
+        lambda: agent_with(AgentMemory.disabled),
+        lambda: agent_with(AgentMemory(recalling=_recalling, remembering=_remembering)),
     ],
     ids=["claude", "codex", "noop", "placeholder", "steps", "disabled", "custom"],
 )
 @pytest.mark.asyncio
-async def test_operations_are_unsupported(create: Callable[[], Agent], resuming: bool) -> None:
+async def test_operations_are_unsupported(create: Callable[[], Agent]) -> None:
     agent, thread = create(), uuid4()
     async with ctx.scope("test", ScriptedModel().state):
         with pytest.raises(AgentUnsupported):
             await agent.send(message("sent", thread))
 
-        if resuming:
-            stream = agent.resume(thread=thread)
-            with pytest.raises(AgentUnsupported):
-                await anext(stream)
-
-        else:
-            with pytest.raises(AgentUnsupported):
-                agent.resume(thread=thread)
+        with pytest.raises(AgentUnsupported):  # by the call, before its stream is consumed
+            agent.resume(thread=thread)
 
         with pytest.raises(AgentUnsupported):
             await agent.discard(thread=thread)

@@ -14,6 +14,7 @@ from draive.agents import (
     AgentMemory,
     AgentMessage,
     AgentThread,
+    AgentUnsupported,
 )
 from draive.guardrails import (
     GuardrailsException,
@@ -316,6 +317,18 @@ async def test_sent_message_is_checked_once() -> None:
         assert await collected(agent.respond(message("start", thread))) == "first, second"
 
     assert checks.calls == ["start", "sent"]
+
+
+# the content must not reach a backend for a message that can't be stored
+@pytest.mark.asyncio
+async def test_message_of_an_unsupported_send_is_not_checked() -> None:
+    checks = Checks()
+    agent = guarded(AgentMemory.disabled, AgentGuardrails(input=(checks.safety(),)))
+    async with ctx.scope("test"):
+        with pytest.raises(AgentUnsupported):
+            await agent.send(message("sent", uuid4()))
+
+    assert checks.calls == []
 
 
 @pytest.mark.asyncio
