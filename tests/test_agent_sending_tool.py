@@ -592,3 +592,40 @@ async def test_message_is_only_stored_when_the_outer_scope_has_ended() -> None:
         async with ctx.scope("test", team.state):
             output = await collected(team.agents["receiver"].resume(thread=thread))
             assert output == "worked"
+
+
+# what an earlier stream left behind must not reach the scopes entered later
+
+
+@pytest.mark.parametrize("ending", ["dropped", "crossed"])
+@pytest.mark.asyncio
+async def test_receiver_starts_after_streams_ended_out_of_order(ending: str) -> None:
+    memory, thread = AgentMemory.volatile(), uuid4()
+    team = _Team(
+        memory,
+        first=[(text("one"), text("two"))],
+        second=[(text("one"), text("two"))],
+        sender=[_send("1", "receiver", "work"), (text("sent"),)],
+        receiver=[(text("worked"),)],
+    )
+    async with timeout(5):
+        async with ctx.scope("earlier", team.state):
+            if ending == "dropped":
+                async for _ in team.agents["first"].respond(message("own", thread)):
+                    break
+
+            else:
+                first = team.agents["first"].respond(message("own", thread))
+                await anext(first)
+                second = team.agents["second"].respond(message("own", thread))
+                await anext(second)
+                await first.aclose()
+                await second.aclose()
+
+        async with ctx.scope("later", team.state):
+            assert await collected(team.agents["sender"].respond(message("go", thread))) == "sent"
+
+    (told,) = team.responses("sender")
+    assert told.content.to_str() == SENT
+    async with ctx.scope("test"):
+        assert await _texts(memory, thread, "receiver") == ["work", "worked"]

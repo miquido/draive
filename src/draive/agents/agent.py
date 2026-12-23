@@ -11,7 +11,7 @@ from re import sub
 from typing import Any, Final, NamedTuple, NoReturn, Self, final, overload
 from uuid import UUID, uuid4
 
-from haiway import ContextMissing, Meta, MetaValues, TypeSpecification, ctx
+from haiway import ContextMissing, Meta, MetaValues, State, TypeSpecification, ctx
 
 from draive.agents._guardrails import checked_content
 from draive.agents._loop import ANSWER_EVENT, generative_turn
@@ -77,10 +77,17 @@ class _Running(NamedTuple):
 # while its consumer does, tasks started by the step inherit it with their context.
 _running: ContextVar[_Running] = ContextVar("AgentRunning", default=_Running())  # noqa: B039
 
-# Context the outermost of the open streams was started in, tasks spawned there outlive all of them.
-# Unlike the above it is visible to consumers of the streams, just as their scopes are: a task
-# spawned in the scope of a stream by its consumer would hold the stream, which can hold the task.
-_outer_context: ContextVar[Context | None] = ContextVar("AgentOuterContext", default=None)
+
+@final
+class _OuterScope(State):
+    # Context the outermost of the open streams was started in, tasks spawned there outlive all of
+    # them. Consumers of a stream see its scope between the chunks, so it is bound along with that
+    # scope: a task spawned there by a consumer would hold the stream, which can hold the task.
+    context: Context
+
+    @classmethod
+    def current(cls) -> Self:
+        return ctx.state(cls) if ctx.contains_state(cls) else cls(context=copy_context())
 
 
 @final
@@ -850,12 +857,10 @@ class Agent:
         activity: str,
     ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
         agent_thread: AgentThread = self._thread(thread, meta=meta)
-        outer: Context | None = _outer_context.get()
-        calling: Context = copy_context()  # before entering any scope of the agent
-        async with ctx.scope(f"agent.{self.identity.name}", agent_thread):
+        outer: _OuterScope = _OuterScope.current()  # before entering any scope of the agent
+        async with ctx.scope(f"agent.{self.identity.name}", agent_thread, outer):
             ctx.log_info(f"Agent {self.identity.name} {activity} within thread {thread}")
             execution_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = executing()
-            _outer_context.set(outer if outer is not None else calling)
             try:
                 while True:
                     try:
@@ -870,14 +875,10 @@ class Agent:
                     yield chunk
 
             finally:
-                try:
-                    await _executed_within(
-                        agent_thread.execution,
-                        execution_stream.aclose(),
-                    )
-
-                finally:
-                    _outer_context.set(outer)
+                await _executed_within(
+                    agent_thread.execution,
+                    execution_stream.aclose(),
+                )
 
     def as_tool(
         self,
@@ -1097,9 +1098,8 @@ async def _sent_message(
     # waits for it and does nothing when no work is left.
     running: _Running = _running.get()
     if running.chain < _MAX_BACKGROUND_CHAIN:
-        outer: Context | None = _outer_context.get()
         try:
-            (outer if outer is not None else copy_context()).run(
+            _OuterScope.current().context.run(
                 ctx.spawn,
                 _background_turn,
                 agent,
