@@ -1,7 +1,7 @@
 from asyncio import AbstractEventLoop, Future, TimerHandle, get_running_loop
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, MutableMapping, MutableSequence, MutableSet, Sequence
-from itertools import chain, takewhile
+from itertools import chain
 from math import isfinite
 from typing import Final, NamedTuple, final
 from uuid import UUID
@@ -43,7 +43,6 @@ __all__ = (
     "TurnRefused",
     "answered_split",
     "ensure_not_answered",
-    "is_answered",
     "is_stored",
     "log_begun",
     "log_discarded",
@@ -423,8 +422,10 @@ def turn_beginning(
     Items of the resulting work are the very same objects as given.
     """
     snapshot, journal = answered_split(snapshot, journal)
+    # a rejection is only how the last attempt ended, the next one can end otherwise
+    work: Sequence[ContextItem] = tuple(item for item in journal if not _is_rejection(item))
     if message is None:
-        return TurnBegun(snapshot, journal, queue, None)
+        return TurnBegun(snapshot, work, queue, None)
 
     identifier: str | None = message_identifier(message)
     if identifier is not None:
@@ -433,13 +434,13 @@ def turn_beginning(
 
         if is_stored(identifier, journal):
             # a turn repeating its message can end without a completion working on the queue
-            return TurnBegun(snapshot, journal, (), None)
+            return TurnBegun(snapshot, work, (), None)
 
     # another message does not continue the work, messages which were only sent wait again
-    rejected: ModelInput | None = _rejected_message(journal, own=own)
-    work: Sequence[ContextItem] = tuple(
-        item for item in journal if item is not rejected and not _is_rejection(item)
+    rejected: ContextItem | None = (
+        _rejected_message(work, own=own) if len(work) < len(journal) else None
     )
+    work = tuple(item for item in work if item is not rejected)
     sent: Sequence[ModelInput] = tuple(
         item for item in work if isinstance(item, ModelInput) and item is not own
     )
@@ -462,29 +463,18 @@ def turn_beginning(
 
 
 def _rejected_message(
-    journal: Sequence[ContextItem],
+    work: Sequence[ContextItem],
     /,
     *,
     own: ModelInput | None,
-) -> ModelInput | None:
+) -> ContextItem | None:
     """The message to drop as the cause of a rejection, if the work has nothing but messages."""
-    if not any(_is_rejection(item) for item in journal) or not all(
-        isinstance(item, ModelInput) or _is_rejection(item) for item in journal
-    ):
+    if not all(isinstance(item, ModelInput) for item in work):
         return None
 
-    # messages behind the first rejection joined later
-    request: Sequence[ContextItem] = tuple(takewhile(lambda item: not _is_rejection(item), journal))
     # Nothing tells which one of several was the cause. The message of the turn is given up, sent
     # ones only when there was no other.
-    return next(
-        (
-            item
-            for item in request
-            if isinstance(item, ModelInput) and (item is own or len(request) == 1)
-        ),
-        None,
-    )
+    return next((item for item in work if item is own or len(work) == 1), None)
 
 
 def _closed(

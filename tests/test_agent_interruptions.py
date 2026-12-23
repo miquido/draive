@@ -41,6 +41,7 @@ from tests._agent_turns import (
     Appending,
     Interruption,
     MemoryFactory,
+    Script,
     ScriptedModel,
     agent_with,
     answer,
@@ -761,19 +762,30 @@ async def test_rejected_message_is_retried(memories: MemoryFactory, resumed: boo
         )
 
 
-# it stays a rejected one, whatever a retry fails with
+# a retry which was accepted, or failed otherwise, is not a rejected one anymore
+@pytest.mark.parametrize("failure", [(Interruption(),), (text("partial"), Interruption())])
+@pytest.mark.parametrize("own", [False, True])
 @pytest.mark.asyncio
-async def test_rejected_message_failing_otherwise_is_dropped(memories: MemoryFactory) -> None:
+async def test_rejected_message_failing_otherwise_is_not_dropped(
+    memories: MemoryFactory,
+    own: bool,
+    failure: Script,
+) -> None:
     thread = uuid4()
-    model = ScriptedModel((rejection(),), (Interruption(),), (text("done"),))
+    first, second = message("first", thread), message("second", thread)
+    model = ScriptedModel((rejection(),), failure, (text("done"),))
     async with ctx.scope("test", model.state):
-        await _rejected(agent_with(memories()).respond(message("first", thread)))
+        if not own:
+            await agent_with(memories()).send(first)
+
+        agent = agent_with(memories())
+        await _rejected(agent.respond(first) if own else agent.resume(thread=thread))
         with pytest.raises(Interruption):
             await collected(agent_with(memories()).resume(thread=thread))
 
-        second = message("second", thread)
         assert await collected(agent_with(memories()).respond(second)) == "done"
-        assert model.contexts[-1] == (element(second),)
+        kept = closed(first) if own else (element(first),)
+        assert model.contexts[-1] == (*kept, element(second))
 
 
 @pytest.mark.parametrize(
@@ -861,22 +873,13 @@ async def test_single_sent_message_rejected_is_dropped(memories: MemoryFactory) 
         assert model.contexts[-1][-1] == element(sent)
 
 
-# rejected along with the others only when the work was tried again
-@pytest.mark.parametrize("own", [False, True])
 @pytest.mark.asyncio
-async def test_messages_joining_after_the_rejection_are_kept(
-    memories: MemoryFactory,
-    own: bool,
-) -> None:
+async def test_messages_joining_a_rejected_retry_are_kept(memories: MemoryFactory) -> None:
     thread = uuid4()
     first, late, new = (message(name, thread) for name in ("first", "late", "new"))
     model = ScriptedModel((rejection(),), (rejection(),), (text("both"),))
     async with ctx.scope("test", model.state):
-        if not own:
-            await agent_with(memories()).send(first)
-
-        agent = agent_with(memories())
-        await _rejected(agent.respond(first) if own else agent.resume(thread=thread))
+        await _rejected(agent_with(memories()).respond(first))
         await agent_with(memories()).send(late)
         await _rejected(agent_with(memories()).resume(thread=thread))
         assert model.contexts[-1] == (element(first), element(late))

@@ -354,10 +354,10 @@ on the thread.
 - When a provider rejects a request before any output, the agent records a mark: a
     `ModelToolResponse` with `rejected` set to `True` in its `meta`. Store it like any other item.
     It answers no tool request, so the merge described below leaves it out. When the work to close
-    holds only messages and such marks, do not close it, drop the
-    [rejected message](#rejected-messages) and the marks. The messages ahead of the first mark were
-    in the rejected request, later ones only joined the work. A memory which ignores the mark closes
-    the work, and every later request then has the rejected message in it.
+    holds only messages and such a mark, do not close it, drop the
+    [rejected message](#rejected-messages) and the mark. Remove the mark also when the work is
+    continued: it tells only how the last attempt ended. A memory which ignores the mark closes the
+    work, and every later request then has the rejected message in it.
 - `beginning` then adds the queued messages to the unfinished work, and the given message after them
     unless it is stored already. When the message is already part of the unfinished work, the queue
     is left alone.
@@ -572,22 +572,26 @@ async def check_status(thread: UUID) -> None:
 
 ### Rejected Messages
 
-A provider can reject the message itself, such as an unsupported file. The turn then fails with
-`ModelInputInvalid`, and every later request holding that message would fail as well. So when a
-request was rejected before any output, and the unfinished work has no model output or tool result,
-the next other message drops the rejected one instead of closing its work. The thread goes on
-without it, and it does not appear in the history.
+A message can be impossible to answer, such as one with an unsupported file, and every later request
+holding it would fail as well. When a turn fails with `ModelInputInvalid` before any output, and its
+unfinished work has no model output or tool result, the next other message drops the rejected one
+instead of closing its work. The thread goes on without it, and it does not appear in the history.
 
+- Only `ModelInputInvalid` counts. All providers raise it for content which can't be put into a
+    request, but only Bedrock does when the service itself refuses the request. Others raise
+    `ModelOutputFailed` then, which closes the work: call `discard` first when repeating the message
+    can't help.
 - `respond` with the same message and `resume` still send it again. When it is accepted, the history
-    looks as if it had never been rejected. A turn
-    [started in the background](#wait-for-the-answer-or-just-send) is resumed, so it drops nothing.
+    looks as if it had never been rejected. When it fails otherwise, its work is closed as described
+    above. A turn [started in the background](#wait-for-the-answer-or-just-send) is resumed, so it
+    drops nothing.
 - The message is dropped whatever the provider rejected. The cause can also be the history, the
     instructions or the tools, and then the next request fails too.
 - Work with a model output or a tool result is closed as described above, and so is work rejected
     only after a part of the output was streamed.
 - When the rejected request held several messages, only the one given to `respond` is dropped. Those
     which came from `send` are queued again, as nothing tells which one was the cause. A message
-    from `send` is dropped when it was the only one in the request. Messages which joined after the
+    from `send` is dropped when it was the only one in the request. Messages queued after the
     rejection are kept.
 
 ### Repeated Messages
@@ -643,14 +647,14 @@ It is not needed to go on with something else, as another message closes the wor
 rejected message. Use `discard` in these cases:
 
 - The work should not stay in the history as a stopped request. Call it before another message
-    closes the work, closed work is a part of the history and is not dropped. This includes work
-    rejected with `ModelInputInvalid` because of a tool result: once closed, it would make every
-    later request fail.
+    closes the work, closed work is a part of the history and is not dropped. This matters most for
+    content the provider refuses with an error other than `ModelInputInvalid`, or for a refused tool
+    result: once closed, it would make every later request fail.
 - A rejected request held several messages and one from `send` was the cause. Another message would
     queue it again. `discard` drops all messages the unfinished work had taken.
 
 ```python
-from draive import AgentMessage
+from draive import AgentMessage, ModelException
 
 
 async def reply(message: AgentMessage) -> None:
@@ -658,7 +662,7 @@ async def reply(message: AgentMessage) -> None:
         async for chunk in assistant.respond(message):
             print(chunk)
 
-    except Exception:
+    except ModelException:
         # before another message puts the failed work in the history
         await assistant.discard(thread=message.thread)
         raise

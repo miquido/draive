@@ -158,9 +158,10 @@ For `generative`/`from_skill` agents with a memory providing turns (`volatile`, 
   as a stopped request and only the new message is answered (with `send` ones the work had taken).
   `await agent.discard(thread=t)` drops them (queued messages and answered history stay).
 - `ModelInputInvalid` before any output of the work: another message drops the rejected one, it is
-  not in the history; `resume` and the same message retry it. Messages from `send` in the same
-  request are queued again, unless it was the only message. Call `discard` when one of those is the
-  cause.
+  not in the history; `resume` and the same message retry it. Except for Bedrock, a request refused
+  by the service is `ModelOutputFailed` instead: call `discard` before the next message when the
+  content can't be accepted. Messages from `send` in the same request are queued again, unless it
+  was the only message. Call `discard` when one of those is the cause.
 - `call` makes a new message each time. Retry with `respond` and the same `AgentMessage`; `resume`
   does nothing when the failure came before the message was stored.
   Same `identifier` again: not added twice; once answered -> `AgentMessageHandled` (protection ends

@@ -146,10 +146,10 @@
 - Such agents keep the work of a failed or abandoned turn. `resume`, or `respond` with the same
     `AgentMessage`, continues it. Another message, which every `Agent.call` creates, closes it: what
     was finished stays in the history as a request which was not answered. `discard` drops it.
-- A message which such an agent had rejected by the provider with `ModelInputInvalid` before any
-    output is dropped by the next other message instead of staying in the history, where it would
-    make every later request fail. Of several messages in one rejected request only the one given to
-    `respond` is dropped. See [Agents](docs/guides/Agents.md#rejected-messages).
+- A message for which such an agent failed with `ModelInputInvalid` before any output is dropped by
+    the next other message instead of staying in the history, where it would make every later
+    request fail. Of several messages in one rejected request only the one given to `respond` is
+    dropped. See [Agents](docs/guides/Agents.md#rejected-messages).
 - `respond` of such an agent with an `AgentMessage` which was already answered on the thread
     raises `AgentMessageHandled`. Create a new message for a new question.
 - Such an agent which reaches its own thread from within its turn raises `AgentReentrant`, and so

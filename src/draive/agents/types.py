@@ -692,17 +692,18 @@ class AgentMemoryBeginning(Protocol):
        a fixed output which tells that the request was stopped. The closed message has its
        ``identifier`` moved to ``closed_identifier`` in its metadata, so it is not an answered
        one and can be given again. The fixed output has ``closed`` in its metadata.
-       Work with a rejection mark and otherwise only messages is not closed. The messages ahead
-       of its first mark were in the rejected request. Of those the one which did not come from
-       the queue is dropped, or the only one when there is one. All others return to the queue.
+       Work with a rejection mark and otherwise only messages is not closed. The message which
+       did not come from the queue is dropped, or the only one when there is one. All others
+       return to the queue.
     4. Queued messages move to the end of the unfinished work. The queue is left alone
        when the given message is already a part of the unfinished work.
     5. The message is added to the end of the unfinished work, unless it is already stored.
 
     A rejection mark is a recorded ``ModelToolResponse`` with ``rejected`` set to ``True`` in its
     metadata. It answers no request, so it is skipped in the context as any such response. It
-    is removed when its work is closed or dropped. An implementation which ignores it closes
-    a rejected message, which is then sent again with every later request.
+    is removed when a turn continues, closes or drops its work, as it tells how the last attempt
+    ended. An implementation which ignores it closes a rejected message, which is then sent
+    again with every later request.
 
     Messages are the same when the ``identifier`` in their metadata is the same canonical text
     of a UUID, as agents store it. A message without one is always new.
