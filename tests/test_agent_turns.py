@@ -676,6 +676,62 @@ async def test_record_cancelled_from_within_fails_the_turn(output: Sequence[Any]
     assert len(model.contexts) == 1
 
 
+@pytest.mark.parametrize("raising", ["prepare", "begin", "receive", "finish", "model"])
+@pytest.mark.asyncio
+async def test_cancellation_from_within_is_not_one_of_the_caller(raising: str) -> None:
+    memory, thread = AgentMemory.volatile(), uuid4()
+    turns = memory._turns
+    assert turns is not None
+
+    async def cancelled(*args: Any, **extra: Any) -> Any:
+        raise CancelledError
+
+    failing = {
+        "prepare": memory.updating(_preparing=cancelled),
+        "begin": memory.updating(_turns=turns.updating(beginning=cancelled)),
+        "receive": memory.updating(_turns=turns.updating(receiving=cancelled)),
+        "finish": memory.updating(_turns=turns.updating(finishing=cancelled)),
+        "model": memory,
+    }[raising]
+    model = ScriptedModel((cancelled if raising == "model" else text("done"),))
+    async with ctx.scope("test", model.state):
+        with pytest.raises(AgentException, match="cancelled from within") as raised:
+            await collected(agent_with(failing).respond(message("start", thread)))
+
+        assert isinstance(raised.value.__cause__, CancelledError)
+        await stored(memory, thread)  # the turn is free
+
+
+# the same places, but it is the caller who is cancelled
+@pytest.mark.parametrize("waiting", ["prepare", "begin", "receive", "finish", "model"])
+@pytest.mark.asyncio
+async def test_cancellation_of_the_caller_stays_one(waiting: str) -> None:
+    memory, thread, reached = AgentMemory.volatile(), uuid4(), Event()
+    turns = memory._turns
+    assert turns is not None
+
+    async def endless(*args: Any, **extra: Any) -> Any:
+        reached.set()
+        await Event().wait()
+
+    held = {
+        "prepare": memory.updating(_preparing=endless),
+        "begin": memory.updating(_turns=turns.updating(beginning=endless)),
+        "receive": memory.updating(_turns=turns.updating(receiving=endless)),
+        "finish": memory.updating(_turns=turns.updating(finishing=endless)),
+        "model": memory,
+    }[waiting]
+    model = ScriptedModel((endless if waiting == "model" else text("done"),))
+    async with ctx.scope("test", model.state):
+        task = create_task(collected(agent_with(held).respond(message("start", thread))))
+        await reached.wait()
+        task.cancel()
+        with pytest.raises(CancelledError):
+            await task
+
+        await stored(memory, thread)
+
+
 @pytest.mark.parametrize("sending", [False, True])
 @pytest.mark.asyncio
 async def test_direct_output_ends_the_round(sending: bool) -> None:

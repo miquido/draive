@@ -86,15 +86,10 @@ class _Turn:
                 await self._memory.record(self._thread, item)
 
             except CancelledError as exc:
-                if cancellation_requested():
-                    raise  # actual cancellation of the turn, propagate
-
-                # The memory awaited something cancelled. Merged streams take it for an end of
-                # their source, the turn would go on without the item.
-                raise AgentException(
-                    f"Recording work of agent {self._thread.agent_uri}"
-                    f" thread {self._thread.identifier} was cancelled from within"
-                ) from exc
+                # merged streams take it for an end of their source, the turn would go on
+                # without the item
+                _ensure_requested(exc, thread=self._thread)
+                raise
 
             self.context = context_merged(self.context, (item,))
 
@@ -166,17 +161,17 @@ async def generative_turn(
     guardrails: AgentGuardrails,
 ) -> AsyncGenerator[StepOutputChunk]:
     async with ctx.scope("agent.generative"):
-        resolved_instructions: ModelInstructions = await instructions()
         thread: AgentThread = current_thread()
-        memory_tools: Sequence[Tool] | None = await memory.prepare(
-            thread=thread,
-            instructions=resolved_instructions,
-        )
-        if memory_tools:  # skip empty to avoid pointless toolbox copy
-            toolbox = toolbox.with_tools(*memory_tools)
+        try:
+            resolved_instructions: ModelInstructions = await instructions()
+            memory_tools: Sequence[Tool] | None = await memory.prepare(
+                thread=thread,
+                instructions=resolved_instructions,
+            )
+            if memory_tools:  # skip empty to avoid pointless toolbox copy
+                toolbox = toolbox.with_tools(*memory_tools)
 
-        context: ModelContext = await memory.begin(thread, message)
-        try:  # the turn is owned from now on, whatever happens it has to be released
+            context: ModelContext = await memory.begin(thread, message)
             turn: _Turn = _Turn(
                 memory,
                 thread,
@@ -231,8 +226,12 @@ async def generative_turn(
                 unfinished = _is_unfinished(turn.context)
                 iteration += 1
 
+        except CancelledError as exc:
+            _ensure_requested(exc, thread=thread)
+            raise
+
         finally:
-            memory.release(thread)
+            memory.release(thread)  # has no effect unless the turn is owned
 
 
 async def _continued_round(
@@ -315,6 +314,20 @@ async def _recorded_round(
 
     finally:
         await round_stream.aclose()
+
+
+def _ensure_requested(
+    cancellation: CancelledError,
+    /,
+    *,
+    thread: AgentThread,
+) -> None:
+    # A memory or a model can await something cancelled while nobody cancelled the turn. The
+    # caller would take it for its own cancellation and lose the failure.
+    if not cancellation_requested():
+        raise AgentException(
+            f"Turn of agent {thread.agent_uri} thread {thread.identifier} was cancelled from within"
+        ) from cancellation
 
 
 def _is_unfinished(context: ModelContext, /) -> bool:

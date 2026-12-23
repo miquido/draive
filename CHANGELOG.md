@@ -155,6 +155,8 @@
 - The default URI of an agent is `agent://<percent-encoded name>` instead of a random one, so its
     stored threads are found after a restart. Agents with the same name which share a memory now
     share their threads; give them different names or an explicit `AgentIdentity.of(uri, name=...)`.
+- Default agents raise `AgentException` when a memory or a model raises `CancelledError` while the
+    call is not cancelled, instead of looking like a cancelled call.
 - The `Tool` protocol gains `interruption`. A custom `Tool` class without it is no longer an
     instance of `Tool`, which `Toolbox.of` relies on; add a property returning `"report"`. Tools
     made with `@tool` need nothing.
