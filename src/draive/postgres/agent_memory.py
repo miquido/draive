@@ -11,6 +11,7 @@ from haiway.postgres import Postgres, PostgresConnection, PostgresException, Pos
 from draive.agents import (
     AgentMemory,
     AgentMemoryTurns,
+    AgentRequestAccepted,
     AgentRequestRejected,
     AgentThread,
 )
@@ -23,12 +24,14 @@ from draive.agents._turns import (
     TurnBegun,
     TurnNeedless,
     TurnRefused,
-    answered_split,
+    WorkDiscarded,
+    is_final_output,
     log_begun,
     log_discarded,
     message_handled,
     message_identifier,
     turn_beginning,
+    work_discarding,
 )
 from draive.models import (
     ModelContext,
@@ -155,6 +158,7 @@ class PostgresAgentMemory:
         )
         # Rows without an execution are the queue, the others belong to the turn of theirs.
         # Sent ones came from the queue, they return to it when the work of the turn is closed.
+        # The acceptance is about the last answer of the thread, whichever turn has recorded it.
         await PostgresConnection.execute(
             """
             CREATE TABLE IF NOT EXISTS agent_memory_pending (
@@ -164,7 +168,9 @@ class PostgresAgentMemory:
                 position BIGINT NOT NULL,
                 execution UUID NULL,
                 sent BOOLEAN NOT NULL,
-                kind TEXT NOT NULL CHECK (kind IN ('input', 'output', 'response', 'rejection')),
+                kind TEXT NOT NULL CHECK (
+                    kind IN ('input', 'output', 'response', 'rejection', 'acceptance')
+                ),
                 item JSONB NOT NULL,
                 created TIMESTAMPTZ NOT NULL,
                 PRIMARY KEY (agent_uri, thread_id, identifier),
@@ -301,7 +307,7 @@ class _PostgresThreads:
         self._gate.ensure_owned(thread)
         async with _locked_transaction(thread) as connection:
             stored: ModelContext = await _latest_snapshot(connection, thread)
-            journal, queue = await _pending(connection, thread)
+            journal, queue, accepted = await _pending(connection, thread)
             beginning: TurnBegun | TurnRefused | TurnNeedless = turn_beginning(
                 stored,
                 tuple(row.item for row in journal),
@@ -316,6 +322,7 @@ class _PostgresThreads:
                     ),
                     None,
                 ),
+                accepted=accepted,
             )
             if isinstance(beginning, TurnNeedless):
                 return ()
@@ -355,11 +362,14 @@ class _PostgresThreads:
     async def record(
         self,
         thread: AgentThread,
-        *items: ModelOutput | ModelToolResponse | AgentRequestRejected,
+        *items: ModelOutput | ModelToolResponse | AgentRequestRejected | AgentRequestAccepted,
     ) -> None:
         self._gate.ensure_owned(thread)
         async with _locked_transaction(thread) as connection:
             for item in items:
+                if is_final_output(item):
+                    await _delete_acceptance(connection, thread)
+
                 await _append(connection, thread, item, execution=thread.execution)
 
     async def finish(
@@ -369,7 +379,8 @@ class _PostgresThreads:
     ) -> Sequence[ModelInput]:
         self._gate.ensure_owned(thread)
         async with _locked_transaction(thread) as connection:
-            # items of another execution stay, this context may not cover them
+            # Items of another execution stay, this context may not cover them. So does the
+            # acceptance, an answer recorded since then has already deleted it.
             finished: Sequence[PostgresRow] = await connection.fetch(
                 """
                 DELETE FROM
@@ -381,6 +392,8 @@ class _PostgresThreads:
                     thread_id = $2::UUID
                 AND
                     execution = $3::UUID
+                AND
+                    kind <> 'acceptance'
 
                 RETURNING
                     identifier;
@@ -485,28 +498,15 @@ class _PostgresThreads:
         self._gate.ensure_owned(thread)
         async with _locked_transaction(thread) as connection:
             stored: ModelContext = await _latest_snapshot(connection, thread)
-            journal, _ = await _pending(connection, thread)
-            snapshot, dropped = answered_split(stored, tuple(row.item for row in journal))
-            if snapshot != stored:  # has the answered part, all of the work is deleted below
-                await _store_snapshot(connection, thread, snapshot)
-
-            await connection.execute(
-                """
-                DELETE FROM
-                    agent_memory_pending
-
-                WHERE
-                    agent_uri = $1::TEXT
-                AND
-                    thread_id = $2::UUID
-                AND
-                    execution IS NOT NULL;
-                """,
-                thread.agent_uri,
-                thread.identifier,
+            journal, _, accepted = await _pending(connection, thread)
+            discarded: WorkDiscarded = work_discarding(
+                stored,
+                tuple(row.item for row in journal),
+                accepted=accepted,
             )
+            await _move_settled(connection, thread, journal, stored, discarded.snapshot, ())
 
-        log_discarded(thread, dropped)
+        log_discarded(thread, discarded)
 
 
 @asynccontextmanager
@@ -573,8 +573,8 @@ async def _pending(
     connection: PostgresConnection,
     thread: AgentThread,
     /,
-) -> tuple[Sequence[_JournalRow], Sequence[ModelInput]]:
-    """Unfinished work and the queue, in order."""
+) -> tuple[Sequence[_JournalRow], Sequence[ModelInput], bool]:
+    """Unfinished work and the queue, in order, and whether the last answer was accepted."""
     rows: Sequence[PostgresRow] = await connection.fetch(
         """
         SELECT
@@ -600,6 +600,7 @@ async def _pending(
     )
     journal: MutableSequence[_JournalRow] = []
     queue: MutableSequence[ModelInput] = []
+    accepted: bool = False
     for row in rows:
         content: str = row.get_str("item", required=True)
         item: JournalItem
@@ -616,6 +617,10 @@ async def _pending(
             case "rejection":
                 item = AgentRequestRejected()
 
+            case "acceptance":
+                accepted = True
+                continue
+
             case other:
                 raise ValueError(f"Unsupported agent memory pending item: {other}")
 
@@ -631,7 +636,29 @@ async def _pending(
             )
         )
 
-    return (journal, queue)
+    return (journal, queue, accepted)
+
+
+async def _delete_acceptance(
+    connection: PostgresConnection,
+    thread: AgentThread,
+    /,
+) -> None:
+    await connection.execute(
+        """
+        DELETE FROM
+            agent_memory_pending
+
+        WHERE
+            agent_uri = $1::TEXT
+        AND
+            thread_id = $2::UUID
+        AND
+            kind = 'acceptance';
+        """,
+        thread.agent_uri,
+        thread.identifier,
+    )
 
 
 async def _claim_journal(
@@ -737,7 +764,7 @@ async def _take_queue(
 async def _append(
     connection: PostgresConnection,
     thread: AgentThread,
-    item: JournalItem,
+    item: JournalItem | AgentRequestAccepted,
     /,
     *,
     execution: UUID | None,
@@ -761,6 +788,9 @@ async def _append(
 
         case AgentRequestRejected():
             kind = "rejection"
+
+        case AgentRequestAccepted():
+            kind = "acceptance"
 
     await connection.execute(
         """
@@ -794,7 +824,12 @@ async def _append(
         WHERE
             agent_uri = $1::TEXT
         AND
-            thread_id = $2::UUID;
+            thread_id = $2::UUID
+
+        HAVING
+            $5::TEXT <> 'acceptance'
+        OR
+            COUNT(*) FILTER (WHERE kind = 'acceptance') = 0;
         """,
         thread.agent_uri,
         thread.identifier,

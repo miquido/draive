@@ -13,6 +13,7 @@ from draive.agents.types import (
     AgentMemoryRecalling,
     AgentMemoryRemembering,
     AgentMemoryTurns,
+    AgentRequestAccepted,
     AgentRequestRejected,
     AgentThread,
     AgentUnsupported,
@@ -174,7 +175,10 @@ class AgentMemory(State):
 
         The history stays in this memory. Unfinished work and queued messages are kept
         by the returned instance, within the process: they are lost when it exits, so
-        create the instance once and reuse it within a single event loop.
+        create the instance once and reuse it within a single event loop. So is the record
+        that a provider has accepted an answer made of direct output of tools: when the reply
+        broke off and the process ended, a request rejected later can still get that answer
+        replaced.
 
         ``recall`` gets the messages, model outputs and tool responses the turn starts
         with, those of unfinished work it continues included. The context it returns has
@@ -186,13 +190,15 @@ class AgentMemory(State):
         answered but not remembered, with a context recalled for that work. It is not
         called for dropped messages.
 
-        It also gets a history to replace when the provider rejected a request right after
-        an answer made of direct output of tools, and another message closes that request.
-        That is the context recalled for the new message, without the message and with the
-        refused output replaced by a note, so it holds nothing new. A ``remember`` which only
-        appends what is new has to replace the changed elements as well, or the refused output
-        is recalled and sent again. When it fails, the turn does not begin and the next one
-        repeats it.
+        It also gets a history to replace when the provider rejected a request after an
+        answer made of direct output of tools which no provider has accepted, and another
+        message closes that request or ``discard`` drops it. That is the context recalled for
+        the new message, without the message and with the refused output replaced by a note, so
+        it holds nothing new. ``discard`` has no message, ``recall`` gets an empty context then
+        and has to return the history alone. A ``remember`` which only appends what is new has
+        to replace the changed elements as well, or the refused output is recalled and sent
+        again. When any of them fails, the turn does not begin or the work is not discarded,
+        and the next attempt repeats it. ``discard`` calls neither of them in any other case.
 
         Parameters
         ----------
@@ -605,20 +611,24 @@ class AgentMemory(State):
     async def record(
         self,
         thread: AgentThread,
-        *items: ModelOutput | ModelToolResponse | AgentRequestRejected,
+        *items: ModelOutput | ModelToolResponse | AgentRequestRejected | AgentRequestAccepted,
     ) -> None:
-        """Store items produced by the turn, or that its request was rejected.
+        """Store items produced by the turn, or what the provider made of its request.
 
         They are kept as unfinished work until ``finish`` stores the context of the
-        turn or ``discard`` drops them. Without turns it has no effect.
+        turn or ``discard`` drops them. ``AgentRequestAccepted`` is about the last answer
+        instead: it is kept until the next answer is recorded, recording it again changes
+        nothing. Without turns it has no effect.
 
         Parameters
         ----------
         thread : AgentThread
             Executing agent thread scope owning the turn.
-        *items : ModelOutput | ModelToolResponse | AgentRequestRejected
+        *items : ModelOutput | ModelToolResponse | AgentRequestRejected | AgentRequestAccepted
             Items to store in the order they were produced. ``AgentRequestRejected`` tells
-            that the provider refused the last request ahead of any output.
+            that the provider refused the last request ahead of any output,
+            ``AgentRequestAccepted`` that it began to reply to one with an answer made of
+            direct output of tools, which it did not give itself.
 
         Returns
         -------
@@ -743,7 +753,11 @@ class AgentMemory(State):
         """Drop the unfinished work of the thread.
 
         Waits for the turn and always releases it. Messages the unfinished work had
-        taken are dropped with it, while queued messages are kept.
+        taken are dropped with it, while queued messages are kept. When the last request
+        of that work was rejected, an answer made of direct output of tools which no
+        provider has accepted is replaced in the stored context, as ``begin`` does with
+        another message. The stored context is not changed otherwise. When it fails, the
+        work stays as it was.
 
         Parameters
         ----------

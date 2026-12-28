@@ -7,6 +7,7 @@ from haiway import ctx
 from draive.agents._guardrails import checked_output, checked_response
 from draive.agents._turns import (
     BackgroundStart,
+    direct_answer,
     ensure_not_answered,
     message_identifier,
 )
@@ -15,6 +16,7 @@ from draive.agents.types import (
     AgentException,
     AgentGuardrails,
     AgentIdentity,
+    AgentRequestAccepted,
     AgentRequestRejected,
     AgentThread,
     AgentThreadBusy,
@@ -101,7 +103,7 @@ class _Turn:
 
     async def record(
         self,
-        item: ModelOutput | ModelToolResponse | AgentRequestRejected,
+        item: ModelOutput | ModelToolResponse | AgentRequestRejected | AgentRequestAccepted,
         /,
     ) -> None:
         async with self._recording:
@@ -114,16 +116,31 @@ class _Turn:
                 _ensure_requested(exc, thread=self.thread)
                 raise
 
-            if not isinstance(item, AgentRequestRejected):  # it is only about the work
+            if isinstance(item, ModelOutput | ModelToolResponse):
                 self.context = context_merged(self.context, (item,))
 
-    async def record_rejection(self) -> None:
-        try:
-            await self.record(AgentRequestRejected())
+    async def record_acceptance(self) -> None:
+        # Tells that the provider has accepted an answer it did not give. Once is enough, the
+        # context ends with another answer when the turn goes on.
+        if direct_answer(self.context) is not None:
+            await self._record_request(AgentRequestAccepted(), described="an accepted")
 
-        except Exception as exc:  # the caller gets the rejection itself
+    async def record_rejection(self) -> None:
+        await self._record_request(AgentRequestRejected(), described="a rejected")
+
+    async def _record_request(
+        self,
+        item: AgentRequestRejected | AgentRequestAccepted,
+        /,
+        *,
+        described: str,
+    ) -> None:
+        try:
+            await self.record(item)
+
+        except Exception as exc:  # the caller gets the reply or the rejection itself
             ctx.log_warning(
-                f"Recording a rejected request of agent {self.thread.agent_uri}"
+                f"Recording {described} request of agent {self.thread.agent_uri}"
                 f" thread {self.thread.identifier} failed: {type(exc).__qualname__}"
             )
 
@@ -334,7 +351,7 @@ async def _begun_context(
 
     except AgentThreadBusy:
         # nobody waits for this turn, the running one takes the message unless it fails
-        ctx.log_warning(
+        ctx.log_info(  # the timeout itself was already warned about
             f"Background turn of agent {thread.agent_uri} thread {thread.identifier}"
             " did not start in time, the message is left to the running or the next turn"
         )
@@ -401,12 +418,16 @@ async def _requested_round(
     round_stream: AsyncGenerator[RoundItem],
     /,
 ) -> AsyncGenerator[RoundItem]:
-    # Stores that the request was rejected. Only ahead of the first item, as later there is
-    # already output and the error can also come from a tool.
+    # Stores that the request was rejected, or accepted when the first item comes, all of them come
+    # from the provider. Later there is already output and the error can also come from a tool.
     received: bool = False
     try:
         async for item in round_stream:
-            received = True
+            if not received:
+                received = True
+                if not isinstance(item, ModelOutput):  # recording it tells the same
+                    await turn.record_acceptance()
+
             yield item
 
     except ModelInputInvalid:

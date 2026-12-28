@@ -22,6 +22,7 @@ from draive.agents import (
     AgentMailboxFull,
     AgentMemory,
     AgentMessageHandled,
+    AgentRequestAccepted,
     AgentRequestRejected,
     AgentThread,
     AgentThreadBusy,
@@ -52,7 +53,7 @@ class _Server:
         self,
         *,
         snapshot: ModelContext = (),
-        journal: Sequence[JournalItem] = (),
+        journal: Sequence[JournalItem | AgentRequestAccepted] = (),
         queue: Sequence[ModelInput] = (),
         sent: Sequence[ModelInput] = (),
         finished: int = 0,
@@ -133,6 +134,7 @@ class _Server:
                 ModelOutput: "output",
                 ModelToolResponse: "response",
                 AgentRequestRejected: "rejection",
+                AgentRequestAccepted: "acceptance",
             }
             rows = [
                 {
@@ -557,16 +559,89 @@ async def test_begin_withholds_a_refused_direct_output(caplog: pytest.LogCapture
     assert len([r for r in caplog.records if "Withheld" in r.getMessage()]) == 1
 
 
+# the same in the transaction of discard, and no snapshot when there is nothing to withhold
+@pytest.mark.parametrize("accepted", [False, True])
 @pytest.mark.asyncio
-async def test_rejection_is_recorded_as_its_own_kind() -> None:
+async def test_discard_withholds_a_refused_direct_output(
+    accepted: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    requested = _requesting("a")
+    kept = (_message("m"), requested)
+    withheld = (*kept, ModelInput.of(refused(*requested.tool_requests)), REFUSED_ANSWER)
+    server = _Server(
+        snapshot=(*kept, ModelInput.of(_response("a")), _direct_output("a")),
+        journal=(
+            _message("rejected"),
+            AgentRequestRejected(),
+            *((AgentRequestAccepted(),) if accepted else ()),
+        ),
+        queue=(_message("queued"),),
+    )
+    async with ctx.scope("test", server.connection):
+        await PostgresAgentMemory.instance().discard(_thread())
+
+    assert [arguments[-1] for arguments in server.named("INSERT INTO agent_memory (")] == (
+        [] if accepted else [f"[{','.join(element.to_json() for element in withheld)}]"]
+    )
+    ((*_, deleted),) = server.named("DELETE")
+    assert deleted == tuple(server.journal_rows[:2])  # the acceptance stays
+    assert (server.steps[0], server.steps[-1]) == ("begin", "commit")
+    assert server.steps.count("begin") == 1
+    assert len([r for r in caplog.records if "Discarded 1 items" in r.getMessage()]) == 1
+    assert len([r for r in caplog.records if "Withheld" in r.getMessage()]) == int(not accepted)
+
+
+# a lone acceptance is no work, there is nothing to store
+@pytest.mark.asyncio
+async def test_discard_of_an_acceptance_writes_nothing() -> None:
+    server = _Server(snapshot=(_direct_output("a"),), journal=(AgentRequestAccepted(),))
+    async with ctx.scope("test", server.connection):
+        await PostgresAgentMemory.instance().discard(_thread())
+
+    assert server.named("INSERT") == server.named("DELETE") == server.named("UPDATE") == []
+
+
+# only another answer ends the acceptance
+@pytest.mark.parametrize(
+    ("item", "deleted"),
+    [
+        (_output("answer"), 1),
+        (_direct_output("a"), 1),
+        (_requesting("a"), 0),
+        (_response("a"), 0),
+        (AgentRequestAccepted(), 0),
+    ],
+    ids=["answer", "direct output", "requests", "response", "acceptance"],
+)
+@pytest.mark.asyncio
+async def test_recorded_answer_deletes_the_acceptance(item: Any, deleted: int) -> None:
+    server, thread = _Server(), _thread()
+    async with ctx.scope("test", server.connection):
+        memory = PostgresAgentMemory.instance()
+        await _owned(memory, thread)
+        await memory.record(thread, item)
+
+    statements = [step for step in server.steps if step.startswith("DELETE")]
+    assert len(statements) == deleted
+    assert all(step.endswith("AND kind = 'acceptance';") for step in statements)
+
+
+@pytest.mark.parametrize(
+    ("item", "stored_as"),
+    [(AgentRequestRejected(), "rejection"), (AgentRequestAccepted(), "acceptance")],
+)
+@pytest.mark.asyncio
+async def test_request_is_recorded_as_its_own_kind(item: Any, stored_as: str) -> None:
     server, thread = _Server(), _thread()
     async with ctx.scope("test", server.connection):
         memory = PostgresAgentMemory.instance()
         await memory.begin(thread, None)
-        await memory.record(thread, AgentRequestRejected())
+        await memory.record(thread, item)
 
-    ((*_, execution, kind, item),) = server.named("INSERT INTO agent_memory_pending")
-    assert (execution, kind, item) == (thread.execution, "rejection", "{}")
+    ((*_, execution, kind, content),) = server.named("INSERT INTO agent_memory_pending")
+    assert (execution, kind, content) == (thread.execution, stored_as, "{}")
 
 
 # answered or not, what other turns have left is not even moved
@@ -779,7 +854,8 @@ async def test_migration_creates_the_pending_table() -> None:
         " position BIGINT NOT NULL,"
         " execution UUID NULL,"
         " sent BOOLEAN NOT NULL,"
-        " kind TEXT NOT NULL CHECK (kind IN ('input', 'output', 'response', 'rejection')),"
+        " kind TEXT NOT NULL CHECK ("
+        " kind IN ('input', 'output', 'response', 'rejection', 'acceptance') ),"
         " item JSONB NOT NULL,"
         " created TIMESTAMPTZ NOT NULL,"
         " PRIMARY KEY (agent_uri, thread_id, identifier),"

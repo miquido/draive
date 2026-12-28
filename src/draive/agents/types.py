@@ -46,6 +46,7 @@ __all__ = (
     "AgentMessage",
     "AgentMessageHandled",
     "AgentReentrant",
+    "AgentRequestAccepted",
     "AgentRequestRejected",
     "AgentResuming",
     "AgentSending",
@@ -375,7 +376,22 @@ class AgentRequestRejected(State, serializable=True):
 
     Agents record it when a completion fails with ``ModelInputInvalid`` ahead of any output. It is
     not a part of the model context. ``AgentMemoryBeginning`` describes what it changes when the
-    next turn begins.
+    next turn begins, ``AgentMemoryDiscarding`` when the work is discarded.
+    """
+
+
+@final
+class AgentRequestAccepted(State, serializable=True):
+    """Record of a thread telling that a model provider accepted its last answer.
+
+    Agents record it only for an answer made of direct output of tools, which no provider has
+    seen when it is stored: when the first item of a reply to a request with that answer arrives,
+    whatever happens to the rest of the reply. An answer of the model needs no such record, and
+    neither does a reply whose first item is already the whole output, as recording that output
+    tells the same.
+
+    It is not a part of the model context nor of the unfinished work, it is about the answer. That
+    answer is not replaced when a later request is rejected, see ``AgentMemoryBeginning``.
     """
 
 
@@ -709,11 +725,13 @@ class AgentMemoryBeginning(Protocol):
        response is replaced by one with the same ``identifier`` and ``tool``, the ``error``
        status and a fixed text telling the model that the result was refused, except for an
        interruption error, which has no result. When nothing is left, there is nothing to close.
-       When that work also has no ``ModelOutput`` and the last one of the stored context is
-       direct output of tools, no provider has accepted that output either. All responses of
-       its round are replaced the same way, and the output with one holding only a fixed text
-       telling that the content was refused. The rest of the stored context stays equal, so the
-       message of that round is still an answered one.
+       When that work also has no ``ModelOutput``, the last one of the stored context is
+       direct output of tools and there is no ``AgentRequestAccepted`` for it, no provider has
+       accepted that output either. Fixed outputs of closed work do not count as the last one.
+       All responses of its round are replaced the same way, and the output with one holding only
+       a fixed text telling that the content was refused. The rest of the stored context stays
+       equal, closed work behind it included, so the message of that round is still an answered
+       one.
     4. Queued messages move to the end of the unfinished work. The queue is left alone
        when the given message is already a part of the unfinished work.
     5. The message is added to the end of the unfinished work, unless it is already stored.
@@ -724,6 +742,9 @@ class AgentMemoryBeginning(Protocol):
     context. An implementation which ignores it closes a rejected message or tool result, or
     queues the message again, and it is then sent with every later request, as is a refused
     direct output of tools.
+
+    A recorded ``AgentRequestAccepted`` stays when a turn continues, closes or drops work. It is
+    not unfinished work: with nothing else stored there is nothing to continue.
 
     A turn started in the background for a queued message begins without a message as well.
     The memories of this library take it for a turn given that message, following the rules above,
@@ -802,20 +823,26 @@ class AgentMemoryRecording(Protocol):
     ended otherwise is continued from them. ``AgentRequestRejected`` is kept with them, but it
     is never a part of a context: it decides what of the work is sent again, see
     ``AgentMemoryBeginning``.
+
+    ``AgentRequestAccepted`` is never a part of a context either. It is about the last answer of
+    the thread, so it outlives the work: it is kept when the turn is finished or its work closed,
+    dropped or discarded, until the next final output, a ``ModelOutput`` without tool requests, is
+    recorded. A turn does not know what the ones before it have recorded, so it can record it
+    again for the same answer. That has to store nothing new.
     """
 
     async def __call__(
         self,
         thread: AgentThread,
-        *items: ModelOutput | ModelToolResponse | AgentRequestRejected,
+        *items: ModelOutput | ModelToolResponse | AgentRequestRejected | AgentRequestAccepted,
     ) -> None:
-        """Add items produced by the turn, or its rejection, to its stored work.
+        """Store items produced by the turn, or what the provider made of its request.
 
         Parameters
         ----------
         thread : AgentThread
             Executing agent thread scope owning the turn.
-        *items : ModelOutput | ModelToolResponse | AgentRequestRejected
+        *items : ModelOutput | ModelToolResponse | AgentRequestRejected | AgentRequestAccepted
             Items to store in the order they were produced.
 
         Returns
@@ -906,7 +933,13 @@ class AgentMemoryDiscarding(Protocol):
     """Runtime contract implemented by ``AgentMemoryTurns`` discard callables.
 
     Work which was already answered joins the stored context first. Queued
-    messages are kept.
+    messages and an ``AgentRequestAccepted`` are kept.
+
+    When the dropped work has an ``AgentRequestRejected``, a refused direct output of tools is
+    replaced in the stored context by the rule of closing such work, see ``AgentMemoryBeginning``.
+    Otherwise the refused content would stay there with nothing telling that it was refused.
+    Without such output the stored context does not change. It is one step with dropping the work:
+    when it fails, the work stays with its rejection, so it can be discarded again.
     """
 
     async def __call__(

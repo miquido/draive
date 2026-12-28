@@ -25,6 +25,7 @@ from draive.agents import (
     AgentMemory,
     AgentMemoryTurns,
     AgentMessage,
+    AgentRequestAccepted,
     AgentRequestRejected,
     AgentsGroup,
     AgentThread,
@@ -47,7 +48,7 @@ from draive.tools import Tool, Toolbox, tool
 # Gives the memory of one storage. Called again after an interruption, it can give another
 # instance using the same storage, as a restarted process would.
 type MemoryFactory = Callable[[], AgentMemory]
-type Recorded = ModelOutput | ModelToolResponse | AgentRequestRejected
+type Recorded = ModelOutput | ModelToolResponse | AgentRequestRejected | AgentRequestAccepted
 type Script = Sequence[ModelOutputChunk | Exception | Event | Callable[[], Awaitable[None]]]
 
 

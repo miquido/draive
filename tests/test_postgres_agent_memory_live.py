@@ -39,6 +39,7 @@ from draive.agents import (
     AgentMailboxFull,
     AgentMemory,
     AgentMessageHandled,
+    AgentRequestAccepted,
     AgentRequestRejected,
     AgentThread,
 )
@@ -115,7 +116,7 @@ async def _stored(
     )
     rows = await connection.fetch(
         "SELECT kind, execution, item::TEXT FROM agent_memory_pending"
-        " WHERE agent_uri = $1 AND thread_id = $2 ORDER BY position",
+        " WHERE agent_uri = $1 AND thread_id = $2 AND kind <> 'acceptance' ORDER BY position",
         thread.agent_uri,
         thread.identifier,
     )
@@ -133,6 +134,19 @@ async def _stored(
         tuple(types[row["kind"]].from_json(row["item"]) for row in rows if row["execution"]),
         tuple(ModelInput.from_json(row["item"]) for row in rows if not row["execution"]),
     )
+
+
+async def _acceptances(
+    connection: asyncpg.Connection,
+    thread: AgentThread,
+) -> Sequence[str]:
+    rows = await connection.fetch(
+        "SELECT item::TEXT FROM agent_memory_pending"
+        " WHERE agent_uri = $1 AND thread_id = $2 AND kind = 'acceptance' AND NOT sent",
+        thread.agent_uri,
+        thread.identifier,
+    )
+    return [row["item"] for row in rows]
 
 
 async def _snapshots(
@@ -281,7 +295,7 @@ async def test_migration_of_an_empty_database(
         "PRIMARY KEY (agent_uri, thread_id, identifier)",
         'UNIQUE (agent_uri, thread_id, "position")',
         "CHECK ((kind = ANY (ARRAY['input'::text, 'output'::text, 'response'::text,"
-        " 'rejection'::text])))",
+        " 'rejection'::text, 'acceptance'::text])))",
         "CHECK (((execution IS NOT NULL) OR sent))",
         "CHECK (((NOT sent) OR (kind = 'input'::text)))",
     }
@@ -838,6 +852,74 @@ async def test_refused_direct_output_is_withheld_in_a_new_snapshot(
         assert [first] == previous
 
 
+async def test_refused_direct_output_is_withheld_by_discarding(
+    database: Database,
+    connection: asyncpg.Connection,
+) -> None:
+    async with database_scope(database):
+        thread = thread_of()
+        kept = (message("old"), requesting("a"))
+        memory = PostgresAgentMemory.instance()
+        await memory.remember(thread, (*kept, ModelInput.of(response("a")), direct_output("a")))
+        await memory.begin(thread, message("m"))
+        await memory.record(thread, AgentRequestRejected())
+
+        withheld = (*kept, ModelInput.of(refused(*kept[1].tool_requests)), REFUSED_ANSWER)
+        await PostgresAgentMemory.instance().discard(thread_of(thread))  # after a restart
+        assert await _stored(connection, thread) == (withheld, (), ())
+        assert await _snapshots(connection, thread) == 2
+        await PostgresAgentMemory.instance().discard(thread_of(thread))
+        assert await _snapshots(connection, thread) == 2
+
+
+# each step is made by another instance, as after a restart
+async def test_acceptance_is_kept_until_the_next_answer(
+    database: Database,
+    connection: asyncpg.Connection,
+) -> None:
+    async def begun(given: ModelInput | None) -> tuple[AgentMemory, AgentThread, ModelContext]:
+        memory, execution = PostgresAgentMemory.instance(), thread_of(thread)
+        return (memory, execution, await memory.begin(execution, given))
+
+    async with database_scope(database):
+        thread, m, n = thread_of(), message("m"), message("n")
+        history = (requesting("a"), ModelInput.of(response("a")), direct_output("a"))
+        await PostgresAgentMemory.instance().remember(thread, history)
+
+        memory, execution, _ = await begun(m)
+        await memory.record(execution, AgentRequestAccepted())
+        await memory.record(execution, AgentRequestAccepted(), AgentRequestAccepted())
+        assert await _acceptances(connection, thread) == ["{}"]
+        assert await _stored(connection, thread) == (history, (m,), ())
+
+        memory, execution, _ = await begun(None)
+        await memory.record(execution, AgentRequestAccepted(), requesting("b"))
+        assert await _acceptances(connection, thread) == ["{}"]
+        await PostgresAgentMemory.instance().discard(thread_of(thread))
+        assert await _stored(connection, thread) == (history, (), ())
+
+        memory, execution, context = await begun(None)  # it is nothing to continue
+        assert context == history
+        assert await memory.finish(execution, context) == ()
+        assert await _acceptances(connection, thread) == ["{}"]
+
+        # so a rejection does not change the history, whatever ends the work
+        memory, execution, _ = await begun(m)
+        await memory.record(execution, AgentRequestRejected())
+        await PostgresAgentMemory.instance().discard(thread_of(thread))
+        memory, execution, _ = await begun(m)
+        await memory.record(execution, AgentRequestRejected())
+        memory, execution, context = await begun(n)
+        assert context == (*history, n)
+        assert await _acceptances(connection, thread) == ["{}"]
+        assert await _snapshots(connection, thread) == 1
+
+        await memory.record(execution, output("answer"))
+        assert await _acceptances(connection, thread) == []
+        await memory.finish(execution, (*context, output("answer")))
+        assert await _stored(connection, thread) == ((*context, output("answer")), (), ())
+
+
 @pytest.mark.parametrize("operation", ["begin", "discard"])
 async def test_messages_behind_a_direct_output(
     database: Database,
@@ -905,7 +987,7 @@ async def test_failing_or_cancelled_discard(
     if not cancelled:
         await _set_default(connection, "lock_timeout", "50ms")
 
-    async with database_scope(database, connections=2, acquire_timeout=30 if cancelled else 0.05):
+    async with database_scope(database, connections=2, acquire_timeout=30 if cancelled else 1):
         stored = await _stored(connection, thread)
         acquiring = Event()
 
@@ -1281,6 +1363,9 @@ class _Comparison:
                 (self._thread.agent_uri, self._thread.identifier), threads._initial
             )[:3]
         ), self._history
+        assert len(await _acceptances(self._connection, self._thread)) == int(
+            threads.stored(self._thread).accepted
+        ), self._history
         return results[0]
 
     def _execution(self) -> AgentThread:
@@ -1293,7 +1378,9 @@ class _Comparison:
 
         return self._random.choice((*self._messages[:3], *self._messages[-4:]))
 
-    def _item(self) -> ModelOutput | ModelToolResponse | AgentRequestRejected:
+    def _item(
+        self,
+    ) -> ModelOutput | ModelToolResponse | AgentRequestRejected | AgentRequestAccepted:
         return self._random.choice(
             (
                 output(f"o{len(self._history)}"),
@@ -1303,6 +1390,7 @@ class _Comparison:
                 response("b"),
                 direct_output("a"),
                 AgentRequestRejected(),
+                AgentRequestAccepted(),
             )
         )
 
@@ -1331,7 +1419,7 @@ class _Comparison:
         if not _is_error(await self._both("record", self._execution(), *items)):
             self._context = context_merged(
                 self._context,
-                [item for item in items if not isinstance(item, AgentRequestRejected)],
+                [item for item in items if isinstance(item, ModelOutput | ModelToolResponse)],
             )
 
     async def _enqueue(self) -> None:

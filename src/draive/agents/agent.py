@@ -641,11 +641,11 @@ class Agent:
         output, what the rejected request had after the last output of the model is not sent
         again. Its messages are dropped, those queued by ``send`` included, and do not stay in
         the history. Each tool result is replaced there with an error telling the model that
-        it was refused. When no output came before the rejection and the last answer in the
-        history is direct output of tools, such as of a handover, no provider has accepted that
-        answer: its tool results are replaced as well, and the answer with a note that it was
-        refused. The message it answered stays an answered one. Only repeating the message or
-        ``resume`` sends all of it once more, unchanged.
+        it was refused. When the last answer in the history is direct output of tools, such as
+        of a handover, and no provider has begun to reply to a request with it, its tool results
+        are replaced as well, and the answer with a note that it was refused. The message it
+        answered stays an answered one. Only repeating the message or ``resume`` sends all of it
+        once more, unchanged.
         An ``agent.answer`` event precedes each answer of the stream after the first one.
 
         Guardrails of the agent check the message before anything is stored or waited for,
@@ -790,8 +790,10 @@ class Agent:
         with it, while the ones still queued and everything already answered are kept.
         Use it when the stored work should not stay in the history as a stopped request. It is
         not needed after a provider rejects a request, the next message leaves out on its own
-        what could be the cause. Discarding drops the rejection as well: direct output of tools
-        which was the cause stays in the history until another request with it is rejected.
+        what could be the cause. Discarding such a request does the same: direct output of tools
+        which was the last answer and which no provider has accepted is replaced in the history,
+        as ``respond`` describes. Otherwise the history does not change. When it fails, the work
+        stays as it was and can be discarded again.
 
         Parameters
         ----------

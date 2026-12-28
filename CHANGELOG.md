@@ -159,8 +159,8 @@
     request fail. All messages of the rejected request are dropped, those queued by `send` included.
     When the work already has a model output, only what follows its last output is left out: messages
     are dropped, and tool results are replaced in the history with an error telling the model that
-    they were refused. So is an answer made of tool output (`handling="output"`) when the first
-    request after it is refused.
+    they were refused. So is an answer made of tool output (`handling="output"`) when a request
+    is refused before a provider has accepted any with that answer; `discard` replaces it as well.
     See [Agents](docs/guides/Agents.md#rejected-messages).
 - `respond` of such an agent with an `AgentMessage` which was already answered on the thread
     raises `AgentMessageHandled`. Create a new message for a new question.
@@ -218,8 +218,9 @@
     `PostgresAgentMemory.instance` provide turns and accept `queue_limit` (128) and `turn_timeout`;
     `AgentMemory.supports_turns` tells if a memory does. `AgentMemory.with_turns` adds them, kept
     in the process, to a memory of your own recall and remember. `record` also takes
-    `AgentRequestRejected`, stored for a request the provider refused, which a full implementation
-    of `AgentMemoryTurns` has to handle.
+    `AgentRequestRejected`, stored for a request the provider refused, and `AgentRequestAccepted`,
+    stored when it starts to answer the first request after an answer made of tool output. A full
+    implementation of `AgentMemoryTurns` has to handle both.
 - `AgentThreadBusy`, `AgentReentrant`, `AgentMessageHandled`, `AgentMailboxFull`,
     `AgentUnsupported` and `AgentTurnLost`, all subclasses of `AgentException`.
 - `@tool(interruption="report" | "rerun")` and `Toolbox.resume` decide what happens to a tool call

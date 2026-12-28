@@ -6,7 +6,7 @@ recalls and remembers. A module testing another memory imports them, together wi
 ``no_corrections`` fixture, and defines its own ``memories``.
 """
 
-from asyncio import Event, Task, create_task, gather, sleep, timeout
+from asyncio import CancelledError, Event, Task, create_task, gather, sleep, timeout
 from collections import Counter
 from collections.abc import (
     AsyncGenerator,
@@ -33,6 +33,8 @@ from draive.agents import (
     AgentMemory,
     AgentMessage,
     AgentMessageHandled,
+    AgentRequestAccepted,
+    AgentRequestRejected,
     AgentThreadBusy,
 )
 from draive.models import (
@@ -42,6 +44,9 @@ from draive.models import (
     ModelInputInvalid,
     ModelOutput,
     ModelOutputChunk,
+    ModelReasoning,
+    ModelReasoningChunk,
+    ModelToolResponse,
     ModelTools,
     ModelToolsSelection,
 )
@@ -1148,6 +1153,7 @@ async def test_background_start_ends_quietly_when_the_turn_lasts_too_long(
     taken: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(INFO)
     thread, working, ended = uuid4(), Event(), Event()
     first, sent = message("first", thread), message("sent", thread)
 
@@ -1167,7 +1173,9 @@ async def test_background_start_ends_quietly_when_the_turn_lasts_too_long(
             await agent.send(sent)
 
         await background(agent, sent)
-        assert not [r for r in caplog.records if r.levelno > WARNING or r.exc_info]
+        (warning,) = [r for r in caplog.records if r.levelno >= WARNING or r.exc_info]
+        assert (warning.levelno, warning.exc_info) == (WARNING, None)
+        assert "timed out after" in warning.getMessage()
         assert [r for r in caplog.records if "did not start in time" in r.getMessage()]
         with pytest.raises(AgentThreadBusy):  # an explicit call is told
             await collected(agent.resume(thread=thread))
@@ -1524,17 +1532,35 @@ class _RefusedOutput:
     async def stored(self) -> ModelContext:
         return await history(self._memories(), self._thread)
 
+    async def answer(self) -> None:
+        """The answers ahead of the first refused request."""
+        self.model.extend((text("started"),), (REQUEST_A, REQUEST_OUTPUT, REQUEST_OUTPUTS))
+        await collected(self.respond(self.start))
+        await collected(self.respond(self.first))
+
+    async def fail(self, stream: AsyncGenerator[Any], *scripts: Script) -> None:
+        self.model.extend(*scripts)
+        with pytest.raises((Interruption, ModelInputInvalid)):
+            await collected(stream)
+
+    async def discard(self) -> None:
+        await agent_with(self._memories()).discard(thread=self._thread)
+
     async def _send_second(self) -> None:
         await agent_with(self._memories()).send(self.second)
 
     async def refuse(self, *, attempts: Sequence[str] = ()) -> None:
         round_script: Script = (REQUEST_A, REQUEST_OUTPUT, REQUEST_OUTPUTS)
-        self.model.extend((text("started"),))
-        await collected(self.respond(self.start))
+        if self._answered == "remembered":
+            await self.answer()
+
+        else:
+            self.model.extend((text("started"),))
+            await collected(self.respond(self.start))
+
         match self._answered:
             case "remembered":
-                self.model.extend(round_script, (rejection(),))
-                await collected(self.respond(self.first))
+                self.model.extend((rejection(),))
                 await _rejected(self.respond(self.second))
 
             case "not finished":
@@ -1669,6 +1695,306 @@ async def test_direct_output_is_not_withheld_after(memories: MemoryFactory, case
             *closed(turns.second, *done),
             element(turns.third),
         )
+
+
+def _withheld_logs(caplog: pytest.LogCaptureFixture) -> int:
+    return len([record for record in caplog.records if "Withheld" in record.getMessage()])
+
+
+# The next message is refused, so the answer would be replaced if the acceptance was lost with the
+# work. A reply which broke off tells the same as a complete one.
+@pytest.mark.parametrize("ending", ["closed", "dropped", "discarded", "discarded and resumed"])
+@pytest.mark.parametrize(
+    "replies",
+    [
+        ((text("partial"), Interruption()),),
+        ((ModelReasoningChunk.of(text("thinking")), Interruption()),),
+        ((REQUEST_B, Interruption()),),
+        ((REQUEST_B,), (Interruption(),)),
+        # refused later than it began, that is no refusal of the request
+        ((text("partial"), rejection()),),
+    ],
+    ids=["text", "reasoning", "request", "tool round", "refused late"],
+)
+@pytest.mark.asyncio
+async def test_accepted_direct_output_is_never_withheld(
+    memories: MemoryFactory,
+    replies: Sequence[Script],
+    ending: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(INFO)
+    turns = _RefusedOutput(memories)
+    done: ModelContext = (ModelOutput.of(REQUEST_B),) if len(replies) > 1 else ()
+    kept: ModelContext = ()
+    async with ctx.scope("test", turns.model.state):
+        await turns.answer()
+        await turns.fail(turns.respond(turns.second), *replies)
+        match ending:
+            case "closed":
+                results = (ModelInput.of(response(REQUEST_B, "result of b")),) if done else ()
+                kept = closed(turns.second, *done, *results)
+
+            case "dropped":  # the next request of the same work is refused
+                await turns.fail(turns.resume(), (rejection(),))
+                results = (ModelInput.of(refused(REQUEST_B)),) if done else ()
+                kept = closed(turns.second, *done, *results) if done else ()
+
+            case _:
+                await turns.discard()
+                if ending == "discarded and resumed":  # there is no work left
+                    assert await collected(turns.resume()) == ""
+
+        await turns.fail(turns.respond(turns.third), (rejection(),))
+        assert turns.model.contexts[-1] == (
+            *turns.before,
+            *_UNSEEN_ROUND,
+            *kept,
+            element(turns.third),
+        )
+        turns.model.extend((text("done"),))
+        assert await collected(turns.respond(turns.fourth)) == "done"
+        assert turns.model.contexts[-1] == (
+            *turns.before,
+            *_UNSEEN_ROUND,
+            *kept,
+            element(turns.fourth),
+        )
+        assert await turns.stored() == (*turns.model.contexts[-1], answer("done"))
+        assert _withheld_logs(caplog) == 0
+
+
+# the answer and its acceptance come from one turn which has not finished
+@pytest.mark.asyncio
+async def test_direct_output_accepted_in_its_turn_is_not_withheld(memories: MemoryFactory) -> None:
+    turns = _RefusedOutput(memories)
+
+    async def send_second() -> None:
+        await agent_with(memories()).send(turns.second)
+
+    async with ctx.scope("test", turns.model.state):
+        turns.model.extend((text("started"),))
+        await collected(turns.respond(turns.start))
+        await turns.fail(
+            turns.respond(turns.first),
+            (REQUEST_A, REQUEST_OUTPUT, REQUEST_OUTPUTS, send_second),
+            (text("partial"), Interruption()),
+        )
+        turns.assert_unseen(turns.model.contexts[-1])
+        await turns.discard()
+        assert await collected(turns.resume()) == ""
+        await turns.fail(turns.respond(turns.third), (rejection(),))
+        turns.model.extend((text("done"),))
+        assert await collected(turns.respond(turns.fourth)) == "done"
+        assert turns.model.contexts[-1] == (
+            *turns.before,
+            *_UNSEEN_ROUND,
+            element(turns.fourth),
+        )
+
+
+# nothing tells whether the provider has seen it, closed requests after it change nothing
+@pytest.mark.parametrize("discarded", [False, True])
+@pytest.mark.asyncio
+async def test_direct_output_is_withheld_after_another_failure(
+    memories: MemoryFactory,
+    discarded: bool,
+) -> None:
+    turns = _RefusedOutput(memories)
+    async with ctx.scope("test", turns.model.state):
+        await turns.answer()
+        await turns.fail(turns.respond(turns.second), (Interruption(),))
+        await turns.fail(turns.respond(turns.third), (rejection(),))
+        if discarded:
+            await turns.discard()
+
+        turns.model.extend((text("done"),))
+        assert await collected(turns.respond(turns.fourth)) == "done"
+        assert turns.model.contexts[-1] == (
+            *turns.before,
+            *_WITHHELD_ROUND,
+            *closed(turns.second),
+            element(turns.fourth),
+        )
+        assert await turns.stored() == (*turns.model.contexts[-1], answer("done"))
+
+
+# an acceptance is about one answer, the next one made of tool output has none
+@pytest.mark.asyncio
+async def test_acceptance_ends_with_the_next_answer(memories: MemoryFactory) -> None:
+    turns = _RefusedOutput(memories)
+    async with ctx.scope("test", turns.model.state):
+        await turns.answer()
+        await turns.fail(turns.respond(turns.second), (text("partial"), Interruption()))
+        turns.model.extend((REQUEST_OUTPUT,))
+        assert await collected(turns.respond(turns.third)) == "result of o"
+        accepted = (*turns.before, *_UNSEEN_ROUND, *closed(turns.second), element(turns.third))
+        await turns.fail(turns.respond(turns.fourth), (rejection(),))
+        turns.model.extend((text("done"),))
+        assert await collected(turns.respond(turns.second)) == "done"
+        assert turns.model.contexts[-1] == (
+            *accepted,
+            ModelOutput.of(REQUEST_OUTPUT),
+            ModelInput.of(refused(REQUEST_OUTPUT)),
+            REFUSED_ANSWER,
+            element(turns.second),
+        )
+
+
+# an app can discard after each failure, the refused output must not stay with nothing telling it
+@pytest.mark.parametrize("answered", ["remembered", "not finished", "within the turn"])
+@pytest.mark.asyncio
+async def test_refused_direct_output_is_withheld_by_discarding(
+    memories: MemoryFactory,
+    answered: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(INFO)
+    turns = _RefusedOutput(memories, answered=answered)
+    withheld = (*turns.before, *_WITHHELD_ROUND)
+    async with ctx.scope("test", turns.model.state):
+        await turns.refuse()
+        await agent_with(memories()).send(turns.fourth)
+        assert _withheld_logs(caplog) == 0
+        await turns.discard()
+        assert _withheld_logs(caplog) == 1
+        await turns.discard()  # there is nothing left to do
+        await turns.close()
+        assert turns.model.contexts[-1] == (
+            *withheld,
+            element(turns.fourth),
+            element(turns.third),
+        )
+        assert await turns.stored() == (*turns.model.contexts[-1], answer("done"))
+        assert _withheld_logs(caplog) == 1
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ((text("one"), text(" two")), [AgentRequestAccepted(), answer("one two")]),
+        (
+            (ModelReasoningChunk.of(text("thinking")), text("one")),
+            [
+                AgentRequestAccepted(),
+                ModelOutput.of(ModelReasoning.of("thinking"), MultimodalContent.of("one")),
+            ],
+        ),
+        ((), [ModelOutput.of()]),  # the whole output comes first, it tells the same
+        ((Interruption(),), []),
+        ((rejection(),), [AgentRequestRejected()]),
+    ],
+    ids=["text", "reasoning", "empty", "failure", "rejection"],
+)
+@pytest.mark.asyncio
+async def test_acceptance_is_recorded_ahead_of_the_reply(
+    memories: MemoryFactory,
+    reply: Script,
+    expected: Sequence[Any],
+) -> None:
+    turns = _RefusedOutput(memories)
+    recorded: MutableSequence[Any] = []
+
+    async def recording(item: Any) -> None:
+        recorded.append(item)
+
+    async with ctx.scope("test", turns.model.state):
+        await turns.answer()
+        turns.model.extend(reply)
+        stream = agent_with(hooked(memories(), recording=recording)).respond(turns.second)
+        if reply and isinstance(reply[0], Exception):
+            with pytest.raises((Interruption, ModelInputInvalid)):
+                await collected(stream)
+
+        else:
+            await collected(stream)
+
+    assert recorded == expected
+
+
+# one for the only request behind an answer made of tool output, whatever number of requests
+@pytest.mark.asyncio
+async def test_acceptance_is_recorded_once_and_only_when_needed(memories: MemoryFactory) -> None:
+    turns = _RefusedOutput(memories)
+    recorded: MutableSequence[Any] = []
+
+    async def recording(item: Any) -> None:
+        recorded.append(type(item))
+
+    agent = agent_with(hooked(memories(), recording=recording), *_tools([]))
+    ordinary = [ModelOutput, ModelToolResponse, ModelOutput]
+    async with ctx.scope("test", turns.model.state):
+        turns.model.extend((text("started"),), (REQUEST_OUTPUT,))
+        await collected(agent.respond(turns.start))
+        await collected(agent.respond(turns.first))
+        assert recorded == [ModelOutput, *ordinary]
+        recorded.clear()
+        turns.model.extend((REQUEST_B,), (text("done"),), (REQUEST_A,), (text("done"),))
+        await collected(agent.respond(turns.second))
+        assert recorded == [AgentRequestAccepted, *ordinary]
+        recorded.clear()
+        await collected(agent.respond(turns.third))
+        assert recorded == ordinary
+
+
+# the reply is worth more than its record, and it is no rejection either
+@pytest.mark.parametrize(
+    "failure",
+    [Interruption("secret-failure"), rejection(), CancelledError()],
+    ids=["failure", "rejection", "cancelled from within"],
+)
+@pytest.mark.asyncio
+async def test_acceptance_which_is_not_recorded(
+    memories: MemoryFactory,
+    failure: BaseException,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    turns = _RefusedOutput(memories)
+    recorded: MutableSequence[Any] = []
+
+    async def failing(item: Any) -> None:
+        if isinstance(item, AgentRequestAccepted):
+            raise failure
+
+        recorded.append(item)
+
+    async with ctx.scope("test", turns.model.state):
+        await turns.answer()
+        turns.model.extend((text("one"), text(" two")))
+        stream = agent_with(hooked(memories(), recording=failing)).respond(turns.second)
+        assert await collected(stream) == "one two"
+        assert recorded == [answer("one two")]
+        (record,) = [r for r in caplog.records if "accepted request" in r.getMessage()]
+        assert record.levelno == WARNING
+        assert not record.exc_info
+        assert "secret" not in record.getMessage()
+        turns.assert_unseen(await turns.stored(), answer("one two"))
+
+
+# the turn ends as at any other point, a request which was not refused is not recorded as such
+@pytest.mark.asyncio
+async def test_cancelled_while_an_acceptance_is_recorded(memories: MemoryFactory) -> None:
+    turns = _RefusedOutput(memories)
+    recorded: MutableSequence[Any] = []
+    recording = Event()
+
+    async def blocking(item: Any) -> None:
+        recorded.append(item)
+        recording.set()
+        await Event().wait()
+
+    async with ctx.scope("test", turns.model.state), timeout(10):
+        await turns.answer()
+        turns.model.extend((text("partial"),))
+        agent = agent_with(hooked(memories(), recording=blocking))
+        running = create_task(collected(agent.respond(turns.second)))
+        await recording.wait()
+        await cancel_and_wait(running)
+        assert recorded == [AgentRequestAccepted()]
+
+        turns.model.extend((text("again"),))
+        assert await collected(turns.resume()) == "again"
+        turns.assert_unseen(await turns.stored(), answer("again"))
 
 
 # refusing it is no attempt at the rejected one either

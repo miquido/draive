@@ -3,7 +3,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping, MutableMapping, MutableSequence, MutableSet, Sequence
 from itertools import chain
 from math import isfinite
-from typing import Final, NamedTuple, Self, final
+from typing import Final, Literal, NamedTuple, Self, final
 from uuid import UUID
 
 from haiway import BasicValue, State, ctx
@@ -12,6 +12,7 @@ from draive.agents.types import (
     AgentMailboxFull,
     AgentMessageHandled,
     AgentReentrant,
+    AgentRequestAccepted,
     AgentRequestRejected,
     AgentThread,
     AgentThreadBusy,
@@ -45,8 +46,11 @@ __all__ = (
     "TurnBegun",
     "TurnNeedless",
     "TurnRefused",
+    "WorkDiscarded",
     "answered_split",
+    "direct_answer",
     "ensure_not_answered",
+    "is_final_output",
     "is_stored",
     "log_begun",
     "log_discarded",
@@ -55,6 +59,7 @@ __all__ = (
     "message_identifier",
     "turn_beginning",
     "without_refused_answer",
+    "work_discarding",
 )
 
 DEFAULT_QUEUE_LIMIT: Final[int] = 128
@@ -331,7 +336,7 @@ def log_begun(
             f" of agent {thread.agent_uri} thread {thread.identifier}"
         )
 
-    if begun.withheld:
+    if begun.refused == "withheld":
         log_withheld(thread)
 
 
@@ -347,14 +352,17 @@ def log_withheld(
 
 def log_discarded(
     thread: AgentThread,
-    items: Sequence[JournalItem],
+    discarded: WorkDiscarded,
     /,
 ) -> None:
-    if items:
+    if discarded.dropped:
         ctx.log_info(
-            f"Discarded {len(items)} items of unfinished work"
+            f"Discarded {discarded.dropped} items of unfinished work"
             f" of agent {thread.agent_uri} thread {thread.identifier}"
         )
+
+    if discarded.refused == "withheld":
+        log_withheld(thread)
 
 
 def message_identifier(
@@ -388,7 +396,7 @@ def is_answered(
 ) -> bool:
     stored: bool = False
     for element in context:
-        if stored and _is_final_output(element):
+        if stored and is_final_output(element):
             return True
 
         stored = stored or _is_message(element, identifier)
@@ -433,6 +441,12 @@ class BackgroundStart(State):
         return str(start.message) if start.execution == thread.execution else None
 
 
+# What a rejection tells about an answer made of tool output which no provider has accepted:
+# it was the last one of the given history and is replaced there, or the given history is empty
+# and it can only be the last one of the history kept elsewhere.
+type RefusedAnswer = Literal["withheld", "unknown"]
+
+
 class TurnRefused(NamedTuple):
     """The message is already answered. Snapshot and journal are to be stored, nothing else."""
 
@@ -455,14 +469,19 @@ class TurnBegun(NamedTuple):
     message: ModelInput | None  # only when it is not stored yet, follows the taken queue
     closed: int = 0  # items of the closed work, now in the snapshot
     dropped: int = 0  # messages of a rejected request, now nowhere
-    rejected: bool = False  # the closed work had a rejection and no output accepted before it
-    withheld: bool = False  # the last answer of the history was replaced
+    refused: RefusedAnswer | None = None
 
     @property
     def work(self) -> Sequence[ContextItem]:
         """The journal to go on with."""
         added: Sequence[ModelInput] = () if self.message is None else (self.message,)
         return (*self.journal, *self.taken, *added)
+
+
+class WorkDiscarded(NamedTuple):
+    snapshot: ModelContext
+    dropped: int  # items of the work, now nowhere
+    refused: RefusedAnswer | None
 
 
 def turn_beginning(
@@ -474,6 +493,7 @@ def turn_beginning(
     *,
     thread: AgentThread,
     own: ModelInput | None,  # the one of the journal which did not come from the queue
+    accepted: bool,  # a provider has accepted the last answer
 ) -> TurnBegun | TurnRefused | TurnNeedless:
     """Decide what beginning a turn changes, memories only store it.
 
@@ -487,9 +507,7 @@ def turn_beginning(
 
     snapshot, journal = answered_split(snapshot, journal)
     # a rejection is only how the last attempt ended, the next one can end otherwise
-    work: Sequence[ContextItem] = tuple(
-        item for item in journal if not isinstance(item, AgentRequestRejected)
-    )
+    work: Sequence[ContextItem] = _without_rejection(journal)
     if message is None:
         return TurnBegun(snapshot, work, queue, None)
 
@@ -503,17 +521,13 @@ def turn_beginning(
             return TurnBegun(snapshot, work, (), None)
 
     dropped: int = 0
-    rejected: bool = False
-    withheld: bool = False
+    refused: RefusedAnswer | None = None
     if len(work) < len(journal):
+        # a message which is already in the history repeats the rejected request
+        if identifier is None or not is_stored(identifier, snapshot):
+            snapshot, refused = _refused_answer(snapshot, journal, accepted=accepted)
+
         work, dropped = _without_rejected(work)
-        # A message which is already in the history repeats the rejected request.
-        rejected = not any(isinstance(item, ModelOutput) for item in work) and (
-            identifier is None or not is_stored(identifier, snapshot)
-        )
-        if rejected and (history := without_refused_answer(snapshot)) is not None:
-            snapshot = history
-            withheld = True
 
     # another message does not continue the work, messages which were only sent wait again
     sent: Sequence[ModelInput] = tuple(
@@ -534,9 +548,51 @@ def turn_beginning(
         message,
         closed=len(closed),
         dropped=dropped,
-        rejected=rejected,
-        withheld=withheld,
+        refused=refused,
     )
+
+
+def work_discarding(
+    snapshot: ModelContext,
+    journal: Sequence[JournalItem],
+    /,
+    *,
+    accepted: bool,  # a provider has accepted the last answer
+) -> WorkDiscarded:
+    """Decide what discarding the work changes, memories only store it."""
+    snapshot, journal = answered_split(snapshot, journal)
+    snapshot, refused = _refused_answer(snapshot, journal, accepted=accepted)
+    return WorkDiscarded(snapshot, dropped=len(_without_rejection(journal)), refused=refused)
+
+
+def _without_rejection(
+    journal: Iterable[JournalItem],
+    /,
+) -> Sequence[ContextItem]:
+    return tuple(item for item in journal if not isinstance(item, AgentRequestRejected))
+
+
+def _refused_answer(
+    snapshot: ModelContext,
+    journal: Sequence[JournalItem],  # without its answered part
+    /,
+    *,
+    accepted: bool,
+) -> tuple[ModelContext, RefusedAnswer | None]:
+    # An output of the unfinished work requests tools, so it comes from a provider which has
+    # accepted all that was before it.
+    if (
+        accepted
+        or not any(isinstance(item, AgentRequestRejected) for item in journal)
+        or any(isinstance(item, ModelOutput) for item in journal)
+    ):
+        return (snapshot, None)
+
+    if not snapshot:
+        return (snapshot, "unknown")
+
+    history: ModelContext | None = without_refused_answer(snapshot)
+    return (snapshot, None) if history is None else (history, "withheld")
 
 
 def _without_rejected(
@@ -565,13 +621,10 @@ def without_refused_answer(
     """The history without direct output of tools its last answer is made of.
 
     Gives ``None`` when the last answer is any other. Only for a history followed by a rejected
-    request and no output since: no provider has accepted that answer, nor any result of its round.
+    request when no provider has accepted that answer, and so no result of its round either.
     """
-    answered: int = len(history) - 1
-    while answered >= 0 and not isinstance(history[answered], ModelOutput):
-        answered -= 1
-
-    if answered < 0 or not _is_tool_output(history[answered]):
+    answered: int | None = direct_answer(history)
+    if answered is None:
         return None
 
     requested: int = answered  # results of the round are behind the output which requested them
@@ -589,17 +642,30 @@ def without_refused_answer(
     )
 
 
+def direct_answer(
+    history: ModelContext,
+    /,
+) -> int | None:
+    """Position of the last answer when it is made of direct output of tools.
+
+    Fixed outputs of closed work do not count, no provider had to accept anything for them.
+    """
+    for position in reversed(range(len(history))):
+        element: ModelContextElement = history[position]
+        if isinstance(element, ModelOutput) and "closed" not in element.meta:
+            return position if _is_tool_output(element) else None
+
+    return None
+
+
 def _is_tool_output(
-    element: ModelContextElement,
+    output: ModelOutput,
     /,
 ) -> bool:
     # Only content of tools is stamped with a request. The one it names is not looked up, a memory
     # can recall the answer without the round it comes from.
-    if not isinstance(element, ModelOutput):
-        return False
-
     parts: MutableSequence[MultimodalContentPart] = []
-    for block in element.output:
+    for block in output.output:
         if not isinstance(block, MultimodalContent):
             return False
 
@@ -659,7 +725,7 @@ def _closed(
         context = context_merged(context, map(interruption_response, continuation.requests))
 
     answered: int = len(context)
-    while answered > 0 and not _is_final_output(context[answered - 1]):
+    while answered > 0 and not is_final_output(context[answered - 1]):
         answered -= 1
 
     return (
@@ -697,16 +763,13 @@ def answered_split(
     # Merging keeps outputs in order, those of the journal after those of the snapshot,
     # so the answered part ends with the last final output of the journal, if any.
     end: int = len(journal)
-    while end > 0 and not _is_final_output(journal[end - 1]):
+    while end > 0 and not is_final_output(journal[end - 1]):
         end -= 1
 
     if end == 0:
         return (snapshot, journal)
 
-    answered: ModelContext = context_merged(
-        snapshot,
-        (item for item in journal[:end] if not isinstance(item, AgentRequestRejected)),
-    )
+    answered: ModelContext = context_merged(snapshot, _without_rejection(journal[:end]))
     behind: int = 0  # messages the merge has placed behind the final output
     while not isinstance(answered[-1 - behind], ModelOutput):
         behind += 1
@@ -737,8 +800,8 @@ def _is_message(
     return isinstance(item, ModelInput) and item.meta.get("identifier") == identifier
 
 
-def _is_final_output(
-    item: JournalItem,
+def is_final_output(
+    item: JournalItem | AgentRequestAccepted,
     /,
 ) -> bool:
     return isinstance(item, ModelOutput) and not item.tool_requests

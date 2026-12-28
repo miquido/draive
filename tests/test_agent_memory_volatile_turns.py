@@ -23,6 +23,7 @@ from draive.agents import (
     AgentMemoryTurns,
     AgentMessageHandled,
     AgentReentrant,
+    AgentRequestAccepted,
     AgentRequestRejected,
     AgentThread,
     AgentThreadBusy,
@@ -1067,15 +1068,30 @@ async def test_rejected_result_of_a_request_in_the_history_is_withheld() -> None
     assert context[-1] == new
 
 
-async def _after_a_rejection(history: ModelContext, given: ModelInput) -> ModelContext:
-    """What is stored in place of the history when the message follows a rejected one."""
+async def _after_a_rejection(
+    history: ModelContext,
+    given: ModelInput | None,
+    *,
+    accepted: bool = False,
+) -> ModelContext:
+    """What is stored in place of the history when the message follows a rejected one.
+
+    Without a message the rejected one is discarded.
+    """
     memory, thread = AgentMemory.volatile(), _thread()
     await memory.remember(thread, history)
     await memory.begin(thread, None)
     await memory.enqueue(thread, _message("rejected"))
     await memory.receive(thread)
+    await memory.record(thread, *((AgentRequestAccepted(),) if accepted else ()))
     await memory.record(thread, AgentRequestRejected())
     memory.release(thread)
+    if given is None:
+        await memory.discard(thread)
+        snapshot, *work = _stored(memory, thread)
+        assert work == [(), ()]
+        return snapshot
+
     context = await memory.begin(thread, given)
     snapshot, journal, _ = _stored(memory, thread)
     assert context == (*snapshot, *journal)
@@ -1088,9 +1104,15 @@ _B = ModelToolRequest.of("b", tool="tool")
 _EXTRA = MultimodalContent.of("extra")
 
 
-# whatever else is placed in the round stays, an interrupted call had no result to refuse
+# whatever else is placed in the round stays, an interrupted call had no result to refuse, and
+# closed work behind the answer does not make it another one
+@pytest.mark.parametrize("given", [_message("new"), None], ids=["another message", "discarded"])
+@pytest.mark.parametrize("behind", [(), (_message("closed"), CLOSED_OUTPUT) * 2])
 @pytest.mark.asyncio
-async def test_refused_direct_output_is_replaced_within_its_round() -> None:
+async def test_refused_direct_output_is_replaced_within_its_round(
+    behind: ModelContext,
+    given: ModelInput | None,
+) -> None:
     earlier = (
         *(_message("early"), _requesting("a"), ModelInput.of(_response("a")), _direct_output("a")),
         *(_message("m"), _requesting("a", "b")),
@@ -1101,38 +1123,119 @@ async def test_refused_direct_output_is_replaced_within_its_round() -> None:
         ModelInput.of(interruption_response(_A), _response("b"), _EXTRA, meta={"kept": 1}),
         _direct_output("b"),
         waiting,
+        *behind,
     )
     expected = (
         *earlier,
         ModelInput.of(interruption_response(_A), refused(_B), _EXTRA, meta={"kept": 1}),
         REFUSED_ANSWER,
         waiting,
+        *behind,
     )
-    assert await _after_a_rejection(history, _message("new")) == expected
-    assert await _after_a_rejection(expected, _message("new")) == expected
+    assert await _after_a_rejection(history, given) == expected
+    assert await _after_a_rejection(expected, given) == expected
+    assert await _after_a_rejection(history, given, accepted=True) == history
 
 
 _ROUND = (_message("m"), _requesting("a"), ModelInput.of(_response("a")))
 _REPEATED = _message("repeated")
 
 
+@pytest.mark.parametrize("given", [_message("new"), None], ids=["another message", "discarded"])
 @pytest.mark.parametrize(
-    ("history", "given"),
+    "history",
     [
-        ((), _message("new")),
-        ((*_ROUND, _output("answer")), _message("new")),
-        ((*_ROUND, _direct_output("a"), _message("n"), CLOSED_OUTPUT), _message("new")),
-        ((*_ROUND, _direct_output("a"), _message("n"), _requesting("b")), _message("new")),
-        # it was a part of the rejected request, so that request is repeated
-        ((*_ROUND, _direct_output("a"), _REPEATED), _REPEATED),
+        (),
+        (*_ROUND, _output("answer")),
+        (_message("n"), CLOSED_OUTPUT),
+        (*_ROUND, _direct_output("a"), _message("n"), _requesting("b")),
+        (*_ROUND, _direct_output("a"), _message("n"), _requesting("b"), CLOSED_OUTPUT),
     ],
 )
 @pytest.mark.asyncio
 async def test_other_history_of_a_rejected_request_is_not_edited(
     history: ModelContext,
-    given: ModelInput,
+    given: ModelInput | None,
 ) -> None:
     assert await _after_a_rejection(history, given) == history
+
+
+# it was a part of the rejected request, so that request is repeated
+@pytest.mark.asyncio
+async def test_repeated_message_of_the_history_does_not_edit_it() -> None:
+    history = (*_ROUND, _direct_output("a"), _REPEATED)
+    assert await _after_a_rejection(history, _REPEATED) == history
+
+
+def _is_accepted(memory: AgentMemory, thread: AgentThread) -> bool:
+    return _threads(memory).stored(thread).accepted
+
+
+# it is not a part of the work or of a context, and outlives both
+@pytest.mark.asyncio
+async def test_acceptance_is_kept_until_the_next_answer() -> None:
+    memory, thread, n = AgentMemory.volatile(), _thread(), _message("n")
+    history = (*_ROUND, ModelInput.of(_response("a")), _direct_output("a"))
+    await memory.remember(thread, history)
+    await memory.begin(thread, n)
+    assert not _is_accepted(memory, thread)
+    await memory.record(thread, AgentRequestAccepted())
+    once = _threads(memory).stored(thread)
+    assert (_stored(memory, thread), _is_accepted(memory, thread)) == ((history, (n,), ()), True)
+    await memory.record(thread, AgentRequestAccepted())
+    assert _threads(memory).stored(thread) == once
+
+    await memory.record(thread, _requesting("b"))  # no answer yet, it can still be discarded
+    memory.release(thread)
+    await memory.discard(thread)
+    assert (_stored(memory, thread), _is_accepted(memory, thread)) == ((history, (), ()), True)
+
+    context = await memory.begin(thread, None)
+    assert context == history
+    assert await memory.finish(thread, context) == ()  # a turn with nothing to do
+    assert (_stored(memory, thread), _is_accepted(memory, thread)) == ((history, (), ()), True)
+
+    await memory.begin(thread, n)
+    await memory.record(thread, _direct_output("c"))
+    assert not _is_accepted(memory, thread)
+    await memory.record(thread, AgentRequestAccepted(), _output("answer"))
+    assert not _is_accepted(memory, thread)
+    await memory.record(thread, _output("answer"), AgentRequestAccepted())
+    assert _is_accepted(memory, thread)
+
+
+@pytest.mark.asyncio
+async def test_acceptance_does_not_prevent_eviction() -> None:
+    memory, thread, other = AgentMemory.volatile(threads_limit=1), _thread(), _thread()
+    await memory.remember(thread, (_direct_output("a"),))
+    await memory.begin(thread, _message("m"))
+    await memory.record(thread, AgentRequestAccepted())
+    memory.release(thread)
+    await memory.remember(other, (_message("other"),))
+    assert len(_threads(memory)._threads) == 2  # it has unfinished work
+
+    await memory.discard(thread)
+    await memory.remember(other, (_message("other"),))
+    assert _is_accepted(memory, thread) is False
+    assert await memory.recall(thread, ()) == ()
+
+
+# neither the rejection nor the acceptance is an item of the work
+@pytest.mark.asyncio
+async def test_records_of_requests_are_not_logged_as_work(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    async with ctx.scope("test"):
+        memory, thread = AgentMemory.volatile(), _thread()
+        await memory.begin(thread, _message("m"))
+        await memory.record(thread, AgentRequestAccepted(), AgentRequestRejected())
+        memory.release(thread)
+        await memory.discard(thread)
+        await memory.begin(thread, None)
+        memory.release(thread)
+        await memory.discard(thread)
+
+    (record,) = _assert_logged(caplog, thread, logging.INFO)
+    assert "Discarded 1 items" in record.getMessage()
 
 
 @pytest.mark.parametrize("answered", [False, True])

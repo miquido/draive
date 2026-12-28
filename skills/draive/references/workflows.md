@@ -162,7 +162,8 @@ For `generative`/`from_skill` agents with a memory providing turns (`volatile`, 
   messages only is dropped (`send` ones included, not in the history). Work with a model output is
   closed with the tool results after its last output replaced by an error and messages after it
   dropped. An answer made of tool output (`handling="output"`, handovers) is replaced in the history
-  the same way when the first request after it is refused; `discard` does not do that.
+  the same way when a request is refused before a provider accepted any with it (first reply data);
+  `discard` does that too.
 - `call` makes a new message each time. Retry with `respond` and the same `AgentMessage`; `resume`
   does nothing when the failure came before the message was stored.
   Same `identifier` again: not added twice; once answered -> `AgentMessageHandled` (protection ends
@@ -206,7 +207,8 @@ its URI is kept with `AgentIdentity.of(uri="agent://support", name=...)`.
 Protocols `AgentMemoryPreparing/Recalling/Remembering` and the turn ones (`AgentMemoryAcquiring`,
 `...Releasing/Beginning/Receiving/Recording/Finishing/Enqueuing/Discarding`) import from
 `draive.agents`; `AgentMemoryTurns` (all eight) also from `draive`. `recording` also takes
-`AgentRequestRejected` (from `draive`): store it, never put it into a context. Postgres:
+`AgentRequestRejected` and `AgentRequestAccepted` (from `draive`): store them, never put them into a
+context. Postgres:
 `PostgresAgentMemory.instance(queue_limit=128, turn_timeout=600.0)` from `draive.postgres`; run
 `migrate()` before a new version starts. Do not run agents with a bound `PostgresConnection` in a
 transaction or shared with their tools - bind the pool only.

@@ -306,7 +306,8 @@ memory: AgentMemory = AgentMemory(recalling=recall, remembering=remember).with_t
 
 The history stays in your store, while the queue and unfinished work are kept in the returned
 instance, within the process. They are lost when it exits, so create the instance once and reuse it.
-Implement `AgentMemoryTurns` as described below when they have to survive.
+So is the record that a provider accepted an answer made of tool output. Implement
+`AgentMemoryTurns` as described below when they have to survive.
 
 - `recall` runs when a turn begins. Its `context` holds the messages to answer and, when unfinished
     work is continued, its model outputs and tool results. Return them unchanged at the end, after a
@@ -315,7 +316,7 @@ Implement `AgentMemoryTurns` as described below when they have to survive.
     wait for the next turn. When it fails, or another message closes unfinished work, the next turn
     first recalls and remembers that work, then begins. Dropped rejected messages are never passed
     to it.
-- `remember` also gets the history without a new turn, when a
+- `remember` also gets the history without a new turn, from `discard` as well, when a
     [refused answer made of tool output](#rejected-messages) is replaced in it. What it is given has
     to replace what was stored: a store which only appends keeps the refused content. The answer is
     found by the metadata of its parts, so `recall` has to keep them.
@@ -335,10 +336,10 @@ executing `AgentThread` first; `thread.execution` identifies the call owning the
 | `releasing`  | none                     | Ends the turn, keeping stored work. Not async, never raises, does nothing for a call which is not the owner.                                              |
 | `beginning`  | `message` or `None`      | Stores the message and any queued ones, returns stored context with all unfinished work. Raises `AgentMessageHandled` for an answered message.            |
 | `receiving`  | none                     | Takes the queued messages into the turn and returns them.                                                                                                 |
-| `recording`  | `*items`                 | Appends model outputs, tool responses and `AgentRequestRejected` to the unfinished work.                                                                  |
+| `recording`  | `*items`                 | Appends model outputs, tool responses and `AgentRequestRejected` to the unfinished work, keeps `AgentRequestAccepted` beside it.                          |
 | `finishing`  | `context`                | Stores the context in place of the turn's work. Ends the turn and returns nothing, or, with queued messages, takes them, keeps the turn and returns them. |
 | `enqueuing`  | `message`                | Queues a message without waiting for the turn, skipping one already stored. Raises `AgentMailboxFull` at the limit.                                       |
-| `discarding` | none                     | Drops the unfinished work, keeping answered work and queued messages.                                                                                     |
+| `discarding` | none                     | Drops the unfinished work, keeping answered work and queued messages. Replaces a refused answer made of tool output.                                      |
 
 `beginning`, `receiving`, `recording`, `finishing` and `discarding` raise `AgentTurnLost` when the
 call does not own the turn. Every callable except `acquiring` has to take effect as one atomic step
@@ -360,11 +361,18 @@ on the thread.
     conversation. When the work to close holds only messages and a rejection, do not close it, drop
     all of it: the messages were [rejected](#rejected-messages). When it also holds a model output,
     close it with each tool response after its last output replaced by an error, and drop the
-    messages after that output. When it holds none and the stored context ends with an answer made
-    of tool output, replace that answer and the tool responses of its round as well. Remove the
-    rejection also when the work is continued: it tells only how the last attempt ended. A memory
-    which ignores it closes the work as it is, and every later request then has the rejected content
-    in it.
+    messages after that output. Remove the rejection also when the work is continued: it tells only
+    how the last attempt ended. A memory which ignores it closes the work as it is, and every later
+    request then has the rejected content in it.
+- When a provider starts to answer the first request after an answer made of tool output, the agent
+    records an `AgentRequestAccepted`. It is not a part of a context either, nor of the unfinished
+    work: with nothing else stored there is nothing to continue. Keep it when the turn is finished
+    or its work closed, dropped or discarded, until the next answer, a model output without tool
+    requests, is recorded. It can be recorded again for the same answer, which changes nothing.
+- When the work to close or discard has a rejection, but no model output and no acceptance, and the
+    last model output of the stored context is an answer made of tool output, replace that answer
+    and the tool responses of its round in the stored context too. Fixed outputs telling that a
+    request was stopped do not count as the last one.
 - A turn started in the background calls `beginning` without a message, as `resume` does. Only the
     built-in memories and `with_turns()` recognize it, as described in
     [Wait For The Answer Or Just Send](#wait-for-the-answer-or-just-send). A `beginning` of your own
@@ -598,10 +606,14 @@ before any output, the next other message leaves out what could be the cause:
     telling the model that the call finished but its result was refused, and messages are dropped.
     The tool calls stay visible, so the model does not repeat them.
 - An answer made of tool output (`handling="output"`, handovers to other agents included) is in the
-    history before any provider has seen it. When the first request after it is rejected, the answer
-    and the tool results of its round are replaced in the history with such an error as well. The
-    message it answered stays answered. Answers of the model and everything before them are never
-    changed.
+    history before any provider has seen it. When a request is rejected before a provider has
+    accepted any with that answer, the answer and the tool results of its round are replaced in the
+    history with such an error as well. The message it answered stays answered. A request counts as
+    accepted once the first data of its reply arrives, whatever happens to the rest. Answers of the
+    model and everything before them are never changed.
+
+`discard` after a rejected request replaces such an answer in the same way, and drops the rest of
+the work.
 
 Mind that:
 
@@ -618,10 +630,6 @@ Mind that:
     otherwise, its work is closed as described above.
 - They are left out whatever the provider rejected. The cause can also be the history, the
     instructions, the settings or the tools, and then the next request fails too.
-- An answer made of tool output is replaced only by another message following the rejected request.
-    `discard` drops that request without changing the history, so the next one is rejected again.
-    The answer also stays once a later message was closed after a failure of another kind, as the
-    provider could have accepted it by then.
 - Work rejected only after a part of the output was streamed is closed as it is.
 
 ### Repeated Messages
@@ -690,7 +698,8 @@ async def reply(message: AgentMessage) -> None:
             print(chunk)
 
     except ModelException:
-        # before another message puts the failed work in the history
+        # before another message puts the failed work in the history, refused tool output which was
+        # the last answer is replaced there
         await assistant.discard(thread=message.thread)
         raise
 ```
@@ -1207,6 +1216,7 @@ The public agents API exported from `draive` includes:
 - `AgentMessage`
 - `AgentMessageHandled`
 - `AgentReentrant`
+- `AgentRequestAccepted`
 - `AgentRequestRejected`
 - `AgentResuming`
 - `AgentSending`

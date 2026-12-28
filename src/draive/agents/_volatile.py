@@ -1,5 +1,5 @@
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import MutableSequence, Sequence
 from itertools import chain, islice
 from typing import Any, NamedTuple, final
 from uuid import UUID
@@ -11,8 +11,10 @@ from draive.agents._turns import (
     TurnBegun,
     TurnNeedless,
     TurnRefused,
+    WorkDiscarded,
     answered_split,
     ensure_not_answered,
+    is_final_output,
     is_stored,
     log_begun,
     log_discarded,
@@ -21,11 +23,13 @@ from draive.agents._turns import (
     message_identifier,
     turn_beginning,
     without_refused_answer,
+    work_discarding,
 )
 from draive.agents.types import (
     AgentMemoryRecalling,
     AgentMemoryRemembering,
     AgentMemoryTurns,
+    AgentRequestAccepted,
     AgentRequestRejected,
     AgentThread,
 )
@@ -50,6 +54,7 @@ class _VolatileThread(NamedTuple):
     journal: Sequence[JournalItem] = ()  # belongs to the current turn once it began
     queue: Sequence[ModelInput] = ()
     message: ModelInput | None = None  # the one of the journal which was never queued
+    accepted: bool = False  # AgentRequestAccepted was recorded and no answer since
 
 
 @final
@@ -151,6 +156,7 @@ class VolatileThreads:
             message,
             thread=thread,
             own=stored.message,
+            accepted=stored.accepted,
         ):
             case TurnNeedless():
                 return ()
@@ -165,7 +171,10 @@ class VolatileThreads:
             case TurnBegun() as begun:
                 queue: Sequence[ModelInput] = () if begun.taken else stored.queue
                 own: ModelInput | None = stored.message if begun.message is None else begun.message
-                self._store(thread, _VolatileThread(begun.snapshot, begun.work, queue, own))
+                self._store(
+                    thread,
+                    _VolatileThread(begun.snapshot, begun.work, queue, own, stored.accepted),
+                )
                 log_begun(thread, begun)
                 return context_merged(begun.snapshot, begun.work)
 
@@ -181,11 +190,24 @@ class VolatileThreads:
     async def record(
         self,
         thread: AgentThread,
-        *items: ModelOutput | ModelToolResponse | AgentRequestRejected,
+        *items: ModelOutput | ModelToolResponse | AgentRequestRejected | AgentRequestAccepted,
     ) -> None:
         self._gate.ensure_owned(thread)
         stored: _VolatileThread = self.stored(thread)
-        self._store(thread, stored._replace(journal=(*stored.journal, *items)))
+        added: MutableSequence[JournalItem] = []
+        accepted: bool = stored.accepted
+        for item in items:
+            if isinstance(item, AgentRequestAccepted):
+                accepted = True
+
+            else:
+                added.append(item)
+                accepted = accepted and not is_final_output(item)
+
+        self._store(
+            thread,
+            stored._replace(journal=(*stored.journal, *added), accepted=accepted),
+        )
 
     async def finish(
         self,
@@ -193,8 +215,12 @@ class VolatileThreads:
         context: ModelContext,
     ) -> Sequence[ModelInput]:
         self._gate.ensure_owned(thread)
-        queue: Sequence[ModelInput] = self.stored(thread).queue
-        self._store(thread, _VolatileThread(snapshot=tuple(context), journal=queue))
+        stored: _VolatileThread = self.stored(thread)
+        queue: Sequence[ModelInput] = stored.queue
+        self._store(
+            thread,
+            _VolatileThread(snapshot=tuple(context), journal=queue, accepted=stored.accepted),
+        )
         if not queue:
             self._gate.release(thread)
 
@@ -225,10 +251,17 @@ class VolatileThreads:
     ) -> None:
         self._gate.ensure_owned(thread)
         stored: _VolatileThread = self.stored(thread)
-        snapshot, dropped = answered_split(stored.snapshot, stored.journal)
-        self._store(thread, _VolatileThread(snapshot, (), stored.queue))
+        discarded: WorkDiscarded = work_discarding(
+            stored.snapshot,
+            stored.journal,
+            accepted=stored.accepted,
+        )
+        self._store(
+            thread,
+            _VolatileThread(discarded.snapshot, queue=stored.queue, accepted=stored.accepted),
+        )
         self._evict(thread)
-        log_discarded(thread, dropped)
+        log_discarded(thread, discarded)
 
     def ensure_owned(
         self,
@@ -257,7 +290,7 @@ class VolatileThreads:
             or not is_stored(identifier, changed.journal)
         )
         current: _VolatileThread = changed._replace(queue=(*changed.queue, *added))
-        if current.snapshot or current.journal or current.queue:
+        if current.snapshot or current.journal or current.queue or current.accepted:
             self._threads[_key(thread)] = current
 
         else:
@@ -348,6 +381,7 @@ class RecalledThreads:
         return self._pending.turns.updating(
             beginning=self.begin,
             finishing=self.finish,
+            discarding=self.discard,
         )
 
     async def begin(
@@ -364,6 +398,7 @@ class RecalledThreads:
             message,
             thread=thread,
             own=stored.message,
+            accepted=stored.accepted,
         )
         if isinstance(beginning, TurnNeedless):
             return ()
@@ -372,7 +407,7 @@ class RecalledThreads:
         # After a rejection also a queued one, as refusing it must not edit the history.
         asked: ModelInput | None = None
         if isinstance(beginning, TurnBegun):
-            asked = message if beginning.rejected else beginning.message
+            asked = message if beginning.refused else beginning.message
 
         if beginning.snapshot:
             ended: ModelContext = await self._recalling(thread, beginning.snapshot)
@@ -406,15 +441,12 @@ class RecalledThreads:
         work: ModelContext = context_merged((), beginning.work)
         context: ModelContext = await self._recalling(thread, work)
         ensure_not_answered(asked, context, thread=thread)
-        if beginning.rejected:
-            history: ModelContext | None = without_refused_answer(
-                context[: len(context) - len(work)]
+        if beginning.refused == "unknown":
+            # ahead of storing that the work was closed, a failure leaves its rejection
+            history: ModelContext = await self._withheld(
+                thread, context[: len(context) - len(work)]
             )
-            if history is not None:
-                # ahead of storing that the work was closed, a failure leaves its rejection
-                await self._remembering(thread, history)
-                context = (*history, *work)
-                log_withheld(thread)
+            context = (*history, *work)
 
         self._pending.replace(
             thread,
@@ -424,6 +456,7 @@ class RecalledThreads:
                 journal=beginning.work,
                 queue=() if beginning.taken else stored.queue,
                 message=stored.message if beginning.message is None else beginning.message,
+                accepted=stored.accepted,
             ),
         )
         if not beginning.snapshot:
@@ -445,7 +478,39 @@ class RecalledThreads:
         if stored.journal:
             await self._remembering(thread, context)
             # a message sent meanwhile waits for the next turn, this one has already ended
-            self._pending.replace(thread, stored, _VolatileThread(snapshot=()))
+            self._pending.replace(
+                thread, stored, _VolatileThread(snapshot=(), accepted=stored.accepted)
+            )
 
         self._pending.release(thread)
         return ()
+
+    async def discard(
+        self,
+        thread: AgentThread,
+    ) -> None:
+        self._pending.ensure_owned(thread)
+        stored: _VolatileThread = self._pending.stored(thread)
+        discarded: WorkDiscarded = work_discarding(
+            stored.snapshot,
+            stored.journal,
+            accepted=stored.accepted,
+        )
+        if discarded.refused == "unknown":
+            # ahead of dropping the work, a failure leaves it with its rejection
+            await self._withheld(thread, await self._recalling(thread, ()))
+
+        await self._pending.discard(thread)
+
+    async def _withheld(
+        self,
+        thread: AgentThread,
+        history: ModelContext,
+    ) -> ModelContext:
+        edited: ModelContext | None = without_refused_answer(history)
+        if edited is None:
+            return history
+
+        await self._remembering(thread, edited)
+        log_withheld(thread)
+        return edited
