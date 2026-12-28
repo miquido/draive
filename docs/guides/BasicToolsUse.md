@@ -98,8 +98,8 @@ instructions when the call matters.
 
 - `name=...` and `description=...` to override the model facing tool identity
 - `parameters=...` to provide an explicit arguments JSON schema instead of the inferred one
-- `handling="response" | "output"` to control whether the tool result only goes back to the model or
-    is also streamed to the output as it is produced
+- `handling="response" | "output"`: `"response"` (default) returns the result to the model,
+    `"output"` streams it to the caller as the final answer and ends the loop
 - `execution="inline" | "task"` to mark a tool as a task tool for an MCP server with tasks,
     `Toolbox` runs both kinds the same way; `updating(execution=...)` replaces it
 - `meta=...` to attach metadata to the tool specification
@@ -120,12 +120,11 @@ async def order_status(order: str) -> str:
     return f"Order {order} is on its way"
 ```
 
-It retries a failing call, and it also decides what `Toolbox.resume(...)`, and an agent continuing
-its work, does with a call which was interrupted before its response was stored: a tool using
-`@retry` runs again, a call of any other tool is reported to the model as interrupted. A call can be
-interrupted also after its effect was complete, so a tool with side effects has to be idempotent to
-use `@retry`, even with a narrow `catching`. See
-[Interrupted Tool Calls](Agents.md#interrupted-tool-calls).
+`@retry` has two effects. A failing call is repeated. A call interrupted before its response was
+stored runs again when an agent continues its work, or with `Toolbox.resume(...)`. An interrupted
+call of a tool without `@retry` is reported to the model instead. The interrupted call may have
+completed already, so a tool with side effects has to be idempotent to use `@retry`, even with a
+narrow `catching`. See [Interrupted Tool Calls](Agents.md#interrupted-tool-calls).
 
 A tool function can also be an async generator yielding content parts and `ProcessingEvent` values,
 which allows streaming partial results while the tool is still running. Streaming tools have to be

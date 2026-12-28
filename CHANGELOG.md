@@ -145,23 +145,19 @@
     compared ignoring case and unicode form and through the `/System/Volumes/Data` firmlink, and the
     store is denied in that canonical spelling as well; on Linux they are compared exactly, so the
     private directory check no longer refuses a path which differs from it in case only.
-- Default agents with a memory providing turns, the built-in ones included, run one turn of an
-    agent and thread at a time. Other calls wait in order, up to `turn_timeout` (600 seconds), then
-    raise `AgentThreadBusy`. A turn lasts until its stream ends or is closed, so keeping an abandoned
-    stream open, or calling the same agent and thread inside the loop consuming its stream, now waits
-    and then raises `AgentThreadBusy`: close the stream, and use `send` within the loop. Use separate
-    threads for concurrent work.
-- Such agents keep the work of a failed or abandoned turn. `resume`, or `respond` with the same
-    `AgentMessage`, continues it. Another message, which every `Agent.call` creates, closes it: what
-    was finished stays in the history as a request which was not answered. `discard` drops it.
-- Messages for which such an agent failed with `ModelInputInvalid` before any output are dropped by
-    the next other message instead of staying in the history, where they would make every later
-    request fail. All messages of the rejected request are dropped, those queued by `send` included.
-    When the work already has a model output, only what follows its last output is left out: messages
-    are dropped, and tool results are replaced in the history with an error telling the model that
-    they were refused. So is an answer made of tool output (`handling="output"`) when a request
-    is refused before a provider has accepted any with that answer; `discard` replaces it as well.
-    See [Agents](docs/guides/Agents.md#rejected-messages).
+- Agents made with `Agent.generative` or `Agent.from_skill` (default agents) with a memory
+    providing turns, the built-in ones included, run one turn of an agent and thread at a time.
+    Other calls wait in order, up to `turn_timeout` (600 seconds), then raise `AgentThreadBusy`. A
+    turn lasts until its stream ends or is closed, so keeping an abandoned stream open, or calling
+    the same agent and thread inside the loop consuming its stream, now waits and then raises
+    `AgentThreadBusy`: close the stream, and use `send` within the loop. Use separate threads for
+    concurrent work.
+- Such agents keep the finished work of a failed or abandoned turn, which was lost before.
+    `resume`, or `respond` with the same `AgentMessage`, continues it. Another message closes it: it
+    stays in the history as an unanswered request. `Agent.call` always creates another message.
+    `discard` drops the work. What a provider refused with `ModelInputInvalid` before any output is
+    left out: messages are dropped, tool results are replaced with an error. See
+    [Agents](docs/guides/Agents.md#rejected-content).
 - `respond` of such an agent with an `AgentMessage` which was already answered on the thread
     raises `AgentMessageHandled`. Create a new message for a new question.
 - Such an agent which reaches its own thread from within its turn raises `AgentReentrant`, and so
@@ -170,7 +166,7 @@
 - The tools of `Agent.as_tool` and `AgentsGroup.as_tool` take `message` instead of `task`. With
     `handling="response"` they are named `agent_<name>_send` and `agent_send` (were
     `agent_<name>_request` and `agent_request`) and require `answer` when an agent behind them has a
-    memory with turns.
+    memory with turns. `answer` is also there when the group holds an `AgentIdentity` placeholder.
 - The default URI of an agent is `agent://<percent-encoded name>` instead of a random one, so its
     stored threads are found after a restart. Agents with the same name which share a memory now
     share their threads; give them different names or an explicit `AgentIdentity.of(uri, name=...)`.
@@ -205,10 +201,10 @@
 - A default agent answering several messages in one stream, as `send` can make it do, emits an
     `agent.answer` event with their identifiers before each answer after the first. An agent used
     as a tool separates them with an empty line.
-- Tools made from agents let the model choose by `answer` if a call waits for the other agent or only
-    sends the message. An idle receiver starts working in the background then, within the scope the
-    outermost agent was called in, closing unfinished work as any other message does. A failed turn
-    is not repeated automatically. `Agent.supports_background` tells if an agent can receive so. See
+- Tools made from agents with `handling="response"` have an `answer` argument when an agent behind
+    them has a memory with turns: the model chooses to wait for the answer or only to send the
+    message. When only sent, an idle receiver starts working in the background, within the scope the
+    outermost agent was called in. `Agent.supports_background` tells if an agent can receive so. See
     [Agents](docs/guides/Agents.md#wait-for-the-answer-or-just-send).
 - `AgentMemory` gains `turns=` (`AgentMemoryTurns` and its protocols) with `begin`, `receive`,
     `record`, `finish`, `release`, `enqueue` and `discard`. `AgentMemory.volatile` and
@@ -217,7 +213,8 @@
     in the process, to a memory of your own recall and remember. `record` also takes
     `AgentRequestRejected`, stored for a request the provider refused, and `AgentRequestAccepted`,
     stored when it starts to answer a request following an answer made of tool output. A full
-    implementation of `AgentMemoryTurns` has to handle both.
+    implementation of `AgentMemoryTurns` has to handle both. See
+    [Agent Memory](docs/guides/AgentMemory.md).
 - `AgentThreadBusy`, `AgentReentrant`, `AgentMessageHandled`, `AgentMailboxFull`,
     `AgentUnsupported` and `AgentTurnLost`, all subclasses of `AgentException`.
 - `Toolbox.resume` and agents continuing a turn handle tool calls interrupted before their response
@@ -228,13 +225,16 @@
 - `Agent.generative` and `Agent.from_skill` accept `guardrails=`, an `AgentGuardrails` listing
     the guardrails which check messages, tool results and final answers. Without it nothing is
     checked. With `output` guardrails answers are held until they were checked, unless
-    `output_streaming=True`. See [Agents](docs/guides/Agents.md#4-check-content-with-guardrails).
+    `output_streaming=True`. See [Agents](docs/guides/Agents.md#check-content-with-guardrails).
 - `ModelToolRequest.decoded` decodes the tool arguments received from a provider into a request.
 - `ClaudeCodeWorkspace.home_of` returns the private home of the process within the root of a run.
 - `draive` re-exports haiway's `ConstantDefault`, `ComputedDefault`, `RequirementCondition` and its
     records `RequirementEqual`, `RequirementNotEqual`, `RequirementTextMatch`,
     `RequirementContains`, `RequirementContainsAny`, `RequirementContainedIn`, `RequirementAnd` and
     `RequirementOr`.
+- `TemplatesRepository.resolved` and `TemplatesRepository.resolved_str` resolve a `Template` and
+    record its identifier under the given telemetry attribute; any other content is returned as
+    it is, without rendering braces in plain text.
 
 ### Changed
 
@@ -270,9 +270,6 @@
 - `Conversation.completion(max_iterations=...)` makes the limit of model and tool rounds
     configurable: 32 by default, `None` removes it, a value below 1 raises `ValueError` when the
     stream starts. The limit message names the configured number.
-- `TemplatesRepository.resolved` and `TemplatesRepository.resolved_str` resolve a `Template` and
-    record its identifier under the given telemetry attribute; any other content is returned as
-    it is, without rendering braces in plain text.
 - Internal refactoring: steps, agents and conversation share one model and tools round and one
     default iteration limit; each keeps its own loop, limit exception and telemetry scope names.
     Conversation groups its output with `model_output_blocks`. Image and audio generation share
@@ -316,16 +313,10 @@
     attribute, as other agents do.
 - Sandboxed Claude Code commands on Linux may read `/etc/alternatives`, through which Debian links
     default tools such as `cc`; before, a `cargo` build failed to find its linker.
-- The regex PII detector and safety sanitizer match against a copy of the text folded character by
-    character: invisible format characters (zero-width spaces and joiners, soft hyphens, bidi
-    controls, variation selectors, tag characters) are dropped, space separators and tabs become a
-    space and runs of spaces collapse, decimal digits of every script become ASCII digits, dashes
-    and the minus sign become `-`, and other characters take their NFKC form (full-width forms,
-    ligatures). Superscripts, subscripts, circled numbers, fractions and similar symbols are not
-    folded, so a footnote mark next to a value doesn't hide it. Line breaks are not joined, and
-    look-alike letters of other scripts and combining marks are not mapped. Matches redact or mask
-    the whole original characters they cover, and restore returns the original text. A card number with a doubled space between groups is now a card,
-    and equal values share a placeholder only when written the same.
+- The regex safety sanitizer matches against a copy of the text folded character by character, so
+    invisible characters and variants of spaces, digits, dashes and letters, such as full-width
+    ones, don't hide a match. Masks still replace the original characters. See
+    [Safety](docs/guides/Basics.md#safety) for the exact rules.
 - OpenAI moderation reports every category its API returns, including ones the SDK does not
     declare; a category without a `<name>_threshold` in `OpenAIModerationConfig` follows the
     provider flag.
@@ -342,16 +333,15 @@
     since the previous snapshot.
 - The error of `PostgresAgentMemory` about an unsupported element of a stored snapshot names its
     kind only, it quoted the whole element.
-- The regex PII detector redacts an email address followed by a dash which does not continue its
-    domain (`john@example.com- ok`, `john@example.com—ok`); it was left unredacted.
 - OpenAI moderation of content with nothing to send, such as hidden artifacts only, makes no
     request and returns an empty assessment, as Mistral does; it sent an empty input.
 - Mistral and Ollama treat a resource as text only for the `text/` MIME type, ignoring case and
     parameters, as the safety sanitizer does; any type starting with `text` was inlined before, and
     `Text/Plain` was not. Bedrock guardrails and the Postgres and SurrealDB vector indexes follow
     the same rule.
-- Concurrent turns of one thread of a default agent no longer overwrite each other in a built-in
-    memory instance, and a failed turn no longer loses its finished work.
+- With a default agent which has a memory providing turns, an answer made of tool output
+    (`handling="output"`) which the provider refuses in the next request no longer blocks the
+    thread. The next other message or `discard` replaces it in the history.
 - `PostgresConversationMemory` no longer returns a pagination token, and so an empty next page,
     when the last page holds exactly `limit` turns.
 - `PostgresVectorIndex` search forwards its extra arguments to the query embedding, as the other

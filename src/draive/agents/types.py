@@ -386,12 +386,11 @@ class AgentRequestAccepted(State, serializable=True):
 
     Agents record it only for an answer made of direct output of tools, which no provider has
     seen when it is stored: when the first item of a reply to a request with that answer arrives,
-    whatever happens to the rest of the reply. An answer of the model needs no such record, and
-    neither does a reply whose first item is already the whole output, as recording that output
-    tells the same.
+    whatever happens to the rest of the reply. An empty reply needs no such record, its output is
+    recorded instead.
 
-    It is not a part of the model context nor of the unfinished work, it is about the answer. That
-    answer is not replaced when a later request is rejected, see ``AgentMemoryBeginning``.
+    It is not a part of the model context nor of the unfinished work. ``AgentMemoryRecording``
+    describes how long it is kept, ``AgentMemoryBeginning`` what it changes.
     """
 
 
@@ -938,9 +937,9 @@ class AgentMemoryDiscarding(Protocol):
 
     When the dropped work has an ``AgentRequestRejected``, a refused direct output of tools is
     replaced in the stored context by the rule of closing such work, see ``AgentMemoryBeginning``.
-    Otherwise the refused content would stay there with nothing telling that it was refused.
-    Without such output the stored context does not change. It is one step with dropping the work:
-    when it fails, the work stays with its rejection, so it can be discarded again.
+    Once the work is dropped, nothing else tells that the output was refused. It is one step with
+    dropping the work: when it fails, the work stays with its rejection, so it can be discarded
+    again.
     """
 
     async def __call__(

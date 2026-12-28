@@ -582,22 +582,25 @@ def guardrails_regex_sanitizer(
 
     The sanitizer applies every rule, in order, to every text part and to the text of every
     ``ResourceContent`` with a ``text/*`` MIME type, decoded as UTF-8 the way the model receives
-    it, each rule to the text masked by the rules before it. Rules match against a copy of the
-    text with every character folded on its own: invisible format and default-ignorable
-    characters (zero-width spaces, joiners, soft hyphens, variation selectors, tags) are
-    dropped, space separators and tabs become a space, decimal digits of every script ASCII
-    digits, dashes and the minus sign a hyphen-minus, and other characters their NFKC form
-    (full-width letters and digits, ligatures and other compatibility forms), except
-    superscripts, subscripts and characters that are not letters but would become letters or
-    digits (circled numbers, fractions, roman numerals); runs of spaces collapse into one, line
-    breaks stay. A rule with an accepted match is a violation, a rule whose matches were all
-    rejected by its validator is a near miss; neither has a score. An accepted match of a rule
-    with a mask replaces the whole characters of the original text it came from, matches sharing
-    one character with one mask; the rest of the text stays as written. A masked text resource
-    is re-encoded as UTF-8 with the same MIME type and meta. Each string of an
-    ``ArtifactContent``, keys included, is matched alone the same way but never masked: an
-    accepted match cannot be redacted, whatever the rule. Hidden artifacts, media, other files and
-    references pass unchecked. It logs nothing.
+    it, each rule to the text masked by the rules before it. Each string of an
+    ``ArtifactContent``, keys included, is matched alone the same way. Hidden artifacts, media,
+    other files and references pass unchecked. It logs nothing.
+
+    Rules match against a copy of the text with every character folded on its own: invisible format
+    and default-ignorable characters (zero-width spaces, joiners, soft hyphens, variation
+    selectors, tags) are dropped, space separators and tabs become a space, decimal digits of every
+    script ASCII digits, dashes and the minus sign a hyphen-minus, and other characters their NFKC
+    form (full-width letters and digits, ligatures and other compatibility forms), except
+    superscripts, subscripts and characters that are not letters but would become letters or digits
+    (circled numbers, fractions, roman numerals); runs of spaces collapse into one, line breaks
+    stay.
+
+    A rule with an accepted match is a violation, a rule whose matches were all rejected by its
+    validator is a near miss; neither has a score. An accepted match of a rule with a mask
+    replaces the whole characters of the original text it came from, matches sharing one
+    character with one mask; the rest of the text stays as written. A masked text resource is
+    re-encoded as UTF-8 with the same MIME type and meta. A match in an artifact is never masked,
+    it cannot be redacted whatever the rule.
 
     Parameters
     ----------

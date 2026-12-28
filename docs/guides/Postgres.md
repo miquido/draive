@@ -331,9 +331,9 @@ Storage semantics:
 
 ### Turns
 
-Default agents use the memory in [turns](./Agents.md#3-turns-queued-messages-and-unfinished-work).
-Messages queued by `send` and the work of an unfinished turn are kept in `agent_memory_pending`,
-including those of abandoned threads.
+Agents made with `Agent.generative` or `Agent.from_skill` (default agents) use the memory in
+[turns](./Agents.md#turns). Messages queued by `send` and the work of an unfinished turn are kept in
+`agent_memory_pending`, including those of abandoned threads.
 `PostgresAgentMemory.instance(queue_limit=128, turn_timeout=600.0)` sets how many messages a thread
 can queue and how long a call waits for a turn in seconds; `None` removes either limit.
 
@@ -349,12 +349,12 @@ in seconds. It is disabled by default. The memory also needs a pool connection b
 tools running in parallel hold, otherwise recording a result waits for them and fails after
 `acquire_timeout`. The default `connection_limit` is 1.
 
-A turn operation uses the `PostgresConnection` bound in the context when there is one. Such a
-connection is not supported:
+A turn operation uses the `PostgresConnection` bound in the context when there is one. Do not bind
+one in these two cases:
 
-- when the connection is in an open transaction - nothing is durable and the lock stays held until
-    that transaction ends, and another isolation level is rejected,
-- when a tool, a nested agent or a `send` uses it while another tool of the same turn runs, as one
+- it is in an open transaction: nothing is durable and the lock stays held until that transaction
+    ends, and another isolation level is rejected,
+- a tool, a nested agent or a `send` uses it while another tool of the same turn runs: one
     connection can't run overlapping statements.
 
 Run the agent outside of such a transaction and bind only the pool when its tools use the database.

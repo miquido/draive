@@ -50,7 +50,7 @@ class AgentsGroup:
         Raises
         ------
         ValueError
-            Raised when duplicate or ambiguous agent names or URIs are provided.
+            Raised when agent names or URIs are not unique.
         """
 
         available: MutableMapping[str, Agent] = {}
@@ -102,7 +102,7 @@ class AgentsGroup:
         Raises
         ------
         ValueError
-            Raised when keys differ from identity URIs or names are ambiguous.
+            Raised when agent names are not unique.
         """
         self._agents: Mapping[str, Agent]
         object.__setattr__(

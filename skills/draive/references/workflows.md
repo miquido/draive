@@ -120,7 +120,7 @@ async with ctx.scope("app", *model_state):
   `AgentThread.of(identifier, *, agent_uri=, meta=)` - both identifier and `agent_uri` are
   required. `Agent.noop(identity)` is a placeholder implementation.
 
-### Guardrails of default agents
+### Guardrails of generative and skill agents
 
 `Agent.generative` / `from_skill` take `guardrails=AgentGuardrails(input=(...), tools=(...),
 output=(...))`, ordered guardrails States (see Guardrails below), each getting what the previous one
@@ -134,8 +134,9 @@ nothing is checked; States bound in the scope are not picked up.
   `handling="output"` results run `tools` then `output` and are handled the same way.
 - With `output` guardrails completions are held until they end and answers until checked;
   `output_streaming=True` streams live, so the caller may receive blocked or unredacted text.
-  Direct tool output is held with `tools` ones too. Events are never held. Instructions, metadata, events,
-  reasoning, tool requests, text beside them and stored content are not checked.
+  Output of `handling="output"` tools is also held when there are `tools` guardrails. Events are
+  never held. Instructions, metadata, events, reasoning, tool requests, text beside them and stored
+  content are not checked.
 - Regex PII placeholders (`[EMAIL_1]`) are numbered per content and never restored by the agent.
 - An agent used as a tool hands the parent what it emitted, text beside tool requests unchecked:
   set the parent's `tools`.
@@ -158,12 +159,13 @@ For `generative`/`from_skill` agents with a memory providing turns (`volatile`, 
   as a stopped request and only the new message is answered (with `send` ones the work had taken).
   `await agent.discard(thread=t)` drops them (queued messages and answered history stay).
 - `ModelInputInvalid` before any output of a completion: `resume` and the same message retry the
-  work unchanged, another message leaves out what was added since the last accepted output. Work of
-  messages only is dropped (`send` ones included, not in the history). Work with a model output is
-  closed with the tool results after its last output replaced by an error and messages after it
-  dropped. An answer made of tool output (`handling="output"`, handovers) is replaced in the history
-  the same way when a request is refused before a provider accepted any with it (first reply data);
-  `discard` does that too.
+  work unchanged. Another message leaves out what was added since the last accepted output.
+  - Work of messages only is dropped. `send` ones go too and are not in the history.
+  - Work with a model output is closed. Tool results after its last output are replaced with an
+    error, and messages after it are dropped.
+  - An answer made of tool output (`handling="output"`, handovers) is replaced in the history the
+    same way when a request is refused before a provider accepted any with it (the first reply
+    data). `discard` does that too.
 - `call` makes a new message each time. Retry with `respond` and the same `AgentMessage`; `resume`
   does nothing when the failure came before the message was stored.
   Same `identifier` again: not added twice; once answered -> `AgentMessageHandled` (protection ends
@@ -239,7 +241,9 @@ delegate's output straight to the user (tool `agent_handover(agent, message)`, a
 `answer=false` the model only sends: the message joins the receiver's running turn or starts one in
 the background, owned by the scope the outermost agent was called in; the answer stays in the
 receiver's history. A started turn closes unfinished work of the receiver, does nothing when another
-turn already took the message, and is never retried automatically. The argument exists only when a receiver has a memory with turns. An `AgentIdentity` in the group is a placeholder: calling it
+turn already took the message, and is never retried automatically. The argument exists only when a
+receiver has a memory with turns, or is still a placeholder at the time the tool is created. An
+`AgentIdentity` in the group is a placeholder: calling it
 raises `AgentUnavailable` until `group.bind(agent)` (same URI; unknown URI -> `AgentException`).
 Recreate generated tools after renaming agents.
 

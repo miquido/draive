@@ -68,9 +68,9 @@ class PostgresAgentMemory:
 
     Plain ``recall`` and ``remember`` are lock-free: ``remember`` only inserts,
     so concurrent remembers within the same thread each store their own
-    snapshot and recall picks the latest one by creation timestamp - recorded
-    at statement execution time with microsecond resolution, with the snapshot
-    identifier as a stable tie-break.
+    snapshot and recall picks the latest one by creation timestamp - the time
+    of the statement, or just after the previous snapshot when the clock went
+    back - with the snapshot identifier as a stable tie-break.
 
     Turns additionally store the messages queued for a thread and the items of
     its unfinished turn in ``agent_memory_pending``. Each turn operation runs in
@@ -92,14 +92,12 @@ class PostgresAgentMemory:
     --------
     ```python
     from draive import ctx
-    from haiway.postgres import Postgres
-    from draive.postgres.agent_memory import PostgresAgentMemory
+    from draive.postgres import Postgres, PostgresAgentMemory, PostgresConnectionPool
 
     async def bootstrap_memory() -> None:
-        async with ctx.scope("agent-memory"):
-            # `migrate()` calls `PostgresConnection.execute`, which reads the
-            # active connection from context - it must run with a connection
-            # acquired and bound via `ctx.updating`, not just a pool in scope.
+        pool = PostgresConnectionPool.of(dsn="postgresql://...")
+        async with ctx.scope("agent-memory", disposables=(pool,)):
+            # `migrate()` needs a connection bound in context, not just a pool
             async with Postgres.acquire_connection() as connection:
                 with ctx.updating(connection):
                     await PostgresAgentMemory.migrate()

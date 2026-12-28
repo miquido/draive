@@ -99,9 +99,9 @@ scope, called through their `@statemethod`s, replaceable by fakes in tests.
 - Structured output is a `State` type (its schema is generated from the type); give it field
   `Description`s and a `description=` class keyword rather than prose in the prompt.
 - Tools are typed functions (`@tool`) collected in a `Toolbox`. A tool failure reaches the model as
-  an error result: invalid arguments show the model their message so it can correct the call, any
-  other exception only as a generic "Tool execution failed" - details stay in the logs, so never
-  rely on an exception message to steer the model.
+  an error result. Invalid arguments and a raised `ToolError` show the model their message. Any
+  other exception shows, and logs, only its type. Raise `ToolError` to tell the model what went
+  wrong, never with secrets.
 - Provider extras are optional: `uv add "draive[openai]"`; importing an adapter without its extra
   fails at import time.
 - Unit tests never reach a provider: install a fake model/`State` in `ctx.scope`.

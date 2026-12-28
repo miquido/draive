@@ -468,7 +468,8 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
         Explicit JSON schema for arguments. When omitted, the schema is inferred
         from the wrapped callable signature.
     handling : ModelToolHandling, default="response"
-        Output handling mode used by the toolbox.
+        What happens to the result: ``"response"`` returns it to the model, ``"output"`` streams
+        it to the caller as the final answer and ends the loop.
     execution : ToolExecution, default="inline"
         Execution kind of the tool. ``"inline"`` runs it in the caller's request, ``"task"``
         marks a task tool for an MCP server with tasks. ``Toolbox`` runs both kinds the same way.
@@ -496,8 +497,9 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
     -----
     A call can be interrupted: its turn stops after the model requested it and before its
     response was stored. ``Toolbox.resume``, and agents continuing the turn, run it again when
-    the function uses haiway's ``@retry``, with any arguments and with all of its attempts
-    available again. A call of any other tool is reported to the model as interrupted.
+    the function uses haiway's ``@retry``, with the same arguments and all attempts available.
+    The arguments given to ``@retry`` make no difference. A call of any other tool is reported
+    to the model as interrupted.
 
     A call can be interrupted also after its effect was complete, so a tool with side effects
     has to be idempotent to use ``@retry``, even with a narrow ``catching``.

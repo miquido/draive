@@ -109,7 +109,7 @@ Use `load_env()` during startup when credentials are stored in `.env`.
 
 Guardrails are explicit checks of content. Steps and conversations don't run them, call them where
 your application needs them. The exception is `Agent.generative` and `Agent.from_skill`, which run
-the ones given in their [`guardrails` argument](./Agents.md#4-check-content-with-guardrails). Each
+the ones given in their [`guardrails` argument](./Agents.md#check-content-with-guardrails). Each
 kind is a `State`:
 
 | State                           | Check                         | Modes                                | Returns                      |
@@ -264,8 +264,8 @@ or which is not valid UTF-8, fails the check with `GuardrailsFailure`.
 Artifacts, such as the structured result of an MCP tool, reach the model as JSON text. Each string
 in it, keys included, is checked alone, so a match can't span separate fields. They can't be masked:
 a match in one blocks the content in blocking and redacting mode, and is only recorded in recording
-mode. Hidden artifacts, which never reach the model, images, audio, other files and resource
-references pass unchecked.
+mode. Hidden artifacts pass unchecked, as they never reach the model. Images, audio, other files and
+resource references pass unchecked too.
 
 ```python
 from draive import (

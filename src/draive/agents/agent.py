@@ -231,15 +231,10 @@ class Agent:
             Memory providing the context of each turn and storing its work.
             Defaults to a no-op memory scoped to a single turn. With a memory
             providing turns, as the built-in ones do, turns of a thread run one
-            at a time and each step is stored when it happens. A turn failing
-            with an error or abandoned mid-stream keeps its finished steps.
-            ``resume`` or ``respond`` with the same message continues them,
-            another message closes them and ``discard`` drops them. What the
-            provider rejected is not sent again after another message:
-            messages are dropped and tool results replaced with an error, also
-            those which were the last answer. With any other memory context is
-            remembered only when the turn completes and its output stream is
-            fully consumed. Tools returned by
+            at a time and each step is stored when it happens, so a turn which
+            did not finish can be continued, see ``respond``. With any other
+            memory context is remembered only when the turn completes and its
+            output stream is fully consumed. Tools returned by
             ``memory.prepare`` extend ``tools`` for the duration of the turn,
             replacing provided tools using the same names.
         output : ModelOutputSelection, default="auto"
@@ -342,27 +337,13 @@ class Agent:
         tools : Toolbox | Iterable[Tool], default=Toolbox.empty
             Additional tools available while handling requests.
         memory : AgentMemory, default=AgentMemory.disabled
-            Memory providing the context of each turn and storing its work.
-            Defaults to a no-op memory scoped to a single turn. With a memory
-            providing turns, as the built-in ones do, turns of a thread run one
-            at a time and each step is stored when it happens. A turn failing
-            with an error or abandoned mid-stream keeps its finished steps.
-            ``resume`` or ``respond`` with the same message continues them,
-            another message closes them and ``discard`` drops them. What the
-            provider rejected is not sent again after another message:
-            messages are dropped and tool results replaced with an error, also
-            those which were the last answer. With any other memory context is
-            remembered only when the turn completes and its output stream is
-            fully consumed. Tools returned by
-            ``memory.prepare`` extend ``tools`` for the duration of the turn,
-            replacing provided tools using the same names.
+            Memory providing the context of each turn and storing its work, as
+            in ``generative``.
         output : ModelOutputSelection, default="auto"
             Output selection mode forwarded to model completion.
         guardrails : AgentGuardrails | None, default=None
-            Guardrails run on messages, tool results and final answers. Without
-            them nothing is checked, those bound in the scope are not used. An
-            answer is held until it was checked, unless ``output_streaming`` is
-            set.
+            Guardrails run on messages, tool results and final answers, as in
+            ``generative``.
         meta : Meta | MetaValues | None, default=None
             Additional metadata merged with the skill metadata and attached to
             the created identity, not used with an explicit ``identity``.
@@ -637,15 +618,14 @@ class Agent:
         thread. Repeating a message which was not answered yet continues its unfinished
         work. Any other message closes that work: what was finished stays in the history
         as a stopped request, and only the message and those queued by ``send`` are answered.
+
         When the last attempt at that work failed with ``ModelInputInvalid`` ahead of any
-        output, what the rejected request had after the last output of the model is not sent
-        again. Its messages are dropped, those queued by ``send`` included, and do not stay in
-        the history. Each tool result is replaced there with an error telling the model that
-        it was refused. When the last answer in the history is direct output of tools, such as
-        of a handover, and no provider has begun to reply to a request with it, its tool results
-        are replaced as well, and the answer with a note that it was refused. The message it
-        answered stays an answered one. Only repeating the message or ``resume`` sends all of it
-        once more, unchanged.
+        output, another message also leaves out what no provider has accepted. Messages are
+        dropped, those queued by ``send`` included. Tool results are replaced in the history with
+        an error telling the model that they were refused, and so is an answer made of direct
+        output of tools, such as of a handover; the message it answered stays an answered one.
+        Repeating the message or ``resume`` sends all of it once more, unchanged.
+
         An ``agent.answer`` event precedes each answer of the stream after the first one.
 
         Guardrails of the agent check the message before anything is stored or waited for,
@@ -788,12 +768,12 @@ class Agent:
 
         It waits for a running turn. Messages the unfinished work had taken are dropped
         with it, while the ones still queued and everything already answered are kept.
-        Use it when the stored work should not stay in the history as a stopped request. It is
-        not needed after a provider rejects a request, the next message leaves out on its own
-        what could be the cause. Discarding such a request does the same: direct output of tools
-        which was the last answer and which no provider has accepted is replaced in the history,
-        as ``respond`` describes. Otherwise the history does not change. When it fails, the work
-        stays as it was and can be discarded again.
+        Use it when that work should not stay in the history as a stopped request.
+
+        Work which already has its answer joins the history. After a rejected request an answer
+        made of direct output of tools which no provider has accepted is replaced there, as
+        ``respond`` describes. The history does not change otherwise. When discarding fails, the
+        work stays as it was and can be discarded again.
 
         Parameters
         ----------

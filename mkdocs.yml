@@ -104,6 +104,7 @@ nav:
       - Basic Usage: guides/BasicUsage.md
       - Basic Tools Use: guides/BasicToolsUse.md
       - Agents: guides/Agents.md
+      - Agent Memory: guides/AgentMemory.md
       - Skills: guides/Skills.md
       - Claude Code Agents: guides/ClaudeCode.md
       - Codex Agents: guides/Codex.md

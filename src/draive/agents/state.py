@@ -176,29 +176,26 @@ class AgentMemory(State):
         The history stays in this memory. Unfinished work and queued messages are kept
         by the returned instance, within the process: they are lost when it exits, so
         create the instance once and reuse it within a single event loop. So is the record
-        that a provider has accepted an answer made of direct output of tools: when the reply
-        broke off and the process ended, a request rejected later can still get that answer
-        replaced.
+        that a provider has accepted an answer, see ``AgentRequestAccepted``.
 
         ``recall`` gets the messages, model outputs and tool responses the turn starts
         with, those of unfinished work it continues included. The context it returns has
         to end with them unchanged, whatever it makes of the history before. An answered
         message is refused only as long as that history holds it with its ``identifier``.
+        Queuing a message does not look there, so an answered one is answered again.
 
         ``remember`` gets the whole context of a turn once, when the turn ends. When the
         next turn begins it is also called for work closed by another message, or
         answered but not remembered, with a context recalled for that work. It is not
         called for dropped messages.
 
-        It also gets a history to replace when the provider rejected a request after an
-        answer made of direct output of tools which no provider has accepted, and another
-        message closes that request or ``discard`` drops it. That is the context recalled for
-        the new message, without the message and with the refused output replaced by a note, so
-        it holds nothing new. ``discard`` has no message, ``recall`` gets an empty context then
-        and has to return the history alone. A ``remember`` which only appends what is new has
-        to replace the changed elements as well, or the refused output is recalled and sent
-        again. When any of them fails, the turn does not begin or the work is not discarded,
-        and the next attempt repeats it. ``discard`` calls neither of them in any other case.
+        It also gets the recalled history alone, with nothing new in it, when an answer the
+        provider refused is replaced there, see ``AgentMemoryBeginning``. A ``remember`` which
+        only appends has to replace the changed elements as well, or the refused content is
+        recalled and sent again. To do that, ``discard`` calls ``recall`` with an empty context,
+        which has to return the history alone. It calls them in no other case. When any of them
+        fails, the turn does not begin or the work is not discarded, and the next attempt
+        repeats it.
 
         Parameters
         ----------
@@ -525,12 +522,9 @@ class AgentMemory(State):
         """Take the turn of the thread and resolve the context to work on.
 
         Waits for the turn, then stores the message and returns the stored context
-        with all of the unfinished work. Work on another message is closed first, it
-        stays in the context as a request which was not answered, without the messages
-        and tool results the provider has rejected. An answer made of direct output of tools
-        is replaced in the stored context when the request following it was rejected. The
-        turn has to be ended by ``finish`` or ``release`` afterwards, it is already released
-        when this method raises.
+        with all of the unfinished work. Work on another message is closed first, see
+        ``AgentMemoryBeginning``. The turn has to be ended by ``finish`` or ``release``
+        afterwards, it is already released when this method raises.
         Without turns it recalls the context for the message.
 
         Parameters
@@ -616,19 +610,15 @@ class AgentMemory(State):
         """Store items produced by the turn, or what the provider made of its request.
 
         They are kept as unfinished work until ``finish`` stores the context of the
-        turn or ``discard`` drops them. ``AgentRequestAccepted`` is about the last answer
-        instead: it is kept until the next answer is recorded, recording it again changes
-        nothing. Without turns it has no effect.
+        turn or ``discard`` drops them, except for ``AgentRequestAccepted``, which is about
+        the last answer. Without turns it has no effect.
 
         Parameters
         ----------
         thread : AgentThread
             Executing agent thread scope owning the turn.
         *items : ModelOutput | ModelToolResponse | AgentRequestRejected | AgentRequestAccepted
-            Items to store in the order they were produced. ``AgentRequestRejected`` tells
-            that the provider refused the last request ahead of any output,
-            ``AgentRequestAccepted`` that it began to reply to one with an answer made of
-            direct output of tools, which it did not give itself.
+            Items to store in the order they were produced.
 
         Returns
         -------
@@ -717,7 +707,8 @@ class AgentMemory(State):
         """Queue a message for the current or a later turn of the thread.
 
         It does not wait for the turn and does not start one. A message which is
-        already stored in the thread is not stored again.
+        already stored in the thread is not stored again, except for an answered one
+        with a memory made by ``with_turns``.
 
         Parameters
         ----------
@@ -753,11 +744,10 @@ class AgentMemory(State):
         """Drop the unfinished work of the thread.
 
         Waits for the turn and always releases it. Messages the unfinished work had
-        taken are dropped with it, while queued messages are kept. When the last request
-        of that work was rejected, an answer made of direct output of tools which no
-        provider has accepted is replaced in the stored context, as ``begin`` does with
-        another message. The stored context is not changed otherwise. When it fails, the
-        work stays as it was.
+        taken are dropped with it, while queued messages are kept. The stored context
+        changes only when that work was already answered, or when its last answer was
+        refused by the provider, see ``AgentMemoryDiscarding``. When it fails, the work
+        stays as it was.
 
         Parameters
         ----------
