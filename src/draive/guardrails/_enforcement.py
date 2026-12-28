@@ -1,3 +1,4 @@
+from asyncio import CancelledError
 from collections.abc import Awaitable, Callable
 from typing import Literal
 
@@ -15,6 +16,7 @@ from draive.guardrails.types import (
     GuardrailsUnredactable,
 )
 from draive.multimodal import MultimodalContent
+from draive.utils._tasks import cancellation_requested
 
 __all__ = (
     "enforced_assessment",
@@ -144,7 +146,17 @@ async def _checked[Result](
         _record_verdict("failed", kind=kind, mode=mode)
         raise guardrails_failure(kind, exc, error_type=type(exc).__name__) from None
 
-    except BaseException:
+    except BaseException as exc:
+        if isinstance(exc, CancelledError) and not cancellation_requested():
+            # The backend awaited something cancelled, callers would take it for a cancellation
+            # of their own. Its message could come from the backend.
+            _record_verdict("failed", kind=kind, mode=mode)
+            raise guardrails_failure(
+                kind,
+                RuntimeError("Guardrails backend was cancelled from within"),
+                error_type="CancelledError",
+            ) from None
+
         _record_verdict("cancelled", kind=kind, mode=mode)
         raise
 

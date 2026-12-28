@@ -222,11 +222,24 @@ async def test_moderation_reraises_backend_failure_unchanged(
 
 
 @pytest.mark.asyncio
-async def test_moderation_does_not_swallow_cancellation() -> None:
-    moderation = _moderation(_raising(asyncio.CancelledError()), mode="recording")
+@pytest.mark.parametrize("mode", ("blocking", "recording"))
+async def test_moderation_cancelled_from_within_is_a_failure(
+    mode: GuardrailsMode,
+    verdicts: _Verdicts,
+) -> None:
+    async def cancelled(content: MultimodalContent, /, **extra: Any) -> GuardrailsAssessment:
+        future: asyncio.Future[GuardrailsAssessment] = asyncio.get_running_loop().create_future()
+        future.cancel("secret")
+        return await future
+
+    moderation = _moderation(cancelled, mode=mode)
     async with ctx.scope("test"):
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(GuardrailsFailure) as raised:
             await moderation.check_input("x")
+
+    assert str(raised.value) == "Input moderation guardrails failed: CancelledError"
+    assert "secret" not in str(raised.value.cause)
+    assert [record["guardrails.outcome"] for record in verdicts.attributes] == ["failed"]
 
 
 @pytest.mark.asyncio

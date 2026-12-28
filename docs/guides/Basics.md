@@ -259,8 +259,13 @@ covers, and the rest of the text stays as written.
 
 File parts with a `text/*` MIME type are read as UTF-8, the way the model receives them, checked
 like text, and masked in redacting mode. A text file declaring a charset other than UTF-8 or ASCII,
-or which is not valid UTF-8, fails the check with `GuardrailsFailure`. Images, audio, other files,
-resource references and artifacts pass unchecked.
+or which is not valid UTF-8, fails the check with `GuardrailsFailure`.
+
+Artifacts, such as the structured result of an MCP tool, reach the model as JSON text. Each string
+in it, keys included, is checked alone, so a match can't span separate fields. They can't be masked:
+a match in one blocks the content in blocking and redacting mode, and is only recorded in recording
+mode. Hidden artifacts, which never reach the model, images, audio, other files and resource
+references pass unchecked.
 
 ```python
 from draive import (

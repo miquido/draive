@@ -1,10 +1,9 @@
-from asyncio import CancelledError
 from collections.abc import Sequence
 from typing import Final, Literal
 
 from haiway import ctx
 
-from draive.agents.types import AgentException, AgentGuardrail, AgentGuardrails
+from draive.agents.types import AgentGuardrail, AgentGuardrails
 from draive.guardrails import (
     GuardrailsException,
     GuardrailsFailure,
@@ -15,7 +14,6 @@ from draive.guardrails import (
 )
 from draive.models import ModelOutput, ModelToolHandling, ModelToolRequest, ModelToolResponse
 from draive.multimodal import MultimodalContent
-from draive.utils._tasks import cancellation_requested
 
 __all__ = (
     "checked_content",
@@ -41,26 +39,13 @@ async def checked_content(
     moderation: Literal["input", "output"],
 ) -> MultimodalContent:
     # Gives the content to use onward or raises, each guardrail gets what the previous one gave.
-    try:
-        for guardrail in guardrails:
-            if not content.parts:
-                break  # there is nothing to check
+    for guardrail in guardrails:
+        if not content.parts:
+            break  # there is nothing to check
 
-            content = await _checked_by(guardrail, content, moderation=moderation)
+        content = await _checked_by(guardrail, content, moderation=moderation)
 
-        return content
-
-    except CancelledError:
-        if cancellation_requested():
-            raise  # actual cancellation of the call, propagate
-
-        # The backend awaited something cancelled. Merged streams of tools take it for an end of
-        # their source, the result would be lost. Its message could come from the backend.
-        raise GuardrailsFailure(
-            "Guardrails were cancelled from within",
-            cause=AgentException("Guardrails were cancelled from within"),
-            meta={"error_type": "CancelledError"},
-        ) from None
+    return content
 
 
 async def _checked_by(
