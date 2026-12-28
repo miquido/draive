@@ -980,15 +980,18 @@ async def test_task_id_of_another_server_name_does_not_cancel_the_job() -> None:
 @pytest.mark.asyncio
 async def test_update_of_a_working_task_is_acknowledged_and_changes_nothing() -> None:
     name = server_name()
+    started = asyncio.Event()
     release = asyncio.Event()
 
     @tool(execution="task")
     async def waiting() -> str:
+        started.set()
         await release.wait()
         return "done"
 
     async with hosted(tasks_server(name, waiting), store=InMemoryJobsStore()) as url:
         created = await create(url, "waiting")
+        await asyncio.wait_for(started.wait(), 5)  # starting updates the task
         before = await get(url, created["taskId"])
         acknowledged = result_of(
             await post(
