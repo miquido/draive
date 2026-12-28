@@ -685,6 +685,25 @@ decorators made with `functools.wraps`, like haiway's `@timeout`, can be placed 
 they do is repeated too. For a tool streaming its output, an async generator, running again after an
 interruption is the only effect of `@retry`: a failing stream is not retried.
 
+When only a part of the work is safe to repeat, put `@retry` on a function doing that part instead
+of the tool. An interrupted call is then reported, and the effect is never repeated on its own:
+
+```python
+from draive import retry, tool
+
+
+@retry(limit=2, catching=ConnectionError)
+async def recipient_address(customer: str) -> str:
+    return await customers.address(customer)  # only reads, safe to repeat
+
+
+@tool
+async def send_email(customer: str, text: str) -> str:
+    """Send an email to a customer."""
+    await mailbox.send(await recipient_address(customer), text)
+    return "The email was sent"
+```
+
 ### Discard Unfinished Work
 
 `discard(thread=...)` waits for a running turn and drops the unfinished work of the thread, along
