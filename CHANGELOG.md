@@ -324,6 +324,9 @@
     provider flag.
 - `OpenAIRealtimeConfig.input_parameters` and `output_parameters` are optional, and the API
     defaults apply to what is left out.
+- The extras require newer packages: openai 3.76 (`openai`, `openai_realtime`, `vllm`), anthropic
+    2.25, mistralai 3.14, google-genai 3.12, qdrant-client 1.21, starlette 1.11, fastapi 0.169 and,
+    for `mcp`, uvicorn 0.58. The package is built with `uv_build` 0.14.
 - The design specifications (`specs/`) are removed.
 
 ### Fixed
