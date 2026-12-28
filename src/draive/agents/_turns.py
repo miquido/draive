@@ -25,13 +25,14 @@ from draive.models._context import (
     context_continuation,
     context_merged,
     interruption_response,
+    is_interruption,
+    only_content_parts,
 )
 from draive.models.types import (
     ModelContext,
     ModelContextElement,
     ModelInput,
     ModelOutput,
-    ModelToolRequest,
     ModelToolResponse,
 )
 from draive.multimodal import MultimodalContent, MultimodalContentPart
@@ -43,6 +44,7 @@ __all__ = (
     "AgentTurnsGate",
     "BackgroundStart",
     "JournalItem",
+    "StoredThread",
     "TurnBegun",
     "TurnNeedless",
     "TurnRefused",
@@ -67,6 +69,15 @@ DEFAULT_TURN_TIMEOUT: Final[float] = 600.0
 
 # What unfinished work is stored as. Contexts are made only of its context items.
 type JournalItem = ContextItem | AgentRequestRejected
+
+
+class StoredThread(NamedTuple):
+    snapshot: ModelContext
+    journal: Sequence[JournalItem] = ()  # belongs to the current turn once it began
+    queue: Sequence[ModelInput] = ()
+    message: ModelInput | None = None  # the one of the journal which was never queued
+    accepted: bool = False  # AgentRequestAccepted was recorded and no answer since
+
 
 # Texts are only for the model, closed work is recognized by the metadata. The output keeps
 # the roles alternating and leaves nothing to answer.
@@ -477,6 +488,20 @@ class TurnBegun(NamedTuple):
         added: Sequence[ModelInput] = () if self.message is None else (self.message,)
         return (*self.journal, *self.taken, *added)
 
+    def stored(
+        self,
+        previous: StoredThread,
+        /,
+    ) -> StoredThread:
+        """What the thread is stored as once the turn began."""
+        return StoredThread(
+            snapshot=self.snapshot,
+            journal=self.work,
+            queue=() if self.taken else previous.queue,
+            message=previous.message if self.message is None else self.message,
+            accepted=previous.accepted,
+        )
+
 
 class WorkDiscarded(NamedTuple):
     snapshot: ModelContext
@@ -485,15 +510,11 @@ class WorkDiscarded(NamedTuple):
 
 
 def turn_beginning(
-    snapshot: ModelContext,
-    journal: Sequence[JournalItem],
-    queue: Sequence[ModelInput],
+    stored: StoredThread,
     message: ModelInput | None,
     /,
     *,
     thread: AgentThread,
-    own: ModelInput | None,  # the one of the journal which did not come from the queue
-    accepted: bool,  # a provider has accepted the last answer
 ) -> TurnBegun | TurnRefused | TurnNeedless:
     """Decide what beginning a turn changes, memories only store it.
 
@@ -501,15 +522,15 @@ def turn_beginning(
     """
     if message is None and (started_by := BackgroundStart.message_of(thread)) is not None:
         # answered as any given message, what makes it differ is only that it is already queued
-        message = next((item for item in queue if _is_message(item, started_by)), None)
+        message = next((item for item in stored.queue if _is_message(item, started_by)), None)
         if message is None:
             return TurnNeedless()
 
-    snapshot, journal = answered_split(snapshot, journal)
+    snapshot, journal = answered_split(stored.snapshot, stored.journal)
     # a rejection is only how the last attempt ended, the next one can end otherwise
     work: Sequence[ContextItem] = _without_rejection(journal)
     if message is None:
-        return TurnBegun(snapshot, work, queue, None)
+        return TurnBegun(snapshot, work, stored.queue, None)
 
     identifier: str | None = message_identifier(message)
     if identifier is not None:
@@ -525,19 +546,19 @@ def turn_beginning(
     if len(work) < len(journal):
         # a message which is already in the history repeats the rejected request
         if identifier is None or not is_stored(identifier, snapshot):
-            snapshot, refused = _refused_answer(snapshot, journal, accepted=accepted)
+            snapshot, refused = _refused_answer(snapshot, journal, accepted=stored.accepted)
 
         work, dropped = _without_rejected(work)
 
     # another message does not continue the work, messages which were only sent wait again
     sent: Sequence[ModelInput] = tuple(
-        item for item in work if isinstance(item, ModelInput) and item is not own
+        item for item in work if isinstance(item, ModelInput) and item is not stored.message
     )
     closed: Sequence[ContextItem] = tuple(
-        item for item in work if not isinstance(item, ModelInput) or item is own
+        item for item in work if not isinstance(item, ModelInput) or item is stored.message
     )
     snapshot = _closed(snapshot, closed)
-    taken: Sequence[ModelInput] = (*sent, *queue)
+    taken: Sequence[ModelInput] = (*sent, *stored.queue)
     if identifier is not None and is_stored(identifier, chain(snapshot, taken)):
         message = None
 
@@ -553,15 +574,12 @@ def turn_beginning(
 
 
 def work_discarding(
-    snapshot: ModelContext,
-    journal: Sequence[JournalItem],
+    stored: StoredThread,
     /,
-    *,
-    accepted: bool,  # a provider has accepted the last answer
 ) -> WorkDiscarded:
     """Decide what discarding the work changes, memories only store it."""
-    snapshot, journal = answered_split(snapshot, journal)
-    snapshot, refused = _refused_answer(snapshot, journal, accepted=accepted)
+    snapshot, journal = answered_split(stored.snapshot, stored.journal)
+    snapshot, refused = _refused_answer(snapshot, journal, accepted=stored.accepted)
     return WorkDiscarded(snapshot, dropped=len(_without_rejection(journal)), refused=refused)
 
 
@@ -577,7 +595,7 @@ def _refused_answer(
     journal: Sequence[JournalItem],  # without its answered part
     /,
     *,
-    accepted: bool,
+    accepted: bool,  # a provider has accepted the last answer
 ) -> tuple[ModelContext, RefusedAnswer | None]:
     # An output of the unfinished work requests tools, so it comes from a provider which has
     # accepted all that was before it.
@@ -664,13 +682,7 @@ def _is_tool_output(
 ) -> bool:
     # Only content of tools is stamped with a request. The one it names is not looked up, a memory
     # can recall the answer without the round it comes from.
-    parts: MutableSequence[MultimodalContentPart] = []
-    for block in output.output:
-        if not isinstance(block, MultimodalContent):
-            return False
-
-        parts.extend(block.parts)
-
+    parts: Sequence[MultimodalContentPart] = only_content_parts(output)
     return bool(parts) and all("request" in part.meta for part in parts)
 
 
@@ -693,10 +705,7 @@ def _without_result(
     response: ModelToolResponse,
     /,
 ) -> ModelToolResponse:
-    interrupted: ModelToolResponse = interruption_response(
-        ModelToolRequest.of(response.identifier, tool=response.tool)
-    )
-    if response == interrupted:  # its text is fixed, and there was no result
+    if is_interruption(response):  # its text is fixed, and there was no result
         return response
 
     return ModelToolResponse.of(

@@ -27,7 +27,7 @@ from draive.models._context import (
     ContextContinuation,
     context_continuation,
     context_merged,
-    interruption_response,
+    is_interruption,
 )
 from draive.models.types import (
     ModelContext,
@@ -178,7 +178,7 @@ class _Turn:
         /,
     ) -> ModelToolResponse:
         # checked ahead of recording, checks of parallel tools do not wait for each other
-        if response != interruption_response(request):  # its text is fixed
+        if not is_interruption(response):  # its text is fixed
             response = await checked_response(
                 self._guardrails,
                 request,

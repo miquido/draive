@@ -1,13 +1,14 @@
 from collections import OrderedDict
 from collections.abc import MutableSequence, Sequence
 from itertools import chain, islice
-from typing import Any, NamedTuple, final
+from typing import Any, final
 from uuid import UUID
 
 from draive.agents._turns import (
     AgentQueueLimit,
     AgentTurnsGate,
     JournalItem,
+    StoredThread,
     TurnBegun,
     TurnNeedless,
     TurnRefused,
@@ -48,15 +49,6 @@ __all__ = (
 )
 
 
-class _VolatileThread(NamedTuple):
-    # replaced as a whole, so each operation takes effect at once or not at all
-    snapshot: ModelContext
-    journal: Sequence[JournalItem] = ()  # belongs to the current turn once it began
-    queue: Sequence[ModelInput] = ()
-    message: ModelInput | None = None  # the one of the journal which was never queued
-    accepted: bool = False  # AgentRequestAccepted was recorded and no answer since
-
-
 @final
 class VolatileThreads:
     """Threads of a volatile ``AgentMemory``, its methods are the memory callables.
@@ -84,11 +76,12 @@ class VolatileThreads:
             raise ValueError("threads_limit must be a positive integer")
 
         self._gate: AgentTurnsGate = AgentTurnsGate(timeout=turn_timeout)
-        self._initial: _VolatileThread = _VolatileThread(snapshot=tuple(initial))
+        self._initial: StoredThread = StoredThread(snapshot=tuple(initial))
         self._threads_limit: int | None = threads_limit
         self._queue_limit: AgentQueueLimit = AgentQueueLimit(queue_limit)
-        # least recently used first
-        self._threads: OrderedDict[tuple[str, UUID], _VolatileThread] = OrderedDict()
+        # Least recently used first. A thread is replaced as a whole, so each operation takes effect
+        # at once or not at all.
+        self._threads: OrderedDict[tuple[str, UUID], StoredThread] = OrderedDict()
 
     @property
     def turns(self) -> AgentMemoryTurns:
@@ -148,16 +141,8 @@ class VolatileThreads:
         message: ModelInput | None,
     ) -> ModelContext:
         self._gate.ensure_owned(thread)
-        stored: _VolatileThread = self.stored(thread)
-        match turn_beginning(
-            stored.snapshot,
-            stored.journal,
-            stored.queue,
-            message,
-            thread=thread,
-            own=stored.message,
-            accepted=stored.accepted,
-        ):
+        stored: StoredThread = self.stored(thread)
+        match turn_beginning(stored, message, thread=thread):
             case TurnNeedless():
                 return ()
 
@@ -169,12 +154,7 @@ class VolatileThreads:
                 raise message_handled(thread, refused.identifier)
 
             case TurnBegun() as begun:
-                queue: Sequence[ModelInput] = () if begun.taken else stored.queue
-                own: ModelInput | None = stored.message if begun.message is None else begun.message
-                self._store(
-                    thread,
-                    _VolatileThread(begun.snapshot, begun.work, queue, own, stored.accepted),
-                )
+                self._store(thread, begun.stored(stored))
                 log_begun(thread, begun)
                 return context_merged(begun.snapshot, begun.work)
 
@@ -183,7 +163,7 @@ class VolatileThreads:
         thread: AgentThread,
     ) -> Sequence[ModelInput]:
         self._gate.ensure_owned(thread)
-        stored: _VolatileThread = self.stored(thread)
+        stored: StoredThread = self.stored(thread)
         self._store(thread, stored._replace(journal=(*stored.journal, *stored.queue), queue=()))
         return stored.queue
 
@@ -193,7 +173,7 @@ class VolatileThreads:
         *items: ModelOutput | ModelToolResponse | AgentRequestRejected | AgentRequestAccepted,
     ) -> None:
         self._gate.ensure_owned(thread)
-        stored: _VolatileThread = self.stored(thread)
+        stored: StoredThread = self.stored(thread)
         added: MutableSequence[JournalItem] = []
         accepted: bool = stored.accepted
         for item in items:
@@ -215,11 +195,11 @@ class VolatileThreads:
         context: ModelContext,
     ) -> Sequence[ModelInput]:
         self._gate.ensure_owned(thread)
-        stored: _VolatileThread = self.stored(thread)
+        stored: StoredThread = self.stored(thread)
         queue: Sequence[ModelInput] = stored.queue
         self._store(
             thread,
-            _VolatileThread(snapshot=tuple(context), journal=queue, accepted=stored.accepted),
+            StoredThread(snapshot=tuple(context), journal=queue, accepted=stored.accepted),
         )
         if not queue:
             self._gate.release(thread)
@@ -232,7 +212,7 @@ class VolatileThreads:
         thread: AgentThread,
         message: ModelInput,
     ) -> None:
-        stored: _VolatileThread = self.stored(thread)
+        stored: StoredThread = self.stored(thread)
         identifier: str | None = message_identifier(message)
         if identifier is None or not is_stored(
             identifier,
@@ -250,15 +230,11 @@ class VolatileThreads:
         thread: AgentThread,
     ) -> None:
         self._gate.ensure_owned(thread)
-        stored: _VolatileThread = self.stored(thread)
-        discarded: WorkDiscarded = work_discarding(
-            stored.snapshot,
-            stored.journal,
-            accepted=stored.accepted,
-        )
+        stored: StoredThread = self.stored(thread)
+        discarded: WorkDiscarded = work_discarding(stored)
         self._store(
             thread,
-            _VolatileThread(discarded.snapshot, queue=stored.queue, accepted=stored.accepted),
+            StoredThread(discarded.snapshot, queue=stored.queue, accepted=stored.accepted),
         )
         self._evict(thread)
         log_discarded(thread, discarded)
@@ -272,15 +248,15 @@ class VolatileThreads:
     def stored(
         self,
         thread: AgentThread,
-    ) -> _VolatileThread:
+    ) -> StoredThread:
         return self._threads.get(_key(thread), self._initial)
 
     def replace(
         self,
         thread: AgentThread,
-        known: _VolatileThread,
-        changed: _VolatileThread,
-    ) -> _VolatileThread:
+        known: StoredThread,
+        changed: StoredThread,
+    ) -> StoredThread:
         """Replace what was known before a suspension, keeping messages queued since then."""
         added: Sequence[ModelInput] = tuple(
             message
@@ -289,7 +265,7 @@ class VolatileThreads:
             if (identifier := message_identifier(message)) is None
             or not is_stored(identifier, changed.journal)
         )
-        current: _VolatileThread = changed._replace(queue=(*changed.queue, *added))
+        current: StoredThread = changed._replace(queue=(*changed.queue, *added))
         if current.snapshot or current.journal or current.queue or current.accepted:
             self._threads[_key(thread)] = current
 
@@ -301,7 +277,7 @@ class VolatileThreads:
     def _store(
         self,
         thread: AgentThread,
-        stored: _VolatileThread,
+        stored: StoredThread,
     ) -> None:
         # a thread equal to an unknown one takes no space
         if stored == self._initial:
@@ -390,15 +366,9 @@ class RecalledThreads:
         message: ModelInput | None,
     ) -> ModelContext:
         self._pending.ensure_owned(thread)
-        stored: _VolatileThread = self._pending.stored(thread)
+        stored: StoredThread = self._pending.stored(thread)
         beginning: TurnBegun | TurnRefused | TurnNeedless = turn_beginning(
-            stored.snapshot,
-            stored.journal,
-            stored.queue,
-            message,
-            thread=thread,
-            own=stored.message,
-            accepted=stored.accepted,
+            stored, message, thread=thread
         )
         if isinstance(beginning, TurnNeedless):
             return ()
@@ -451,13 +421,7 @@ class RecalledThreads:
         self._pending.replace(
             thread,
             stored,
-            _VolatileThread(
-                snapshot=(),
-                journal=beginning.work,
-                queue=() if beginning.taken else stored.queue,
-                message=stored.message if beginning.message is None else beginning.message,
-                accepted=stored.accepted,
-            ),
+            beginning.stored(stored)._replace(snapshot=()),
         )
         if not beginning.snapshot:
             log_begun(thread, beginning)
@@ -470,7 +434,7 @@ class RecalledThreads:
         context: ModelContext,
     ) -> Sequence[ModelInput]:
         self._pending.ensure_owned(thread)
-        stored: _VolatileThread = self._pending.stored(thread)
+        stored: StoredThread = self._pending.stored(thread)
         if stored.journal and stored.queue:
             # remembered once the whole turn ends, remembering can add to what it did before
             return await self._pending.receive(thread)
@@ -479,7 +443,7 @@ class RecalledThreads:
             await self._remembering(thread, context)
             # a message sent meanwhile waits for the next turn, this one has already ended
             self._pending.replace(
-                thread, stored, _VolatileThread(snapshot=(), accepted=stored.accepted)
+                thread, stored, StoredThread(snapshot=(), accepted=stored.accepted)
             )
 
         self._pending.release(thread)
@@ -490,12 +454,8 @@ class RecalledThreads:
         thread: AgentThread,
     ) -> None:
         self._pending.ensure_owned(thread)
-        stored: _VolatileThread = self._pending.stored(thread)
-        discarded: WorkDiscarded = work_discarding(
-            stored.snapshot,
-            stored.journal,
-            accepted=stored.accepted,
-        )
+        stored: StoredThread = self._pending.stored(thread)
+        discarded: WorkDiscarded = work_discarding(stored)
         if discarded.refused == "unknown":
             # ahead of dropping the work, a failure leaves it with its rejection
             await self._withheld(thread, await self._recalling(thread, ()))

@@ -21,6 +21,7 @@ from draive.agents._turns import (
     AgentQueueLimit,
     AgentTurnsGate,
     JournalItem,
+    StoredThread,
     TurnBegun,
     TurnNeedless,
     TurnRefused,
@@ -306,23 +307,9 @@ class _PostgresThreads:
     ) -> ModelContext:
         self._gate.ensure_owned(thread)
         async with _locked_transaction(thread) as connection:
-            stored: ModelContext = await _latest_snapshot(connection, thread)
-            journal, queue, accepted = await _pending(connection, thread)
+            stored, journal = await _stored_thread(connection, thread)
             beginning: TurnBegun | TurnRefused | TurnNeedless = turn_beginning(
-                stored,
-                tuple(row.item for row in journal),
-                queue,
-                message,
-                thread=thread,
-                own=next(
-                    (
-                        row.item
-                        for row in journal
-                        if isinstance(row.item, ModelInput) and not row.sent
-                    ),
-                    None,
-                ),
-                accepted=accepted,
+                stored, message, thread=thread
             )
             if isinstance(beginning, TurnNeedless):
                 return ()
@@ -331,7 +318,7 @@ class _PostgresThreads:
                 connection,
                 thread,
                 journal,
-                stored,
+                stored.snapshot,
                 beginning.snapshot,
                 beginning.work if isinstance(beginning, TurnBegun) else beginning.journal,
             )
@@ -497,14 +484,11 @@ class _PostgresThreads:
     ) -> None:
         self._gate.ensure_owned(thread)
         async with _locked_transaction(thread) as connection:
-            stored: ModelContext = await _latest_snapshot(connection, thread)
-            journal, _, accepted = await _pending(connection, thread)
-            discarded: WorkDiscarded = work_discarding(
-                stored,
-                tuple(row.item for row in journal),
-                accepted=accepted,
+            stored, journal = await _stored_thread(connection, thread)
+            discarded: WorkDiscarded = work_discarding(stored)
+            await _move_settled(
+                connection, thread, journal, stored.snapshot, discarded.snapshot, ()
             )
-            await _move_settled(connection, thread, journal, stored, discarded.snapshot, ())
 
         log_discarded(thread, discarded)
 
@@ -569,12 +553,13 @@ async def _move_settled(
         )
 
 
-async def _pending(
+async def _stored_thread(
     connection: PostgresConnection,
     thread: AgentThread,
     /,
-) -> tuple[Sequence[_JournalRow], Sequence[ModelInput], bool]:
-    """Unfinished work and the queue, in order, and whether the last answer was accepted."""
+) -> tuple[StoredThread, Sequence[_JournalRow]]:
+    """The thread and rows of its journal, holding the very same items in the same order."""
+    snapshot: ModelContext = await _latest_snapshot(connection, thread)
     rows: Sequence[PostgresRow] = await connection.fetch(
         """
         SELECT
@@ -636,7 +621,19 @@ async def _pending(
             )
         )
 
-    return (journal, queue, accepted)
+    return (
+        StoredThread(
+            snapshot=snapshot,
+            journal=tuple(row.item for row in journal),
+            queue=queue,
+            message=next(
+                (row.item for row in journal if isinstance(row.item, ModelInput) and not row.sent),
+                None,
+            ),
+            accepted=accepted,
+        ),
+        journal,
+    )
 
 
 async def _delete_acceptance(

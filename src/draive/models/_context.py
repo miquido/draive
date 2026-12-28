@@ -26,6 +26,8 @@ __all__ = (
     "context_merged",
     "context_pairing",
     "interruption_response",
+    "is_interruption",
+    "only_content_parts",
 )
 
 type ContextItem = ModelInput | ModelOutput | ModelToolResponse
@@ -71,6 +73,24 @@ def interruption_response(request: ModelToolRequest, /) -> ModelToolResponse:
         status="error",
         content=_INTERRUPTION_CONTENT,
     )
+
+
+def is_interruption(response: ModelToolResponse, /) -> bool:
+    return response == interruption_response(
+        ModelToolRequest.of(response.identifier, tool=response.tool)
+    )
+
+
+def only_content_parts(output: ModelOutput, /) -> Sequence[MultimodalContentPart]:
+    # empty also when the output has any block other than content
+    parts: MutableSequence[MultimodalContentPart] = []
+    for block in output.output:
+        if not isinstance(block, MultimodalContent):
+            return ()
+
+        parts.extend(block.parts)
+
+    return parts
 
 
 def context_merged(
@@ -363,11 +383,5 @@ def _is_direct_output(
 ) -> bool:
     # built by the tools round from the content of tools, stamped with their request
     identifiers: Sequence[str] = tuple(request.identifier for request in requests)
-    parts: MutableSequence[MultimodalContentPart] = []
-    for block in output.output:
-        if not isinstance(block, MultimodalContent):
-            return False
-
-        parts.extend(block.parts)
-
+    parts: Sequence[MultimodalContentPart] = only_content_parts(output)
     return bool(parts) and all(part.meta.get("request") in identifiers for part in parts)
