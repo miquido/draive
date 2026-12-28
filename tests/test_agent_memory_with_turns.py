@@ -2,6 +2,7 @@
 
 import logging
 from asyncio import Event, create_task, timeout
+from collections.abc import Awaitable, Callable, MutableSequence
 from typing import Any
 from uuid import uuid4
 
@@ -11,13 +12,16 @@ from haiway import State, ctx
 from draive.agents import (
     AgentMemory,
     AgentMessageHandled,
+    AgentRequestRejected,
     AgentThread,
 )
-from draive.agents._turns import REJECTED_REQUEST
 from draive.models import ModelContext, ModelInput, ModelInputInvalid
 from draive.multimodal import MultimodalContent
+from tests._agent_memory import direct_output, requesting
+from tests._agent_memory import response as tool_response
 from tests._agent_turns import (
     BLOCK,
+    REFUSED_ANSWER,
     Appending,
     Interruption,
     ScriptedModel,
@@ -29,6 +33,7 @@ from tests._agent_turns import (
     element,
     message,
     probe,
+    refused,
     rejection,
     text,
 )
@@ -184,7 +189,7 @@ async def test_drop_is_logged_when_the_turn_does_not_begin(
         await memory.record(execution, answer("done"))
         await memory.enqueue(execution, rejected)
         await memory.receive(execution)
-        await memory.record(execution, REJECTED_REQUEST)
+        await memory.record(execution, AgentRequestRejected())
         memory.release(execution)
         with pytest.raises(Interruption):
             await memory.begin(execution, new)
@@ -193,6 +198,195 @@ async def test_drop_is_logged_when_the_turn_does_not_begin(
         history.unavailable = False
         assert await memory.begin(execution, new) == (first, answer("done"), new)
         assert len([r for r in caplog.records if "Dropped" in r.getMessage()]) == 1
+
+
+class _Refused:
+    """A remembered answer made of tool output and a message refused right after it."""
+
+    def __init__(self) -> None:
+        self.storage = Appending()
+        self.remembered: MutableSequence[ModelContext] = []
+        self.remembering: Callable[[], Awaitable[None]] = self._nothing
+        self.execution = probe(uuid4())
+        self.memory = AgentMemory(
+            recalling=self.storage.recalling, remembering=self._remember
+        ).with_turns()
+        self.first, self.rejected, self.new, self.late = (
+            element(message(name, self.execution.identifier))
+            for name in ("first", "rejected", "new", "late")
+        )
+        self.kept: ModelContext = (self.first, requesting("a"))
+        self.unseen: ModelContext = (
+            *self.kept,
+            ModelInput.of(tool_response("a")),
+            direct_output("a"),
+        )
+        self.withheld: ModelContext = (
+            *self.kept,
+            ModelInput.of(refused(*requesting("a").tool_requests)),
+            REFUSED_ANSWER,
+        )
+
+    async def _nothing(self) -> None:
+        pass
+
+    async def _remember(self, thread: AgentThread, context: ModelContext, **extra: Any) -> None:
+        await self.remembering()
+        await self.storage.remembering(thread, context)
+        self.remembered.append(context)
+
+    async def refuse(self) -> None:
+        await self.memory.begin(self.execution, self.first)
+        await self.memory.record(self.execution, requesting("a"), tool_response("a"))
+        await self.memory.record(self.execution, direct_output("a"))
+        assert await self.memory.finish(self.execution, self.unseen) == ()
+        await self.memory.begin(self.execution, self.rejected)
+        await self.memory.record(self.execution, AgentRequestRejected())
+        self.memory.release(self.execution)
+        assert self.remembered == [self.unseen]
+        self.remembered.clear()
+
+
+# the edited history is remembered once and alone, the turn remembers the rest when it ends
+@pytest.mark.asyncio
+async def test_withheld_answer_is_remembered_before_the_turn() -> None:
+    refusal = _Refused()
+    await refusal.refuse()
+    refusal.storage.recalls.clear()
+    context = await refusal.memory.begin(refusal.execution, refusal.new)
+    assert context == (*refusal.withheld, refusal.new)
+    assert refusal.remembered == [refusal.withheld]
+    assert refusal.storage.recalls == [(refusal.new,)]
+    await refusal.memory.record(refusal.execution, answer("done"))
+    await refusal.memory.finish(refusal.execution, (*context, answer("done")))
+    assert refusal.remembered == [refusal.withheld, (*context, answer("done"))]
+    assert refusal.storage.elements[refusal.execution.identifier] == [*context, answer("done")]
+
+
+# the rejected message and its rejection stay, so the next attempt does the same
+@pytest.mark.parametrize("failing", ["recall", "remember"])
+@pytest.mark.parametrize("following", ["new", "rejected"])
+@pytest.mark.asyncio
+async def test_failure_to_withhold_an_answer_is_repeated(
+    failing: str,
+    following: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    refusal = _Refused()
+    async with ctx.scope("test"):
+        await refusal.refuse()
+        refusal.storage.unavailable = failing == "recall"
+        refusal.storage.failing = failing == "remember"
+        with pytest.raises(Interruption):
+            await refusal.memory.begin(refusal.execution, refusal.new)
+
+        with pytest.raises(Interruption):
+            await refusal.memory.begin(refusal.execution, refusal.new)
+
+        assert refusal.storage.elements[refusal.execution.identifier] == [*refusal.unseen]
+        assert not [r for r in caplog.records if "Withheld" in r.getMessage()]
+        refusal.storage.unavailable = refusal.storage.failing = False
+        if following == "rejected":  # repeated unchanged, the failed turns left it in place
+            context = await refusal.memory.begin(refusal.execution, refusal.rejected)
+            assert context == (*refusal.unseen, refusal.rejected)
+            assert refusal.remembered == []
+            return
+
+        context = await refusal.memory.begin(refusal.execution, refusal.new)
+        assert context == (*refusal.withheld, refusal.new)
+        assert refusal.remembered == [refusal.withheld]
+        assert len([r for r in caplog.records if "Withheld" in r.getMessage()]) == 1
+
+
+@pytest.mark.asyncio
+async def test_message_sent_while_an_answer_is_withheld_stays_queued() -> None:
+    refusal = _Refused()
+    await refusal.refuse()
+
+    async def send() -> None:
+        await refusal.memory.enqueue(refusal.execution, refusal.late)
+
+    refusal.remembering = send
+    context = await refusal.memory.begin(refusal.execution, refusal.new)
+    assert context == (*refusal.withheld, refusal.new)
+    assert await refusal.memory.receive(refusal.execution) == (refusal.late,)
+
+
+# also when it was queued again, as the queue does not know the history
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("remembered", [False, True])
+@pytest.mark.asyncio
+async def test_answered_message_does_not_edit_the_history(queued: bool, remembered: bool) -> None:
+    refusal = _Refused()
+    old = element(message("old", refusal.execution.identifier))
+    refusal.kept, refusal.unseen = (
+        (old, answer("old"), *context) for context in (refusal.kept, refusal.unseen)
+    )
+    execution, memory = refusal.execution, refusal.memory
+    known = refusal.unseen if remembered else refusal.unseen[:2]
+    await memory.recall(execution, ())
+    await memory.remember(execution, known)
+    if not remembered:  # the answer is only in the work, the message answered before it is not
+        await memory.begin(execution, refusal.first)
+        await memory.record(execution, requesting("a"), tool_response("a"), direct_output("a"))
+        await memory.enqueue(execution, refusal.rejected)
+        await memory.receive(execution)
+
+    else:
+        await memory.begin(execution, refusal.rejected)
+
+    await memory.record(execution, AgentRequestRejected())
+    memory.release(execution)
+    if queued:
+        await memory.enqueue(execution, old)
+
+    refusal.remembered.clear()
+    with pytest.raises(AgentMessageHandled):
+        await memory.begin(execution, old)
+
+    assert refusal.remembered == []
+    assert await memory.begin(execution, None) == (
+        *refusal.unseen,
+        refusal.rejected,
+        *((old,) if queued else ()),
+    )
+
+
+# an answer of the model is not edited, so there is nothing to remember ahead of the turn
+@pytest.mark.asyncio
+async def test_history_without_refused_output_is_not_remembered() -> None:
+    refusal = _Refused()
+    refusal.unseen = (*refusal.unseen[:-1], answer("seen"))
+    await refusal.memory.remember(refusal.execution, await _recalled(refusal))
+    refusal.remembered.clear()
+    await refusal.memory.begin(refusal.execution, refusal.rejected)
+    await refusal.memory.record(refusal.execution, AgentRequestRejected())
+    refusal.memory.release(refusal.execution)
+    context = await refusal.memory.begin(refusal.execution, refusal.new)
+    assert context == (*refusal.unseen, refusal.new)
+    assert refusal.remembered == []
+
+
+async def _recalled(refusal: _Refused) -> ModelContext:
+    return await refusal.memory.recall(refusal.execution, refusal.unseen)
+
+
+# requested in the history only the application knows, answered in work which is not remembered
+@pytest.mark.asyncio
+async def test_output_of_a_request_stored_by_the_application_is_withheld() -> None:
+    refusal = _Refused()
+    await refusal.memory.remember(
+        refusal.execution, await refusal.memory.recall(refusal.execution, (requesting("a"),))
+    )
+    await refusal.memory.begin(refusal.execution, refusal.first)
+    await refusal.memory.record(refusal.execution, tool_response("a"), direct_output("a"))
+    await refusal.memory.enqueue(refusal.execution, refusal.rejected)
+    await refusal.memory.receive(refusal.execution)
+    await refusal.memory.record(refusal.execution, AgentRequestRejected())
+    refusal.memory.release(refusal.execution)
+    context = await refusal.memory.begin(refusal.execution, refusal.new)
+    assert context == (requesting("a"), refusal.first, REFUSED_ANSWER, refusal.new)
 
 
 # messages sent while the memory recalls or remembers at the beginning of a turn stay queued
@@ -277,6 +471,22 @@ async def test_ended_turns_take_no_space() -> None:
 
 
 @pytest.mark.asyncio
+async def test_discarded_threads_take_no_space() -> None:
+    memory = Appending().memory()
+    model = ScriptedModel(*((Interruption(),) for _ in range(5)))
+    async with ctx.scope("test", model.state):
+        for _ in range(5):
+            started = message("start", uuid4())
+            with pytest.raises(Interruption):
+                await collected(agent_with(memory).respond(started))
+
+            await agent_with(memory).discard(thread=started.thread)
+
+    assert memory._turns is not None
+    assert not memory._turns.receiving.__self__._threads
+
+
+@pytest.mark.asyncio
 async def test_message_sent_while_a_turn_begins_with_it_is_stored_once() -> None:
     storage, thread, model = Appending(), uuid4(), ScriptedModel((text("one"),))
     beginning, sent = Event(), Event()
@@ -296,3 +506,54 @@ async def test_message_sent_while_a_turn_begins_with_it_is_stored_once() -> None
         assert await responding == "one"
 
     assert storage.elements[thread] == [element(given), answer("one")]
+
+
+# a shortened history can keep the answer without the round it comes from
+@pytest.mark.parametrize("kept", [1, 2, 3])
+@pytest.mark.asyncio
+async def test_refused_output_of_a_shortened_history_is_withheld(kept: int) -> None:
+    refusal = _Refused()
+    refusal.storage = Appending(recalled=kept)
+    refusal.memory = AgentMemory(
+        recalling=refusal.storage.recalling, remembering=refusal.storage.remembering
+    ).with_turns()
+    await refusal.memory.begin(refusal.execution, refusal.first)
+    await refusal.memory.record(refusal.execution, requesting("a"), tool_response("a"))
+    await refusal.memory.record(refusal.execution, direct_output("a"))
+    await refusal.memory.finish(refusal.execution, (BLOCK, *refusal.unseen))
+    await refusal.memory.begin(refusal.execution, refusal.rejected)
+    await refusal.memory.record(refusal.execution, AgentRequestRejected())
+    refusal.memory.release(refusal.execution)
+    context = await refusal.memory.begin(refusal.execution, refusal.new)
+    assert context == (BLOCK, *refusal.withheld[-kept:], refusal.new)
+
+
+# the answer before is remembered already when beginning fails, the refused work still waits
+@pytest.mark.parametrize("repeated", [False, True])
+@pytest.mark.asyncio
+async def test_failure_to_continue_keeps_the_rejection(repeated: bool) -> None:
+    refusal = _Refused()
+    execution, memory = refusal.execution, refusal.memory
+    await memory.begin(execution, refusal.first)
+    await memory.record(execution, answer("done"))
+    await memory.enqueue(execution, refusal.rejected)
+    await memory.receive(execution)
+    await memory.record(execution, requesting("a"), tool_response("a"), AgentRequestRejected())
+    memory.release(execution)
+
+    async def fail_next() -> None:
+        refusal.storage.unavailable = True
+
+    refusal.remembering = fail_next
+    with pytest.raises(Interruption):
+        await memory.begin(execution, refusal.rejected if repeated else None)
+
+    assert refusal.remembered == [(refusal.first, answer("done"))]
+    refusal.storage.unavailable, refusal.remembering = False, refusal._nothing
+    context = await memory.begin(execution, refusal.new)
+    assert tool_response("a") not in [
+        block for item in context if isinstance(item, ModelInput) for block in item.input
+    ]
+    assert refused(*requesting("a").tool_requests) in [
+        block for item in context if isinstance(item, ModelInput) for block in item.input
+    ]

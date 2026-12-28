@@ -25,6 +25,9 @@
 - OpenAI, Anthropic, Gemini, Mistral, Ollama and vLLM completions raise `ModelInputInvalid` instead
     of `ModelOutputFailed` when the service refuses the content of a request, prompts blocked by
     Gemini included. Code catching `ModelOutputFailed` for this has to catch `ModelInputInvalid`.
+- Bedrock completions, Claude on Bedrock included, raise `ModelOutputFailed` for a
+    `ValidationException` known to be about the account or the model, such as an invalid model
+    identifier (Bedrock Converse raised `ModelInputInvalid`).
 - `ModelToolFunctionSpecification.parameters` is always present and defaults to the empty object
     schema, `None` is no longer accepted. Every adapter sends it as is; Gemini live and OpenAI
     realtime now send the explicit empty schema for a tool without arguments.
@@ -88,7 +91,9 @@
 - The regex safety sanitizer no longer raises on a violation; its 3 masking rules block in blocking
     mode and mask only in redacting mode. It now checks `text/*` resources like text, read as UTF-8,
     and fails with `GuardrailsFailure` on one declaring a charset other than UTF-8 or ASCII or which
-    is not valid UTF-8.
+    is not valid UTF-8. It also checks each string of visible artifacts, such as the structured
+    result of an MCP tool, which passed unchecked. A match there can't be masked, so it blocks in
+    blocking and redacting mode.
 - Bedrock findings no longer carry the score 1.0; grounding findings carry the service's score and
     threshold.
 - `RegexSanitizationRule.reason` is removed, which moves `mask` to the third position, and the
@@ -152,6 +157,10 @@
 - Messages for which such an agent failed with `ModelInputInvalid` before any output are dropped by
     the next other message instead of staying in the history, where they would make every later
     request fail. All messages of the rejected request are dropped, those queued by `send` included.
+    When the work already has a model output, only what follows its last output is left out: messages
+    are dropped, and tool results are replaced in the history with an error telling the model that
+    they were refused. So is an answer made of tool output (`handling="output"`) when the first
+    request after it is refused.
     See [Agents](docs/guides/Agents.md#rejected-messages).
 - `respond` of such an agent with an `AgentMessage` which was already answered on the thread
     raises `AgentMessageHandled`. Create a new message for a new question.
@@ -167,6 +176,8 @@
     share their threads; give them different names or an explicit `AgentIdentity.of(uri, name=...)`.
 - Default agents raise `AgentException` when a memory or a model raises `CancelledError` while the
     call is not cancelled, instead of looking like a cancelled call.
+- A guardrails check whose backend raises `CancelledError` while the call is not cancelled raises
+    `GuardrailsFailure` and records the outcome `failed`, for the same reason.
 - The `Tool` protocol gains `interruption`. A custom `Tool` class without it is no longer an
     instance of `Tool`, which `Toolbox.of` relies on; add a property returning `"report"`. Tools
     made with `@tool` need nothing.
@@ -199,13 +210,16 @@
     as a tool separates them with an empty line.
 - Tools made from agents let the model choose by `answer` if a call waits for the other agent or only
     sends the message. An idle receiver starts working in the background then, within the scope the
-    outermost agent was called in. `Agent.supports_background` tells if an agent can receive so. See
+    outermost agent was called in, closing unfinished work as any other message does. A failed turn
+    is not repeated automatically. `Agent.supports_background` tells if an agent can receive so. See
     [Agents](docs/guides/Agents.md#wait-for-the-answer-or-just-send).
 - `AgentMemory` gains `turns=` (`AgentMemoryTurns` and its protocols) with `begin`, `receive`,
     `record`, `finish`, `release`, `enqueue` and `discard`. `AgentMemory.volatile` and
     `PostgresAgentMemory.instance` provide turns and accept `queue_limit` (128) and `turn_timeout`;
     `AgentMemory.supports_turns` tells if a memory does. `AgentMemory.with_turns` adds them, kept
-    in the process, to a memory of your own recall and remember.
+    in the process, to a memory of your own recall and remember. `record` also takes
+    `AgentRequestRejected`, stored for a request the provider refused, which a full implementation
+    of `AgentMemoryTurns` has to handle.
 - `AgentThreadBusy`, `AgentReentrant`, `AgentMessageHandled`, `AgentMailboxFull`,
     `AgentUnsupported` and `AgentTurnLost`, all subclasses of `AgentException`.
 - `@tool(interruption="report" | "rerun")` and `Toolbox.resume` decide what happens to a tool call
@@ -320,6 +334,13 @@
 
 ### Fixed
 
+- Bedrock Converse failures reported once a response stream has started are told apart as those of a
+    request are: throttling raises `ModelRateLimit` and refused content `ModelInputInvalid`; all of
+    them raised `ModelOutputFailed`.
+- `PostgresAgentMemory` recalls what was remembered last also when the clock of the server went back
+    since the previous snapshot.
+- The error of `PostgresAgentMemory` about an unsupported element of a stored snapshot names its
+    kind only, it quoted the whole element.
 - The regex PII detector redacts an email address followed by a dash which does not continue its
     domain (`john@example.com- ok`, `john@example.com—ok`); it was left unredacted.
 - OpenAI moderation of content with nothing to send, such as hidden artifacts only, makes no

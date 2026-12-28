@@ -39,11 +39,12 @@ from draive.agents import (
     AgentMailboxFull,
     AgentMemory,
     AgentMessageHandled,
+    AgentRequestRejected,
     AgentThread,
 )
-from draive.agents._turns import REJECTED_REQUEST
+from draive.agents._turns import JournalItem
 from draive.models import ModelContext, ModelInput, ModelOutput, ModelToolResponse
-from draive.models._context import ContextItem, context_merged
+from draive.models._context import context_merged
 from draive.multimodal import MultimodalContent
 from draive.postgres import PostgresAgentMemory
 from tests._agent_memory import (
@@ -54,6 +55,7 @@ from tests._agent_memory import (
     response,
     thread_of,
 )
+from tests._agent_turns import REFUSED_ANSWER, refused
 from tests._postgres_live import (
     Database,
     database_scope,
@@ -73,7 +75,7 @@ pytestmark = [
 ]
 
 # snapshot, journal and queue
-type _State = tuple[ModelContext, Sequence[ContextItem], Sequence[ModelInput]]
+type _State = tuple[ModelContext, Sequence[JournalItem], Sequence[ModelInput]]
 
 
 @pytest_asyncio.fixture
@@ -117,7 +119,12 @@ async def _stored(
         thread.agent_uri,
         thread.identifier,
     )
-    types = {"input": ModelInput, "output": ModelOutput, "response": ModelToolResponse}
+    types = {
+        "input": ModelInput,
+        "output": ModelOutput,
+        "response": ModelToolResponse,
+        "rejection": AgentRequestRejected,
+    }
     return (
         tuple(
             types[value["kind"]].from_mapping(value)
@@ -273,7 +280,8 @@ async def test_migration_of_an_empty_database(
     assert {constraint[0] for constraint in constraints} == {
         "PRIMARY KEY (agent_uri, thread_id, identifier)",
         'UNIQUE (agent_uri, thread_id, "position")',
-        "CHECK ((kind = ANY (ARRAY['input'::text, 'output'::text, 'response'::text])))",
+        "CHECK ((kind = ANY (ARRAY['input'::text, 'output'::text, 'response'::text,"
+        " 'rejection'::text])))",
         "CHECK (((execution IS NOT NULL) OR sent))",
         "CHECK (((NOT sent) OR (kind = 'input'::text)))",
     }
@@ -719,6 +727,19 @@ async def test_snapshot_of_a_turn_is_the_latest(
         assert [step[0].total_seconds() for step in steps[1:]] == [0.000001] * 2
 
 
+async def test_remembered_snapshot_is_the_latest(
+    database: Database,
+    connection: asyncpg.Connection,
+) -> None:
+    async with database_scope(database):
+        memory = PostgresAgentMemory.instance()
+        thread = thread_of()
+        await memory.remember(thread, (output("ahead"),))
+        await connection.execute("UPDATE agent_memory SET created = now() + INTERVAL '1 hour'")
+        await memory.remember(thread, (output("after"),))
+        assert await memory.recall(thread, ()) == (output("after"),)
+
+
 async def test_plain_use_takes_no_lock(
     database: Database,
     connection: asyncpg.Connection,
@@ -783,13 +804,38 @@ async def test_rejected_message_is_dropped(
         await memory.remember(thread, history)
         await memory.enqueue(thread, c)
         await memory.begin(thread, m)
-        await memory.record(thread, REJECTED_REQUEST)
-        assert await _stored(connection, thread) == (history, (c, m, REJECTED_REQUEST), ())
+        await memory.record(thread, AgentRequestRejected())
+        assert await _stored(connection, thread) == (history, (c, m, AgentRequestRejected()), ())
 
         following = thread_of(thread)  # after a restart
         assert await PostgresAgentMemory.instance().begin(following, n) == (*history, n)
         assert await _stored(connection, thread) == (history, (n,), ())
         assert await _snapshots(connection, thread) == 1
+
+
+# a new snapshot has it replaced, the previous one stays as it was
+async def test_refused_direct_output_is_withheld_in_a_new_snapshot(
+    database: Database,
+    connection: asyncpg.Connection,
+) -> None:
+    rows = "SELECT identifier, context::TEXT, created FROM agent_memory ORDER BY created"
+    async with database_scope(database):
+        thread = thread_of()
+        m, n = message("m"), message("n")
+        kept = (message("old"), requesting("a"))
+        memory = PostgresAgentMemory.instance()
+        await memory.remember(thread, (*kept, ModelInput.of(response("a")), direct_output("a")))
+        previous = await connection.fetch(rows)
+        await memory.begin(thread, m)
+        await memory.record(thread, AgentRequestRejected())
+
+        # after a restart
+        withheld = (*kept, ModelInput.of(refused(*kept[1].tool_requests)), REFUSED_ANSWER)
+        following = thread_of(thread)
+        assert await PostgresAgentMemory.instance().begin(following, n) == (*withheld, n)
+        assert await _stored(connection, thread) == (withheld, (n,), ())
+        first, _ = await connection.fetch(rows)
+        assert [first] == previous
 
 
 @pytest.mark.parametrize("operation", ["begin", "discard"])
@@ -1247,7 +1293,7 @@ class _Comparison:
 
         return self._random.choice((*self._messages[:3], *self._messages[-4:]))
 
-    def _item(self) -> ModelOutput | ModelToolResponse:
+    def _item(self) -> ModelOutput | ModelToolResponse | AgentRequestRejected:
         return self._random.choice(
             (
                 output(f"o{len(self._history)}"),
@@ -1256,7 +1302,7 @@ class _Comparison:
                 response("a"),
                 response("b"),
                 direct_output("a"),
-                REJECTED_REQUEST,
+                AgentRequestRejected(),
             )
         )
 
@@ -1283,7 +1329,10 @@ class _Comparison:
     async def _record(self) -> None:
         items = [self._item() for _ in range(self._random.randrange(4))]
         if not _is_error(await self._both("record", self._execution(), *items)):
-            self._context = context_merged(self._context, items)
+            self._context = context_merged(
+                self._context,
+                [item for item in items if not isinstance(item, AgentRequestRejected)],
+            )
 
     async def _enqueue(self) -> None:
         await self._both("enqueue", self._execution(), self._message())

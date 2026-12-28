@@ -3,7 +3,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping, MutableMapping, MutableSequence, MutableSet, Sequence
 from itertools import chain
 from math import isfinite
-from typing import Final, NamedTuple, final
+from typing import Final, NamedTuple, Self, final
 from uuid import UUID
 
 from haiway import BasicValue, State, ctx
@@ -12,6 +12,7 @@ from draive.agents.types import (
     AgentMailboxFull,
     AgentMessageHandled,
     AgentReentrant,
+    AgentRequestRejected,
     AgentThread,
     AgentThreadBusy,
     AgentTurnLost,
@@ -29,31 +30,38 @@ from draive.models.types import (
     ModelContextElement,
     ModelInput,
     ModelOutput,
+    ModelToolRequest,
     ModelToolResponse,
 )
-from draive.multimodal import MultimodalContent
+from draive.multimodal import MultimodalContent, MultimodalContentPart
 
 __all__ = (
     "DEFAULT_QUEUE_LIMIT",
     "DEFAULT_TURN_TIMEOUT",
-    "REJECTED_REQUEST",
     "AgentQueueLimit",
     "AgentTurnsGate",
     "BackgroundStart",
+    "JournalItem",
     "TurnBegun",
+    "TurnNeedless",
     "TurnRefused",
     "answered_split",
     "ensure_not_answered",
     "is_stored",
     "log_begun",
     "log_discarded",
+    "log_withheld",
     "message_handled",
     "message_identifier",
     "turn_beginning",
+    "without_refused_answer",
 )
 
 DEFAULT_QUEUE_LIMIT: Final[int] = 128
 DEFAULT_TURN_TIMEOUT: Final[float] = 600.0
+
+# What unfinished work is stored as. Contexts are made only of its context items.
+type JournalItem = ContextItem | AgentRequestRejected
 
 # Texts are only for the model, closed work is recognized by the metadata. The output keeps
 # the roles alternating and leaves nothing to answer.
@@ -65,14 +73,15 @@ _CLOSED_OUTPUT: Final[ModelOutput] = ModelOutput.of(
     MultimodalContent.of("[Stopped before this request was answered]"),
     meta={"closed": True},
 )
-# Recorded when a provider rejects a request ahead of any output, recognized by the metadata.
-# It answers no tool request, so merging skips it and no context ever has it.
-REJECTED_REQUEST: Final[ModelToolResponse] = ModelToolResponse.of(
-    "agent.request.rejected",
-    tool="agent",
-    status="error",
-    content=MultimodalContent.empty,
-    meta={"rejected": True},
+_REFUSED_RESULT: Final[MultimodalContent] = MultimodalContent.of(
+    "<error>The tool finished, but the model provider refused its result. The result is not"
+    " available. Do not repeat the call to get it.</error>"
+)
+# Its content is not marked with a tool request, so it is not taken for direct output again.
+_REFUSED_ANSWER: Final[ModelOutput] = ModelOutput.of(
+    MultimodalContent.of(
+        "[The content which answered this request was refused by the model provider]"
+    ),
 )
 
 
@@ -322,10 +331,23 @@ def log_begun(
             f" of agent {thread.agent_uri} thread {thread.identifier}"
         )
 
+    if begun.withheld:
+        log_withheld(thread)
+
+
+def log_withheld(
+    thread: AgentThread,
+    /,
+) -> None:
+    ctx.log_info(
+        "Withheld an answer made of refused tool output"
+        f" of agent {thread.agent_uri} thread {thread.identifier}"
+    )
+
 
 def log_discarded(
     thread: AgentThread,
-    items: Sequence[ContextItem],
+    items: Sequence[JournalItem],
     /,
 ) -> None:
     if items:
@@ -353,7 +375,7 @@ def message_identifier(
 
 def is_stored(
     identifier: str,
-    items: Iterable[ContextItem],
+    items: Iterable[JournalItem],
     /,
 ) -> bool:
     return any(_is_message(item, identifier) for item in items)
@@ -390,28 +412,40 @@ def ensure_not_answered(
 class BackgroundStart(State):
     """Bound around a turn which was started in the background by a message queued before.
 
-    It continues the work of the thread, but nobody asked to repeat a rejected request.
+    It is about that turn only. Whatever runs within it sees the same state, but calls agents and
+    memories with executions of its own.
     """
 
+    execution: UUID  # of the started turn
     message: UUID
 
     @classmethod
-    def by_any(
+    def message_of(
         cls,
-        queue: Sequence[ModelInput],
+        thread: AgentThread,
         /,
-    ) -> bool:
-        # A message already taken by another turn is not a new one, that turn could have been
-        # rejected with it. Turns within the started one use other messages.
-        return ctx.contains_state(cls) and is_stored(str(ctx.state(cls).message), queue)
+    ) -> str | None:
+        """Identifier of the message which started the turn, ``None`` for any other turn."""
+        if not ctx.contains_state(cls):
+            return None
+
+        start: Self = ctx.state(cls)
+        return str(start.message) if start.execution == thread.execution else None
 
 
 class TurnRefused(NamedTuple):
     """The message is already answered. Snapshot and journal are to be stored, nothing else."""
 
     snapshot: ModelContext
-    journal: Sequence[ContextItem]
+    journal: Sequence[JournalItem]
     identifier: str
+
+
+class TurnNeedless(NamedTuple):
+    """Another turn has taken the message this one was started for. Nothing is to be stored.
+
+    The context of such a turn is empty, which tells it to end without finishing.
+    """
 
 
 class TurnBegun(NamedTuple):
@@ -421,6 +455,8 @@ class TurnBegun(NamedTuple):
     message: ModelInput | None  # only when it is not stored yet, follows the taken queue
     closed: int = 0  # items of the closed work, now in the snapshot
     dropped: int = 0  # messages of a rejected request, now nowhere
+    rejected: bool = False  # the closed work had a rejection and no output accepted before it
+    withheld: bool = False  # the last answer of the history was replaced
 
     @property
     def work(self) -> Sequence[ContextItem]:
@@ -431,26 +467,30 @@ class TurnBegun(NamedTuple):
 
 def turn_beginning(
     snapshot: ModelContext,
-    journal: Sequence[ContextItem],
+    journal: Sequence[JournalItem],
     queue: Sequence[ModelInput],
     message: ModelInput | None,
     /,
     *,
+    thread: AgentThread,
     own: ModelInput | None,  # the one of the journal which did not come from the queue
-) -> TurnBegun | TurnRefused:
+) -> TurnBegun | TurnRefused | TurnNeedless:
     """Decide what beginning a turn changes, memories only store it.
 
     Items of the resulting work are the very same objects as given.
     """
+    if message is None and (started_by := BackgroundStart.message_of(thread)) is not None:
+        # answered as any given message, what makes it differ is only that it is already queued
+        message = next((item for item in queue if _is_message(item, started_by)), None)
+        if message is None:
+            return TurnNeedless()
+
     snapshot, journal = answered_split(snapshot, journal)
     # a rejection is only how the last attempt ended, the next one can end otherwise
-    work: Sequence[ContextItem] = tuple(item for item in journal if not _is_rejection(item))
-    # nothing tells which of the messages was the cause, another one gives up all of them
-    rejected: bool = len(work) < len(journal) and all(isinstance(item, ModelInput) for item in work)
+    work: Sequence[ContextItem] = tuple(
+        item for item in journal if not isinstance(item, AgentRequestRejected)
+    )
     if message is None:
-        if rejected and BackgroundStart.by_any(queue):
-            return TurnBegun(snapshot, (), queue, None, dropped=len(work))
-
         return TurnBegun(snapshot, work, queue, None)
 
     identifier: str | None = message_identifier(message)
@@ -463,9 +503,17 @@ def turn_beginning(
             return TurnBegun(snapshot, work, (), None)
 
     dropped: int = 0
-    if rejected:
-        dropped = len(work)
-        work = ()
+    rejected: bool = False
+    withheld: bool = False
+    if len(work) < len(journal):
+        work, dropped = _without_rejected(work)
+        # A message which is already in the history repeats the rejected request.
+        rejected = not any(isinstance(item, ModelOutput) for item in work) and (
+            identifier is None or not is_stored(identifier, snapshot)
+        )
+        if rejected and (history := without_refused_answer(snapshot)) is not None:
+            snapshot = history
+            withheld = True
 
     # another message does not continue the work, messages which were only sent wait again
     sent: Sequence[ModelInput] = tuple(
@@ -486,6 +534,110 @@ def turn_beginning(
         message,
         closed=len(closed),
         dropped=dropped,
+        rejected=rejected,
+        withheld=withheld,
+    )
+
+
+def _without_rejected(
+    work: Sequence[ContextItem],
+    /,
+) -> tuple[Sequence[ContextItem], int]:
+    # Whatever the provider answered with an output was accepted. Direct output of tools, which it
+    # has not seen, ends the work and is in the history instead: `without_refused_answer` is about
+    # it. Nothing tells which of the items after the last output was the cause, so none of their
+    # content is sent again: messages are dropped, responses have to stay as the output requested
+    # them.
+    accepted: int = len(work)
+    while accepted > 0 and not isinstance(work[accepted - 1], ModelOutput):
+        accepted -= 1
+
+    withheld: Sequence[ContextItem] = tuple(
+        _without_result(item) for item in work[accepted:] if isinstance(item, ModelToolResponse)
+    )
+    return ((*work[:accepted], *withheld), len(work) - accepted - len(withheld))
+
+
+def without_refused_answer(
+    history: ModelContext,
+    /,
+) -> ModelContext | None:
+    """The history without direct output of tools its last answer is made of.
+
+    Gives ``None`` when the last answer is any other. Only for a history followed by a rejected
+    request and no output since: no provider has accepted that answer, nor any result of its round.
+    """
+    answered: int = len(history) - 1
+    while answered >= 0 and not isinstance(history[answered], ModelOutput):
+        answered -= 1
+
+    if answered < 0 or not _is_tool_output(history[answered]):
+        return None
+
+    requested: int = answered  # results of the round are behind the output which requested them
+    while requested > 0 and isinstance(history[requested - 1], ModelInput):
+        requested -= 1
+
+    return (
+        *history[:requested],
+        *(
+            _without_results(element) if isinstance(element, ModelInput) else element
+            for element in history[requested:answered]
+        ),
+        _REFUSED_ANSWER,
+        *history[answered + 1 :],
+    )
+
+
+def _is_tool_output(
+    element: ModelContextElement,
+    /,
+) -> bool:
+    # Only content of tools is stamped with a request. The one it names is not looked up, a memory
+    # can recall the answer without the round it comes from.
+    if not isinstance(element, ModelOutput):
+        return False
+
+    parts: MutableSequence[MultimodalContentPart] = []
+    for block in element.output:
+        if not isinstance(block, MultimodalContent):
+            return False
+
+        parts.extend(block.parts)
+
+    return bool(parts) and all("request" in part.meta for part in parts)
+
+
+def _without_results(
+    element: ModelInput,
+    /,
+) -> ModelInput:
+    if not element.contains_tools:
+        return element
+
+    return element.updating(
+        input=tuple(
+            _without_result(block) if isinstance(block, ModelToolResponse) else block
+            for block in element.input
+        )
+    )
+
+
+def _without_result(
+    response: ModelToolResponse,
+    /,
+) -> ModelToolResponse:
+    interrupted: ModelToolResponse = interruption_response(
+        ModelToolRequest.of(response.identifier, tool=response.tool)
+    )
+    if response == interrupted:  # its text is fixed, and there was no result
+        return response
+
+    return ModelToolResponse.of(
+        response.identifier,
+        tool=response.tool,
+        status="error",
+        content=_REFUSED_RESULT,
     )
 
 
@@ -534,9 +686,9 @@ def _without_identifier(
 
 def answered_split(
     snapshot: ModelContext,
-    journal: Sequence[ContextItem],
+    journal: Sequence[JournalItem],
     /,
-) -> tuple[ModelContext, Sequence[ContextItem]]:
+) -> tuple[ModelContext, Sequence[JournalItem]]:
     """Move the answered part of the journal to the snapshot, keeping their merge equal.
 
     Items of the returned journal are the very same objects as given, so a caller can match
@@ -551,7 +703,10 @@ def answered_split(
     if end == 0:
         return (snapshot, journal)
 
-    answered: ModelContext = context_merged(snapshot, journal[:end])
+    answered: ModelContext = context_merged(
+        snapshot,
+        (item for item in journal[:end] if not isinstance(item, AgentRequestRejected)),
+    )
     behind: int = 0  # messages the merge has placed behind the final output
     while not isinstance(answered[-1 - behind], ModelOutput):
         behind += 1
@@ -574,7 +729,7 @@ def answered_split(
 
 
 def _is_message(
-    item: ContextItem,
+    item: JournalItem,
     identifier: str,
     /,
 ) -> bool:
@@ -582,15 +737,8 @@ def _is_message(
     return isinstance(item, ModelInput) and item.meta.get("identifier") == identifier
 
 
-def _is_rejection(
-    item: ContextItem,
-    /,
-) -> bool:
-    return isinstance(item, ModelToolResponse) and item.meta.get("rejected") is True
-
-
 def _is_final_output(
-    item: ContextItem,
+    item: JournalItem,
     /,
 ) -> bool:
     return isinstance(item, ModelOutput) and not item.tool_requests

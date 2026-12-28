@@ -22,17 +22,23 @@ from draive.agents import (
     AgentMailboxFull,
     AgentMemory,
     AgentMessageHandled,
+    AgentRequestRejected,
     AgentThread,
     AgentThreadBusy,
     AgentTurnLost,
 )
-from draive.agents._turns import REJECTED_REQUEST
+from draive.agents._turns import BackgroundStart, JournalItem
 from draive.models import ModelContext, ModelInput, ModelOutput, ModelToolResponse
 from draive.multimodal import MultimodalContent
 from draive.postgres import PostgresAgentMemory
 from draive.postgres._transaction import postgres_transaction
+from draive.postgres.agent_memory import _element_from_value
+from tests._agent_memory import direct_output as _direct_output
 from tests._agent_memory import message as _message
 from tests._agent_memory import output as _output
+from tests._agent_memory import requesting as _requesting
+from tests._agent_memory import response as _response
+from tests._agent_turns import REFUSED_ANSWER, refused
 
 # What only a server can prove is in tests/test_postgres_agent_memory_live.py
 
@@ -46,7 +52,7 @@ class _Server:
         self,
         *,
         snapshot: ModelContext = (),
-        journal: Sequence[ModelInput | ModelOutput | ModelToolResponse] = (),
+        journal: Sequence[JournalItem] = (),
         queue: Sequence[ModelInput] = (),
         sent: Sequence[ModelInput] = (),
         finished: int = 0,
@@ -122,7 +128,12 @@ class _Server:
             rows = [{"context": f"[{elements}]"}] if self._snapshot else []
 
         elif step.startswith("SELECT identifier, kind, item::TEXT"):
-            kinds = {ModelInput: "input", ModelOutput: "output", ModelToolResponse: "response"}
+            kinds = {
+                ModelInput: "input",
+                ModelOutput: "output",
+                ModelToolResponse: "response",
+                AgentRequestRejected: "rejection",
+            }
             rows = [
                 {
                     "identifier": identifier,
@@ -506,7 +517,7 @@ async def test_begin_drops_a_rejected_message(caplog: pytest.LogCaptureFixture) 
     sent, rejected, new = _message("sent"), _message("secret"), _message("new")
     server = _Server(
         snapshot=history,
-        journal=(sent, rejected, REJECTED_REQUEST),
+        journal=(sent, rejected, AgentRequestRejected()),
         sent=(sent,),
     )
     async with ctx.scope("test", server.connection):
@@ -519,6 +530,59 @@ async def test_begin_drops_a_rejected_message(caplog: pytest.LogCaptureFixture) 
     assert server.steps.count("begin") == 1
     assert [r for r in caplog.records if "Dropped 2 rejected" in r.getMessage()]
     assert not [r for r in caplog.records if "secret" in r.getMessage()]
+
+
+# snapshots are append-only, the refused output stays in the previous one
+@pytest.mark.asyncio
+async def test_begin_withholds_a_refused_direct_output(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
+    requested = _requesting("a")
+    kept = (_message("old"), _output("old"), _message("m"), requested)
+    withheld = (*kept, ModelInput.of(refused(*requested.tool_requests)), REFUSED_ANSWER)
+    rejected, new = _message("rejected"), _message("new")
+    server = _Server(
+        snapshot=(*kept, ModelInput.of(_response("a")), _direct_output("a")),
+        journal=(rejected, AgentRequestRejected()),
+    )
+    async with ctx.scope("test", server.connection):
+        assert await PostgresAgentMemory.instance().begin(_thread(), new) == (*withheld, new)
+
+    ((*_, snapshot),) = server.named("INSERT INTO agent_memory (")
+    assert snapshot == f"[{','.join(element.to_json() for element in withheld)}]"
+    assert server.named("UPDATE agent_memory SET") == []
+    ((*_, deleted),) = server.named("DELETE")
+    assert deleted == tuple(server.journal_rows)
+    assert (server.steps[0], server.steps[-1]) == ("begin", "commit")
+    assert server.steps.count("begin") == 1
+    assert len([r for r in caplog.records if "Withheld" in r.getMessage()]) == 1
+
+
+@pytest.mark.asyncio
+async def test_rejection_is_recorded_as_its_own_kind() -> None:
+    server, thread = _Server(), _thread()
+    async with ctx.scope("test", server.connection):
+        memory = PostgresAgentMemory.instance()
+        await memory.begin(thread, None)
+        await memory.record(thread, AgentRequestRejected())
+
+    ((*_, execution, kind, item),) = server.named("INSERT INTO agent_memory_pending")
+    assert (execution, kind, item) == (thread.execution, "rejection", "{}")
+
+
+# answered or not, what other turns have left is not even moved
+@pytest.mark.asyncio
+async def test_background_begin_without_its_message_writes_nothing() -> None:
+    taken = _message("taken")
+    server = _Server(journal=(taken, _output("answer")), queue=(_message("queued"),))
+    thread = _thread()
+    start = BackgroundStart(execution=thread.execution, message=UUID(str(taken.meta.identifier)))
+    async with ctx.scope("test", server.connection, start):
+        assert await PostgresAgentMemory.instance().begin(thread, None) == ()
+
+    for statement in ("INSERT", "DELETE", "UPDATE", "WITH queued"):
+        assert server.named(statement) == []
+
+    assert server.steps[-1] == "commit"
 
 
 # a repeated message is not stored, one in the journal leaves the queue alone
@@ -652,6 +716,23 @@ async def test_snapshot_is_stored_when_something_changed(
     )
 
 
+@pytest.mark.parametrize(
+    ("element", "message"),
+    [
+        ({"kind": "other", "text": "secret"}, "Unsupported agent memory snapshot element: other"),
+        ({"text": "secret"}, "Unsupported agent memory snapshot element without a kind"),
+    ],
+)
+def test_unsupported_snapshot_element_is_not_quoted(
+    element: Mapping[str, str],
+    message: str,
+) -> None:
+    with pytest.raises(ValueError) as raised:
+        _element_from_value(element)
+
+    assert str(raised.value) == message
+
+
 # items are stored in the given order as they are
 @pytest.mark.asyncio
 async def test_record_stores_items_in_order() -> None:
@@ -698,7 +779,7 @@ async def test_migration_creates_the_pending_table() -> None:
         " position BIGINT NOT NULL,"
         " execution UUID NULL,"
         " sent BOOLEAN NOT NULL,"
-        " kind TEXT NOT NULL CHECK (kind IN ('input', 'output', 'response')),"
+        " kind TEXT NOT NULL CHECK (kind IN ('input', 'output', 'response', 'rejection')),"
         " item JSONB NOT NULL,"
         " created TIMESTAMPTZ NOT NULL,"
         " PRIMARY KEY (agent_uri, thread_id, identifier),"

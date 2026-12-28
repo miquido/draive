@@ -70,6 +70,8 @@ class _Running(NamedTuple):
     enclosing: Sequence[UUID] = ()
     # turns started in the background one by another up to here
     chain: int = 0
+    # queued message the turn is started for, calls made within that turn never see it
+    started_by: UUID | None = None
 
 
 # AgentThread can't tell what is running: a scope entered by a generator stays visible to its
@@ -232,10 +234,12 @@ class Agent:
             at a time and each step is stored when it happens. A turn failing
             with an error or abandoned mid-stream keeps its finished steps.
             ``resume`` or ``respond`` with the same message continues them,
-            another message closes them and ``discard`` drops them. Messages
-            rejected by the provider before any output are dropped by another
-            message. With any other memory context is remembered only when the
-            turn completes and its output stream is fully consumed. Tools returned by
+            another message closes them and ``discard`` drops them. What the
+            provider rejected is not sent again after another message:
+            messages are dropped and tool results replaced with an error, also
+            those which were the last answer. With any other memory context is
+            remembered only when the turn completes and its output stream is
+            fully consumed. Tools returned by
             ``memory.prepare`` extend ``tools`` for the duration of the turn,
             replacing provided tools using the same names.
         output : ModelOutputSelection, default="auto"
@@ -344,10 +348,12 @@ class Agent:
             at a time and each step is stored when it happens. A turn failing
             with an error or abandoned mid-stream keeps its finished steps.
             ``resume`` or ``respond`` with the same message continues them,
-            another message closes them and ``discard`` drops them. Messages
-            rejected by the provider before any output are dropped by another
-            message. With any other memory context is remembered only when the
-            turn completes and its output stream is fully consumed. Tools returned by
+            another message closes them and ``discard`` drops them. What the
+            provider rejected is not sent again after another message:
+            messages are dropped and tool results replaced with an error, also
+            those which were the last answer. With any other memory context is
+            remembered only when the turn completes and its output stream is
+            fully consumed. Tools returned by
             ``memory.prepare`` extend ``tools`` for the duration of the turn,
             replacing provided tools using the same names.
         output : ModelOutputSelection, default="auto"
@@ -631,9 +637,15 @@ class Agent:
         thread. Repeating a message which was not answered yet continues its unfinished
         work. Any other message closes that work: what was finished stays in the history
         as a stopped request, and only the message and those queued by ``send`` are answered.
-        When the last attempt at that work failed with ``ModelInputInvalid`` and there is no
-        output yet, all messages of the rejected request are dropped, those queued by ``send``
-        included, and do not stay in the history.
+        When the last attempt at that work failed with ``ModelInputInvalid`` ahead of any
+        output, what the rejected request had after the last output of the model is not sent
+        again. Its messages are dropped, those queued by ``send`` included, and do not stay in
+        the history. Each tool result is replaced there with an error telling the model that
+        it was refused. When no output came before the rejection and the last answer in the
+        history is direct output of tools, such as of a handover, no provider has accepted that
+        answer: its tool results are replaced as well, and the answer with a note that it was
+        refused. The message it answered stays an answered one. Only repeating the message or
+        ``resume`` sends all of it once more, unchanged.
         An ``agent.answer`` event precedes each answer of the stream after the first one.
 
         Guardrails of the agent check the message before anything is stored or waited for,
@@ -677,10 +689,10 @@ class Agent:
 
         It returns once the message is stored, without waiting for an answer. A
         running turn takes the message before its next completion and answers it in
-        its own output stream. Without a running turn the message waits for the next
-        ``respond`` or ``resume``, nothing is started for it. A message which is already
-        stored in the thread is not stored again. Guardrails of the agent check the message
-        here, before it is stored, and not again in the turn taking it.
+        its own output stream. Without a running turn nothing is started for it, the message
+        waits for the next turn of the thread. A message which is already stored in the thread
+        is not stored again. Guardrails of the agent check the message here, before it is
+        stored, and not again in the turn taking it.
 
         The turn taking the message runs with the ``AgentThread`` of the ``respond`` or
         ``resume`` call owning it. Metadata of the message is stored with it, but tools
@@ -727,7 +739,8 @@ class Agent:
         It takes a turn as ``respond`` does, but without a new message. Interrupted
         tool calls are reported to the model or executed again, depending on
         ``interruption`` of each tool. Output stored before is not emitted again, the
-        stream is empty when there is nothing left to do.
+        stream is empty when there is nothing left to do. A request rejected by the provider
+        is sent again as it was, with the original messages and tool results.
 
         Guardrails of the agent check what is produced here, not what was stored before.
 
@@ -775,9 +788,10 @@ class Agent:
 
         It waits for a running turn. Messages the unfinished work had taken are dropped
         with it, while the ones still queued and everything already answered are kept.
-        Use it when the stored work should not stay in the history as a stopped request, for
-        example when it has a tool result the provider rejects. Rejected messages without any
-        output are dropped by the next message on their own.
+        Use it when the stored work should not stay in the history as a stopped request. It is
+        not needed after a provider rejects a request, the next message leaves out on its own
+        what could be the cause. Discarding drops the rejection as well: direct output of tools
+        which was the cause stays in the history until another request with it is rejected.
 
         Parameters
         ----------
@@ -838,7 +852,13 @@ class Agent:
     ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
         agent_thread: AgentThread = self._thread(thread, meta=meta)
         outer: _OuterScope = _OuterScope.current()  # before entering any scope of the agent
-        async with ctx.scope(f"agent.{self.identity.name}", agent_thread, outer):
+        started_by: UUID | None = _running.get().started_by
+        start: Sequence[State] = (
+            (BackgroundStart(execution=agent_thread.execution, message=started_by),)
+            if started_by is not None
+            else ()
+        )
+        async with ctx.scope(f"agent.{self.identity.name}", agent_thread, outer, *start):
             ctx.log_info(f"Agent {self.identity.name} {activity} within thread {thread}")
             execution_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = executing()
             try:
@@ -873,10 +893,13 @@ class Agent:
         With ``"response"`` handling the model decides by the ``answer`` argument of each
         call if it waits for the answer. When it does not, the call returns at once and
         the answer stays in the history of the agent: a running turn of the thread takes
-        the message, otherwise a turn is started in the background. That turn belongs to
-        the scope the outermost agent was called in, which waits for it on exit, and its
-        failure is only logged. Agents without memory turns have no ``answer`` argument,
-        the call always waits. It does so with ``"output"`` handling as well.
+        the message, otherwise a turn is started in the background. That turn answers the
+        message as ``respond`` does, closing unfinished work of an earlier one, and belongs to
+        the scope the outermost agent was called in, which waits for it on exit. Its failure
+        is only logged and nothing repeats it: messages it took wait as unfinished work for
+        the next message, ``respond`` or ``resume``. Agents without memory turns have no
+        ``answer`` argument, the call always waits. It does so with ``"output"`` handling as
+        well.
 
         Parameters
         ----------
@@ -1072,7 +1095,7 @@ async def _sent_message(
         ) from exc
 
     # Always, a running turn could have ended just before the message was stored. The started one
-    # waits for it and does nothing when no work is left.
+    # waits for it and does nothing when the message is not queued anymore.
     running: _Running = _running.get()
     if running.chain < _MAX_BACKGROUND_CHAIN:
         try:
@@ -1081,7 +1104,7 @@ async def _sent_message(
                 _background_turn,
                 agent,
                 message,
-                _Running(chain=running.chain + 1),
+                running.chain + 1,
             )
             return "The message was sent. The agent works on it, its answer will not reach you."
 
@@ -1096,23 +1119,23 @@ async def _sent_message(
 
 async def _background_turn(
     agent: Agent,
-    message: AgentMessage,
-    running: _Running,
+    message: AgentMessage,  # already queued
+    chain: int,
     /,
 ) -> None:
-    _running.set(running)  # visible in this task only
+    # visible in this task only
+    _running.set(_Running(chain=chain, started_by=message.identifier))
     try:
-        with ctx.updating(BackgroundStart(message=message.identifier)):
-            agent_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = agent.resume(
-                thread=message.thread,
-                meta=message.meta,
-            )
-            try:
-                async for _ in agent_stream:
-                    pass  # answers are in the history
+        agent_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = agent.resume(
+            thread=message.thread,
+            meta=message.meta,
+        )
+        try:
+            async for _ in agent_stream:
+                pass  # answers are in the history
 
-            finally:
-                await agent_stream.aclose()
+        finally:
+            await agent_stream.aclose()
 
     except Exception as exc:
         # raised it would fail the outer scope, its text could quote the content

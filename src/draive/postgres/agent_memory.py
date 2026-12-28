@@ -11,6 +11,7 @@ from haiway.postgres import Postgres, PostgresConnection, PostgresException, Pos
 from draive.agents import (
     AgentMemory,
     AgentMemoryTurns,
+    AgentRequestRejected,
     AgentThread,
 )
 from draive.agents._turns import (
@@ -18,7 +19,9 @@ from draive.agents._turns import (
     DEFAULT_TURN_TIMEOUT,
     AgentQueueLimit,
     AgentTurnsGate,
+    JournalItem,
     TurnBegun,
+    TurnNeedless,
     TurnRefused,
     answered_split,
     log_begun,
@@ -34,7 +37,7 @@ from draive.models import (
     ModelOutput,
     ModelToolResponse,
 )
-from draive.models._context import ContextItem, context_merged
+from draive.models._context import context_merged
 from draive.postgres._transaction import postgres_transaction
 
 __all__ = ("PostgresAgentMemory",)
@@ -161,7 +164,7 @@ class PostgresAgentMemory:
                 position BIGINT NOT NULL,
                 execution UUID NULL,
                 sent BOOLEAN NOT NULL,
-                kind TEXT NOT NULL CHECK (kind IN ('input', 'output', 'response')),
+                kind TEXT NOT NULL CHECK (kind IN ('input', 'output', 'response', 'rejection')),
                 item JSONB NOT NULL,
                 created TIMESTAMPTZ NOT NULL,
                 PRIMARY KEY (agent_uri, thread_id, identifier),
@@ -231,11 +234,7 @@ class PostgresAgentMemory:
             context: ModelContext,
             **extra: Any,
         ) -> None:
-            await _remember(
-                agent_uri=thread.agent_uri,
-                thread_id=thread.identifier,
-                context=context,
-            )
+            await _store_snapshot(ctx.state(Postgres), thread, context)
 
             ctx.log_debug("...agent memory persisted.")
 
@@ -263,7 +262,7 @@ class PostgresAgentMemory:
 
 class _JournalRow(NamedTuple):
     identifier: UUID
-    item: ContextItem
+    item: JournalItem
     sent: bool
 
 
@@ -303,11 +302,12 @@ class _PostgresThreads:
         async with _locked_transaction(thread) as connection:
             stored: ModelContext = await _latest_snapshot(connection, thread)
             journal, queue = await _pending(connection, thread)
-            beginning: TurnBegun | TurnRefused = turn_beginning(
+            beginning: TurnBegun | TurnRefused | TurnNeedless = turn_beginning(
                 stored,
                 tuple(row.item for row in journal),
                 queue,
                 message,
+                thread=thread,
                 own=next(
                     (
                         row.item
@@ -317,6 +317,9 @@ class _PostgresThreads:
                     None,
                 ),
             )
+            if isinstance(beginning, TurnNeedless):
+                return ()
+
             await _move_settled(
                 connection,
                 thread,
@@ -352,7 +355,7 @@ class _PostgresThreads:
     async def record(
         self,
         thread: AgentThread,
-        *items: ModelOutput | ModelToolResponse,
+        *items: ModelOutput | ModelToolResponse | AgentRequestRejected,
     ) -> None:
         self._gate.ensure_owned(thread)
         async with _locked_transaction(thread) as connection:
@@ -537,7 +540,7 @@ async def _move_settled(
     journal: Sequence[_JournalRow],
     stored: ModelContext,
     snapshot: ModelContext,
-    unfinished: Sequence[ContextItem],
+    unfinished: Sequence[JournalItem],
     /,
 ) -> None:
     """Delete what is not unfinished anymore, storing the snapshot when it took over any."""
@@ -599,7 +602,7 @@ async def _pending(
     queue: MutableSequence[ModelInput] = []
     for row in rows:
         content: str = row.get_str("item", required=True)
-        item: ContextItem
+        item: JournalItem
         match row.get_str("kind", required=True):
             case "input":
                 item = ModelInput.from_json(content)
@@ -609,6 +612,9 @@ async def _pending(
 
             case "response":
                 item = ModelToolResponse.from_json(content)
+
+            case "rejection":
+                item = AgentRequestRejected()
 
             case other:
                 raise ValueError(f"Unsupported agent memory pending item: {other}")
@@ -731,7 +737,7 @@ async def _take_queue(
 async def _append(
     connection: PostgresConnection,
     thread: AgentThread,
-    item: ContextItem,
+    item: JournalItem,
     /,
     *,
     execution: UUID | None,
@@ -752,6 +758,9 @@ async def _append(
 
         case ModelToolResponse():
             kind = "response"
+
+        case AgentRequestRejected():
+            kind = "rejection"
 
     await connection.execute(
         """
@@ -797,12 +806,13 @@ async def _append(
 
 
 async def _store_snapshot(
-    connection: PostgresConnection,
+    connection: Postgres | PostgresConnection,
     thread: AgentThread,
     context: ModelContext,
     /,
 ) -> None:
-    # always the latest one, also when the clock went back since the previous snapshot
+    # A new row each time, the previous ones stay for tracking and verification. Always the latest
+    # one, also when the clock went back since the previous snapshot.
     await connection.execute(
         """
         INSERT INTO
@@ -856,8 +866,11 @@ def _element_from_value(
         case {"kind": "output"}:
             return ModelOutput.from_mapping(value)
 
-        case other:
-            raise ValueError(f"Unsupported agent memory snapshot element: {other}")
+        case {"kind": kind}:  # the rest is content, errors are logged
+            raise ValueError(f"Unsupported agent memory snapshot element: {kind}")
+
+        case _:
+            raise ValueError("Unsupported agent memory snapshot element without a kind")
 
 
 async def _latest_snapshot(
@@ -893,39 +906,4 @@ async def _latest_snapshot(
     return tuple(
         _element_from_value(value)
         for value in json.loads(snapshot.get_str("context", required=True))
-    )
-
-
-async def _remember(
-    *,
-    agent_uri: str,
-    thread_id: UUID,
-    context: ModelContext,
-) -> None:
-    # write-only: a new snapshot is inserted as-is, previous snapshots stay
-    # untouched for tracking and verification; recall picks the latest snapshot
-    # by creation timestamp, with the identifier as a stable tie-break
-    await Postgres.execute(
-        """
-        INSERT INTO
-            agent_memory (
-                agent_uri,
-                thread_id,
-                identifier,
-                context,
-                created
-            )
-
-        VALUES (
-            $1::TEXT,
-            $2::UUID,
-            $3::UUID,
-            $4::JSONB,
-            clock_timestamp()
-        );
-        """,  # nosec: B608
-        agent_uri,
-        thread_id,
-        uuid4(),
-        _context_json(context),
     )

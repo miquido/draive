@@ -353,6 +353,46 @@ async def test_started_receiver_drops_a_rejected_message(memories: MemoryFactory
         assert await _texts(memories(), thread, "receiver") == ["good", "worked"]
 
 
+# each message starts a turn, those which find theirs taken do not repeat the failed work
+@pytest.mark.parametrize("rejected", [False, True])
+@pytest.mark.asyncio
+async def test_failure_of_messages_sent_together_is_not_retried(
+    memories: MemoryFactory,
+    rejected: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    memory, thread = memories(), uuid4()
+    contents = [f"message {index}" for index in range(5)]
+    team = _Team(
+        memory,
+        sender=[
+            [part for content in contents for part in _send(content, "receiver", content)],
+            (text("sent"),),
+            _send("1", "receiver", "new"),
+            (text("sent"),),
+        ],
+        receiver=[(rejection() if rejected else ValueError("outage"),), (text("worked"),)],
+    )
+    running = probe(thread, uri="agent://receiver")
+    async with timeout(10):
+        async with ctx.scope("test", team.state):  # waits for all of the started turns on exit
+            await memory.begin(running, None)  # none of them begins until all messages are sent
+            await collected(team.agents["sender"].respond(message("go", thread)))
+            memory.release(running)
+
+        ((*taken,),) = team.contexts["receiver"]
+        assert sorted(item.content.to_str() for item in taken) == contents
+        assert len([r for r in caplog.records if "Background turn" in r.getMessage()]) == 1
+
+        async with ctx.scope("test", team.state):
+            await collected(team.agents["sender"].respond(message("go on", thread)))
+
+        async with ctx.scope("test"):
+            texts = await _texts(memory, thread, "receiver")
+            assert texts[-2:] == ["new", "worked"]
+            assert sorted(texts[:-2]) == ([] if rejected else contents)
+
+
 @pytest.mark.asyncio
 async def test_chain_of_started_turns_is_limited(memories: MemoryFactory) -> None:
     thread = uuid4()

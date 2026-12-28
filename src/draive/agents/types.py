@@ -46,6 +46,7 @@ __all__ = (
     "AgentMessage",
     "AgentMessageHandled",
     "AgentReentrant",
+    "AgentRequestRejected",
     "AgentResuming",
     "AgentSending",
     "AgentThread",
@@ -366,6 +367,16 @@ class AgentThread(State):
     meta: Meta = Meta.empty
     execution: UUID = Default(factory=uuid4)
     enclosing: Sequence[UUID] = ()
+
+
+@final
+class AgentRequestRejected(State, serializable=True):
+    """Record of unfinished work telling that the model provider rejected its last request.
+
+    Agents record it when a completion fails with ``ModelInputInvalid`` ahead of any output. It is
+    not a part of the model context. ``AgentMemoryBeginning`` describes what it changes when the
+    next turn begins.
+    """
 
 
 @runtime_checkable
@@ -692,17 +703,32 @@ class AgentMemoryBeginning(Protocol):
        a fixed output which tells that the request was stopped. The closed message has its
        ``identifier`` moved to ``closed_identifier`` in its metadata, so it is not an answered
        one and can be given again. The fixed output has ``closed`` in its metadata.
-       Work with a rejection mark and otherwise only messages is not closed but dropped, with
-       its queued messages: nothing tells which of them the provider rejected.
+       When that work has an ``AgentRequestRejected``, what follows its last ``ModelOutput``,
+       or all of it without one, is not sent to the provider again, as nothing tells which part
+       of it was rejected. Messages from there are dropped, also those which were queued. Each
+       response is replaced by one with the same ``identifier`` and ``tool``, the ``error``
+       status and a fixed text telling the model that the result was refused, except for an
+       interruption error, which has no result. When nothing is left, there is nothing to close.
+       When that work also has no ``ModelOutput`` and the last one of the stored context is
+       direct output of tools, no provider has accepted that output either. All responses of
+       its round are replaced the same way, and the output with one holding only a fixed text
+       telling that the content was refused. The rest of the stored context stays equal, so the
+       message of that round is still an answered one.
     4. Queued messages move to the end of the unfinished work. The queue is left alone
        when the given message is already a part of the unfinished work.
     5. The message is added to the end of the unfinished work, unless it is already stored.
 
-    A rejection mark is a recorded ``ModelToolResponse`` with ``rejected`` set to ``True`` in its
-    metadata. It answers no request, so it is skipped in the context as any such response. It
-    is removed when a turn continues, closes or drops its work, as it tells how the last attempt
-    ended. An implementation which ignores it closes a rejected message, or queues it
-    again, and it is then sent with every later request.
+    A recorded ``AgentRequestRejected`` is a part of the unfinished work, but never of a context.
+    It is removed when a turn continues, closes or drops its work, as it tells how the last
+    attempt ended. A turn continuing the work uses the original messages, responses and stored
+    context. An implementation which ignores it closes a rejected message or tool result, or
+    queues the message again, and it is then sent with every later request, as is a refused
+    direct output of tools.
+
+    A turn started in the background for a queued message begins without a message as well.
+    The memories of this library take it for a turn given that message, following the rules above,
+    and leave everything stored alone when the message is not queued anymore. Any other
+    implementation can't tell it from a turn which only continues the stored work.
 
     Messages are the same when the ``identifier`` in their metadata is the same canonical text
     of a UUID, as agents store it. A message without one is always new.
@@ -773,23 +799,23 @@ class AgentMemoryRecording(Protocol):
     """Runtime contract implemented by ``AgentMemoryTurns`` record callables.
 
     Recorded items are kept until the turn is finished or discarded, a turn which
-    ended otherwise is continued from them. Responses which answer no request have to
-    be kept as well: one marks a request rejected by the provider, see
+    ended otherwise is continued from them. ``AgentRequestRejected`` is kept with them, but it
+    is never a part of a context: it decides what of the work is sent again, see
     ``AgentMemoryBeginning``.
     """
 
     async def __call__(
         self,
         thread: AgentThread,
-        *items: ModelOutput | ModelToolResponse,
+        *items: ModelOutput | ModelToolResponse | AgentRequestRejected,
     ) -> None:
-        """Add items produced by the turn to its stored work.
+        """Add items produced by the turn, or its rejection, to its stored work.
 
         Parameters
         ----------
         thread : AgentThread
             Executing agent thread scope owning the turn.
-        *items : ModelOutput | ModelToolResponse
+        *items : ModelOutput | ModelToolResponse | AgentRequestRejected
             Items to store in the order they were produced.
 
         Returns

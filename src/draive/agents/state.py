@@ -13,6 +13,7 @@ from draive.agents.types import (
     AgentMemoryRecalling,
     AgentMemoryRemembering,
     AgentMemoryTurns,
+    AgentRequestRejected,
     AgentThread,
     AgentUnsupported,
 )
@@ -184,6 +185,14 @@ class AgentMemory(State):
         next turn begins it is also called for work closed by another message, or
         answered but not remembered, with a context recalled for that work. It is not
         called for dropped messages.
+
+        It also gets a history to replace when the provider rejected a request right after
+        an answer made of direct output of tools, and another message closes that request.
+        That is the context recalled for the new message, without the message and with the
+        refused output replaced by a note, so it holds nothing new. A ``remember`` which only
+        appends what is new has to replace the changed elements as well, or the refused output
+        is recalled and sent again. When it fails, the turn does not begin and the next one
+        repeats it.
 
         Parameters
         ----------
@@ -511,10 +520,12 @@ class AgentMemory(State):
 
         Waits for the turn, then stores the message and returns the stored context
         with all of the unfinished work. Work on another message is closed first, it
-        stays in the context as a request which was not answered. Messages rejected
-        by the provider before anything was done for them are dropped instead. The turn has to be
-        ended by ``finish`` or ``release`` afterwards, it is already released when this
-        method raises. Without turns it recalls the context for the message.
+        stays in the context as a request which was not answered, without the messages
+        and tool results the provider has rejected. An answer made of direct output of tools
+        is replaced in the stored context when the request following it was rejected. The
+        turn has to be ended by ``finish`` or ``release`` afterwards, it is already released
+        when this method raises.
+        Without turns it recalls the context for the message.
 
         Parameters
         ----------
@@ -594,9 +605,9 @@ class AgentMemory(State):
     async def record(
         self,
         thread: AgentThread,
-        *items: ModelOutput | ModelToolResponse,
+        *items: ModelOutput | ModelToolResponse | AgentRequestRejected,
     ) -> None:
-        """Store items produced by the turn.
+        """Store items produced by the turn, or that its request was rejected.
 
         They are kept as unfinished work until ``finish`` stores the context of the
         turn or ``discard`` drops them. Without turns it has no effect.
@@ -605,8 +616,9 @@ class AgentMemory(State):
         ----------
         thread : AgentThread
             Executing agent thread scope owning the turn.
-        *items : ModelOutput | ModelToolResponse
-            Items to store in the order they were produced.
+        *items : ModelOutput | ModelToolResponse | AgentRequestRejected
+            Items to store in the order they were produced. ``AgentRequestRejected`` tells
+            that the provider refused the last request ahead of any output.
 
         Returns
         -------

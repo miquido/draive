@@ -6,7 +6,7 @@ from haiway import ctx
 
 from draive.agents._guardrails import checked_output, checked_response
 from draive.agents._turns import (
-    REJECTED_REQUEST,
+    BackgroundStart,
     ensure_not_answered,
     message_identifier,
 )
@@ -15,7 +15,9 @@ from draive.agents.types import (
     AgentException,
     AgentGuardrails,
     AgentIdentity,
+    AgentRequestRejected,
     AgentThread,
+    AgentThreadBusy,
 )
 from draive.models._context import (
     ContextAwaitingTools,
@@ -99,7 +101,7 @@ class _Turn:
 
     async def record(
         self,
-        item: ModelOutput | ModelToolResponse,
+        item: ModelOutput | ModelToolResponse | AgentRequestRejected,
         /,
     ) -> None:
         async with self._recording:
@@ -112,11 +114,12 @@ class _Turn:
                 _ensure_requested(exc, thread=self.thread)
                 raise
 
-            self.context = context_merged(self.context, (item,))
+            if not isinstance(item, AgentRequestRejected):  # it is only about the work
+                self.context = context_merged(self.context, (item,))
 
     async def record_rejection(self) -> None:
         try:
-            await self.record(REJECTED_REQUEST)
+            await self.record(AgentRequestRejected())
 
         except Exception as exc:  # the caller gets the rejection itself
             ctx.log_warning(
@@ -235,7 +238,10 @@ async def generative_turn(
             if memory_tools:  # skip empty to avoid pointless toolbox copy
                 toolbox = toolbox.with_tools(*memory_tools)
 
-            context: ModelContext = await memory.begin(thread, message)
+            context: ModelContext | None = await _begun_context(memory, thread, message)
+            if context is None:
+                return  # finishing would take messages other turns are started for
+
             turn: _Turn = _Turn(
                 memory,
                 thread,
@@ -257,6 +263,9 @@ async def generative_turn(
 
                 unfinished = _is_unfinished(turn.context)
 
+            # Rounds of the request made before the interruption count as well for suggesting tools,
+            # or a tool which has already run would be forced again.
+            previous: int = _unfinished_rounds(turn.context)
             iteration: int = 0
             while unfinished or not await turn.finish():
                 if max_iterations is not None and iteration >= max_iterations:
@@ -279,7 +288,7 @@ async def generative_turn(
                                 toolbox=toolbox,
                                 context=turn.context,
                                 output=output,
-                                iteration=iteration,
+                                iteration=previous + iteration,
                                 extra={},
                                 recording=turn.record_response,
                             ),
@@ -302,6 +311,35 @@ async def generative_turn(
 
         finally:
             memory.release(thread)  # has no effect unless the turn is owned
+
+
+async def _begun_context(
+    memory: AgentMemory,
+    thread: AgentThread,
+    message: ModelInput | None,
+    /,
+) -> ModelContext | None:
+    # Gives nothing when a turn started in the background is not needed.
+    if BackgroundStart.message_of(thread) is None:
+        return await memory.begin(thread, message)
+
+    try:
+        if context := await memory.begin(thread, message):
+            return context
+
+        ctx.log_debug(
+            f"Nothing to start for agent {thread.agent_uri} thread {thread.identifier},"
+            " another turn has taken the message"
+        )
+
+    except AgentThreadBusy:
+        # nobody waits for this turn, the running one takes the message unless it fails
+        ctx.log_warning(
+            f"Background turn of agent {thread.agent_uri} thread {thread.identifier}"
+            " did not start in time, the message is left to the running or the next turn"
+        )
+
+    return None
 
 
 async def _continued_round(
@@ -454,6 +492,19 @@ def _ensure_requested(
 
 def _is_unfinished(context: ModelContext, /) -> bool:
     return not isinstance(context_continuation(context), ContextComplete)
+
+
+def _unfinished_rounds(context: ModelContext, /) -> int:
+    # model outputs behind the last answer, each of them requested tools
+    rounds: int = 0
+    for element in reversed(context):
+        if isinstance(element, ModelOutput):
+            if not element.tool_requests:
+                break
+
+            rounds += 1
+
+    return rounds
 
 
 def _last_output(context: ModelContext, /) -> ModelOutput:

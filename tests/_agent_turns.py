@@ -4,7 +4,7 @@ Everything here uses a memory only through the ``AgentMemory`` methods, so the t
 run against any memory providing turns.
 """
 
-from asyncio import Barrier, CancelledError, Event, Task, timeout
+from asyncio import Barrier, CancelledError, Event, Task, create_task, timeout
 from collections.abc import (
     AsyncGenerator,
     Awaitable,
@@ -25,9 +25,11 @@ from draive.agents import (
     AgentMemory,
     AgentMemoryTurns,
     AgentMessage,
+    AgentRequestRejected,
     AgentsGroup,
     AgentThread,
 )
+from draive.agents.agent import _background_turn
 from draive.models import (
     GenerativeModel,
     ModelContext,
@@ -45,7 +47,7 @@ from draive.tools import Tool, Toolbox, tool
 # Gives the memory of one storage. Called again after an interruption, it can give another
 # instance using the same storage, as a restarted process would.
 type MemoryFactory = Callable[[], AgentMemory]
-type Recorded = ModelOutput | ModelToolResponse
+type Recorded = ModelOutput | ModelToolResponse | AgentRequestRejected
 type Script = Sequence[ModelOutputChunk | Exception | Event | Callable[[], Awaitable[None]]]
 
 
@@ -134,6 +136,29 @@ def closed(of: AgentMessage, *items: ModelInput | ModelOutput) -> ModelContext:
     """What the unfinished work on the message leaves when another one closes it."""
     request = ModelInput.of(of.content, meta={**of.meta, "closed_identifier": str(of.identifier)})
     return (request, *items, CLOSED_OUTPUT)
+
+
+def refused(of: ModelToolRequest) -> ModelToolResponse:
+    """What replaces a result rejected by the provider when another message closes its work."""
+    return ModelToolResponse.of(
+        of.identifier,
+        tool=of.tool,
+        status="error",
+        content="<error>The tool finished, but the model provider refused its result. The result"
+        " is not available. Do not repeat the call to get it.</error>",
+    )
+
+
+REFUSED_ANSWER: ModelOutput = ModelOutput.of(
+    MultimodalContent.of(
+        "[The content which answered this request was refused by the model provider]"
+    )
+)
+
+
+async def background(agent: Agent, started_by: AgentMessage) -> None:
+    """The turn started for a queued message, a task of its own as for the tool sending it."""
+    await create_task(_background_turn(agent, started_by, 1))
 
 
 def text(value: str) -> TextContent:
@@ -274,7 +299,7 @@ BLOCK = ModelInput.of(MultimodalContent.of("what is known"), meta={"composed": T
 
 
 class Appending:
-    """Adds what each context has after the recalled elements, so nothing can be given twice.
+    """Stores each context in place of the recalled elements, so nothing can be given twice.
 
     With a limit it recalls only that many of the latest elements, after a block of its own.
     """
@@ -305,8 +330,14 @@ class Appending:
         if self.failing:
             raise Interruption
 
+        key = (thread.agent_uri, thread.identifier)
+        known = self._known[key]
+        if len(context) > known:  # otherwise only the recalled elements could change
+            del self._known[key]
+
         elements = self.elements.setdefault(thread.identifier, [])
-        elements.extend(context[self._known.pop((thread.agent_uri, thread.identifier)) :])
+        own = 0 if self._limit is None else 1
+        elements[len(elements) - (known - own) :] = context[own:]
 
     def memory(self) -> AgentMemory:
         return AgentMemory(recalling=self.recalling, remembering=self.remembering).with_turns(

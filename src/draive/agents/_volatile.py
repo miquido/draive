@@ -7,24 +7,29 @@ from uuid import UUID
 from draive.agents._turns import (
     AgentQueueLimit,
     AgentTurnsGate,
+    JournalItem,
     TurnBegun,
+    TurnNeedless,
     TurnRefused,
     answered_split,
     ensure_not_answered,
     is_stored,
     log_begun,
     log_discarded,
+    log_withheld,
     message_handled,
     message_identifier,
     turn_beginning,
+    without_refused_answer,
 )
 from draive.agents.types import (
     AgentMemoryRecalling,
     AgentMemoryRemembering,
     AgentMemoryTurns,
+    AgentRequestRejected,
     AgentThread,
 )
-from draive.models._context import ContextItem, context_merged
+from draive.models._context import context_merged
 from draive.models.types import (
     ModelContext,
     ModelInput,
@@ -42,7 +47,7 @@ __all__ = (
 class _VolatileThread(NamedTuple):
     # replaced as a whole, so each operation takes effect at once or not at all
     snapshot: ModelContext
-    journal: Sequence[ContextItem] = ()  # belongs to the current turn once it began
+    journal: Sequence[JournalItem] = ()  # belongs to the current turn once it began
     queue: Sequence[ModelInput] = ()
     message: ModelInput | None = None  # the one of the journal which was never queued
 
@@ -144,8 +149,12 @@ class VolatileThreads:
             stored.journal,
             stored.queue,
             message,
+            thread=thread,
             own=stored.message,
         ):
+            case TurnNeedless():
+                return ()
+
             case TurnRefused() as refused:
                 self._store(
                     thread,
@@ -172,7 +181,7 @@ class VolatileThreads:
     async def record(
         self,
         thread: AgentThread,
-        *items: ModelOutput | ModelToolResponse,
+        *items: ModelOutput | ModelToolResponse | AgentRequestRejected,
     ) -> None:
         self._gate.ensure_owned(thread)
         stored: _VolatileThread = self.stored(thread)
@@ -261,8 +270,11 @@ class VolatileThreads:
         thread: AgentThread,
         stored: _VolatileThread,
     ) -> None:
-        # an unknown thread stays unknown when there is nothing to store
-        if stored != self.stored(thread):
+        # a thread equal to an unknown one takes no space
+        if stored == self._initial:
+            self._threads.pop(_key(thread), None)
+
+        else:
             self._threads[_key(thread)] = stored
 
     def _used(
@@ -345,29 +357,39 @@ class RecalledThreads:
     ) -> ModelContext:
         self._pending.ensure_owned(thread)
         stored: _VolatileThread = self._pending.stored(thread)
-        beginning: TurnBegun | TurnRefused = turn_beginning(
+        beginning: TurnBegun | TurnRefused | TurnNeedless = turn_beginning(
             stored.snapshot,
             stored.journal,
             stored.queue,
             message,
+            thread=thread,
             own=stored.message,
         )
-        # the rule does not know the history, a message it takes for a new one is looked up there
-        added: ModelInput | None = beginning.message if isinstance(beginning, TurnBegun) else None
+        if isinstance(beginning, TurnNeedless):
+            return ()
+
+        # The rule does not know the history, a message it takes for a new one is looked up there.
+        # After a rejection also a queued one, as refusing it must not edit the history.
+        asked: ModelInput | None = None
+        if isinstance(beginning, TurnBegun):
+            asked = message if beginning.rejected else beginning.message
+
         if beginning.snapshot:
             ended: ModelContext = await self._recalling(thread, beginning.snapshot)
-            ensure_not_answered(added, ended, thread=thread)
+            ensure_not_answered(asked, ended, thread=thread)
             await self._remembering(thread, ended)
             # messages the closed work had taken wait again, a failure below must not lose them
             waiting: Sequence[ModelInput] = (
                 beginning.taken if isinstance(beginning, TurnBegun) else ()
             )
+            # so does the work which goes on, with its rejection until the turn has begun
+            _, unfinished = answered_split(stored.snapshot, stored.journal)
             stored = self._pending.replace(
                 thread,
                 stored,
                 stored._replace(
                     snapshot=(),
-                    journal=beginning.journal,
+                    journal=unfinished if beginning.journal else (),
                     queue=waiting or stored.queue,
                 ),
             )
@@ -381,11 +403,19 @@ class RecalledThreads:
         if not beginning.work:
             return ()  # nothing to do, while a recalled context could look unfinished
 
-        context: ModelContext = await self._recalling(
-            thread,
-            context_merged((), beginning.work),
-        )
-        ensure_not_answered(added, context, thread=thread)
+        work: ModelContext = context_merged((), beginning.work)
+        context: ModelContext = await self._recalling(thread, work)
+        ensure_not_answered(asked, context, thread=thread)
+        if beginning.rejected:
+            history: ModelContext | None = without_refused_answer(
+                context[: len(context) - len(work)]
+            )
+            if history is not None:
+                # ahead of storing that the work was closed, a failure leaves its rejection
+                await self._remembering(thread, history)
+                context = (*history, *work)
+                log_withheld(thread)
+
         self._pending.replace(
             thread,
             stored,
@@ -393,7 +423,7 @@ class RecalledThreads:
                 snapshot=(),
                 journal=beginning.work,
                 queue=() if beginning.taken else stored.queue,
-                message=stored.message if added is None else added,
+                message=stored.message if beginning.message is None else beginning.message,
             ),
         )
         if not beginning.snapshot:

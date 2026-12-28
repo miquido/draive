@@ -157,10 +157,12 @@ For `generative`/`from_skill` agents with a memory providing turns (`volatile`, 
   does `respond` with the same `AgentMessage`. Another message closes them: they stay in the history
   as a stopped request and only the new message is answered (with `send` ones the work had taken).
   `await agent.discard(thread=t)` drops them (queued messages and answered history stay).
-- `ModelInputInvalid` before any output of the work: another message, or a background start by one,
-  drops all messages of the rejected request (`send` ones included), they are not in the history;
-  `resume` and the same message retry them. A rejected tool result is closed into the history
-  instead: call `discard` before the next message.
+- `ModelInputInvalid` before any output of a completion: `resume` and the same message retry the
+  work unchanged, another message leaves out what was added since the last accepted output. Work of
+  messages only is dropped (`send` ones included, not in the history). Work with a model output is
+  closed with the tool results after its last output replaced by an error and messages after it
+  dropped. An answer made of tool output (`handling="output"`, handovers) is replaced in the history
+  the same way when the first request after it is refused; `discard` does not do that.
 - `call` makes a new message each time. Retry with `respond` and the same `AgentMessage`; `resume`
   does nothing when the failure came before the message was stored.
   Same `identifier` again: not added twice; once answered -> `AgentMessageHandled` (protection ends
@@ -193,7 +195,8 @@ AgentMemory.volatile(initial=(), threads_limit=None, queue_limit=128, turn_timeo
 # in-process; LRU keeps entries with pending work or a running turn, even beyond threads_limit
 AgentMemory(recalling=..., remembering=..., preparing=None, turns=None)   # custom backend
 memory.with_turns(queue_limit=128, turn_timeout=600.0)   # adds in-process turns to a custom one:
-# recall must end with the given context unchanged, remember gets each turn once
+# recall must end with the given context unchanged; remember gets each turn once, and the history
+# alone when a refused answer is replaced in it: always replace what is stored, do not append
 memory.with_ctx(SomeState(), disposables=(client(),))   # disposables are entered concurrently
 AgentMemory.disabled                                          # default: context lives for one turn
 ```
@@ -202,7 +205,8 @@ a restart, and same-named agents sharing a memory share threads. Renaming an age
 its URI is kept with `AgentIdentity.of(uri="agent://support", name=...)`.
 Protocols `AgentMemoryPreparing/Recalling/Remembering` and the turn ones (`AgentMemoryAcquiring`,
 `...Releasing/Beginning/Receiving/Recording/Finishing/Enqueuing/Discarding`) import from
-`draive.agents`; `AgentMemoryTurns` (all eight) also from `draive`. Postgres:
+`draive.agents`; `AgentMemoryTurns` (all eight) also from `draive`. `recording` also takes
+`AgentRequestRejected` (from `draive`): store it, never put it into a context. Postgres:
 `PostgresAgentMemory.instance(queue_limit=128, turn_timeout=600.0)` from `draive.postgres`; run
 `migrate()` before a new version starts. Do not run agents with a bound `PostgresConnection` in a
 transaction or shared with their tools - bind the pool only.
@@ -231,7 +235,8 @@ async for chunk in group.call("researcher", input="..."): ...   # name or URI
 delegate's output straight to the user (tool `agent_handover(agent, message)`, always waits). With
 `answer=false` the model only sends: the message joins the receiver's running turn or starts one in
 the background, owned by the scope the outermost agent was called in; the answer stays in the
-receiver's history. The argument exists only when a receiver has a memory with turns. An `AgentIdentity` in the group is a placeholder: calling it
+receiver's history. A started turn closes unfinished work of the receiver, does nothing when another
+turn already took the message, and is never retried automatically. The argument exists only when a receiver has a memory with turns. An `AgentIdentity` in the group is a placeholder: calling it
 raises `AgentUnavailable` until `group.bind(agent)` (same URI; unknown URI -> `AgentException`).
 Recreate generated tools after renaming agents.
 
@@ -369,8 +374,9 @@ async with ctx.scope(
   mask="***" | None, validator=None),))` - `mask=None` cannot be redacted; identifiers must be
   unique. Masks apply only in redacting mode. `text/*` file parts are checked like text (and
   masked in redacting mode), read as UTF-8: a text file declaring another charset than UTF-8/ASCII
-  or not valid UTF-8 fails the check; images, audio, other files, links and artifacts pass
-  unchecked. Rules match a folded copy (invisible format characters dropped, space separators
+  or not valid UTF-8 fails the check. Visible artifacts (e.g. structured MCP results) are checked
+  string by string, keys included, and never masked: a match blocks in blocking and redacting
+  mode. Hidden artifacts, images, audio, other files and links pass unchecked. Rules match a folded copy (invisible format characters dropped, space separators
   and tabs as one space, digits of every script as ASCII, dashes as `-`, other characters NFKC;
   superscripts, circled numbers and fractions kept; line breaks, look-alike letters of other
   scripts and combining marks not mapped). Validators get the copy; masks replace the whole

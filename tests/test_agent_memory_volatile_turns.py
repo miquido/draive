@@ -23,18 +23,26 @@ from draive.agents import (
     AgentMemoryTurns,
     AgentMessageHandled,
     AgentReentrant,
+    AgentRequestRejected,
     AgentThread,
     AgentThreadBusy,
     AgentTurnLost,
 )
-from draive.agents._turns import REJECTED_REQUEST, AgentTurnsGate, answered_split
+from draive.agents._turns import (
+    AgentTurnsGate,
+    BackgroundStart,
+    JournalItem,
+    answered_split,
+)
 from draive.agents._volatile import VolatileThreads
 from draive.models import (
     ModelContext,
     ModelInput,
     ModelOutput,
+    ModelToolRequest,
+    ModelToolResponse,
 )
-from draive.models._context import ContextItem, context_merged
+from draive.models._context import ContextItem, context_merged, interruption_response
 from draive.multimodal import MultimodalContent
 from tests._agent_memory import direct_output as _direct_output
 from tests._agent_memory import message as _message
@@ -42,6 +50,7 @@ from tests._agent_memory import output as _output
 from tests._agent_memory import requesting as _requesting
 from tests._agent_memory import response as _response
 from tests._agent_memory import thread_of as _thread
+from tests._agent_turns import CLOSED_OUTPUT, REFUSED_ANSWER, refused
 
 
 def _threads(memory: AgentMemory) -> VolatileThreads:
@@ -52,7 +61,7 @@ def _threads(memory: AgentMemory) -> VolatileThreads:
 def _stored(
     memory: AgentMemory,
     thread: AgentThread,
-) -> tuple[ModelContext, Sequence[ContextItem], Sequence[ModelInput]]:
+) -> tuple[ModelContext, Sequence[JournalItem], Sequence[ModelInput]]:
     """Snapshot, journal and queue of the thread."""
     threads = _threads(memory)
     stored = threads._threads.get((thread.agent_uri, thread.identifier), threads._initial)
@@ -1034,18 +1043,129 @@ async def test_rejected_message_of_the_history_stays() -> None:
     memory, thread, asked, new = AgentMemory.volatile(), _thread(), _message("m"), _message("n")
     await memory.remember(thread, (asked,))
     assert await memory.begin(thread, asked) == (asked,)
-    await memory.record(thread, REJECTED_REQUEST)
-    assert _stored(memory, thread) == ((asked,), (REJECTED_REQUEST,), ())
+    await memory.record(thread, AgentRequestRejected())
+    assert _stored(memory, thread) == ((asked,), (AgentRequestRejected(),), ())
     memory.release(thread)
     assert await memory.begin(thread, new) == (asked, new)
     assert _stored(memory, thread) == ((asked,), (new,), ())
+
+
+# a request stored by the application has no output in the unfinished work
+@pytest.mark.asyncio
+async def test_rejected_result_of_a_request_in_the_history_is_withheld() -> None:
+    memory, thread, asked, new = AgentMemory.volatile(), _thread(), _message("m"), _message("n")
+    await memory.remember(thread, (asked, _requesting("a")))
+    await memory.begin(thread, None)
+    await memory.record(thread, _response("a"), AgentRequestRejected())
+    memory.release(thread)
+    context = await memory.begin(thread, new)
+    (withheld,) = context[2].input[:1]
+    assert isinstance(withheld, ModelToolResponse)
+    assert (withheld.identifier, withheld.tool, withheld.status) == ("a", "tool", "error")
+    assert "refused its result" in withheld.content.to_str()
+    assert "result of a" not in str(context)
+    assert context[-1] == new
+
+
+async def _after_a_rejection(history: ModelContext, given: ModelInput) -> ModelContext:
+    """What is stored in place of the history when the message follows a rejected one."""
+    memory, thread = AgentMemory.volatile(), _thread()
+    await memory.remember(thread, history)
+    await memory.begin(thread, None)
+    await memory.enqueue(thread, _message("rejected"))
+    await memory.receive(thread)
+    await memory.record(thread, AgentRequestRejected())
+    memory.release(thread)
+    context = await memory.begin(thread, given)
+    snapshot, journal, _ = _stored(memory, thread)
+    assert context == (*snapshot, *journal)
+    assert journal == (() if given in history else (given,))
+    return snapshot
+
+
+_A = ModelToolRequest.of("a", tool="tool")
+_B = ModelToolRequest.of("b", tool="tool")
+_EXTRA = MultimodalContent.of("extra")
+
+
+# whatever else is placed in the round stays, an interrupted call had no result to refuse
+@pytest.mark.asyncio
+async def test_refused_direct_output_is_replaced_within_its_round() -> None:
+    earlier = (
+        *(_message("early"), _requesting("a"), ModelInput.of(_response("a")), _direct_output("a")),
+        *(_message("m"), _requesting("a", "b")),
+    )
+    waiting = _message("waiting")
+    history = (
+        *earlier,
+        ModelInput.of(interruption_response(_A), _response("b"), _EXTRA, meta={"kept": 1}),
+        _direct_output("b"),
+        waiting,
+    )
+    expected = (
+        *earlier,
+        ModelInput.of(interruption_response(_A), refused(_B), _EXTRA, meta={"kept": 1}),
+        REFUSED_ANSWER,
+        waiting,
+    )
+    assert await _after_a_rejection(history, _message("new")) == expected
+    assert await _after_a_rejection(expected, _message("new")) == expected
+
+
+_ROUND = (_message("m"), _requesting("a"), ModelInput.of(_response("a")))
+_REPEATED = _message("repeated")
+
+
+@pytest.mark.parametrize(
+    ("history", "given"),
+    [
+        ((), _message("new")),
+        ((*_ROUND, _output("answer")), _message("new")),
+        ((*_ROUND, _direct_output("a"), _message("n"), CLOSED_OUTPUT), _message("new")),
+        ((*_ROUND, _direct_output("a"), _message("n"), _requesting("b")), _message("new")),
+        # it was a part of the rejected request, so that request is repeated
+        ((*_ROUND, _direct_output("a"), _REPEATED), _REPEATED),
+    ],
+)
+@pytest.mark.asyncio
+async def test_other_history_of_a_rejected_request_is_not_edited(
+    history: ModelContext,
+    given: ModelInput,
+) -> None:
+    assert await _after_a_rejection(history, given) == history
+
+
+@pytest.mark.parametrize("answered", [False, True])
+@pytest.mark.asyncio
+async def test_background_start_without_its_message_changes_nothing(answered: bool) -> None:
+    async with ctx.scope("test"):
+        memory, thread, queued = AgentMemory.volatile(), _thread(), _message("queued")
+        taken = _message("taken")
+        await memory.enqueue(thread, taken)
+        await memory.begin(thread, None)
+        await memory.record(thread, _output("answer") if answered else AgentRequestRejected())
+        memory.release(thread)
+        await memory.enqueue(thread, queued)
+        before = _stored(memory, thread)
+        started = _thread(thread)
+        with ctx.updating(
+            BackgroundStart(execution=started.execution, message=UUID(str(taken.meta.identifier)))
+        ):
+            assert await memory.begin(started, None) == ()
+            assert _stored(memory, thread) == before
+            memory.release(started)
+            # any other execution only continues
+            assert await memory.begin(_thread(thread), None) == (
+                *((taken, _output("answer")) if answered else (taken,)),
+                queued,
+            )
 
 
 @pytest.mark.asyncio
 async def test_discard_drops_a_rejected_message() -> None:
     memory, thread, queued = AgentMemory.volatile(), _thread(), _message("queued")
     await memory.begin(thread, _message("m"))
-    await memory.record(thread, REJECTED_REQUEST)
+    await memory.record(thread, AgentRequestRejected())
     memory.release(thread)
     await memory.enqueue(thread, queued)
     await memory.discard(thread)
@@ -1518,7 +1638,7 @@ async def test_message_of_the_history_joins_the_answered_part(discarded: bool) -
     ],
 )
 def test_answered_split_is_exact(snapshot: ModelContext) -> None:
-    kinds: Sequence[Callable[[int], ContextItem]] = (
+    kinds: Sequence[Callable[[int], JournalItem]] = (
         lambda index: _message(f"m{index}"),
         lambda index: ModelInput.of(meta=Meta.empty.with_identifier(uuid4())),  # falsy
         lambda index: ModelInput.of(_response("b"), MultimodalContent.of(f"mixed{index}")),
@@ -1528,18 +1648,15 @@ def test_answered_split_is_exact(snapshot: ModelContext) -> None:
         lambda _: _direct_output("a"),
         lambda index: _output(f"o{index}"),
         lambda _: ModelOutput.of(),  # falsy
-        lambda _: REJECTED_REQUEST,
+        lambda _: AgentRequestRejected(),
     )
     for length in range(5):
         for selected in product(kinds, repeat=length):
             journal = tuple(kind(index) for index, kind in enumerate(selected))
-            merged = context_merged(snapshot, journal)
-            assert merged == context_merged(
-                snapshot, (item for item in journal if item is not REJECTED_REQUEST)
-            )
+            merged = context_merged(snapshot, _items(journal))
             moved, remaining = answered_split(snapshot, journal)
             # nothing the merge kept is lost, reordered or duplicated
-            assert context_merged(moved, remaining) == merged
+            assert context_merged(moved, _items(remaining)) == merged
 
             final = [
                 index
@@ -1565,7 +1682,11 @@ def test_answered_split_is_exact(snapshot: ModelContext) -> None:
             ]
 
 
-def _is_plain_message(item: ContextItem) -> bool:
+def _items(journal: Sequence[JournalItem]) -> Sequence[ContextItem]:
+    return [item for item in journal if not isinstance(item, AgentRequestRejected)]
+
+
+def _is_plain_message(item: JournalItem) -> bool:
     return isinstance(item, ModelInput) and not item.contains_tools
 
 
