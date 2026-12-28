@@ -505,9 +505,9 @@ The handover tool is named `agent_handover` (`agent_<name>_handover` for a singl
 ### Bind Agents Of A Group Later
 
 A group stores agents by identity URI. `group.call(...)` accepts a URI or a name; generated tools
-select by name. Names and URIs must be unique, or `AgentsGroup.of(...)` raises `ValueError`. Do not
-name an agent with the URI of another one, `group.call(...)` looks for a URI first. The
-`AgentsGroup(agents)` constructor takes a mapping keyed by identity URI.
+select by name. Names and URIs must be unique, and no agent can be named with the URI of another
+one, or creating the group raises `ValueError`. The `AgentsGroup(agents)` constructor takes a
+mapping keyed by identity URI and refuses any other key the same way.
 
 Pass an `AgentIdentity` to reserve an entry, so agents can refer to each other before they exist, as
 in the [editor and archivist example](#wait-for-the-answer-or-just-send). Calling it raises

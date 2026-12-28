@@ -163,6 +163,8 @@
 - Such an agent which reaches its own thread from within its turn raises `AgentReentrant`, and so
     does a call closing a circle of agents sharing a memory which wait for each other. Pass another
     `thread` to the inner call.
+- Creating an `AgentsGroup` with an agent named with the URI of another one, or with a mapping key
+    other than the URI of its agent, raises `ValueError`; a call could reach the wrong agent.
 - The tools of `Agent.as_tool` and `AgentsGroup.as_tool` take `message` instead of `task`. With
     `handling="response"` they are named `agent_<name>_send` and `agent_send` (were
     `agent_<name>_request` and `agent_request`) and require `answer` when an agent behind them has a

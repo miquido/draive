@@ -334,6 +334,29 @@ def test_agents_group_rejects_duplicate_placeholder_names() -> None:
         )
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_agents_group_rejects_a_name_being_the_uri_of_another_agent(reverse: bool) -> None:
+    identities = [
+        AgentIdentity.of(uri="agent://a", name="agent://b"),
+        AgentIdentity.of(uri="agent://b", name="b"),
+    ]
+    if reverse:
+        identities.reverse()
+
+    with pytest.raises(ValueError, match="Agent `agent://a` is named with the URI of another"):
+        _ = AgentsGroup.of(*identities)
+
+
+def test_agents_group_accepts_a_name_being_the_uri_of_the_same_agent() -> None:
+    _ = AgentsGroup.of(AgentIdentity.of(uri="agent://a", name="agent://a"))
+
+
+def test_agents_group_rejects_agents_indexed_by_other_uris() -> None:
+    agent = Agent.steps(Step.emitting(TextContent.of("a")), agent="worker")
+    with pytest.raises(ValueError, match="Agent `agent://worker` is indexed by `agent://other`"):
+        _ = AgentsGroup({"agent://other": agent})
+
+
 def test_agents_group_rejects_duplicate_placeholder_uris() -> None:
     with pytest.raises(ValueError, match="Agent `agent://worker` is already defined"):
         _ = AgentsGroup.of(

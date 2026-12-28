@@ -227,7 +227,7 @@ Memory steps (`recall_step(**extra)`, `remember_step(**extra)`) need an `AgentTh
 ### Delegation
 
 ```python
-group = AgentsGroup.of(researcher, reviewer)          # *Agent | AgentIdentity; unique names and URIs (ValueError)
+group = AgentsGroup.of(researcher, reviewer)          # *Agent | AgentIdentity; unique, distinct names and URIs (ValueError)
 coordinator = Agent.generative(
     agent="coordinator", instructions="Delegate research, then answer.",
     tools=[group.as_tool()],                          # tool `agent_send(agent, message, answer: bool)`

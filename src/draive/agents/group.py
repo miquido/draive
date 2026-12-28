@@ -50,7 +50,8 @@ class AgentsGroup:
         Raises
         ------
         ValueError
-            Raised when agent names or URIs are not unique.
+            Raised when agent names or URIs are not unique, or an agent is named with the URI
+            of another one.
         """
 
         available: MutableMapping[str, Agent] = {}
@@ -102,7 +103,8 @@ class AgentsGroup:
         Raises
         ------
         ValueError
-            Raised when agent names are not unique.
+            Raised when a key differs from the URI of its agent, agent names are not unique,
+            or an agent is named with the URI of another one.
         """
         self._agents: Mapping[str, Agent]
         object.__setattr__(
@@ -118,6 +120,15 @@ class AgentsGroup:
         )
         if len(self._agents) != len(self._names):
             raise ValueError("AgentsGroup agents must have unique names")
+
+        for uri, agent in self._agents.items():
+            if agent.identity.uri != uri:
+                raise ValueError(f"Agent `{agent.identity.uri}` is indexed by `{uri}`")
+
+            # a call finds agents by URI first, the one with such a name could not be reached by it
+            if self._names.get(uri, uri) != uri:
+                raise ValueError(f"Agent `{self._names[uri]}` is named with the URI of another one")
+
         self.meta: Meta
         object.__setattr__(
             self,
