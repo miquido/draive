@@ -1,4 +1,5 @@
 import base64
+import json
 import re
 from collections.abc import Callable, Iterator, MutableSequence, MutableSet, Sequence
 from contextlib import suppress
@@ -462,6 +463,49 @@ def _sanitized_resource(
     )
 
 
+# a string within a JSON text
+_JSON_STRING: Final[re.Pattern[str]] = re.compile(r'"(?:[^"\\]|\\.)*"')
+
+
+def _check_artifact(
+    artifact: ArtifactContent,
+    /,
+    *,
+    rules: Sequence[RegexSanitizationRule],
+    violated: MutableSet[str],
+    rejected: MutableSet[str],
+) -> None:
+    # Each string of the JSON text the model receives, keys included, is checked alone: in the whole
+    # text escapes can hide a match, and unrelated fields and numbers can make one.
+    for string in _JSON_STRING.findall(artifact.to_str()):
+        _sanitized_text(  # only to find matches, typed data can't be masked
+            json.loads(string),
+            rules=rules,
+            violated=violated,
+            rejected=rejected,
+        )
+
+
+def _sanitized_text_part(
+    part: TextContent,
+    /,
+    *,
+    rules: Sequence[RegexSanitizationRule],
+    violated: MutableSet[str],
+    rejected: MutableSet[str],
+) -> TextContent:
+    sanitized_text: str = _sanitized_text(
+        part.text,
+        rules=rules,
+        violated=violated,
+        rejected=rejected,
+    )
+    if sanitized_text == part.text:
+        return part
+
+    return TextContent(text=sanitized_text, meta=part.meta)
+
+
 def _sanitized_content(
     content: MultimodalContent,
     *,
@@ -469,30 +513,21 @@ def _sanitized_content(
 ) -> GuardrailsRedaction | GuardrailsUnredactable:
     violated: set[str] = set()
     rejected: set[str] = set()
+    unmaskable: set[str] = set()  # violated within artifacts
     sanitized_parts: MutableSequence[MultimodalContentPart] = []
     mutated: bool = False
 
     for part in content.parts:
         match part:
             case TextContent():
-                sanitized_text: str = _sanitized_text(
-                    part.text,
+                sanitized_text: TextContent = _sanitized_text_part(
+                    part,
                     rules=rules,
                     violated=violated,
                     rejected=rejected,
                 )
-
-                if sanitized_text != part.text:
-                    mutated = True
-                    sanitized_parts.append(
-                        TextContent(
-                            text=sanitized_text,
-                            meta=part.meta,
-                        )
-                    )
-
-                else:
-                    sanitized_parts.append(part)
+                mutated = mutated or sanitized_text is not part
+                sanitized_parts.append(sanitized_text)
 
             case ResourceContent() if is_text_mime_type(part.mime_type):
                 sanitized_resource: ResourceContent = _sanitized_resource(
@@ -504,10 +539,21 @@ def _sanitized_content(
                 mutated = mutated or sanitized_resource is not part
                 sanitized_parts.append(sanitized_resource)
 
-            case ResourceContent() | ResourceReference() | ArtifactContent():
+            case ArtifactContent():
+                # a hidden one has no text and never reaches the model
+                _check_artifact(
+                    part,
+                    rules=rules,
+                    violated=unmaskable,
+                    rejected=rejected,
+                )
+                sanitized_parts.append(part)
+
+            case ResourceContent() | ResourceReference():
                 # media and other files are not read, references never fetched
                 sanitized_parts.append(part)
 
+    violated |= unmaskable
     findings: dict[str, GuardrailsFinding] = {}
     for rule in rules:
         if rule.identifier in violated:
@@ -517,7 +563,7 @@ def _sanitized_content(
             findings[rule.identifier] = GuardrailsNearMiss(score=None)
 
     assessment: GuardrailsAssessment = GuardrailsAssessment(findings=findings)
-    if any(rule.mask is None and rule.identifier in violated for rule in rules):
+    if unmaskable or any(rule.mask is None and rule.identifier in violated for rule in rules):
         return GuardrailsUnredactable(assessment=assessment)
 
     return GuardrailsRedaction(
@@ -536,20 +582,25 @@ def guardrails_regex_sanitizer(
 
     The sanitizer applies every rule, in order, to every text part and to the text of every
     ``ResourceContent`` with a ``text/*`` MIME type, decoded as UTF-8 the way the model receives
-    it, each rule to the text masked by the rules before it. Rules match against a copy of the
-    text with every character folded on its own: invisible format and default-ignorable
-    characters (zero-width spaces, joiners, soft hyphens, variation selectors, tags) are
-    dropped, space separators and tabs become a space, decimal digits of every script ASCII
-    digits, dashes and the minus sign a hyphen-minus, and other characters their NFKC form
-    (full-width letters and digits, ligatures and other compatibility forms), except
-    superscripts, subscripts and characters that are not letters but would become letters or
-    digits (circled numbers, fractions, roman numerals); runs of spaces collapse into one, line
-    breaks stay. A rule with an accepted match is a violation, a rule whose matches were all
-    rejected by its validator is a near miss; neither has a score. An accepted match of a rule
-    with a mask replaces the whole characters of the original text it came from, matches sharing
-    one character with one mask; the rest of the text stays as written. A masked text resource
-    is re-encoded as UTF-8 with the same MIME type and meta; other parts pass unchecked and
-    unchanged. It logs nothing.
+    it, each rule to the text masked by the rules before it. Each string of an
+    ``ArtifactContent``, keys included, is matched alone the same way. Hidden artifacts, media,
+    other files and references pass unchecked. It logs nothing.
+
+    Rules match against a copy of the text with every character folded on its own: invisible format
+    and default-ignorable characters (zero-width spaces, joiners, soft hyphens, variation
+    selectors, tags) are dropped, space separators and tabs become a space, decimal digits of every
+    script ASCII digits, dashes and the minus sign a hyphen-minus, and other characters their NFKC
+    form (full-width letters and digits, ligatures and other compatibility forms), except
+    superscripts, subscripts and characters that are not letters but would become letters or digits
+    (circled numbers, fractions, roman numerals); runs of spaces collapse into one, line breaks
+    stay.
+
+    A rule with an accepted match is a violation, a rule whose matches were all rejected by its
+    validator is a near miss; neither has a score. An accepted match of a rule with a mask
+    replaces the whole characters of the original text it came from, matches sharing one
+    character with one mask; the rest of the text stays as written. A masked text resource is
+    re-encoded as UTF-8 with the same MIME type and meta. A match in an artifact is never masked,
+    it cannot be redacted whatever the rule.
 
     Parameters
     ----------
@@ -559,8 +610,9 @@ def guardrails_regex_sanitizer(
     Returns
     -------
     GuardrailsRedacting
-        Sanitizer returning ``GuardrailsUnredactable`` when a violated rule has no mask, and
-        otherwise ``GuardrailsRedaction`` with the masked content and no restore.
+        Sanitizer returning ``GuardrailsUnredactable`` when a violated rule has no mask or
+        matched an artifact, and otherwise ``GuardrailsRedaction`` with the masked content and
+        no restore.
 
     Raises
     ------

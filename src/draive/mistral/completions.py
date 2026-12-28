@@ -4,8 +4,8 @@ from mimetypes import guess_type
 from typing import Any, cast
 from urllib.parse import urlparse
 
-from haiway import Meta, Missing, ctx
-from mistralai.client.errors import MistralError
+from haiway import BasicValue, Meta, Missing, ctx
+from mistralai.client.errors import HTTPValidationError, MistralError
 from mistralai.client.models import (
     ChatCompletionStreamRequestMessageTypedDict,
     ChatCompletionStreamRequestToolChoiceTypedDict,
@@ -38,6 +38,7 @@ from draive.models import (
     ModelContext,
     ModelException,
     ModelInput,
+    ModelInputInvalid,
     ModelInstructions,
     ModelOutput,
     ModelOutputFailed,
@@ -55,7 +56,7 @@ from draive.models import (
     record_usage_metrics,
     request_building,
 )
-from draive.models.metrics import RATE_LIMIT_STATUS, zero_quota
+from draive.models.metrics import INPUT_REFUSED_STATUSES, RATE_LIMIT_STATUS, zero_quota
 from draive.multimodal import (
     ArtifactContent,
     MultimodalContent,
@@ -266,6 +267,13 @@ class MistralCompletions(MistralAPI):
                         ),
                     ) from exc
 
+                if isinstance(exc, MistralError) and _input_refused(exc):
+                    raise ModelInputInvalid(
+                        provider="mistral",
+                        model=config.model,
+                        reason=mistral_error_reason(exc),
+                    ) from exc
+
                 raise ModelOutputFailed(
                     provider="mistral",
                     model=config.model,
@@ -282,6 +290,36 @@ class MistralCompletions(MistralAPI):
                         input_tokens=usage.prompt_tokens,
                         output_tokens=usage.completion_tokens,
                     )
+
+
+def _input_refused(
+    error: MistralError,
+    /,
+) -> bool:
+    if error.status_code not in INPUT_REFUSED_STATUSES:
+        return False
+
+    if isinstance(error, HTTPValidationError) and error.data.detail:
+        # names each invalid field of the request
+        return any("messages" in invalid.loc for invalid in error.data.detail)
+
+    payload: BasicValue
+    try:
+        payload = json.loads(error.body)
+
+    except ValueError:
+        return True  # nothing beyond the status
+
+    match payload:
+        case {"type": str() as error_type}:
+            # an unknown model is an `invalid_model`, sampling is a matter of configuration
+            return (
+                error_type.startswith("invalid_request")
+                and error_type != "invalid_request_greedy_sampling"
+            )
+
+        case _:
+            return True
 
 
 def _reasoning_chunks(

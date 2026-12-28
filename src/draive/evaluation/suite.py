@@ -19,6 +19,7 @@ from haiway import (
 )
 from haiway.types import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 
+from draive.evaluation._errors import error_meta, log_evaluation_error
 from draive.evaluation.evaluator import EvaluatorResult
 from draive.evaluation.scenario import EvaluatorScenarioResult
 
@@ -594,10 +595,7 @@ class EvaluatorSuite[**Args, Parameters: State]:
             )
 
         except Exception as exc:
-            ctx.log_error(
-                f"Evaluator suite `{self.name}` case failed due to an error",
-                exception=exc,
-            )
+            log_evaluation_error(f"Evaluator suite `{self.name}` case", exception=exc)
             ctx.record_info(
                 metric="evaluator.suite.case_errors",
                 value=1,
@@ -611,7 +609,7 @@ class EvaluatorSuite[**Args, Parameters: State]:
                     self.name,
                     score=0.0,
                     threshold=1.0,
-                    meta=Meta.empty.with_error(exc),
+                    meta=error_meta(exc),
                 ),
             )
 

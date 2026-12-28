@@ -263,9 +263,13 @@ async with ctx.scope(
 ): ...
 ```
 
-- Also `PostgresConversationMemory.prepare(thread=...)` and `PostgresAgentMemory.instance()` (for
-  `Agent.generative(..., memory=...)`). Run each `X.migrate()` once with a pinned connection:
+- Also `PostgresConversationMemory.prepare(thread=...)` and
+  `PostgresAgentMemory.instance(queue_limit=128, turn_timeout=600.0)` (for
+  `Agent.generative(..., memory=...)`; it provides turns, see `workflows.md`). Run each
+  `X.migrate()` with a pinned connection:
   `async with Postgres.acquire_connection() as c: with ctx.updating(c): await X.migrate()`.
+  Agent memory needs it run again after upgrading from a draive without `agent_memory_pending`,
+  which holds queued messages and unfinished turns.
 - The vector index creates **nothing**: install the `vector` extension and a table per model named
   after the class lower-cased (`id, embedding VECTOR(n), payload JSONB, meta JSONB, created`; SQL in
   the guide). `n` must match the embedding model. Memory snapshots are append-only.

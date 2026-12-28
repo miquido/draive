@@ -116,7 +116,7 @@ async def test_safety_generic_guardrails_exception_fails_the_check() -> None:
         with pytest.raises(GuardrailsFailure) as exc_info:
             await GuardrailsSafety.sanitize("hello")
 
-    assert str(exc_info.value) == "Safety guardrails failed: generic block"
+    assert str(exc_info.value) == "Safety guardrails failed: GuardrailsException"
     assert isinstance(exc_info.value.cause, GuardrailsException)
     assert exc_info.value.meta["error_type"] == "GuardrailsException"
 
@@ -127,7 +127,7 @@ async def test_safety_wraps_unexpected_error_as_failure() -> None:
         with pytest.raises(GuardrailsFailure) as exc_info:
             await GuardrailsSafety.sanitize("hello")
 
-    assert str(exc_info.value) == "Safety guardrails failed: provider exploded"
+    assert str(exc_info.value) == "Safety guardrails failed: RuntimeError"
     assert isinstance(exc_info.value.cause, RuntimeError)
 
 

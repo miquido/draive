@@ -24,7 +24,7 @@ from typing import (
     overload,
 )
 
-from haiway import BasicValue, Function, Meta, MetaValues, TypeSpecification, ValidationError
+from haiway import BasicValue, Function, Meta, MetaValues, TypeSpecification, ValidationError, retry
 
 from draive.models import (
     ModelToolFunctionSpecification,
@@ -34,6 +34,7 @@ from draive.models import (
 )
 from draive.multimodal import Multimodal, MultimodalContent
 from draive.tools.types import (
+    Tool,
     ToolArgumentsException,
     ToolException,
     ToolExecution,
@@ -43,6 +44,7 @@ from draive.tools.types import (
 __all__ = (
     "CoroutineTool",
     "GeneratorTool",
+    "is_repeatable",
     "tool",
 )
 
@@ -197,7 +199,8 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         description : str | None, default=None
             Replacement description. Passing ``None`` keeps the current value.
         function : Callable[Args, Output] | None, default=None
-            Replacement callable. When omitted, the current callable is reused.
+            Replacement callable. When omitted, the current callable is reused. An
+            interrupted call runs again only when the new callable uses ``@retry``.
         parameters : ModelToolParametersSpecification | None, default=None
             Replacement parameter schema. When omitted, an explicitly declared schema
             is reused, otherwise the schema is inferred again from the callable.
@@ -249,6 +252,8 @@ class CoroutineTool[**Args, Result: Multimodal = MultimodalContent](
     _ToolFunction[Args, Coroutine[None, None, Result]]
 ):
     """Tool adapter wrapping an async function returning multimodal content.
+
+    An interrupted call runs again when the function uses ``@retry``, see ``tool``.
 
     Raises
     ------
@@ -333,6 +338,9 @@ class GeneratorTool[**Args](_ToolFunction[Args, AsyncGenerator[ToolOutputChunk]]
     The wrapped function has to be an async generator. Only a generator can hold a
     ``try/finally`` spanning the whole stream, which is what allows scoped state and
     nested streams to be released deterministically when a consumer closes it early.
+
+    An interrupted call runs again when the function uses ``@retry``, see ``tool``. It is
+    the only effect of ``@retry`` on an async generator, a failing stream is not retried.
     """
 
     __slots__ = ()
@@ -460,7 +468,8 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
         Explicit JSON schema for arguments. When omitted, the schema is inferred
         from the wrapped callable signature.
     handling : ModelToolHandling, default="response"
-        Output handling mode used by the toolbox.
+        What happens to the result: ``"response"`` returns it to the model, ``"output"`` streams
+        it to the caller as the final answer and ends the loop.
     execution : ToolExecution, default="inline"
         Execution kind of the tool. ``"inline"`` runs it in the caller's request, ``"task"``
         marks a task tool for an MCP server with tasks. ``Toolbox`` runs both kinds the same way.
@@ -483,6 +492,29 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
         when an async function declares a return type of which no value is multimodal
         content, i.e. ``int``, ``None`` or ``list[str]`` - a union with a content type,
         i.e. ``str | None``, is accepted.
+
+    Notes
+    -----
+    A call can be interrupted: its turn stops after the model requested it and before its
+    response was stored. ``Toolbox.resume``, and agents continuing the turn, run it again when
+    the function uses haiway's ``@retry``, with the same arguments and all attempts available.
+    The arguments given to ``@retry`` make no difference. A call of any other tool is reported
+    to the model as interrupted.
+
+    A call can be interrupted also after its effect was complete, so a tool with side effects
+    has to be idempotent to use ``@retry``, even with a narrow ``catching``.
+
+    For an async generator running again after an interruption is the only effect of
+    ``@retry``, a failing stream is not retried.
+
+    Put ``@tool`` above ``@retry``. The reverse makes a plain function, which is not a tool.
+
+    Examples
+    --------
+    >>> @tool
+    ... @retry(limit=2, catching=ConnectionError)
+    ... async def order_status(order: str) -> str:
+    ...     return await orders.status(order)
     """
 
     @overload
@@ -531,6 +563,23 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
 
     else:
         return wrap(function=function)
+
+
+def is_repeatable(
+    tool: Tool,
+    /,
+) -> bool:
+    # using `retry` declares that calling the function again is safe
+    if not isinstance(tool, _ToolFunction):
+        return False
+
+    return _is_retrying(unwrap(tool, stop=_is_retrying))
+
+
+def _is_retrying(function: Callable[..., Any], /) -> bool:
+    # `retry` does not mark the functions it makes, but they are defined in its module, and
+    # `wraps` does not replace the globals. Bound methods give the ones of their function.
+    return getattr(function, "__globals__", None) is retry.__globals__
 
 
 _CONTENT_TYPES: tuple[type[Any], ...] = get_args(Multimodal)

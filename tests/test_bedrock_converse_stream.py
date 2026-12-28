@@ -1,14 +1,25 @@
 """Bedrock generation streams through ConverseStream instead of a single response."""
 
 from collections.abc import Iterator, Mapping, Sequence
+from io import BytesIO
 from typing import Any
 
+import boto3
 import pytest
+from botocore.awsrequest import AWSResponse, HeadersDict
+from botocore.config import Config
 from haiway import Missing, ctx
+from urllib3 import HTTPResponse
 
 from draive.bedrock.config import BedrockChatConfig, BedrockGuardrail
-from draive.bedrock.converse import BedrockConverse, _request_parameters
+from draive.bedrock.converse import (
+    BedrockConverse,
+    _request_failure,
+    _request_parameters,
+)
 from draive.models import (
+    ModelException,
+    ModelInput,
     ModelInputInvalid,
     ModelOutputFailed,
     ModelOutputInvalid,
@@ -19,7 +30,8 @@ from draive.models import (
     ModelToolRequest,
     ModelTools,
 )
-from draive.multimodal import TextContent
+from draive.multimodal import MultimodalContent, TextContent
+from tests.test_model_input_refusals import BEDROCK_SETUP_MESSAGES, _bedrock_exception, _json
 
 
 class _FakeEventStream:
@@ -205,18 +217,6 @@ async def test_content_filtered_stop_reason_reports_a_failure() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_streamed_throttling_member_reports_a_rate_limit() -> None:
-    with pytest.raises(ModelRateLimit):
-        await _collect([{"throttlingException": {"message": "slow down"}}])
-
-
-@pytest.mark.asyncio
-async def test_a_streamed_validation_member_reports_invalid_input() -> None:
-    with pytest.raises(ModelInputInvalid):
-        await _collect([{"validationException": {"message": "bad request"}}])
-
-
-@pytest.mark.asyncio
 async def test_usage_metadata_does_not_terminate_the_stream() -> None:
     chunks = await _collect(
         [
@@ -277,8 +277,6 @@ def test_no_guardrail_is_configured_by_default() -> None:
     ),
 )
 def test_bedrock_request_failure_maps_error_codes(code: str, expected: type[Exception]) -> None:
-    from draive.bedrock.converse import _request_failure  # pyright: ignore[reportPrivateUsage]
-
     error = Exception("bad request")
     error.response = {"Error": {"Code": code}}  # pyright: ignore[reportAttributeAccessIssue]
 
@@ -289,26 +287,72 @@ def test_bedrock_request_failure_maps_error_codes(code: str, expected: type[Exce
         assert failure.reason == "bad request"
 
 
+async def _refused(kind: str, message: str, *, streamed: bool) -> ModelException:
+    # through the actual client, only the response of the service is replaced
+    client: Any = boto3.client(
+        "bedrock-runtime",
+        region_name="us-east-1",
+        aws_access_key_id="key",
+        aws_secret_access_key="secret",  # nosec: B106
+        config=Config(retries={"total_max_attempts": 1}),
+    )
+    status, content, headers = (
+        _bedrock_exception(f"{kind[:1].lower()}{kind[1:]}", message)
+        if streamed
+        else _json(400, {"message": message}, **{"x-amzn-errortype": kind})
+    )
+    body = content if isinstance(content, bytes) else content.encode()
+    client.meta.events.register(
+        "before-send.bedrock-runtime.ConverseStream",
+        lambda **_: AWSResponse(
+            "https://bedrock",
+            status,
+            HeadersDict(headers),
+            HTTPResponse(BytesIO(body), preload_content=False),
+        ),
+    )
+    model: Any = object.__new__(BedrockConverse)
+    model._client = client
+    with pytest.raises(ModelException) as raised:
+        async with ctx.scope("test"):
+            async for _ in model.completion(
+                instructions="",
+                tools=ModelTools.none,
+                context=(ModelInput.of(MultimodalContent.of("hi")),),
+                output="text",
+                config=BedrockChatConfig(model="bedrock-test"),
+            ):
+                pass
+
+    return raised.value
+
+
+# from the request or from a started stream, only content which was refused is an invalid input
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", (False, True))
 @pytest.mark.parametrize(
-    ("member", "expected"),
+    ("kind", "message", "expected"),
     (
-        ("throttlingException", ModelRateLimit),
-        ("serviceUnavailableException", ModelRateLimit),
-        ("validationException", ModelInputInvalid),
-        ("internalServerException", ModelOutputFailed),
+        ("ThrottlingException", "slow down", ModelRateLimit),
+        ("ServiceUnavailableException", "try later", ModelRateLimit),
+        ("InternalServerException", "broken", ModelOutputFailed),
+        ("ValidationException", "Input is too long for requested model.", ModelInputInvalid),
+        *(
+            ("ValidationException", message, ModelOutputFailed)
+            for message in BEDROCK_SETUP_MESSAGES
+        ),
     ),
 )
-async def test_bedrock_stream_failure_members_are_translated(
-    member: str,
-    expected: type[Exception],
+async def test_failures_of_the_service_are_translated(
+    kind: str,
+    message: str,
+    expected: type[ModelException],
+    streamed: bool,
 ) -> None:
-    from draive.bedrock.converse import _stream_failure  # pyright: ignore[reportPrivateUsage]
+    failure = await _refused(kind, message, streamed=streamed)
 
-    async with ctx.scope("test"):
-        failure = _stream_failure({member: {"message": "boom"}}, model="test-model")
-
-    assert isinstance(failure, expected)
+    assert type(failure) is expected
+    assert expected is ModelRateLimit or message in str(failure)
 
 
 @pytest.mark.parametrize(

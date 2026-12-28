@@ -8,6 +8,7 @@ from haiway import ctx
 
 __all__ = (
     "abandon",
+    "cancellation_requested",
     "completed",
     "detached",
     "supervised",
@@ -18,6 +19,12 @@ __all__ = (
 # tasks outliving whoever started them - the loop keeps its tasks weakly, they are referenced
 # here until done. created and discarded on the thread of their loop only, no lock is needed
 _SUPERVISED: set[asyncio.Task[Any]] = set()
+
+
+def cancellation_requested() -> bool:
+    # tells a cancellation of the current task from one raised by something it awaited
+    task: asyncio.Task[Any] | None = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
 
 
 async def completed[Result](

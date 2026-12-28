@@ -10,10 +10,8 @@ from mistralai.client.errors import SDKError
 from draive.mistral.completions import MistralCompletions
 from draive.mistral.config import MistralChatConfig, MistralEmbeddingConfig
 from draive.mistral.embedding import MistralEmbedding
-from draive.mistral.moderation import MistralContentModeration
 from draive.mistral.utils import mistral_error_reason
-from draive.models import ModelOutputFailed, ModelRateLimit, ModelTools
-from draive.multimodal import TextContent
+from draive.models import ModelInputInvalid, ModelOutputFailed, ModelRateLimit, ModelTools
 
 MARKER = "SECRET-MARKER-4f1c"
 
@@ -46,23 +44,19 @@ def _error(
     )
 
 
-def _assert_safe(exc: ModelOutputFailed, error: SDKError, *, runner: Any) -> None:
+def _assert_safe(
+    exc: ModelInputInvalid | ModelOutputFailed,
+    error: SDKError,
+    *,
+    runner: Any,
+) -> None:
+    assert exc.reason is not None
     assert MARKER not in exc.reason
     assert "Body" not in exc.reason
     assert MARKER not in str(exc)
     # the embeddings failure is translated within a task group, which drops its cause
     if runner is not _embedding_failure:
         assert exc.__cause__ is error
-
-
-async def _moderation_failure(error: SDKError) -> None:
-    async def moderate_async(**_: Any) -> Any:
-        raise error
-
-    model: Any = object.__new__(MistralContentModeration)
-    model._client = SimpleNamespace(classifiers=SimpleNamespace(moderate_async=moderate_async))
-    async with ctx.scope("test"):
-        await model.content_verification(TextContent.of("test"))
 
 
 async def _embedding_failure(error: SDKError) -> None:
@@ -95,8 +89,14 @@ def _completion_runner() -> Any:
     return run
 
 
-_RUNNERS: list[Any] = [_completion_runner(), _moderation_failure, _embedding_failure]
-_IDS = ["completion", "moderation", "embedding"]
+# moderation leaves out the message as well, its errors can quote the moderated content
+_RUNNERS: list[Any] = [_completion_runner(), _embedding_failure]
+_IDS = ["completion", "embedding"]
+
+
+def _refusal(runner: Any) -> type[ModelInputInvalid | ModelOutputFailed]:
+    # only a completion reports a refused request as an invalid input
+    return ModelOutputFailed if runner is _embedding_failure else ModelInputInvalid
 
 
 @pytest.mark.asyncio
@@ -104,9 +104,10 @@ _IDS = ["completion", "moderation", "embedding"]
 @pytest.mark.parametrize("status", [400, 422, 500])
 async def test_reason_has_status_and_message_but_not_body(runner: Any, status: int) -> None:
     error = _error(status)
-    with pytest.raises(ModelOutputFailed) as caught:
+    with pytest.raises(ModelOutputFailed if status == 500 else _refusal(runner)) as caught:
         await runner(error)
 
+    assert caught.value.reason is not None
     assert f"HTTP {status}" in caught.value.reason
     assert "Invalid model" in caught.value.reason
     _assert_safe(caught.value, error, runner=runner)
@@ -128,9 +129,10 @@ async def test_non_json_body_gives_only_status(runner: Any, body: str) -> None:
 @pytest.mark.parametrize("runner", _RUNNERS, ids=_IDS)
 async def test_long_message_is_truncated(runner: Any) -> None:
     error = _error(400, message="x" * 1000)
-    with pytest.raises(ModelOutputFailed) as caught:
+    with pytest.raises(_refusal(runner)) as caught:
         await runner(error)
 
+    assert caught.value.reason is not None
     assert "x" * 300 not in caught.value.reason.replace("x" * 299 + "…", "")
     assert len(caught.value.reason) < 320
     _assert_safe(caught.value, error, runner=runner)

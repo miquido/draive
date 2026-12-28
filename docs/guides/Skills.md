@@ -198,8 +198,7 @@ or a verification failure - without any file content.
 It also accepts the remaining `Agent.generative(...)` configuration:
 
 - `tools=` with additional tools, merged with the generated resources tool,
-- `memory=` to persist context across turns (see
-    [Agents](./Agents.md#persist-context-across-turns-with-agentmemory)),
+- `memory=` to persist context across turns (see [Agents](./Agents.md#keep-context-between-turns)),
 - `output=` to select the model output mode,
 - `identity=` to override the derived `AgentIdentity`, or `meta=` to extend the skill metadata.
 

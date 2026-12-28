@@ -212,10 +212,13 @@ box = Toolbox.of(current_time, other_tool, suggesting=current_time)   # suggest 
 await TextGeneration.generate(input="Time in Rome?", tools=box)
 ```
 
-- `@tool` options: `name=`, `description=`, `parameters=` (explicit JSON schema), `handling=` and
-  `meta=`. `handling="response"` (default) returns the result to the model only, `"output"` also
-  streams it to the caller's output. `Alias("x")` renames the argument the model sees
-  (the key becomes `x`), `Description` documents it.
+- `@tool` options: `name=`, `description=`, `parameters=` (explicit JSON schema), `handling=`
+  and `meta=`. `handling="response"` (default) returns the result to the model,
+  `"output"` streams it to the caller as the final answer and ends the loop. `Alias("x")` renames
+  the argument the model sees (the key becomes `x`), `Description` documents it.
+- `@tool` above `@retry` (never the reverse, it is not a tool): failures are retried, and an agent
+  runs an interrupted call again instead of reporting it - only for tools safe to call again
+  (`workflows.md`). On an async generator only the latter applies.
 - A tool can be awaited directly; in the generation loop it runs in the active scope
   (`ctx.state(...)` works).
 - Async generator tools yield content parts and `ProcessingEvent`s for streaming progress; events
@@ -224,8 +227,9 @@ await TextGeneration.generate(input="Time in Rome?", tools=box)
   return an `ArtifactContent`.
 - Errors are data for the model, not exceptions for the caller: in the generation loop a failing
   tool becomes a `ModelToolResponse` with `status="error"` and a generic
-  `<error>Tool execution failed with <ExceptionType></error>` (details only in the logs, never leaked);
-  invalid arguments (`ToolArgumentsException`) show the model the argument problem so it can
+  `<error>Tool execution failed with <ExceptionType></error>` (the log has only the type too).
+  Raise `ToolError("...")` to report a failure: the model reads its message, so keep secrets out.
+  Invalid arguments (`ToolArgumentsException`) show the model the argument problem so it can
   retry; an unknown tool name is also an error response. Raise to signal failure, never return
   `"error: ..."` strings.
 - `Toolbox.call(name, arguments)` called directly raises `ToolException` (`.tool`, `.meta`);

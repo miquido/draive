@@ -4,7 +4,7 @@ import random
 import sys
 import time
 import tracemalloc
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
 import pytest
@@ -29,6 +29,7 @@ from draive.guardrails.types import (
 )
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.resources import ResourceContent, ResourceReference
+from tests._guardrails_telemetry import Telemetry, installed
 
 _DETECTOR = guardrails_regex_pii_detector()
 
@@ -69,39 +70,9 @@ async def _failing(content: MultimodalContent, /, **extra: Any) -> GuardrailsRed
     raise _DOWN
 
 
-class _Telemetry:
-    def __init__(self) -> None:
-        self.records: list[tuple[str, Mapping[str, Any]]] = []
-        self.logs: list[tuple[str, Sequence[Any], Mapping[str, Any]]] = []
-
-    def recording(self, level: str) -> Callable[..., None]:
-        def record(**kwargs: Any) -> None:
-            self.records.append((level, kwargs))
-
-        return record
-
-    def logging(self, level: str) -> Callable[..., None]:
-        def log(*args: Any, **kwargs: Any) -> None:
-            self.logs.append((level, args, kwargs))
-
-        return log
-
-    def outcomes(self) -> list[str]:
-        return [
-            record["attributes"]["guardrails.outcome"]
-            for _, record in self.records
-            if record.get("metric") == "guardrails.verdicts"
-        ]
-
-
 @pytest.fixture
-def telemetry(monkeypatch: pytest.MonkeyPatch) -> _Telemetry:
-    telemetry = _Telemetry()
-    for level in ("debug", "info", "warning", "error"):
-        monkeypatch.setattr(ctx, f"record_{level}", telemetry.recording(level))
-        monkeypatch.setattr(ctx, f"log_{level}", telemetry.logging(level))
-
-    return telemetry
+def telemetry(monkeypatch: pytest.MonkeyPatch) -> Telemetry:
+    return installed(monkeypatch)
 
 
 # State
@@ -141,7 +112,7 @@ def test_privacy_replaces_anonymization_exports() -> None:
 
 
 @pytest.mark.asyncio
-async def test_privacy_unbound_raises_context_state_missing(telemetry: _Telemetry) -> None:
+async def test_privacy_unbound_raises_context_state_missing(telemetry: Telemetry) -> None:
     async with ctx.scope("test"):
         with pytest.raises(ContextStateMissing):
             await GuardrailsPrivacy.protect("a@b.example")
@@ -152,7 +123,7 @@ async def test_privacy_unbound_raises_context_state_missing(telemetry: _Telemetr
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ("blocking", "recording", "redacting"))
 async def test_privacy_detector_failure_stays_a_failure(
-    telemetry: _Telemetry,
+    telemetry: Telemetry,
     mode: GuardrailsRedactingMode,
 ) -> None:
     async with ctx.scope("test", GuardrailsPrivacy(mode=mode, detecting=_failing)):
@@ -172,7 +143,7 @@ async def test_privacy_detector_failure_stays_a_failure(
     ),
 )
 async def test_privacy_result_follows_mode(
-    telemetry: _Telemetry,
+    telemetry: Telemetry,
     mode: GuardrailsRedactingMode,
     content: str,
     restored: bool,
@@ -188,7 +159,7 @@ async def test_privacy_result_follows_mode(
 
 @pytest.mark.asyncio
 async def test_privacy_blocking_exception_carries_violations_and_meta_only(
-    telemetry: _Telemetry,
+    telemetry: Telemetry,
 ) -> None:
     async with ctx.scope("test", GuardrailsPrivacy(mode="blocking", detecting=_fake_redacting)):
         with pytest.raises(GuardrailsPrivacyException) as exc_info:
@@ -215,7 +186,7 @@ async def test_privacy_blocking_exception_carries_violations_and_meta_only(
     ),
 )
 async def test_privacy_with_regex_detector_applies_mode(
-    telemetry: _Telemetry,
+    telemetry: Telemetry,
     mode: GuardrailsRedactingMode,
     text: str,
     outcome: str,
@@ -249,7 +220,7 @@ async def test_privacy_blocking_with_regex_detector_raises() -> None:
     ),
 )
 async def test_privacy_non_text_part_fails_the_check(
-    telemetry: _Telemetry,
+    telemetry: Telemetry,
     mode: GuardrailsRedactingMode,
     part: ResourceContent | ResourceReference | ArtifactContent,
 ) -> None:
@@ -285,7 +256,7 @@ _SENTINEL = "xyzzy-1@example.com"
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ("blocking", "recording", "redacting"))
 async def test_regex_pii_keeps_content_out_of_telemetry_and_logs(
-    telemetry: _Telemetry,
+    telemetry: Telemetry,
     mode: GuardrailsRedactingMode,
 ) -> None:
     text = f"contact {_SENTINEL} or 4111111111111112"
@@ -445,7 +416,7 @@ async def test_regex_pii_restore_leaves_other_parts_and_text() -> None:
 
 
 @pytest.mark.asyncio
-async def test_regex_pii_restore_is_repeatable_concurrently(telemetry: _Telemetry) -> None:
+async def test_regex_pii_restore_is_repeatable_concurrently(telemetry: Telemetry) -> None:
     result = await _detected("a@b.example and 600 700 800")
     assert result.restore is not None
     recorded = len(telemetry.records)

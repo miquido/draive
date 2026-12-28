@@ -2,17 +2,18 @@ from collections.abc import (
     AsyncGenerator,
     Mapping,
     MutableMapping,
+    Sequence,
 )
 from typing import Any, NoReturn, Self, final
 from uuid import UUID
 
 from haiway import Map, Meta, MetaValues
 
-from draive.agents.agent import Agent
+from draive.agents.agent import Agent, agent_sending_tool
 from draive.agents.types import AgentException, AgentIdentity, AgentMessage, AgentUnavailable
 from draive.models.types import ModelToolHandling
 from draive.multimodal import Multimodal, MultimodalContentPart
-from draive.tools import Tool, ToolOutputChunk, tool
+from draive.tools import Tool
 from draive.utils import ProcessingEvent
 
 __all__ = ("AgentsGroup",)
@@ -49,7 +50,8 @@ class AgentsGroup:
         Raises
         ------
         ValueError
-            Raised when duplicate or ambiguous agent names or URIs are provided.
+            Raised when agent names or URIs are not unique, or an agent is named with the URI
+            of another one.
         """
 
         available: MutableMapping[str, Agent] = {}
@@ -59,6 +61,9 @@ class AgentsGroup:
                 agent = Agent(
                     identity=agent_or_identity,
                     executing=_undefined_agent,
+                    # what it supports is not known before it is bound
+                    sending=_undefined_sending,
+                    resuming=_undefined_resuming,
                 )
 
             else:
@@ -98,7 +103,8 @@ class AgentsGroup:
         Raises
         ------
         ValueError
-            Raised when keys differ from identity URIs or names are ambiguous.
+            Raised when a key differs from the URI of its agent, agent names are not unique,
+            or an agent is named with the URI of another one.
         """
         self._agents: Mapping[str, Agent]
         object.__setattr__(
@@ -114,6 +120,15 @@ class AgentsGroup:
         )
         if len(self._agents) != len(self._names):
             raise ValueError("AgentsGroup agents must have unique names")
+
+        for uri, agent in self._agents.items():
+            if agent.identity.uri != uri:
+                raise ValueError(f"Agent `{agent.identity.uri}` is indexed by `{uri}`")
+
+            # a call finds agents by URI first, the one with such a name could not be reached by it
+            if self._names.get(uri, uri) != uri:
+                raise ValueError(f"Agent `{self._names[uri]}` is named with the URI of another one")
+
         self.meta: Meta
         object.__setattr__(
             self,
@@ -232,7 +247,7 @@ class AgentsGroup:
         else:
             raise AgentUnavailable(f"Agent `{agent}` is not defined")
 
-    def as_tool(  # noqa: C901
+    def as_tool(
         self,
         *,
         name: str | None = None,
@@ -240,7 +255,12 @@ class AgentsGroup:
         handling: ModelToolHandling = "response",
         meta: Meta | MetaValues | None = None,
     ) -> Tool:
-        """Expose the declared agents as a model-callable tool.
+        """Expose the declared agents as a tool sending messages to them.
+
+        The model selects the agent by name and, unless ``handling`` is ``"output"``,
+        decides by the ``answer`` argument of each call if it waits for the answer - see
+        ``Agent.as_tool``. The argument is left out when no agent of the group can take
+        messages without an answer.
 
         Parameters
         ----------
@@ -259,8 +279,7 @@ class AgentsGroup:
         Returns
         -------
         Tool
-            Tool that accepts an agent name and task, then delegates execution
-            to the selected agent.
+            Tool that accepts an agent name and a message for the selected agent.
 
         Raises
         ------
@@ -268,82 +287,52 @@ class AgentsGroup:
             Raised when the generated tool is invoked with an agent name that is
             declared in the schema but not currently bound.
         """
-        if name is None:
-            match handling:
-                case "response":
-                    name = "agent_request"
-
-                case "output":
-                    name = "agent_handover"
-
-        if description is None:
-            match handling:
-                case "response":
-                    description = "Request one of available agents to perform a task for you:\n"
-                    description += "\n".join(
-                        f'<agent name="{agent.identity.name}">{agent.identity.description}</agent>'
-                        for agent in self._agents.values()
-                    )
-
-                case "output":
-                    description = "Hand over your task to one of available agents:\n"
-                    description += "\n".join(
-                        f'<agent name="{agent.identity.name}">{agent.identity.description}</agent>'
-                        for agent in self._agents.values()
-                    )
-
-        task_description: str
+        tool_name: str
+        action: str
         match handling:
             case "response":
-                task_description = "Task to be performed by the selected agent"
+                tool_name = "agent_send"
+                action = "Send a message to one of available agents:"
 
             case "output":
-                task_description = "Task to be handed over to the selected agent"
+                tool_name = "agent_handover"
+                action = "Hand over your task to one of available agents:"
 
-        @tool(
-            name=name,
-            description=description,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "agent": {
-                        "type": "string",
-                        "enum": tuple(agent.identity.name for agent in self._agents.values()),
-                        "description": "Selected agent name",
-                    },
-                    "task": {
-                        "type": "string",
-                        "description": task_description,
-                    },
+        def selected(agent: str | None) -> Agent:
+            if resolved := self._resolve(agent or ""):
+                return resolved
+
+            raise AgentUnavailable(f"Agent `{agent}` is not defined")
+
+        agents: Sequence[Agent] = tuple(self._agents.values())
+        return agent_sending_tool(
+            selected,
+            name=name if name is not None else tool_name,
+            description=(
+                description
+                if description is not None
+                else "\n".join(
+                    (
+                        action,
+                        *(
+                            f'<agent name="{agent.identity.name}">'
+                            f"{agent.identity.description}</agent>"
+                            for agent in agents
+                        ),
+                    )
+                )
+            ),
+            selection={
+                "agent": {
+                    "type": "string",
+                    "enum": tuple(agent.identity.name for agent in agents),
+                    "description": "Selected agent name",
                 },
-                "required": (
-                    "agent",
-                    "task",
-                ),
-                "additionalProperties": False,
             },
+            answer_optional=any(agent.supports_background for agent in agents),
             handling=handling,
             meta=meta,
         )
-        async def agent_request(
-            agent: str,
-            task: str,
-        ) -> AsyncGenerator[ToolOutputChunk]:
-            if selected := self._resolve(agent):
-                agent_stream: AsyncGenerator[MultimodalContentPart | ProcessingEvent] = (
-                    selected.call(input=task)
-                )
-                try:
-                    async for chunk in agent_stream:
-                        yield chunk
-
-                finally:
-                    await agent_stream.aclose()
-
-            else:
-                raise AgentUnavailable(f"Agent `{agent}` is not defined")
-
-        return agent_request
 
     def __setattr__(
         self,
@@ -368,5 +357,16 @@ class AgentsGroup:
 async def _undefined_agent(
     message: AgentMessage,
 ) -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
+    raise AgentUnavailable("Agent execution method undefined!")
+    yield  # converts to AsyncGenerator
+
+
+async def _undefined_sending(
+    message: AgentMessage,
+) -> None:
+    raise AgentUnavailable("Agent execution method undefined!")
+
+
+async def _undefined_resuming() -> AsyncGenerator[MultimodalContentPart | ProcessingEvent]:
     raise AgentUnavailable("Agent execution method undefined!")
     yield  # converts to AsyncGenerator

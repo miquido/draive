@@ -1,4 +1,11 @@
-from collections.abc import AsyncGenerator, Collection, Mapping, MutableMapping, MutableSequence
+from collections.abc import (
+    AsyncGenerator,
+    Collection,
+    Mapping,
+    MutableMapping,
+    MutableSequence,
+    Sequence,
+)
 from typing import Any
 
 from haiway import ctx
@@ -16,9 +23,20 @@ from draive.models import (
     ModelTools,
     model_output_blocks,
 )
+from draive.models._context import (
+    ContextPairing,
+    answered_requests,
+    context_pairing,
+)
 from draive.models.types import ModelOutputStream
 from draive.multimodal import MultimodalContent, MultimodalContentPart
-from draive.tools.toolbox import Toolbox
+from draive.tools.toolbox import (
+    Toolbox,
+    ToolResponseRecording,
+    handled_requests,
+    recorded_output,
+    resumed_requests,
+)
 from draive.utils import ProcessingEvent
 
 __all__ = (
@@ -26,6 +44,8 @@ __all__ = (
     "ToolsRoundItem",
     "completion_round",
     "model_round",
+    "recorded_direct_output",
+    "resumed_round",
     "tools_round",
 )
 
@@ -43,6 +63,7 @@ async def completion_round(
     output: ModelOutputSelection,
     iteration: int,
     extra: Mapping[str, Any],
+    recording: ToolResponseRecording | None = None,
 ) -> AsyncGenerator[RoundItem]:
     # Streams the model chunks and yields the assembled ModelOutput, then the items
     # of tools_round when the output requests tools. The round ends with a ModelOutput
@@ -73,6 +94,7 @@ async def completion_round(
     tools_stream: AsyncGenerator[ToolsRoundItem] = tools_round(
         toolbox,
         model_output.tool_requests,
+        recording=recording,
     )
     try:
         async for item in tools_stream:
@@ -91,11 +113,21 @@ async def model_round(
     extra: Mapping[str, Any],
 ) -> AsyncGenerator[ModelOutputChunk | ModelOutput]:
     # Streams the model chunks, then yields the ModelOutput assembled from them.
+    # Providers reject tool requests separated from their responses, so the completion gets
+    # the paired context. It is used for this request only, never stored.
+    pairing: ContextPairing = context_pairing(context)
+    if pairing.context is not context:
+        ctx.log_warning(
+            "Model context had unpaired tool requests or responses,"
+            f" corrected for the completion - added: {pairing.added},"
+            f" dropped: {pairing.dropped}, moved: {pairing.moved}"
+        )
+
     chunks: MutableSequence[ModelOutputChunk] = []
     completion_stream: ModelOutputStream = GenerativeModel.completion(
         instructions=instructions,
         tools=tools,
-        context=context,
+        context=pairing.context,
         output=output,
         **extra,
     )
@@ -111,19 +143,60 @@ async def model_round(
     yield ModelOutput.of(*model_output_blocks(chunks))
 
 
-async def tools_round(
+def tools_round(
     toolbox: Toolbox,
     requests: Collection[ModelToolRequest],
     /,
+    *,
+    recording: ToolResponseRecording | None = None,
 ) -> AsyncGenerator[ToolsRoundItem]:
     # Streams the tool responses, events and direct output parts, then yields
     # ModelInput with the responses followed by ModelOutput with the direct output
     # when any tool produced it - tools output ends the loop.
+    return _tools_round(
+        handled_requests(toolbox, requests, recording=recording),
+        recorded_parts=(),
+    )
+
+
+def resumed_round(
+    toolbox: Toolbox,
+    requests: Collection[ModelToolRequest],
+    /,
+    *,
+    recorded: Sequence[MultimodalContentPart],
+    recording: ToolResponseRecording,
+) -> AsyncGenerator[ToolsRoundItem]:
+    # Completes an interrupted round as tools_round does. The requests are the ones without
+    # a response, the output of the others is recorded - it is not streamed again, but it is
+    # a part of the direct output.
+    return _tools_round(
+        resumed_requests(toolbox, requests, recording=recording),
+        recorded_parts=recorded,
+    )
+
+
+def recorded_direct_output(
+    toolbox: Toolbox,
+    context: ModelContext,
+    /,
+) -> Sequence[MultimodalContentPart]:
+    # Parts of the direct output of the last round, rebuilt from its recorded responses.
+    return tuple(
+        part
+        for request, response in answered_requests(context)
+        for part in recorded_output(toolbox, request, response)
+    )
+
+
+async def _tools_round(
+    tools_stream: AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart],
+    /,
+    *,
+    recorded_parts: Sequence[MultimodalContentPart],
+) -> AsyncGenerator[ToolsRoundItem]:
     responses: MutableSequence[ModelToolResponse] = []
     tools_output: MutableMapping[str, MutableSequence[MultimodalContentPart]] = {}
-    tools_stream: AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart] = (
-        toolbox.handle(requests)
-    )
     try:
         async for chunk in tools_stream:
             if isinstance(chunk, ModelToolResponse):
@@ -140,8 +213,11 @@ async def tools_round(
     ctx.log_debug("...received tool responses...")
     yield ModelInput.of(*responses)
 
-    if tools_output:
+    if recorded_parts or tools_output:
         ctx.log_debug("...tools generated output...")
         yield ModelOutput.of(
-            MultimodalContent.of(*(part for parts in tools_output.values() for part in parts))
+            MultimodalContent.of(
+                *recorded_parts,
+                *(part for parts in tools_output.values() for part in parts),
+            )
         )

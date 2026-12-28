@@ -23,7 +23,6 @@ from draive.gemini.content import block_parts
 from draive.gemini.generating import GeminiGenerating, _request_config
 from draive.models import (
     ModelInputInvalid,
-    ModelOutputFailed,
     ModelReasoning,
     ModelReasoningChunk,
     ModelToolRequest,
@@ -77,9 +76,10 @@ async def test_gemini_stream_fails_on_blocked_prompt() -> None:
             output="text",
             config=GeminiConfig(model="gemini-test"),
         )
-        with pytest.raises(ModelOutputFailed) as failure:
+        with pytest.raises(ModelInputInvalid) as failure:
             _ = [element async for element in stream]
 
+    assert failure.value.reason is not None
     assert "PROHIBITED_CONTENT" in failure.value.reason
     assert "Prompt violates policies" in failure.value.reason
 

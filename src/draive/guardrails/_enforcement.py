@@ -1,8 +1,10 @@
+from asyncio import CancelledError
 from collections.abc import Awaitable, Callable
 from typing import Literal
 
 from haiway import ctx
 
+from draive.evaluation._errors import EvaluationErrorLogging
 from draive.guardrails.types import (
     GuardrailsAssessment,
     GuardrailsException,
@@ -14,10 +16,12 @@ from draive.guardrails.types import (
     GuardrailsUnredactable,
 )
 from draive.multimodal import MultimodalContent
+from draive.utils._tasks import cancellation_requested
 
 __all__ = (
     "enforced_assessment",
     "enforced_protection",
+    "guardrails_failure",
 )
 
 type _AssessingKind = Literal["moderation.input", "moderation.output", "quality"]
@@ -129,23 +133,46 @@ async def _checked[Result](
 ) -> Result:
     # the call is made here, so that errors raised while starting it fail the check too
     try:
-        return await call()
+        with ctx.updating(EvaluationErrorLogging(detail="type")):
+            return await call()
 
-    except GuardrailsFailure:
+    # the text of backend errors can quote the checked content and loggers print chained
+    # errors, `from None` keeps them out of there - code gets the original from `cause`
+    except GuardrailsFailure as exc:
         _record_verdict("failed", kind=kind, mode=mode)
-        raise
+        raise exc from None
 
     except Exception as exc:
         _record_verdict("failed", kind=kind, mode=mode)
-        raise GuardrailsFailure(
-            f"{_kind_label(kind)} guardrails failed: {exc}",
-            cause=exc,
-            meta={"error_type": exc.__class__.__name__},
-        ) from exc
+        raise guardrails_failure(kind, exc, error_type=type(exc).__name__) from None
 
-    except BaseException:
+    except BaseException as exc:
+        if isinstance(exc, CancelledError) and not cancellation_requested():
+            # The backend awaited something cancelled, callers would take it for a cancellation
+            # of their own. Its message could come from the backend.
+            _record_verdict("failed", kind=kind, mode=mode)
+            raise guardrails_failure(
+                kind,
+                RuntimeError("Guardrails backend was cancelled from within"),
+                error_type="CancelledError",
+            ) from None
+
         _record_verdict("cancelled", kind=kind, mode=mode)
         raise
+
+
+def guardrails_failure(
+    kind: _Kind,
+    cause: Exception,
+    /,
+    *,
+    error_type: str,
+) -> GuardrailsFailure:
+    return GuardrailsFailure(
+        f"{_kind_label(kind)} guardrails failed: {error_type}",
+        cause=cause,
+        meta={"error_type": error_type},
+    )
 
 
 def _kind_label(
