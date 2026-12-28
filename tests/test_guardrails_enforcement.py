@@ -34,6 +34,7 @@ from draive.guardrails.types import (
     GuardrailsViolation,
 )
 from draive.multimodal import MultimodalContent
+from tests._guardrails_telemetry import Telemetry, installed
 
 type _Result = GuardrailsAssessment | GuardrailsRedaction | GuardrailsUnredactable
 type _Raising = Literal["failure", "error", "guardrails_error"]
@@ -89,40 +90,9 @@ class _Blocked(GuardrailsException):
         self.assessment: GuardrailsAssessment = assessment
 
 
-class _Telemetry:
-    def __init__(self) -> None:
-        self.records: list[tuple[str, Mapping[str, Any]]] = []
-        self.logs: list[tuple[str, tuple[Any, ...], Mapping[str, Any]]] = []
-
-    def recording(self, level: str) -> Callable[..., None]:
-        def record(**kwargs: Any) -> None:
-            self.records.append((level, kwargs))
-
-        return record
-
-    def logging(self, level: str) -> Callable[..., None]:
-        def log(*args: Any, **kwargs: Any) -> None:
-            self.logs.append((level, args, kwargs))
-
-        return log
-
-    def verdicts(self) -> list[Mapping[str, Any]]:
-        return [
-            record["attributes"]
-            for _, record in self.records
-            if record.get("metric") == "guardrails.verdicts"
-        ]
-
-
 @pytest.fixture
-def telemetry(monkeypatch: pytest.MonkeyPatch) -> _Telemetry:
-    telemetry = _Telemetry()
-    monkeypatch.setattr(ctx, "record_info", telemetry.recording("info"))
-    monkeypatch.setattr(ctx, "record_warning", telemetry.recording("warning"))
-    for level in ("debug", "info", "warning", "error"):
-        monkeypatch.setattr(ctx, f"log_{level}", telemetry.logging(level))
-
-    return telemetry
+def telemetry(monkeypatch: pytest.MonkeyPatch) -> Telemetry:
+    return installed(monkeypatch)
 
 
 def _returning[Result](result: Result) -> Callable[[], Awaitable[Result]]:
@@ -182,7 +152,7 @@ def _assert_failure(
     ],
 )
 async def test_assessment_modes(
-    telemetry: _Telemetry,
+    telemetry: Telemetry,
     mode: GuardrailsMode,
     result: GuardrailsAssessment,
     outcome: str,
@@ -282,7 +252,7 @@ async def test_assessment_modes(
     ],
 )
 async def test_protection_modes(
-    telemetry: _Telemetry,
+    telemetry: Telemetry,
     mode: GuardrailsRedactingMode,
     result: GuardrailsRedaction | GuardrailsUnredactable,
     outcome: str,
@@ -349,7 +319,7 @@ async def test_protection_modes(
 )
 @pytest.mark.parametrize("mode", ["blocking", "recording"])
 async def test_assessment_failures(
-    telemetry: _Telemetry,
+    telemetry: Telemetry,
     raising: _Raising,
     kind: Literal["moderation.input", "moderation.output", "quality"],
     label: str,
@@ -371,7 +341,7 @@ async def test_assessment_failures(
 @pytest.mark.parametrize(("kind", "label"), [("safety", "Safety"), ("privacy", "Privacy")])
 @pytest.mark.parametrize("mode", ["blocking", "recording", "redacting"])
 async def test_protection_failures(
-    telemetry: _Telemetry,
+    telemetry: Telemetry,
     raising: _Raising,
     kind: Literal["safety", "privacy"],
     label: str,
@@ -396,7 +366,7 @@ async def test_protection_failures(
 
 @pytest.mark.asyncio
 async def test_error_raised_when_starting_the_call_fails_the_check(
-    telemetry: _Telemetry,
+    telemetry: Telemetry,
 ) -> None:
     error = TypeError("unexpected keyword argument")
 
@@ -445,7 +415,7 @@ def _cancellable_checks(
 
 
 @pytest.mark.asyncio
-async def test_cancellation_records_cancelled_and_propagates(telemetry: _Telemetry) -> None:
+async def test_cancellation_records_cancelled_and_propagates(telemetry: Telemetry) -> None:
     started = asyncio.Event()
 
     async def never_returning() -> Any:
@@ -570,7 +540,7 @@ def _finding_records(
     [("blocking", "blocked"), ("recording", "recorded")],
 )
 async def test_assessment_records_every_finding_before_returning_or_raising(
-    telemetry: _Telemetry,
+    telemetry: Telemetry,
     mode: GuardrailsMode,
     outcome: str,
 ) -> None:
@@ -621,7 +591,7 @@ async def test_assessment_records_every_finding_before_returning_or_raising(
     ],
 )
 async def test_protection_records_every_finding_before_returning_or_raising(
-    telemetry: _Telemetry,
+    telemetry: Telemetry,
     mode: GuardrailsRedactingMode,
     result: GuardrailsRedaction | GuardrailsUnredactable,
     outcome: str,
@@ -691,7 +661,7 @@ def _sentinel_checks() -> Sequence[Callable[[], Awaitable[Any]]]:
 
 
 @pytest.mark.asyncio
-async def test_no_content_or_meta_in_telemetry_or_logs(telemetry: _Telemetry) -> None:
+async def test_no_content_or_meta_in_telemetry_or_logs(telemetry: Telemetry) -> None:
     async with ctx.scope("test"):
         for check in _sentinel_checks():
             try:
@@ -729,7 +699,7 @@ def test_assessment_derives_violations_and_near_misses() -> None:
 
 
 @pytest.mark.asyncio
-async def test_concurrent_checks_keep_their_own_results(telemetry: _Telemetry) -> None:
+async def test_concurrent_checks_keep_their_own_results(telemetry: Telemetry) -> None:
     async def redacting(index: int) -> GuardrailsRedaction:
         for _ in range(index % 5):  # interleave the checks
             await asyncio.sleep(0)
@@ -855,7 +825,7 @@ def _backend_result(
     ],
 )
 async def test_every_state_in_every_mode(
-    telemetry: _Telemetry,
+    telemetry: Telemetry,
     state: _State,
     mode: GuardrailsRedactingMode,
     case: _Case,

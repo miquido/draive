@@ -57,6 +57,10 @@ from tests._agent_guardrails import Checks, guarded
 from tests._agent_turns import (
     IDENTITY,
     REFUSED_ANSWER,
+    REQUEST_A,
+    REQUEST_B,
+    REQUEST_OUTPUT,
+    REQUEST_RERUN,
     Appending,
     Interruption,
     MemoryFactory,
@@ -116,10 +120,6 @@ def no_corrections(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
     ]
 
 
-REQUEST_A = request("a", "lookup", key="a")
-REQUEST_B = request("b", "lookup", key="b")
-REQUEST_RERUN = request("r", "repeatable", key="r")
-REQUEST_OUTPUT = request("o", "handover", key="o")
 REQUEST_OUTPUTS = request("p", "handover", key="p")
 
 
@@ -1595,6 +1595,10 @@ class _RefusedOutput:
             assert await collected(self.respond(self.third)) == "done"
 
 
+def _withheld_logs(caplog: pytest.LogCaptureFixture) -> int:
+    return len([record for record in caplog.records if "Withheld" in record.getMessage()])
+
+
 # the content of tools was in the history, so every later request would be refused
 @pytest.mark.parametrize("answered", ["remembered", "not finished", "within the turn"])
 @pytest.mark.parametrize("attempts", [(), ("resume", "respond", "resume")])
@@ -1612,12 +1616,12 @@ async def test_refused_direct_output_is_withheld(
     withheld = (*turns.before, *_WITHHELD_ROUND)
     async with ctx.scope("test", turns.model.state):
         await turns.refuse(attempts=attempts)
-        assert not [record for record in caplog.records if "Withheld" in record.getMessage()]
+        assert _withheld_logs(caplog) == 0
         await turns.close(started=started)
         assert turns.model.contexts[-1] == (*withheld, element(turns.third))
         after = (*turns.model.contexts[-1], answer("done"))
         assert await turns.stored() == after
-        assert len([r for r in caplog.records if "Withheld" in r.getMessage()]) == 1
+        assert _withheld_logs(caplog) == 1
 
         # the message of the round is still answered, the dropped one is not stored
         with pytest.raises(AgentMessageHandled):
@@ -1696,10 +1700,6 @@ async def test_direct_output_is_not_withheld_after(memories: MemoryFactory, case
             *closed(turns.second, *done),
             element(turns.third),
         )
-
-
-def _withheld_logs(caplog: pytest.LogCaptureFixture) -> int:
-    return len([record for record in caplog.records if "Withheld" in record.getMessage()])
 
 
 # The next message is refused, so the answer would be replaced if the acceptance was lost with the

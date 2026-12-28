@@ -182,6 +182,12 @@ def response(of: ModelToolRequest, content: str) -> ModelToolResponse:
     return ModelToolResponse.of(of.identifier, tool=of.tool, content=content)
 
 
+REQUEST_A: ModelToolRequest = request("a", "lookup", key="a")
+REQUEST_B: ModelToolRequest = request("b", "lookup", key="b")
+REQUEST_OUTPUT: ModelToolRequest = request("o", "handover", key="o")
+REQUEST_RERUN: ModelToolRequest = request("r", "repeatable", key="r")
+
+
 def direct_output(of: ModelToolRequest, content: str) -> ModelOutput:
     return ModelOutput.of(
         MultimodalContent.of(

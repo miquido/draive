@@ -39,6 +39,7 @@ from tests._agent_guardrails import (
     records_holding,
 )
 from tests._agent_turns import (
+    REQUEST_OUTPUT,
     Interruption,
     ScriptedModel,
     agent_with,
@@ -57,7 +58,6 @@ from tests._agent_turns import (
 )
 
 REQUEST = request("a", "lookup", key="a")
-REQUEST_OUTPUT = request("o", "handover", key="o")
 
 
 @tool

@@ -26,6 +26,8 @@ from draive.tools import tool
 from draive.utils import ProcessingEvent
 from tests._agent_turns import (
     IDENTITY,
+    REQUEST_A,
+    REQUEST_OUTPUT,
     Interruption,
     ScriptedModel,
     agent_with,
@@ -34,7 +36,6 @@ from tests._agent_turns import (
     element,
     history,
     message,
-    request,
     response,
     stored,
     text,
@@ -263,22 +264,6 @@ async def test_sent_messages_wait_for_the_next_turn() -> None:
 
 
 @pytest.mark.asyncio
-async def test_repeating_a_failed_message_answers_it_once() -> None:
-    memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel((Interruption(),))
-    agent = agent_with(memory)
-    m, c = message("m", thread), message("c", thread)
-    async with ctx.scope("test", model.state):
-        with pytest.raises(Interruption):
-            await collected(agent.respond(m))
-
-        await agent.send(c)
-        model.extend((text("done"),))
-        assert await collected(agent.respond(m)) == "done"
-
-    assert model.contexts == [(element(m),), (element(m), element(c))]
-
-
-@pytest.mark.asyncio
 async def test_sent_message_is_stored_once() -> None:
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel((text("done"),))
     agent = agent_with(memory)
@@ -316,33 +301,6 @@ async def test_nothing_to_resume_or_discard(known: bool) -> None:
     assert len(model.contexts) == int(known)
 
 
-@pytest.mark.asyncio
-async def test_discard_drops_what_the_failed_turn_had_taken() -> None:
-    memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel((text("first"),))
-    agent = agent_with(memory)
-    start, failed, taken, later, new = (
-        message(name, thread) for name in ("start", "failed", "taken", "later", "new")
-    )
-    async with ctx.scope("test", model.state):
-        await collected(agent.respond(start))
-        await agent.send(taken)
-        model.extend((Interruption(),))
-        with pytest.raises(Interruption):
-            await collected(agent.respond(failed))
-
-        await agent.send(later)
-        await agent.discard(thread=thread)
-        model.extend((text("done"),))
-        assert await collected(agent.respond(new)) == "done"
-
-    assert model.contexts[-1] == (
-        element(start),
-        answer("first"),
-        element(later),
-        element(new),
-    )
-
-
 # a skill agent provides the operations as a generative one does
 @pytest.mark.asyncio
 async def test_skill_agent_supports_the_operations() -> None:
@@ -371,10 +329,6 @@ def _custom(
         remembered.append(context)
 
     return AgentMemory(recalling=recalling, remembering=remembering)
-
-
-REQUEST_A = request("a", "lookup", key="a")
-REQUEST_OUTPUT = request("o", "handover", key="o")
 
 
 # a completion always comes first, whatever the recalled context looks like

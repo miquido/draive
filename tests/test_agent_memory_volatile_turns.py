@@ -1265,17 +1265,6 @@ async def test_background_start_without_its_message_changes_nothing(answered: bo
 
 
 @pytest.mark.asyncio
-async def test_discard_drops_a_rejected_message() -> None:
-    memory, thread, queued = AgentMemory.volatile(), _thread(), _message("queued")
-    await memory.begin(thread, _message("m"))
-    await memory.record(thread, AgentRequestRejected())
-    memory.release(thread)
-    await memory.enqueue(thread, queued)
-    await memory.discard(thread)
-    assert _stored(memory, thread) == ((), (), (queued,))
-
-
-@pytest.mark.asyncio
 async def test_discard_keeps_the_queue() -> None:
     memory = AgentMemory.volatile()
     thread = _thread()

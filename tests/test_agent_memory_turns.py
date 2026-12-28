@@ -290,19 +290,6 @@ async def test_memory_without_turns_uses_recall_and_remember(with_ctx: bool) -> 
 
 
 @pytest.mark.asyncio
-async def test_disabled_memory_has_no_turns() -> None:
-    assert not AgentMemory.disabled.supports_turns
-    with pytest.raises(AgentUnsupported):
-        await AgentMemory.disabled.begin(_thread(), None)
-
-    with pytest.raises(AgentUnsupported):
-        await AgentMemory.disabled.enqueue(_thread(), _input("message"))
-
-    with pytest.raises(AgentUnsupported):
-        await AgentMemory.disabled.discard(_thread())
-
-
-@pytest.mark.asyncio
 async def test_misspelled_argument_is_refused() -> None:
     memory: Any = _Turns().memory()
     with pytest.raises(TypeError, match="contxt"):

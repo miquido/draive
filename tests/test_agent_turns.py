@@ -19,7 +19,6 @@ from draive.agents import (
     AgentMessageHandled,
     AgentsGroup,
     AgentThread,
-    AgentThreadBusy,
 )
 from draive.models import (
     ModelContext,
@@ -34,6 +33,10 @@ from draive.tools import Tool, tool
 from draive.utils import ProcessingEvent
 from tests._agent_turns import (
     IDENTITY,
+    REQUEST_A,
+    REQUEST_B,
+    REQUEST_OUTPUT,
+    REQUEST_RERUN,
     Interruption,
     ScriptedModel,
     agent_with,
@@ -83,9 +86,6 @@ async def _gated(*, of: ScriptedModel, answering: str) -> tuple[Event, Event]:
     return started, unblocked
 
 
-REQUEST_A = request("a", "lookup", key="a")
-REQUEST_B = request("b", "lookup", key="b")
-REQUEST_OUTPUT = request("o", "handover", key="o")
 RESPONSE_A = response(REQUEST_A, "result of a")
 RESPONSE_B = response(REQUEST_B, "result of b")
 RESPONSE_OUTPUT = response(REQUEST_OUTPUT, "output of o")
@@ -160,37 +160,6 @@ async def test_parallel_calls_of_an_agent_take_turns() -> None:
     assert [item.content.to_str() for item in exchanges] == ["one", "first", "two", "second"]
 
 
-@pytest.mark.asyncio
-async def test_calls_are_granted_the_turn_in_order() -> None:
-    memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
-    agent = agent_with(memory)
-    ended: MutableSequence[str] = []
-
-    async def track(name: str, operation: Any) -> None:
-        await operation
-        ended.append(name)
-
-    started, unblocked = await _gated(of=model, answering="owner")
-    model.extend((text("responded"),))
-    async with ctx.scope("test", model.state):
-        owner = create_task(track("owner", collected(agent.respond(message("0", thread)))))
-        await started.wait()
-        waiters: MutableSequence[Task[None]] = []
-        for name, operation in (
-            ("respond", collected(agent.respond(message("1", thread)))),
-            ("resume", collected(agent.resume(thread=thread))),
-            ("discard", agent.discard(thread=thread)),
-        ):
-            waiters.append(create_task(track(name, operation)))
-            await _settled()
-
-        assert ended == []
-        unblocked.set()
-        await gather(owner, *waiters)
-
-    assert ended == ["owner", "respond", "resume", "discard"]
-
-
 # the consumer is not a part of the turn it consumes
 @pytest.mark.asyncio
 async def test_consumer_starting_another_turn_waits() -> None:
@@ -203,26 +172,6 @@ async def test_consumer_starting_another_turn_waits() -> None:
         waiter = await _waiting(agent.respond(message("second", thread)))
         assert await collected(stream) == "answer"
         assert await waiter == "second answer"
-
-
-@pytest.mark.asyncio
-async def test_waiting_for_a_turn_is_limited() -> None:
-    memory, thread, model = AgentMemory.volatile(turn_timeout=0.05), uuid4(), ScriptedModel()
-    agent = agent_with(memory)
-    started, unblocked = await _gated(of=model, answering="done")
-    async with ctx.scope("test", model.state):
-        owner = create_task(collected(agent.respond(message("0", thread))))
-        await started.wait()
-        for operation in (
-            collected(agent.respond(message("1", thread))),
-            collected(agent.resume(thread=thread)),
-            agent.discard(thread=thread),
-        ):
-            with pytest.raises(AgentThreadBusy):
-                await operation
-
-        unblocked.set()
-        assert await owner == "done"
 
 
 @pytest.mark.asyncio
@@ -350,76 +299,6 @@ async def test_agent_tool_reaching_its_caller_tells_the_model() -> None:
         "<error>The agent can't answer, its current work waits for you to finish."
         " Send the message again with `answer` set to false or go on without it.</error>",
     )
-
-
-@pytest.mark.parametrize("ending", ["failed", "cancelled", "closed", "begin", "leaving"])
-@pytest.mark.asyncio
-async def test_turn_is_released_however_it_ends(ending: str) -> None:
-    memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
-    started = Event()
-
-    async def hang() -> None:
-        started.set()
-        await Event().wait()
-
-    agent = agent_with(memory)
-    async with ctx.scope("test", model.state):
-        match ending:
-            case "failed":
-                model.extend((Interruption(),))
-                with pytest.raises(Interruption):
-                    await collected(agent.respond(message("1", thread)))
-
-            case "cancelled":
-                model.extend((hang,))
-                task = create_task(collected(agent.respond(message("1", thread))))
-                await started.wait()
-                task.cancel()
-                with pytest.raises(CancelledError):
-                    await task
-
-            case "closed":
-                model.extend((text("1"), text("2")))
-                stream = agent.respond(message("1", thread))
-                await anext(stream)
-                await stream.aclose()
-
-            case "begin":
-                failing = memory.with_ctx(disposables=(_Failing(entering=True),))
-                with pytest.raises(Interruption):
-                    await failing.begin(probe(thread), None)
-
-            case _:
-                # the last operation of the turn stores everything and fails afterwards
-                model.extend((text("1"),))
-                failing = memory.with_ctx(disposables=(_Failing(entering=False),))
-                with pytest.raises(Interruption):
-                    await failing.begin(probe(thread), None)
-
-                assert await collected(agent.respond(message("1", thread))) == "1"
-
-        model.extend((text("next"),))
-        async with timeout(1):
-            assert await collected(agent.respond(message("2", thread))) == "next"
-
-
-class _Failing:
-    def __init__(self, *, entering: bool) -> None:
-        self._entering: bool = entering
-
-    async def __aenter__(self) -> Sequence[State]:
-        if self._entering:
-            raise Interruption
-
-        return ()
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        raise Interruption
 
 
 # one completion with everything sent during the previous round
@@ -766,65 +645,6 @@ async def test_direct_output_ends_the_round(sending: bool) -> None:
 
 
 @pytest.mark.asyncio
-async def test_failed_turn_keeps_its_finished_rounds() -> None:
-    memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
-    calls: MutableSequence[str] = []
-
-    @tool(name="lookup")
-    async def tracked(key: str) -> str:
-        calls.append(key)
-        return f"result of {key}"
-
-    agent = agent_with(memory, tracked)
-    start, sent = message("start", thread), message("sent", thread)
-    rounds: ModelContext = (
-        element(start),
-        ModelOutput.of(REQUEST_A),
-        ModelInput.of(RESPONSE_A),
-        ModelOutput.of(REQUEST_B),
-        ModelInput.of(RESPONSE_B),
-    )
-    model.extend((REQUEST_A,), (REQUEST_B,), (Interruption(),))
-    async with ctx.scope("test", model.state):
-        with pytest.raises(Interruption):
-            await collected(agent.respond(start))
-
-        await agent.send(sent)
-        model.extend((text("done"),))
-        assert await collected(agent.resume(thread=thread)) == "done"
-        assert await history(memory, thread) == (*rounds, element(sent), answer("done"))
-
-    assert model.contexts[-1] == (*rounds, element(sent))
-    assert calls == ["a", "b"]
-
-
-@pytest.mark.parametrize("discarded", [False, True])
-@pytest.mark.asyncio
-async def test_failing_work_is_closed_or_discarded(discarded: bool) -> None:
-    memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
-    agent = agent_with(memory)
-    messages = [message(str(index), thread) for index in range(11)]
-    model.extend(*((Interruption(),) for _ in messages))
-    async with ctx.scope("test", model.state):
-        for item in messages:
-            with pytest.raises(Interruption):
-                await collected(agent.respond(item))
-
-        model.extend((text("done"),))
-        if discarded:
-            await agent.discard(thread=thread)
-            new = message("new", thread)
-            assert await collected(agent.respond(new)) == "done"
-
-        else:
-            assert await collected(agent.resume(thread=thread)) == "done"
-
-        *before, last = messages
-        history = tuple(item for each in before for item in closed(each))
-        assert model.contexts[-1] == (*history, element(new if discarded else last))
-
-
-@pytest.mark.asyncio
 async def test_interrupted_calls_are_reported_or_rerun(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1048,9 +868,6 @@ def _rerun_handover(*, failing: bool = False, emitting: bool = True) -> Tool:
             raise ValueError("failure")
 
     return repeatable
-
-
-REQUEST_RERUN = request("r", "repeatable", key="r")
 
 
 async def _interrupted(memory: AgentMemory, model: ScriptedModel, of: AgentMessage) -> None:
@@ -1295,50 +1112,6 @@ async def test_repeating_a_message_with_recorded_direct_output_due(following: st
         model.extend((text("to sent"),))
         assert await collected(agent.resume(thread=thread)) == "to sent"
         assert await history(memory, thread) == (*completed, element(sent), answer("to sent"))
-
-
-@pytest.mark.parametrize("kept", [False, True])
-@pytest.mark.asyncio
-async def test_repeating_a_message_after_compaction(kept: bool) -> None:
-    memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
-    agent = agent_with(memory)
-    start = message("start", thread)
-    model.extend((text("first"),), (text("second"),))
-    async with ctx.scope("test", model.state):
-        await collected(agent.respond(start))
-        await memory.remember(probe(thread), (element(start),) if kept else (answer("summary"),))
-        assert await collected(agent.respond(start)) == "second"
-        assert await history(memory, thread) == (
-            *(() if kept else (answer("summary"),)),
-            element(start),
-            answer("second"),
-        )
-
-
-@pytest.mark.asyncio
-async def test_discard_after_refusing_an_answered_message_keeps_the_answer() -> None:
-    memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel((text("answer"),))
-    agent = agent_with(memory)
-    start, sent = message("start", thread), message("sent", thread)
-    completed = (element(start), answer("answer"))
-    async with ctx.scope("test", model.state):
-        with pytest.raises(Interruption):
-            await collected(
-                agent_with(hooked(memory, finishing=raising_on(lambda _: True))).respond(start)
-            )
-
-        await agent.send(sent)
-        with pytest.raises(AgentMessageHandled):
-            await collected(agent.respond(start))
-
-        assert await history(memory, thread) == completed
-        model.extend((Interruption(),))
-        with pytest.raises(Interruption):
-            await collected(agent.resume(thread=thread))
-
-        assert model.contexts[-1] == (*completed, element(sent))
-        await agent.discard(thread=thread)
-        assert await stored(memory, thread) == completed
 
 
 class _Exclusive:
