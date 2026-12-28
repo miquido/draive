@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 from haiway import Missing
 
-from draive.mcp._schema import SchemaRejected, ToolSchemas, tool_parameters
+from draive.mcp._schema import SchemaRejected, ToolSchemas, _children, tool_parameters
 from draive.mcp.types import (
     MCP_SCHEMA_DEPTH_LIMIT,
     MCP_SCHEMA_SUBSCHEMA_LIMIT,
@@ -500,14 +500,22 @@ def test_subschemas_of_every_applicator_count_against_the_limit() -> None:
         _schemas(schema)
 
 
-def test_a_huge_schema_is_rejected_without_walking_all_of_it() -> None:
-    schema: dict[str, Any] = _with_subschemas(200_000)
+def test_a_huge_schema_is_rejected_without_walking_all_of_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    walked: list[str] = []
 
-    started: float = time.monotonic()
+    def children(key: str, value: Any, /) -> Any:
+        walked.append(key)
+        return _children(key, value)
+
+    monkeypatch.setattr("draive.mcp._schema._children", children)
+
     with pytest.raises(SchemaRejected, match="more than 1024 subschemas"):
-        _schemas(schema)
+        _schemas(_with_subschemas(200_000))
 
-    assert time.monotonic() - started < 1.0
+    # the keywords of the root alone, none of the properties it holds
+    assert walked == ["type", "properties"]
 
 
 def test_definitions_expanding_past_the_limits_are_rejected() -> None:
