@@ -27,6 +27,7 @@ from draive.models.types import (
 __all__ = (
     "INPUT_REFUSED_STATUSES",
     "RATE_LIMIT_STATUS",
+    "bedrock_input_refused",
     "model_rate_limit",
     "provider_failure",
     "provider_gather",
@@ -654,6 +655,22 @@ def _primary_failure(
 RATE_LIMIT_STATUS: Final[int] = 429
 # answers to a request refused for what it contains, 400 can have other causes as well
 INPUT_REFUSED_STATUSES: Final[frozenset[int]] = frozenset((400, 413, 422))
+# Bedrock reports these matters of the account and of the model with the error of refused content,
+# the beginning of the message is all that tells them apart. Any other message counts as a refusal.
+_BEDROCK_SETUP_MESSAGES: Final[tuple[str, ...]] = (
+    "Operation not allowed",
+    "The provided model identifier is invalid",
+    "Invocation of model ID ",  # with on-demand throughput isn't supported
+    "data retention mode ",  # is not available for this model
+)
+
+
+def bedrock_input_refused(
+    message: str,
+    /,
+) -> bool:
+    # takes the message of a validation error, shared by all adapters using Bedrock
+    return not message.startswith(_BEDROCK_SETUP_MESSAGES)
 
 
 def zero_quota(

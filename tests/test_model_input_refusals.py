@@ -38,6 +38,14 @@ from draive.openai.responses import OpenAIResponses
 from draive.vllm.config import VLLMChatConfig
 from draive.vllm.messages import VLLMMessages
 
+# matters of the account and of the model which bedrock reports as invalid input
+BEDROCK_SETUP_MESSAGES = (
+    "Operation not allowed",
+    "The provided model identifier is invalid.",
+    "Invocation of model ID anthropic.model with on-demand throughput isn\u2019t supported.",
+    "data retention mode 'default' is not available for this model",
+)
+
 # adapters are used with their actual sdk clients, only the http transport is replaced
 
 type Response = tuple[int, str | bytes, Mapping[str, str]]
@@ -61,7 +69,7 @@ def _events(*events: Any) -> Response:
     )
 
 
-def _bedrock_exception(kind: str) -> Response:
+def _bedrock_exception(kind: str, message: str = "refused") -> Response:
     # a frame of the aws event stream: lengths, their checksum, headers, body, checksum
     headers = b"".join(
         bytes((len(name),)) + name.encode() + b"\x07" + len(value).to_bytes(2) + value.encode()
@@ -71,7 +79,7 @@ def _bedrock_exception(kind: str) -> Response:
             (":content-type", "application/json"),
         )
     )
-    body = b'{"message": "refused"}'
+    body = json.dumps({"message": message}).encode()
     prelude = (len(headers) + len(body) + 16).to_bytes(4) + len(headers).to_bytes(4)
     frame = prelude + crc32(prelude).to_bytes(4) + headers + body
     return (
@@ -431,6 +439,17 @@ async def test_unavailable_service_is_not_an_invalid_input(
                 {"message": "refused"},
                 **{"x-amzn-errortype": "ServiceQuotaExceededException"},
             ),
+        ),
+        *(
+            (
+                _anthropic_bedrock,
+                _json(400, {"message": message}, **{"x-amzn-errortype": "ValidationException"}),
+            )
+            for message in BEDROCK_SETUP_MESSAGES
+        ),
+        *(
+            (_anthropic_bedrock, _bedrock_exception("validationException", message))
+            for message in BEDROCK_SETUP_MESSAGES
         ),
         (_anthropic_bedrock, _plain(400)),
         (_anthropic_bedrock, _bedrock_exception("internalServerException")),

@@ -43,6 +43,7 @@ from draive.models import (
     request_building,
 )
 from draive.models.metrics import (
+    bedrock_input_refused,
     model_rate_limit,
     record_model_invocation,
     record_usage_metrics,
@@ -166,21 +167,15 @@ class BedrockConverse(BedrockAPI):
                             )
 
                         case _:
-                            # the remaining members are modeled failures
-                            if failure := _stream_failure(
-                                event,
-                                model=config.model,
-                            ):
-                                raise failure
+                            pass  # failures are raised by the iteration
 
             except ModelException as exc:
                 raise exc
 
             except Exception as exc:
-                raise ModelOutputFailed(
-                    provider="bedrock",
+                raise _request_failure(
+                    exc,
                     model=config.model,
-                    reason=str(exc),
                 ) from exc
 
             finally:
@@ -355,49 +350,6 @@ def _verify_stop_reason(
         )
 
 
-# failures delivered as stream members instead of raised by the request
-_STREAM_FAILURE_MEMBERS: Final[Mapping[str, str]] = {
-    "throttlingException": "ThrottlingException",
-    "serviceUnavailableException": "ServiceUnavailableException",
-    "validationException": "ValidationException",
-    "modelStreamErrorException": "ModelStreamErrorException",
-    "internalServerException": "InternalServerException",
-}
-
-
-def _stream_failure(
-    event: Mapping[str, Any],
-    /,
-    *,
-    model: str,
-) -> ModelException | None:
-    for member, code in _STREAM_FAILURE_MEMBERS.items():
-        if member not in event:
-            continue
-
-        # temporary capacity failures are retryable, same as throttling
-        if code in _THROTTLING_ERROR_CODES:
-            return model_rate_limit(
-                provider="bedrock",
-                model=model,
-                retry_after=None,
-            )
-
-        if code == "ValidationException":
-            return ModelInputInvalid(
-                provider="bedrock",
-                model=model,
-            )
-
-        return ModelOutputFailed(
-            provider="bedrock",
-            model=model,
-            reason=f"{code}: {event[member].get('message', '')}",
-        )
-
-    return None
-
-
 def _request_parameters(
     *,
     instructions: ModelInstructions,
@@ -454,7 +406,6 @@ _THROTTLING_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "ModelNotReadyException",
     )
 )
-_INPUT_ERROR_CODES: Final[frozenset[str]] = frozenset(("ValidationException",))
 
 
 def _request_failure(
@@ -465,14 +416,21 @@ def _request_failure(
 ) -> ModelException:
     # boto does not expose its modeled exceptions without the client, the error code
     # within the response is what identifies the failure
-    code: str = ""
+    code: str
+    message: str
     match getattr(exception, "response", None):
-        case {"Error": {"Code": str() as error_code}}:
-            code = error_code
+        case {"Error": {"Code": str() as code, "Message": str() as message}}:
+            pass
+
+        case {"Error": {"Code": str() as code}}:
+            message = ""
 
         case _:
             code = type(exception).__name__
+            message = ""
 
+    # errors of a started stream are named by its members, starting with a lowercase letter
+    code = f"{code[:1].upper()}{code[1:]}"
     if code in _THROTTLING_ERROR_CODES:
         return model_rate_limit(
             provider="bedrock",
@@ -480,7 +438,7 @@ def _request_failure(
             retry_after=None,
         )
 
-    if code in _INPUT_ERROR_CODES:
+    if code == "ValidationException" and bedrock_input_refused(message):
         return ModelInputInvalid(
             provider="bedrock",
             model=model,

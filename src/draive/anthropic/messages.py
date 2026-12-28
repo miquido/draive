@@ -66,7 +66,7 @@ from draive.models import (
     record_usage_metrics,
     request_building,
 )
-from draive.models.metrics import INPUT_REFUSED_STATUSES, zero_quota
+from draive.models.metrics import INPUT_REFUSED_STATUSES, bedrock_input_refused, zero_quota
 from draive.multimodal import ArtifactContent, MultimodalContent, TextContent
 from draive.resources import ResourceContent, ResourceReference
 
@@ -394,9 +394,11 @@ def _input_refused(
 
     # errors of a started stream carry the status of its successful response
     match cast(str | None, error.type):
-        # the latter is of bedrock, named by the event of a started stream
-        case "request_too_large" | "validationException":
+        case "request_too_large":
             return True
+
+        case "validationException":  # of bedrock, named by the event of a started stream
+            return bedrock_input_refused(error.api_message or "")
 
         case "invalid_request_error":
             # an unknown code can report a matter of the account
@@ -407,17 +409,32 @@ def _input_refused(
             )
 
         case None:
-            if error.status_code != HTTPStatus.BAD_REQUEST:
-                return not error.response.is_success
-
-            # bedrock names its errors within a header, 400 is also an exceeded quota
             return (
-                error.response.headers.get("x-amzn-errortype", "").partition(":")[0]
-                == "ValidationException"
+                _bedrock_refused(error)
+                if error.status_code == HTTPStatus.BAD_REQUEST
+                else not error.response.is_success
             )
 
         case _:
             return False
+
+
+def _bedrock_refused(
+    error: AnthropicAPIStatusError,
+    /,
+) -> bool:
+    # bedrock names its errors within a header, 400 is also an exceeded quota
+    if error.response.headers.get("x-amzn-errortype", "").partition(":")[0] != (
+        "ValidationException"
+    ):
+        return False
+
+    match error.body:
+        case {"message": str() as message}:
+            return bedrock_input_refused(message)
+
+        case _:
+            return True
 
 
 class _ToolAccumulator(TypedDict):
