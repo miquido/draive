@@ -168,8 +168,9 @@ For `generative`/`from_skill` agents with a memory providing turns (`volatile`, 
   does nothing when the failure came before the message was stored.
   Same `identifier` again: not added twice; once answered -> `AgentMessageHandled` (protection ends
   if compaction removes the message).
-- Interrupted tool calls are reported to the model; `@tool(interruption="rerun")` runs them again -
-  only when repeating a call which may have completed is safe.
+- Interrupted tool calls are reported to the model; those of a tool with haiway's `@retry` below
+  `@tool` run again. The call may have completed already, so a tool with side effects has to be
+  idempotent to use `@retry`, even with a narrow `catching`.
 - Agent tools: parallel calls to one agent wait for each other; reaching itself on the thread ->
   `AgentReentrant`. `send`/`resume`/`discard` raise `AgentUnsupported` for `Agent.steps`, Claude
   Code, Codex and memories without turns (`disabled`).

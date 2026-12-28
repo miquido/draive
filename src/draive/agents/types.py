@@ -650,7 +650,8 @@ class AgentMemoryAcquiring(Protocol):
         Raises
         ------
         AgentThreadBusy
-            Raised when the turn was not granted in time.
+            Raised when the turn was not granted in time. Log a warning as well, nobody
+            gets the error of a turn started in the background.
         AgentReentrant
             Raised when the owner of the turn is the calling execution or one
             enclosing it.

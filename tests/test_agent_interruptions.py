@@ -23,7 +23,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from haiway import ctx
+from haiway import ctx, retry
 
 from draive.agents import (
     Agent,
@@ -137,7 +137,8 @@ def _tools(calls: MutableSequence[str], *, blocked: str | None = None) -> Sequen
     async def lookup(key: str) -> str:
         return await run(key)
 
-    @tool(interruption="rerun")
+    @tool
+    @retry
     async def repeatable(key: str) -> str:
         return await run(key)
 

@@ -166,7 +166,7 @@ Agent loop:
 - execute them with `Toolbox.handle(...)`,
 - append `ModelToolResponse`s back as `ModelInput`,
 - take messages queued by `send` before each completion,
-- continue until there are no more tool requests or queued messages, then store the resulting context. A tool call interrupted before its response was stored is reported to the model, or run again for `@tool(interruption="rerun")`.
+- continue until there are no more tool requests or queued messages, then store the resulting context. A tool call interrupted before its response was stored is reported to the model, or run again when the function of the tool uses haiway's `@retry` (`@tool` above `@retry`), so a tool with side effects has to be idempotent to use it.
 
 If a tool uses `handling="output"`, its visible chunks are streamed directly and the loop stops.
 

@@ -102,21 +102,38 @@ instructions when the call matters.
     is also streamed to the output as it is produced
 - `execution="inline" | "task"` to mark a tool as a task tool for an MCP server with tasks,
     `Toolbox` runs both kinds the same way; `updating(execution=...)` replaces it
-- `interruption="report" | "rerun"` to decide what `Toolbox.resume(...)` does with a call which was
-    interrupted before its response was recorded: `"report"`, the default, reports it to the model
-    as interrupted without running it, `"rerun"` runs it again, declare it only when repeating the
-    call is safe; `updating(interruption=...)` replaces it
 - `meta=...` to attach metadata to the tool specification
 - `meta={"strict_parameters": True}` to have the provider enforce the argument schema, which makes
     the model always pass every argument rather than relying on its default. A tool taking a mapping
     argument keeps its arguments unenforced, since enforcement would drop the mapping
+
+Use haiway's `@retry` below `@tool` for a tool which is safe to call again:
+
+```python
+from draive import retry, tool
+
+
+@tool
+@retry(limit=2, catching=ConnectionError)
+async def order_status(order: str) -> str:
+    """Read the status of an order."""
+    return f"Order {order} is on its way"
+```
+
+It retries a failing call, and it also decides what `Toolbox.resume(...)`, and an agent continuing
+its work, does with a call which was interrupted before its response was stored: a tool using
+`@retry` runs again, a call of any other tool is reported to the model as interrupted. A call can be
+interrupted also after its effect was complete, so a tool with side effects has to be idempotent to
+use `@retry`, even with a narrow `catching`. See
+[Interrupted Tool Calls](Agents.md#interrupted-tool-calls).
 
 A tool function can also be an async generator yielding content parts and `ProcessingEvent` values,
 which allows streaming partial results while the tool is still running. Streaming tools have to be
 async generators - not arbitrary async iterables - so that a `try/finally` can span the whole stream
 and release scoped state deterministically when a consumer stops early. `Toolbox.handle(...)` closes
 the tool stream it consumed; when consuming `tool.call(...)` directly and stopping before the end,
-close it explicitly instead of leaving it to garbage collection.
+close it explicitly instead of leaving it to garbage collection. `@retry` does not retry a failing
+generator, its only effect there is running an interrupted call again.
 
 ## 6. Reporting Failures To The Model
 

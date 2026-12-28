@@ -24,7 +24,7 @@ from typing import (
     overload,
 )
 
-from haiway import BasicValue, Function, Meta, MetaValues, TypeSpecification, ValidationError
+from haiway import BasicValue, Function, Meta, MetaValues, TypeSpecification, ValidationError, retry
 
 from draive.models import (
     ModelToolFunctionSpecification,
@@ -34,16 +34,17 @@ from draive.models import (
 )
 from draive.multimodal import Multimodal, MultimodalContent
 from draive.tools.types import (
+    Tool,
     ToolArgumentsException,
     ToolException,
     ToolExecution,
-    ToolInterruption,
     ToolOutputChunk,
 )
 
 __all__ = (
     "CoroutineTool",
     "GeneratorTool",
+    "is_repeatable",
     "tool",
 )
 
@@ -54,7 +55,6 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         "description",
         "execution",
         "handling",
-        "interruption",
         "name",
         "parameters",
         "specification",
@@ -71,7 +71,6 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         handling: ModelToolHandling,
         meta: Meta,
         execution: ToolExecution = "inline",
-        interruption: ToolInterruption = "report",
     ) -> None:
         """Initialize a function-backed tool.
 
@@ -92,8 +91,6 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
             Metadata attached to the generated tool specification.
         execution : ToolExecution, default="inline"
             Execution kind of the tool, ``"inline"`` or ``"task"``.
-        interruption : ToolInterruption, default="report"
-            Handling of an interrupted call, ``"report"`` or ``"rerun"``.
 
         Raises
         ------
@@ -112,7 +109,6 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
             handling=handling,
             meta=meta,
             execution=execution,
-            interruption=interruption,
         )
 
     def _configure(
@@ -124,7 +120,6 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         handling: ModelToolHandling,
         meta: Meta,
         execution: ToolExecution,
-        interruption: ToolInterruption,
     ) -> None:
         self.name: str = name
         self.description: str | None = description
@@ -140,7 +135,6 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         )
         self.handling: ModelToolHandling = handling
         self.execution: ToolExecution = execution
-        self.interruption: ToolInterruption = interruption
 
     def _inferred_parameters(self) -> ModelToolParametersSpecification:
         required: MutableSequence[str] = []
@@ -194,7 +188,6 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         parameters: ModelToolParametersSpecification | None = None,
         handling: ModelToolHandling | None = None,
         execution: ToolExecution | None = None,
-        interruption: ToolInterruption | None = None,
         meta: Meta | MetaValues | None = None,
     ) -> Self:
         """Return a copy with selected attributes replaced.
@@ -206,7 +199,8 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         description : str | None, default=None
             Replacement description. Passing ``None`` keeps the current value.
         function : Callable[Args, Output] | None, default=None
-            Replacement callable. When omitted, the current callable is reused.
+            Replacement callable. When omitted, the current callable is reused. An
+            interrupted call runs again only when the new callable uses ``@retry``.
         parameters : ModelToolParametersSpecification | None, default=None
             Replacement parameter schema. When omitted, an explicitly declared schema
             is reused, otherwise the schema is inferred again from the callable.
@@ -214,9 +208,6 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
             Replacement handling mode.
         execution : ToolExecution | None, default=None
             Replacement execution kind. Passing ``None`` keeps the current value.
-        interruption : ToolInterruption | None, default=None
-            Replacement handling of an interrupted call. Passing ``None`` keeps the
-            current value.
         meta : Meta | MetaValues | None, default=None
             Replacement metadata for the tool specification.
 
@@ -230,7 +221,6 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
         parameters = parameters if parameters is not None else self._declared_parameters
         handling = handling if handling is not None else self.handling
         execution = execution if execution is not None else self.execution
-        interruption = interruption if interruption is not None else self.interruption
         updated_meta: Meta = Meta.of(meta) if meta is not None else self.specification.meta
         if function is None or function is self._call:
             # the same function was already accepted, a copy keeps it instead of resolving
@@ -243,7 +233,6 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
                 handling=handling,
                 meta=updated_meta,
                 execution=execution,
-                interruption=interruption,
             )
             return updated
 
@@ -254,7 +243,6 @@ class _ToolFunction[**Args, Output](Function[Args, Output]):
             parameters=parameters,
             handling=handling,
             execution=execution,
-            interruption=interruption,
             meta=updated_meta,
         )
 
@@ -264,6 +252,8 @@ class CoroutineTool[**Args, Result: Multimodal = MultimodalContent](
     _ToolFunction[Args, Coroutine[None, None, Result]]
 ):
     """Tool adapter wrapping an async function returning multimodal content.
+
+    An interrupted call runs again when the function uses ``@retry``, see ``tool``.
 
     Raises
     ------
@@ -287,7 +277,6 @@ class CoroutineTool[**Args, Result: Multimodal = MultimodalContent](
         handling: ModelToolHandling,
         meta: Meta,
         execution: ToolExecution = "inline",
-        interruption: ToolInterruption = "report",
     ) -> None:
         super().__init__(
             function,
@@ -297,7 +286,6 @@ class CoroutineTool[**Args, Result: Multimodal = MultimodalContent](
             handling=handling,
             meta=meta,
             execution=execution,
-            interruption=interruption,
         )
         # resolved again only after the function was resolved, so its errors stay first
         type_hints: dict[str, Any] = get_type_hints(function, include_extras=True)
@@ -350,6 +338,9 @@ class GeneratorTool[**Args](_ToolFunction[Args, AsyncGenerator[ToolOutputChunk]]
     The wrapped function has to be an async generator. Only a generator can hold a
     ``try/finally`` spanning the whole stream, which is what allows scoped state and
     nested streams to be released deterministically when a consumer closes it early.
+
+    An interrupted call runs again when the function uses ``@retry``, see ``tool``. It is
+    the only effect of ``@retry`` on an async generator, a failing stream is not retried.
     """
 
     __slots__ = ()
@@ -444,7 +435,6 @@ def tool(
     parameters: ModelToolParametersSpecification | None = None,
     handling: ModelToolHandling = "response",
     execution: ToolExecution = "inline",
-    interruption: ToolInterruption = "report",
     meta: Meta | MetaValues | None = None,
 ) -> FunctionToolWrapper: ...
 
@@ -459,7 +449,6 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
     parameters: ModelToolParametersSpecification | None = None,
     handling: ModelToolHandling = "response",
     execution: ToolExecution = "inline",
-    interruption: ToolInterruption = "report",
     meta: Meta | MetaValues | None = None,
 ) -> FunctionToolWrapper | CoroutineTool[Args, Result] | GeneratorTool[Args]:
     """Create or configure a decorator that turns an async callable into a tool.
@@ -483,10 +472,6 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
     execution : ToolExecution, default="inline"
         Execution kind of the tool. ``"inline"`` runs it in the caller's request, ``"task"``
         marks a task tool for an MCP server with tasks. ``Toolbox`` runs both kinds the same way.
-    interruption : ToolInterruption, default="report"
-        Handling of a call interrupted before its response was recorded, applied by
-        ``Toolbox.resume``. ``"report"`` reports it to the model as interrupted, ``"rerun"``
-        runs it again - declare it only when repeating the call is safe.
     meta : Meta | MetaValues | None, default=None
         Metadata attached to the generated tool specification.
 
@@ -506,6 +491,28 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
         when an async function declares a return type of which no value is multimodal
         content, i.e. ``int``, ``None`` or ``list[str]`` - a union with a content type,
         i.e. ``str | None``, is accepted.
+
+    Notes
+    -----
+    A call can be interrupted: its turn stops after the model requested it and before its
+    response was stored. ``Toolbox.resume``, and agents continuing the turn, run it again when
+    the function uses haiway's ``@retry``, with any arguments and with all of its attempts
+    available again. A call of any other tool is reported to the model as interrupted.
+
+    A call can be interrupted also after its effect was complete, so a tool with side effects
+    has to be idempotent to use ``@retry``, even with a narrow ``catching``.
+
+    For an async generator running again after an interruption is the only effect of
+    ``@retry``, a failing stream is not retried.
+
+    Put ``@tool`` above ``@retry``. The reverse makes a plain function, which is not a tool.
+
+    Examples
+    --------
+    >>> @tool
+    ... @retry(limit=2, catching=ConnectionError)
+    ... async def order_status(order: str) -> str:
+    ...     return await orders.status(order)
     """
 
     @overload
@@ -530,7 +537,6 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
                 parameters=parameters,
                 handling=handling,
                 execution=execution,
-                interruption=interruption,
                 meta=Meta.of(meta),
             )
 
@@ -542,7 +548,6 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
                 parameters=parameters,
                 handling=handling,
                 execution=execution,
-                interruption=interruption,
                 meta=Meta.of(meta),
             )
 
@@ -556,6 +561,23 @@ def tool[**Args, Result: Multimodal = MultimodalContent](
 
     else:
         return wrap(function=function)
+
+
+def is_repeatable(
+    tool: Tool,
+    /,
+) -> bool:
+    # using `retry` declares that calling the function again is safe
+    if not isinstance(tool, _ToolFunction):
+        return False
+
+    return _is_retrying(unwrap(tool, stop=_is_retrying))
+
+
+def _is_retrying(function: Callable[..., Any], /) -> bool:
+    # `retry` does not mark the functions it makes, but they are defined in its module, and
+    # `wraps` does not replace the globals. Bound methods give the ones of their function.
+    return getattr(function, "__globals__", None) is retry.__globals__
 
 
 _CONTENT_TYPES: tuple[type[Any], ...] = get_args(Multimodal)

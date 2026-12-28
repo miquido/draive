@@ -178,9 +178,6 @@
     call is not cancelled, instead of looking like a cancelled call.
 - A guardrails check whose backend raises `CancelledError` while the call is not cancelled raises
     `GuardrailsFailure` and records the outcome `failed`, for the same reason.
-- The `Tool` protocol gains `interruption`. A custom `Tool` class without it is no longer an
-    instance of `Tool`, which `Toolbox.of` relies on; add a property returning `"report"`. Tools
-    made with `@tool` need nothing.
 - `AgentMemory.volatile` never evicts an entry with unfinished work, queued messages or a running
     turn, so `threads_limit` can be exceeded.
 - `PostgresAgentMemory` needs the new `agent_memory_pending` table: run `migrate()` before the new
@@ -219,12 +216,15 @@
     `AgentMemory.supports_turns` tells if a memory does. `AgentMemory.with_turns` adds them, kept
     in the process, to a memory of your own recall and remember. `record` also takes
     `AgentRequestRejected`, stored for a request the provider refused, and `AgentRequestAccepted`,
-    stored when it starts to answer the first request after an answer made of tool output. A full
+    stored when it starts to answer a request following an answer made of tool output. A full
     implementation of `AgentMemoryTurns` has to handle both.
 - `AgentThreadBusy`, `AgentReentrant`, `AgentMessageHandled`, `AgentMailboxFull`,
     `AgentUnsupported` and `AgentTurnLost`, all subclasses of `AgentException`.
-- `@tool(interruption="report" | "rerun")` and `Toolbox.resume` decide what happens to a tool call
-    interrupted before its response was recorded.
+- `Toolbox.resume` and agents continuing a turn handle tool calls interrupted before their response
+    was stored: a tool whose function uses haiway's `@retry` runs again, a call of any other tool is
+    reported to the model as interrupted. Existing tools with `@retry` below `@tool` run again too.
+    The call may have completed already, so check that those with side effects are idempotent. See
+    [Agents](docs/guides/Agents.md#interrupted-tool-calls).
 - `Agent.generative` and `Agent.from_skill` accept `guardrails=`, an `AgentGuardrails` listing
     the guardrails which check messages, tool results and final answers. Without it nothing is
     checked. With `output` guardrails answers are held until they were checked, unless

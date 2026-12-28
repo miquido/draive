@@ -8,7 +8,7 @@ from uuid import UUID
 import asyncpg
 import pytest
 import pytest_asyncio
-from haiway import ctx
+from haiway import ctx, retry
 from haiway.postgres import Postgres, PostgresConnectionPool
 
 from draive.agents import AgentIdentity, AgentMemory
@@ -280,10 +280,11 @@ async def test_agent_continues_a_turn_killed_while_its_tool_ran(
 ) -> None:
     calls: MutableSequence[str] = []
 
-    @tool(name="tool", interruption="rerun" if rerun else "report")
     async def repeated() -> str:
         calls.append("tool")
         return "done"
+
+    continued = tool(name="tool")(retry(repeated) if rerun else repeated)
 
     thread = thread_of()
     async with worker(database, thread, "tool", "m") as process:
@@ -297,7 +298,7 @@ async def test_agent_continues_a_turn_killed_while_its_tool_ran(
         with ctx.updating(model.state):
             agent = agent_with(
                 PostgresAgentMemory.instance(),
-                repeated,
+                continued,
                 identity=AgentIdentity.of(uri=thread.agent_uri, name="agent"),
             )
             assert await collected(agent.resume(thread=thread.identifier)) == "answer"

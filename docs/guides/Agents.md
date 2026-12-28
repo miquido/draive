@@ -364,7 +364,7 @@ on the thread.
     messages after that output. Remove the rejection also when the work is continued: it tells only
     how the last attempt ended. A memory which ignores it closes the work as it is, and every later
     request then has the rejected content in it.
-- When a provider starts to answer the first request after an answer made of tool output, the agent
+- When a provider starts to answer a request following an answer made of tool output, the agent
     records an `AgentRequestAccepted`. It is not a part of a context either, nor of the unfinished
     work: with nothing else stored there is nothing to continue. Keep it when the turn is finished
     or its work closed, dropped or discarded, until the next answer, a model output without tool
@@ -653,27 +653,37 @@ model input, replacing an `identifier` you put there.
 ### Interrupted Tool Calls
 
 A turn can stop after the model requested tools and before all of their responses were stored. When
-it is continued, the `interruption` option of each such tool decides what happens:
+it is continued, each such call is handled depending on its tool:
 
-- `"report"`, the default, gives the model an error saying that the call was interrupted, may have
-    partly run, and should be checked before repeating it,
-- `"rerun"` runs the call again with the same arguments.
+- A tool whose function uses haiway's `@retry` runs again with the same arguments, and with all of
+    its attempts available again.
+- A call of any other tool is reported: the model gets an error saying that the call was
+    interrupted, may have partly run, and should be checked before repeating it.
 
-Declare `"rerun"` only when running the call again is safe even if it had already run completely,
-for example when it only reads or when repeating it has no further effect. A tool which is no longer
-in the toolbox is reported. Calls with a stored response never run again. When another tool of the
-same round had already produced the final output (`handling="output"`), the turn ends with that
-output and the model sees the report in its next completion.
+`@retry` declares that calling the function again is safe. A call can be interrupted also after its
+effect was complete, so a tool with side effects has to be idempotent to use `@retry`, even with a
+narrow `catching`. The arguments of `@retry` make no difference to interrupted calls.
+
+A tool which is no longer in the toolbox, and a class of your own implementing `Tool`, are reported.
+Calls with a stored response never run again. When another tool of the same round had already
+produced the final output (`handling="output"`), the turn ends with that output and the model sees
+the report in its next completion.
 
 ```python
-from draive import tool
+from draive import retry, tool
 
 
-@tool(interruption="rerun")
+@tool
+@retry(limit=2, catching=ConnectionError)
 async def order_status(order: str) -> str:
     """Read the status of an order."""
     return f"Order {order} is on its way"
 ```
+
+Put `@tool` above `@retry`: the reverse makes a plain function, which is not a tool. Other
+decorators made with `functools.wraps`, like haiway's `@timeout`, can be placed between them; what
+they do is repeated too. For a tool streaming its output, an async generator, running again after an
+interruption is the only effect of `@retry`: a failing stream is not retried.
 
 ### Discard Unfinished Work
 

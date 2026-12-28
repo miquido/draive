@@ -7,7 +7,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from haiway import Meta, State, ctx
+from haiway import Meta, State, ctx, retry
 
 from draive.agents import (
     Agent,
@@ -832,7 +832,8 @@ async def test_interrupted_calls_are_reported_or_rerun(
     memory, thread, model = AgentMemory.volatile(), uuid4(), ScriptedModel()
     arguments: MutableSequence[str] = []
 
-    @tool(interruption="rerun")
+    @tool
+    @retry
     async def repeatable(key: str) -> str:
         arguments.append(key)
         return "repeated"
@@ -1008,7 +1009,8 @@ async def test_interrupted_rerun_is_run_again() -> None:
     started = Event()
     calls: MutableSequence[str] = []
 
-    @tool(name="lookup", interruption="rerun")
+    @tool(name="lookup")
+    @retry
     async def hanging(key: str) -> str:
         calls.append(key)
         if len(calls) < 3:
@@ -1018,7 +1020,8 @@ async def test_interrupted_rerun_is_run_again() -> None:
         return f"result of {key}"
 
     agent = agent_with(memory, hanging)
-    async with ctx.scope("test", model.state):
+    # without the call running again nothing would start, and the test would wait forever
+    async with ctx.scope("test", model.state), timeout(5):
         for stream in (agent.respond(message("start", thread)), agent.resume(thread=thread)):
             started.clear()
             task = create_task(collected(stream))
@@ -1035,7 +1038,8 @@ async def test_interrupted_rerun_is_run_again() -> None:
 
 
 def _rerun_handover(*, failing: bool = False, emitting: bool = True) -> Tool:
-    @tool(name="repeatable", handling="output", interruption="rerun")
+    @tool(name="repeatable", handling="output")
+    @retry
     async def repeatable(key: str):
         if emitting:
             yield TextContent.of(f"output of {key}")

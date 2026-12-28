@@ -35,6 +35,7 @@ from draive.models import (
 )
 from draive.models._context import interruption_response
 from draive.multimodal import MultimodalContent, MultimodalContentPart
+from draive.tools.function import is_repeatable
 from draive.tools.types import (
     Tool,
     ToolArgumentsException,
@@ -312,10 +313,11 @@ class Toolbox(State):
     ) -> AsyncGenerator[ModelToolResponse | ProcessingEvent | MultimodalContentPart]:
         """Continue interrupted model tool requests and stream responses, events, and output.
 
-        A request of a tool which is in the toolbox and has ``interruption`` ``"rerun"``
-        is executed again, as by ``handle``. Any other request, including one of an unknown
-        tool, is answered with an error response reporting the interruption, without running
-        anything. Concurrency, merging of output and ordering are those of ``handle``.
+        A request of a tool which is in the toolbox and whose function uses haiway's
+        ``@retry`` is executed again, as by ``handle``, see ``tool``. Any other request,
+        including one of an unknown tool or of a custom ``Tool``, is answered with an error
+        response reporting the interruption, without running anything. Concurrency, merging of
+        output and ordering are those of ``handle``.
 
         Parameters
         ----------
@@ -650,13 +652,8 @@ def reruns_interrupted(
     /,
 ) -> bool:
     tool: Tool | None = toolbox.tools.get(request.tool)
-    # the option of a removed tool is unknown, repeating its call is not declared safe
-    match "report" if tool is None else tool.interruption:
-        case "rerun":
-            return True
-
-        case "report":
-            return False
+    # it is not known if repeating a call of a removed tool is safe
+    return tool is not None and is_repeatable(tool)
 
 
 def recorded_output(

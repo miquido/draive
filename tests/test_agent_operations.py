@@ -4,7 +4,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from haiway import Meta, ctx
+from haiway import Meta, ctx, retry
 
 import draive
 import draive.agents
@@ -391,7 +391,8 @@ async def test_memory_without_turns_continues_nothing(recalled: ModelContext) ->
     calls: MutableSequence[str] = []
     remembered: MutableSequence[ModelContext] = []
 
-    @tool(interruption="rerun")
+    @tool
+    @retry
     async def lookup(key: str) -> str:
         calls.append(key)
         return "result"

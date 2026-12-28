@@ -737,8 +737,8 @@ class Agent:
         """Continue unfinished work and answer queued messages of a thread.
 
         It takes a turn as ``respond`` does, but without a new message. Interrupted
-        tool calls are reported to the model or executed again, depending on
-        ``interruption`` of each tool. Output stored before is not emitted again, the
+        calls of tools which use haiway's ``@retry`` are executed again, those of other
+        tools are reported to the model. Output stored before is not emitted again, the
         stream is empty when there is nothing left to do. A request rejected by the provider
         is sent again as it was, with the original messages and tool results.
 

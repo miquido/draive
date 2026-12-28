@@ -5,7 +5,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from haiway import ctx
+from haiway import ctx, retry
 
 from draive.agents import (
     Agent,
@@ -282,7 +282,8 @@ async def test_cancelled_check_of_a_result_records_nothing(
 
 @pytest.mark.asyncio
 async def test_results_of_calls_run_again_are_checked() -> None:
-    @tool(name="lookup", interruption="rerun")
+    @tool(name="lookup")
+    @retry
     async def repeatable(key: str) -> str:
         return f"result of {key}"
 
@@ -562,7 +563,8 @@ async def test_direct_output_is_held_while_events_and_completions_are_not() -> N
 
 @pytest.mark.asyncio
 async def test_direct_output_run_again_is_checked() -> None:
-    @tool(name="handover", handling="output", interruption="rerun")
+    @tool(name="handover", handling="output")
+    @retry
     async def repeatable(key: str) -> str:
         return f"output of {key}"
 
@@ -598,7 +600,8 @@ async def _interrupted(memory: AgentMemory, start: AgentMessage) -> ModelContext
     return (element(start), requests)
 
 
-@tool(name="handover", handling="output", interruption="rerun")
+@tool(name="handover", handling="output")
+@retry
 async def repeatable_handover(key: str) -> str:
     return f"output of {key}"
 
@@ -653,7 +656,8 @@ async def test_repeated_message_when_the_output_run_again_is_withheld(streaming:
 # an empty part is not an answer for the caller either
 @pytest.mark.asyncio
 async def test_repeated_message_is_refused_when_the_output_run_again_is_empty() -> None:
-    @tool(name="handover", handling="output", interruption="rerun")
+    @tool(name="handover", handling="output")
+    @retry
     async def empty_handover(key: str) -> str:
         return ""
 
